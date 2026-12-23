@@ -2,7 +2,7 @@
 
 use axum::http::HeaderMap;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::App;
@@ -74,6 +74,21 @@ where
         Ok(axum::Json(response))
     })
     .await
+}
+
+/// A change that replaces a whole record must name every field, so a forgotten one
+/// is never quietly emptied. `null` empties a field on purpose.
+pub fn require_all(body: &Value, fields: &[&str]) -> ApiResult<()> {
+    let missing: Vec<&str> = fields
+        .iter()
+        .copied()
+        .filter(|field| body.get(field).is_none())
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(ApiError::invalid("all_fields_required").with(json!({ "missing": missing })))
+    }
 }
 
 pub fn parse<T: serde::de::DeserializeOwned>(body: &Value) -> ApiResult<T> {

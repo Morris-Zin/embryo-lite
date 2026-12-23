@@ -2,6 +2,8 @@ use crate::error::{ApiError, ApiResult};
 
 /// Ten billion kyat. Millions of such vouchers still add up safely in 64 bits.
 pub const MAX_CENTS: i64 = 1_000_000_000_000;
+/// The most one shop's stock of one product can be worth.
+pub const MAX_STOCK_CENTS: i64 = MAX_CENTS * 1_000;
 pub const MAX_QTY: i64 = 100_000_000;
 
 pub fn check_cents(value: i64) -> ApiResult<i64> {

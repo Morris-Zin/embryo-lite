@@ -17,6 +17,7 @@ use crate::guesses::Client;
 use crate::money;
 use crate::parties::required;
 use crate::products::{self, Source};
+use crate::text;
 use crate::vouchers::{parse, post_once};
 
 #[derive(Deserialize)]
@@ -39,7 +40,7 @@ impl NewShop {
         if !(1..=5).contains(&level) {
             return Err(ApiError::invalid("invalid_price_level"));
         }
-        let code = required(&self.code, "code_required")?;
+        let code = text::code(&required(&self.code, "code_required")?).to_uppercase();
         let name = required(&self.name, "name_required")?;
         Ok((code, name, days, level))
     }
@@ -137,7 +138,7 @@ pub async fn create_staff(
     Json(input): Json<NewStaff>,
 ) -> ApiResult<Json<Value>> {
     session.require_owner()?;
-    let username = required(&input.username, "username_required")?;
+    let username = required(&input.username, "username_required")?.to_lowercase();
     let password = input.password;
     let hash = password_job(&app, move || hash_password(&password)).await?;
     app.write_as(session, move |db, _| {
@@ -301,7 +302,10 @@ fn store_password(db: &Connection, user: i64, hash: &str) -> ApiResult<()> {
 
 /// For someone at the server, such as an owner who forgot their password.
 pub async fn reset_password(app: &App, username: &str, password: &str) -> ApiResult<()> {
-    let (username, hash) = (username.trim().to_owned(), hash_password(password)?);
+    let (username, hash) = (
+        text::clean(username).to_lowercase(),
+        hash_password(password)?,
+    );
     app.db
         .write(move |db| {
             let user = db
@@ -384,7 +388,7 @@ fn post_adjustment(db: &Connection, session: &Session, input: &Adjustment) -> Ap
 
 /// Creates the one owner account. Refuses if an owner already exists.
 pub async fn create_owner(app: &App, username: &str, password: &str) -> ApiResult<()> {
-    let username = required(username, "username_required")?;
+    let username = required(username, "username_required")?.to_lowercase();
     let hash = hash_password(password)?;
     app.db
         .write(move |db| {

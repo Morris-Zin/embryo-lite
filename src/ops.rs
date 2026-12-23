@@ -9,10 +9,12 @@ use serde::Deserialize;
 use crate::App;
 use crate::auth::Session;
 use crate::clock;
+use crate::costs;
 use crate::error::ApiResult;
 use crate::money;
 use crate::parties::{Kind, Party};
 use crate::products::{self, NewProduct, Source};
+use crate::text;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,10 +54,16 @@ struct StockRow {
 /// Reads kyat such as `1500` or `1500.50` into cents. Anything else is refused.
 fn kyat(value: &str) -> Result<i64, String> {
     let bad = || format!("\"{value}\" is not an amount in kyat");
-    let text = value.trim().replace(',', "");
-    let (whole, part) = text.split_once('.').unwrap_or((&text, "0"));
+    let (whole, part) = value.trim().split_once('.').unwrap_or((value.trim(), "0"));
+    // Commas may only separate thousands. "1,5" is a typing mistake, not 15.
+    let mut groups = whole.split(',');
+    let first = groups.next().unwrap_or_default().len();
+    if whole.contains(',') && (!(1..=3).contains(&first) || groups.any(|group| group.len() != 3)) {
+        return Err(bad());
+    }
+    let whole = whole.replace(',', "");
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    if !digits(whole) || !digits(part) || part.trim_end_matches('0').len() > 2 {
+    if !digits(&whole) || !digits(part) || part.trim_end_matches('0').len() > 2 {
         return Err(bad());
     }
     let cents: i64 = format!("{part:0<2}")[..2].parse().map_err(|_| bad())?;
@@ -107,9 +115,11 @@ fn import_rows(
         "stock" => {
             let code = shop.ok_or("name the shop: import stock <shop code> <file>")?;
             let shop: i64 = db
-                .query_row("SELECT id FROM shops WHERE code = ?1", [code], |row| {
-                    row.get(0)
-                })
+                .query_row(
+                    "SELECT id FROM shops WHERE code = ?1",
+                    [text::code(code).to_uppercase()],
+                    |row| row.get(0),
+                )
                 .map_err(|_| format!("there is no shop with code {code}"))?;
             each(bytes, |row: StockRow| add_stock(db, &owner, shop, &row))
         }
@@ -175,7 +185,7 @@ fn add_stock(db: &Connection, owner: &Session, shop: i64, row: &StockRow) -> Res
     let result = || -> ApiResult<()> {
         let product: Option<i64> = db
             .prepare_cached("SELECT id FROM products WHERE code = ?1")?
-            .query_row([&row.code], |row| row.get(0))
+            .query_row([text::code(&row.code)], |row| row.get(0))
             .optional()?;
         let product = product.ok_or_else(|| crate::ApiError::invalid("unknown_product"))?;
         let (held, _) = products::on_hand(db, shop, product)?;
@@ -230,6 +240,11 @@ fn open_existing(path: &Path) -> Result<Connection, String> {
 }
 
 const CHECKS: &[(&str, &str)] = &[
+    (
+        "corrections of transferred goods do not cancel out",
+        "SELECT COUNT(*) FROM (SELECT 1 FROM stock_moves WHERE kind = 'transfer_correction'
+             GROUP BY product_id, ref_id HAVING SUM(value_cents) <> 0)",
+    ),
     (
         "stock does not match its movements",
         "SELECT COUNT(*) FROM (
@@ -342,6 +357,13 @@ fn problems(db: &Connection) -> rusqlite::Result<Vec<String>> {
             found.push(format!("{message} ({count})"));
         }
     }
+    let wrong = costs::disagreements(db)
+        .map_err(|error| rusqlite::Error::InvalidParameterName(error.code.to_owned()))?;
+    if wrong > 0 {
+        found.push(format!(
+            "stock values do not follow from their history ({wrong})"
+        ));
+    }
     Ok(found)
 }
 
@@ -362,6 +384,10 @@ mod tests {
             "1e3",
             "abc",
             "1.2.3",
+            "1,5",
+            "1500,50",
+            "1500,000",
+            ",500",
             "99999999999999999999",
         ] {
             assert!(kyat(bad).is_err(), "{bad}");

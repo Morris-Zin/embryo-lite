@@ -1,6 +1,8 @@
+use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 use std::{env, io};
 
 use embryo_lite::{App, admin, ops, router};
@@ -55,7 +57,11 @@ async fn run() -> Result<(), String> {
         }
         ["import", kind, file] => import(&path, kind, None, file).await,
         ["import", kind, shop, file] => import(&path, kind, Some(shop), file).await,
-        ["backup", target] => ops::backup(&path, Path::new(target)),
+        ["backup", target] => {
+            ops::backup(&path, Path::new(target))?;
+            println!("saved and checked {target}");
+            Ok(())
+        }
         ["check"] => {
             let problems = ops::check(&path)?;
             if problems.is_empty() {
@@ -92,10 +98,13 @@ async fn serve(app: App) -> Result<(), String> {
     let bound = listener.local_addr().map_err(|error| error.to_string())?;
     println!("listening on {bound}");
     let service = router(app).into_make_service_with_connect_info::<SocketAddr>();
-    axum::serve(listener, service)
-        .with_graceful_shutdown(stop_signal())
-        .await
-        .map_err(|error| error.to_string())
+    let server = axum::serve(listener, service).with_graceful_shutdown(stop_signal());
+    tokio::select! {
+        ended = server.into_future() => ended.map_err(|error| error.to_string()),
+        // A client that stalls halfway through a request must not hold up a restart.
+        // A voucher that is being saved still finishes, or is undone as a whole.
+        () = async { stop_signal().await; tokio::time::sleep(Duration::from_secs(5)).await } => Ok(()),
+    }
 }
 
 async fn stop_signal() {

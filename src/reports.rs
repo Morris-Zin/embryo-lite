@@ -85,6 +85,18 @@ fn total(
         .query_row(params![shop, from, to], |row| row.get(0))?)
 }
 
+/// Stock value gained or lost by one kind of movement. `kind` is written into the
+/// query so that its own small index is used.
+fn moved(db: &Connection, kind: &str, shop: i64, from: &str, to: &str) -> ApiResult<i64> {
+    let sql = format!(
+        "SELECT COALESCE(SUM(value_cents), 0) FROM stock_moves
+         WHERE kind = '{kind}' AND shop_id = ?1 AND business_date BETWEEN ?2 AND ?3"
+    );
+    Ok(db
+        .prepare_cached(&sql)?
+        .query_row(params![shop, from, to], |row| row.get(0))?)
+}
+
 /// Today for one shop. Sales and money received are separate: credit sales add to the
 /// first only, and payments for older sales add to the second only.
 pub async fn today(
@@ -143,12 +155,8 @@ pub async fn profit(
                     "(SELECT SUM(cost_cents) FROM sale_lines WHERE sale_id = sales.id)",
                 )? - sum("sale_returns", "cost_cents")?;
                 let expenses = sum("expenses", VALID_AMOUNT)?;
-                let count_changes: i64 = db
-                    .prepare_cached(
-                        "SELECT COALESCE(SUM(value_cents), 0) FROM stock_moves
-                         WHERE kind = 'count' AND shop_id = ?1 AND business_date BETWEEN ?2 AND ?3",
-                    )?
-                    .query_row(params![shop, from, to], |row| row.get(0))?;
+                let count_changes = moved(db, "count", shop, &from, &to)?;
+                let corrections = moved(db, "correction", shop, &from, &to)?;
                 rows.push(json!({
                     "shop_id": shop,
                     "shop": name,
@@ -157,7 +165,8 @@ pub async fn profit(
                     "gross_profit_cents": net_sales - cost,
                     "expenses_cents": expenses,
                     "stock_count_changes_cents": count_changes,
-                    "net_profit_cents": net_sales - cost - expenses + count_changes,
+                    "cost_corrections_cents": corrections,
+                    "net_profit_cents": net_sales - cost - expenses + count_changes + corrections,
                     "net_received_cents": sum("receipts", VALID_AMOUNT)? - sum("sale_returns", "refund_cents")?,
                 }));
             }
@@ -178,7 +187,7 @@ pub async fn debts(State(app): State<App>, session: Session) -> ApiResult<Json<V
                             SUM(s.total_cents - s.returned_cents - s.paid_cents) AS due_cents
                      FROM sales s JOIN customers c ON c.id = s.customer_id JOIN shops h ON h.id = s.shop_id
                      WHERE s.paid_cents < s.total_cents - s.returned_cents
-                     GROUP BY s.customer_id, s.shop_id ORDER BY due_cents DESC LIMIT 500",
+                     GROUP BY s.customer_id, s.shop_id ORDER BY due_cents DESC",
                 )?
                 .query_map([], object)?
                 .collect::<Result<_, _>>()?;

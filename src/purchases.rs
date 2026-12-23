@@ -75,7 +75,7 @@ fn cost_lines(db: &Connection, input: &NewPurchase) -> ApiResult<Vec<Costed>> {
             .prepare_cached("SELECT units_per_purchase_unit FROM products WHERE id = ?1")?
             .query_row([line.product_id], |row| row.get(0))
             .optional()?
-            .ok_or_else(|| ApiError::invalid("unknown_reference"))?;
+            .ok_or_else(|| ApiError::unknown_product(line.product_id))?;
         let qty = money::check_qty(line.qty)?;
         let stock_qty = qty
             .checked_mul(factor)

@@ -8,10 +8,12 @@ use serde_json::{Value, json};
 use crate::App;
 use crate::auth::Session;
 use crate::clock;
+use crate::costs;
 use crate::error::{ApiError, ApiResult};
 use crate::history::{Filter, object};
 use crate::money;
 use crate::products::{self, Source};
+use crate::text;
 use crate::vouchers::{next_number, parse, post_once};
 
 pub const MAX_LINES: usize = 500;
@@ -75,11 +77,12 @@ fn post_sale(db: &Connection, session: &Session, input: NewSale) -> ApiResult<Va
             .prepare_cached("SELECT active FROM products WHERE id = ?1")?
             .query_row([line.product_id], |row| row.get(0))
             .optional()?
-            .ok_or_else(|| ApiError::invalid("unknown_reference"))?;
+            .ok_or_else(|| ApiError::unknown_product(line.product_id))?;
         if !active {
             return Err(ApiError::invalid("product_off_sale")
                 .with(json!({ "product_id": line.product_id })));
         }
+        products::check_held(db, shop, line.product_id, qty)?;
         let level = line
             .price_level
             .or(input.price_level)
@@ -98,11 +101,8 @@ fn post_sale(db: &Connection, session: &Session, input: NewSale) -> ApiResult<Va
     }
     let total = money::sum(priced.iter().map(|line| line.4))?;
     let paid = money::check_cents(input.paid_cents)?;
-    if paid > total {
-        return Err(ApiError::invalid("paid_more_than_total"));
-    }
-    let due = total - paid;
-    if due != input.due_cents {
+    let due = money::check_cents(input.due_cents)?;
+    if paid + due != total {
         return Err(ApiError::conflict("total_changed").with(json!({ "total_cents": total })));
     }
     if due > 0 && input.customer_id.is_none() {
@@ -263,7 +263,7 @@ pub async fn find_for_return(
         .read(move |db| {
             let id = db
                 .prepare_cached("SELECT id FROM sales WHERE number = ?1")?
-                .query_row([number], |row| row.get(0))
+                .query_row([text::code(&number).to_uppercase()], |row| row.get(0))
                 .optional()?
                 .ok_or_else(ApiError::not_found)?;
             with_lines(db, &Sale::returnable(db, &session, id)?).map(Json)
@@ -469,7 +469,7 @@ fn post_linked_return(
         let qty = money::check_qty(line.qty)?;
         let (product, sold, amount, cost, before): (i64, i64, i64, i64, i64) = db
             .prepare_cached(
-                "SELECT product_id, qty, amount_cents, cost_cents, returned_qty
+                "SELECT product_id, qty, amount_cents, COALESCE(right_cost_cents, cost_cents), returned_qty
                  FROM sale_lines WHERE id = ?1 AND sale_id = ?2",
             )?
             .query_row([line.sale_line_id, sale_id], |row| {
@@ -525,7 +525,7 @@ fn post_unlinked_return(
     lines: &[UnlinkedLine],
 ) -> ApiResult<Value> {
     if !session.can_take_old_returns {
-        return Err(ApiError::forbidden());
+        return Err(ApiError::missing_right("can_take_old_returns"));
     }
     check_lines(lines)?;
     let shop = session.shop()?;
@@ -565,23 +565,13 @@ fn post_unlinked_return(
 
 /// Cost of `qty` units at this shop's average, or at the latest cost anywhere if none are held.
 fn current_cost(db: &Connection, shop: i64, product: i64, qty: i64) -> ApiResult<i64> {
-    let (held, value) = match products::on_hand(db, shop, product)? {
-        (0, _) => db
-            .prepare_cached(
-                "SELECT qty, value_cents FROM stock_moves
-                 WHERE product_id = ?1 AND qty > 0
-                   AND NOT (kind = 'purchase' AND ref_id IN (SELECT id FROM purchases WHERE voided = 1))
-                 ORDER BY id DESC LIMIT 1",
-            )?
-            .query_row([product], |row| Ok((row.get(0)?, row.get(1)?)))
-            .optional()?
-            .ok_or_else(|| {
-                ApiError::invalid("cost_unknown").with(json!({ "product_id": product }))
-            })?,
+    let known = match products::on_hand(db, shop, product)? {
+        (0, _) => costs::replay(db, product)?.last_in.ok_or_else(|| {
+            ApiError::invalid("cost_unknown").with(json!({ "product_id": product }))
+        })?,
         held => held,
     };
-    let cost = i128::from(value) * i128::from(qty) / i128::from(held);
-    money::check_cents(i64::try_from(cost).unwrap_or(-1))
+    money::check_cents(costs::scale(known, qty)?)
 }
 
 fn save_return(

@@ -57,6 +57,8 @@ struct Line {
     amount: i64,
     cost: i64,
     returned: i64,
+    /// A void has changed the cost since the sale.
+    recosted: bool,
 }
 
 #[derive(Clone)]
@@ -101,6 +103,141 @@ struct Totals {
     refunded: i64,
     cost: i64,
     counts: i64,
+    corrections: i64,
+}
+
+/// One stock movement of a product, as booked, kept so that history can be replayed.
+#[derive(Clone, Copy)]
+struct Move {
+    shop: usize,
+    qty: i64,
+    kind: Kind,
+}
+
+/// Values are the ones booked at the time. A sale line is (sale index, line index).
+#[derive(Clone, Copy)]
+enum Kind {
+    /// Purchase index and landed value.
+    Bought(usize, i64),
+    /// Opening stock or a positive count.
+    Added(i64),
+    Removed,
+    /// To the next shop.
+    Sent(i64),
+    Sold((usize, usize)),
+    Returned((usize, usize), i64),
+}
+
+impl Move {
+    /// How the movement changes the quantity held by `shop`.
+    fn change(&self, shop: usize) -> i64 {
+        match self.kind {
+            Kind::Sent(_) if shop == next_shop(self.shop) => self.qty,
+            _ if shop != self.shop => 0,
+            Kind::Sent(_) | Kind::Removed | Kind::Sold(_) => -self.qty,
+            _ => self.qty,
+        }
+    }
+}
+
+/// The history of one product played again.
+#[derive(Default)]
+struct Replay {
+    /// Quantity, negative while short, and value of each shop.
+    held: [(i64, i64); SHOPS],
+    /// Value and quantity of the inflow that prices a short shop's missing units.
+    estimate: [Option<(i64, i64)>; SHOPS],
+    /// Net value received by transfer.
+    moved: [i64; SHOPS],
+    /// Cost, quantity sold and quantity returned of each sale line.
+    lines: BTreeMap<(usize, usize), (i64, i64, i64)>,
+    noted: BTreeSet<&'static str>,
+}
+
+impl Replay {
+    fn of(moves: &[Move]) -> Self {
+        let mut replay = Self::default();
+        for (i, step) in moves.iter().enumerate() {
+            let (shop, qty, rest) = (step.shop, step.qty, &moves[i..]);
+            match step.kind {
+                Kind::Bought(_, value) | Kind::Added(value) => replay.put(shop, qty, value),
+                Kind::Removed => {
+                    replay.take(shop, qty, rest);
+                }
+                Kind::Sent(_) => {
+                    let cost = replay.take(shop, qty, rest);
+                    replay.put(next_shop(shop), qty, cost);
+                    replay.moved[shop] -= cost;
+                    replay.moved[next_shop(shop)] += cost;
+                }
+                Kind::Sold(line) => {
+                    let cost = replay.take(shop, qty, rest);
+                    replay.lines.insert(line, (cost, qty, 0));
+                }
+                Kind::Returned(line, _) => {
+                    let (cost, sold, back) = replay.lines.get_mut(&line).unwrap();
+                    let value = *cost * (*back + qty) / *sold - *cost * *back / *sold;
+                    *back += qty;
+                    replay.put(shop, qty, value);
+                }
+            }
+        }
+        replay
+    }
+
+    /// Goods arriving at a short shop first make up the missing units, value and all.
+    fn put(&mut self, shop: usize, qty: i64, value: i64) {
+        let (held, worth) = self.held[shop];
+        let owed = (-held).clamp(0, qty);
+        self.held[shop] = (held + qty, worth + value - value * owed / qty);
+        if held + qty >= 0 {
+            self.estimate[shop] = None;
+        }
+    }
+
+    /// `rest` starts with the movement that takes the goods.
+    fn take(&mut self, shop: usize, qty: i64, rest: &[Move]) -> i64 {
+        let (held, worth) = self.held[shop];
+        let there = held.max(0);
+        if qty <= there {
+            let cost = worth * qty / there;
+            self.held[shop] = (held - qty, worth - cost);
+            return cost;
+        }
+        self.noted.insert("void of goods since replaced");
+        let (value, units) = match self.estimate[shop] {
+            Some(estimate) => estimate,
+            None => self.look_ahead(shop, rest),
+        };
+        self.estimate[shop] = Some((value, units));
+        self.held[shop] = (held - qty, 0);
+        worth + value * (qty - there) / units
+    }
+
+    /// The first entered inflow before the shortage ends, else the first inflow of any kind.
+    fn look_ahead(&mut self, shop: usize, rest: &[Move]) -> (i64, i64) {
+        let mut held = self.held[shop].0;
+        let mut first = None;
+        for step in rest {
+            let qty = step.change(shop);
+            held += qty;
+            if qty <= 0 {
+                continue;
+            }
+            match step.kind {
+                Kind::Bought(_, value) | Kind::Added(value) => return (value, qty),
+                Kind::Sent(value) | Kind::Returned(_, value) => {
+                    first.get_or_insert((value, qty));
+                }
+                Kind::Removed | Kind::Sold(_) => unreachable!("not an inflow"),
+            }
+            if held >= 0 {
+                break;
+            }
+        }
+        self.noted.insert("shortage priced by a transfer or return");
+        first.expect("a shortage ends with an inflow")
+    }
 }
 
 #[derive(Debug)]
@@ -150,6 +287,11 @@ struct Model {
     purchases: Vec<Purchase>,
     expenses: Vec<Expense>,
     totals: [Totals; SHOPS],
+    /// Movements of each product, and the value each shop has booked as received by transfer.
+    log: [Vec<Move>; UNITS.len()],
+    moved: [[i64; UNITS.len()]; SHOPS],
+    /// Rare situations the accepted operations have reached.
+    noted: BTreeSet<&'static str>,
 }
 
 fn next_shop(shop: usize) -> usize {
@@ -160,6 +302,63 @@ impl Model {
     fn put(&mut self, shop: usize, product: usize, qty: i64, value: i64) {
         let held = &mut self.stock[shop][product];
         *held = (held.0 + qty, held.1 + value);
+    }
+
+    fn record(&mut self, shop: usize, product: usize, qty: i64, kind: Kind) {
+        self.log[product].push(Move { shop, qty, kind });
+    }
+
+    /// Units of each product that a purchase brought in, with their entered value.
+    fn brought(&self, index: usize) -> BTreeMap<usize, (i64, i64)> {
+        let mut sums = BTreeMap::<usize, (i64, i64)>::new();
+        for &(product, qty, value) in &self.purchases[index].added {
+            let sum = sums.entry(product).or_default();
+            *sum = (sum.0 + qty, sum.1 + value);
+        }
+        sums
+    }
+
+    fn holds_all_of(&self, index: usize) -> bool {
+        let shop = self.purchases[index].shop;
+        self.brought(index)
+            .iter()
+            .all(|(&product, &(qty, _))| self.stock[shop][product].0 >= qty)
+    }
+
+    /// Re-costs every shop's stock of one product on the purchase just voided.
+    fn recost(&mut self, index: usize, product: usize, removed: (i64, i64)) {
+        let at = self.purchases[index].shop;
+        let mut moves = Vec::new();
+        for &step in &self.log[product] {
+            match step.kind {
+                Kind::Bought(p, _) if self.purchases[p].voided => {
+                    if p != index {
+                        self.noted.insert("second void of a product");
+                    }
+                }
+                _ => moves.push(step),
+            }
+        }
+        let replay = Replay::of(&moves);
+        self.put(at, product, -removed.0, -removed.1);
+        for shop in 0..SHOPS {
+            let (held, value) = self.stock[shop][product];
+            let (again, worth) = replay.held[shop];
+            assert_eq!(again, held, "the replay lost track of the quantity");
+            let transferred = replay.moved[shop] - self.moved[shop][product];
+            if transferred != 0 {
+                self.noted.insert("void re-costing a transfer");
+            }
+            self.totals[shop].corrections += worth - value - transferred;
+            self.stock[shop][product].1 = worth;
+            self.moved[shop][product] = replay.moved[shop];
+        }
+        for ((sale, line), (cost, ..)) in replay.lines {
+            let line = &mut self.sales[sale].lines[line];
+            line.recosted |= line.cost != cost;
+            line.cost = cost;
+        }
+        self.noted.extend(replay.noted);
     }
 
     /// Cost of the goods taken out, or `None` if the shop holds too few.
@@ -176,9 +375,13 @@ impl Model {
                 let mut sold = Vec::new();
                 let mut broken = Vec::new();
                 let mut total = 0;
+                // A line the shop cannot fill is refused before the total is looked at.
+                let short = lines.iter().any(|l| l.1 > self.stock[shop][l.0].0);
                 for &(product, qty, price) in lines {
                     total += qty * price;
-                    let (id, amount, returned) = (0, qty * price, 0);
+                    let (id, amount, returned, recosted) = (0, qty * price, 0, false);
+                    let line = (self.sales.len(), sold.len());
+                    self.record(shop, product, qty, Kind::Sold(line));
                     match self.take(shop, product, qty) {
                         Some(cost) => sold.push(Line {
                             id,
@@ -187,15 +390,20 @@ impl Model {
                             amount,
                             cost,
                             returned,
+                            recosted,
                         }),
                         None => broken.push("not_enough_stock"),
                     }
                 }
+                // The customer is only ever billed the difference, so overpaying changes the total.
                 if *paid > total {
-                    broken.push("paid_more_than_total");
+                    broken.push("total_changed");
                 }
                 if *paid < total && !customer {
                     broken.push("credit_needs_customer");
+                }
+                if short {
+                    broken = vec!["not_enough_stock"];
                 }
                 if !broken.is_empty() {
                     return Err(broken);
@@ -243,7 +451,11 @@ impl Model {
                     cost += back;
                     let product = line.product;
                     line.returned = after;
+                    if line.recosted {
+                        self.noted.insert("return after a re-cost");
+                    }
                     self.put(shop, product, qty, back);
+                    self.record(shop, product, qty, Kind::Returned((*sale, index), back));
                 }
                 let refund = (total - record.due()).max(0);
                 record.returned += total;
@@ -275,6 +487,8 @@ impl Model {
                     let landed = qty * price + shares[i];
                     self.put(shop, product, quantities[i], landed);
                     added.push((product, quantities[i], landed));
+                    let bought = Kind::Bought(self.purchases.len(), landed);
+                    self.record(shop, product, quantities[i], bought);
                     shown.push(
                         json!({ "stock_qty": quantities[i], "amount_cents": qty * price,
                         "freight_cents": shares[i] }),
@@ -291,33 +505,17 @@ impl Model {
                 Ok(json!({ "goods_cents": goods, "freight_cents": freight, "lines": shown }))
             }
             Op::VoidPurchase(index) => {
-                let purchase = self.purchases.get_mut(*index).ok_or(vec!["not_found"])?;
+                let purchase = self.purchases.get(*index).ok_or(vec!["not_found"])?;
                 if purchase.voided {
                     return Err(vec!["already_voided"]);
                 }
-                purchase.voided = true;
-                let (at, id) = (purchase.shop, purchase.id);
-                let mut removed = BTreeMap::<usize, (i64, i64)>::new();
-                for &(product, qty, value) in &purchase.added {
-                    let sum = removed.entry(product).or_default();
-                    *sum = (sum.0 + qty, sum.1 + value);
+                if !self.holds_all_of(*index) {
+                    return Err(vec!["goods_already_used"]);
                 }
-                let mut broken = Vec::new();
-                for (product, (qty, value)) in removed {
-                    self.put(at, product, -qty, -value);
-                    let (left, worth) = self.stock[at][product];
-                    if left < 0 {
-                        broken.push("goods_already_used");
-                    } else if left == 0 {
-                        // Nothing remains, so any leftover value goes to profit.
-                        self.put(at, product, 0, -worth);
-                        self.totals[at].counts -= worth;
-                    } else if worth < 0 {
-                        broken.push("true_unit_cost_needed");
-                    }
-                }
-                if !broken.is_empty() {
-                    return Err(broken);
+                let id = purchase.id;
+                self.purchases[*index].voided = true;
+                for (product, removed) in self.brought(*index) {
+                    self.recost(*index, product, removed);
                 }
                 Ok(json!({ "id": id, "voided": true }))
             }
@@ -347,6 +545,9 @@ impl Model {
                     .take(shop, *product, *qty)
                     .ok_or(vec!["not_enough_stock"])?;
                 self.put(next_shop(shop), *product, *qty, cost);
+                self.moved[shop][*product] -= cost;
+                self.moved[next_shop(shop)][*product] += cost;
+                self.record(shop, *product, *qty, Kind::Sent(cost));
                 Ok(json!({}))
             }
             Op::Adjust(product, change, unit, count) => {
@@ -358,12 +559,23 @@ impl Model {
                         .take(shop, *product, -change)
                         .ok_or(vec!["not_enough_stock"])?
                 };
+                let kind = if *change > 0 {
+                    Kind::Added(value)
+                } else {
+                    Kind::Removed
+                };
+                self.record(shop, *product, change.abs(), kind);
                 if *count {
                     self.totals[shop].counts += value;
                 }
                 Ok(json!({ "on_hand": self.stock[shop][*product].0 }))
             }
         }
+    }
+
+    fn expenses_of(&self, shop: usize) -> i64 {
+        let kept = self.expenses.iter().filter(|e| e.shop == shop && !e.voided);
+        kept.map(|e| e.amount).sum()
     }
 
     fn generate(&self, rng: &mut Rng) -> (usize, Op) {
@@ -440,11 +652,20 @@ impl Model {
                 let freight = rng.pick(&[0, 1, 2, 100, 1_000, 10_007, 300_001]);
                 Op::Purchase(lines, freight)
             }
-            68..79 if !self.purchases.is_empty() => Op::VoidPurchase(if rng.chance(4) {
-                self.purchases.len()
-            } else {
-                rng.index(self.purchases.len())
-            }),
+            68..79 if !self.purchases.is_empty() => {
+                let all = self.purchases.len();
+                // Mostly one that can be voided, of any age, so its goods have often moved on.
+                let open: Vec<usize> = (0..all)
+                    .filter(|&i| !self.purchases[i].voided && self.holds_all_of(i))
+                    .collect();
+                Op::VoidPurchase(if rng.chance(4) {
+                    all
+                } else if !open.is_empty() && rng.chance(70) {
+                    rng.pick(&open)
+                } else {
+                    rng.index(all)
+                })
+            }
             79..84 => Op::Expense(rng.pick(&[0, 97, 1_009, 7_919])),
             84..89 if !self.expenses.is_empty() => Op::VoidExpense(rng.index(self.expenses.len())),
             89..94 => {
@@ -683,6 +904,23 @@ impl Server {
         }
     }
 
+    async fn check_profit(&self, model: &Model) {
+        let profit = self
+            .get(0, "/reports/profit?from=2000-01-01&to=2100-01-01")
+            .await;
+        for (s, t) in model.totals.iter().enumerate() {
+            let net = t.sales - t.returns;
+            let expenses = model.expenses_of(s);
+            let row = json!({ "shop_id": self.shops[s], "net_sales_cents": net,
+                "cost_of_goods_cents": t.cost, "gross_profit_cents": net - t.cost,
+                "expenses_cents": expenses, "stock_count_changes_cents": t.counts,
+                "cost_corrections_cents": t.corrections,
+                "net_profit_cents": net - t.cost - expenses + t.counts + t.corrections,
+                "net_received_cents": t.received - t.refunded });
+            assert_subset(&row, &profit["shops"][s]);
+        }
+    }
+
     async fn check_all(&self, model: &Model) {
         for (p, id) in self.products.iter().enumerate() {
             let rows = self.get(0, &format!("/products/{id}/stock")).await;
@@ -706,16 +944,8 @@ impl Server {
                 );
             }
         }
-        let profit = self
-            .get(0, "/reports/profit?from=2000-01-01&to=2100-01-01")
-            .await;
         for (s, t) in model.totals.iter().enumerate() {
-            let expenses: i64 = model
-                .expenses
-                .iter()
-                .filter(|e| e.shop == s && !e.voided)
-                .map(|e| e.amount)
-                .sum();
+            let expenses = model.expenses_of(s);
             let due: i64 = model
                 .sales
                 .iter()
@@ -729,13 +959,8 @@ impl Server {
                 "net_received_cents": t.received - t.refunded, "due_from_today_cents": due,
                 "expenses_cents": expenses });
             assert_subset(&today, &self.get(s, "/reports/today").await);
-            let row = json!({ "shop_id": self.shops[s], "net_sales_cents": net,
-                "cost_of_goods_cents": t.cost, "gross_profit_cents": net - t.cost,
-                "expenses_cents": expenses, "stock_count_changes_cents": t.counts,
-                "net_profit_cents": net - t.cost - expenses + t.counts,
-                "net_received_cents": t.received - t.refunded });
-            assert_subset(&row, &profit["shops"][s]);
         }
+        self.check_profit(model).await;
         assert_eq!(
             ops::check(&self.dir.path().join("model.db")).unwrap(),
             Vec::<String>::new()
@@ -839,6 +1064,11 @@ async fn run(seed: u64, seen: &mut Seen) {
                     assert_subset(&fields, &body);
                     model = next;
                     server.learn_ids(&mut model, &op, &body).await;
+                    if matches!(op, Op::VoidPurchase(_)) {
+                        server.check_stock(&model);
+                        server.check_profit(&model).await;
+                    }
+                    seen.extend(model.noted.iter().map(|&name| (name, true)));
                     posted.push((call, body));
                 }
                 Err(codes) => {
@@ -888,21 +1118,28 @@ async fn the_server_agrees_with_the_reference_model() {
     let refusals = [
         "reused key",
         "not_enough_stock",
-        "paid_more_than_total",
+        "total_changed",
         "credit_needs_customer",
         "paid_more_than_due",
         "returned_more_than_sold",
         "goods_already_used",
-        "true_unit_cost_needed",
         "already_voided",
         "not_found",
         "invalid_amount",
         "invalid_quantity",
     ];
+    let voids = [
+        "void of goods since replaced",
+        "shortage priced by a transfer or return",
+        "void re-costing a transfer",
+        "second void of a product",
+        "return after a re-cost",
+    ];
     let wanted = both
         .iter()
         .flat_map(|&name| [(name, true), (name, false)])
         .chain(refusals.map(|name| (name, false)))
+        .chain(voids.map(|name| (name, true)))
         .chain([("retry", true)]);
     let missing: Vec<_> = wanted.filter(|item| !seen.contains(item)).collect();
     assert!(missing.is_empty(), "never exercised: {missing:?}");

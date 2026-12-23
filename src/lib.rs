@@ -1,6 +1,7 @@
 pub mod admin;
 mod auth;
 mod clock;
+mod costs;
 mod db;
 mod error;
 mod guesses;
@@ -12,6 +13,7 @@ mod products;
 mod purchases;
 mod reports;
 mod sales;
+mod text;
 mod transfers;
 mod voids;
 mod vouchers;
@@ -21,6 +23,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
+use axum::middleware::map_response;
 use axum::routing::{get, post, put};
 use tokio::sync::Semaphore;
 
@@ -58,6 +61,7 @@ pub fn router(app: App) -> Router {
         .merge(buying())
         .merge(money_out_and_reports())
         .layer(DefaultBodyLimit::max(256 * 1024))
+        .layer(map_response(error::always_json))
         .with_state(app)
 }
 
@@ -85,7 +89,7 @@ fn masters() -> Router<App> {
         )
         .route("/parties/{kind}/{id}", put(parties::update))
         .route("/products", get(products::search).post(products::create))
-        .route("/products/{id}", put(products::update))
+        .route("/products/{id}", get(products::show).put(products::update))
         .route(
             "/products/{id}/prices",
             get(products::price_history).put(products::change_prices),

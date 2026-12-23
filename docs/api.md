@@ -6,18 +6,18 @@ Requests and replies are JSON. Amounts are whole cents (`150000` is 1,500 kyat).
 
 `POST /login` with `{"username", "password", "shop_id"}` returns `{"token", "shop_id"}`. Send the token as `Authorization: Bearer <token>`. It lasts 16 hours.
 
-`shop_id` can be left out by staff with one shop. Staff with several get `choose_a_shop` and the list to choose from. The owner can leave it out, but needs one to post vouchers.
+`shop_id` can be left out by staff with one shop. Staff with several get `choose_a_shop` and the list to choose from. The owner can leave it out, but needs one to post vouchers. For lists and today's report, an owner who signed in without a shop adds `?shop_id=`.
 
 | Route | Notes |
 |---|---|
 | `GET /health` | Answers `ok`. No sign-in needed |
-| `POST /logout` | |
+| `POST /logout` | Answers 204 with no body |
 | `GET /me` | Who is signed in, their shop and rights |
-| `PUT /password` | `{"current_password", "password"}`. The owner can send `{"user_id", "password"}` for someone else |
+| `PUT /password` | `{"current_password", "password"}`. The owner can send `{"user_id", "password"}` for someone else. Signs that person out everywhere, this session included |
 
 ## Errors
 
-Every error is `{"error": "<code>", "detail": ...}`. Show your own text for each code.
+Every error is `{"error": "<code>", "detail": ...}`. Show your own text for each code. A rejected request changes nothing.
 
 | Status | Meaning |
 |---|---|
@@ -28,6 +28,27 @@ Every error is `{"error": "<code>", "detail": ...}`. Show your own text for each
 | 422 | The request itself is wrong |
 | 429 | Too many wrong passwords. Wait a minute |
 
+These are the ones staff can meet. Others point to a mistake in the app.
+
+| Code | When | `detail` |
+|---|---|---|
+| `wrong_login` | Wrong name or password, or the account is switched off | |
+| `forbidden` | Not allowed | `right`, if the owner can give it |
+| `not_enough_stock` | The shop holds too little | `product_id`, `on_hand` |
+| `total_changed` | A price changed while selling | `total_cents` |
+| `price_missing` | No price at that level | `product_id`, `price_level` |
+| `price_not_allowed` | The price is not on the list | `product_id` |
+| `product_off_sale` | | `product_id` |
+| `credit_needs_customer` | Money is due but no customer is named | |
+| `paid_more_than_due` | | `due_cents` |
+| `returned_more_than_sold` | | `sale_line_id`, `returnable` |
+| `customer_has_unpaid_sales` | A return without its sale, while money is owed | |
+| `possible_duplicate` | The phone number is on file | The matching records |
+| `already_exists` | A code, barcode or name is taken | `product_id` and `name`, or `field` |
+| `goods_already_used` | A voided purchase's goods are gone | `product_id`, `on_hand`, `needed` |
+| `already_voided` | | |
+| `all_fields_required` | A change left fields out | `missing` |
+
 ## Posting vouchers safely
 
 Routes marked **key** need an `Idempotency-Key` header of 8 to 100 characters.
@@ -36,9 +57,11 @@ Routes marked **key** need an `Idempotency-Key` header of 8 to 100 characters.
 2. If no reply arrives, send the same request with the same key until one does.
 3. Never make a new key for a voucher whose outcome is unknown.
 
-A key that was used for different content is refused with `idempotency_key_reused`.
+A refused request does not use up its key. A key that was used for different content, or in another shop, is refused with `idempotency_key_reused`. Staff who changed shops before a reply came must sign in to the first shop again to resend.
 
 ## Selling
+
+`POST /sales` returns `id`, `number`, `total_cents`, `paid_cents` and `due_cents`.
 
 | Route | Body |
 |---|---|
@@ -65,8 +88,13 @@ A key that was used for different content is refused with `idempotency_key_reuse
 - `paid_cents` plus `due_cents` must equal the total the server calculates. If not, the reply is `total_changed` with the right total. This stops a price change from becoming a debt nobody noticed. Leave out `due_cents` for a fully paid sale.
 - A sale with money due needs a customer.
 - Stock comes from the shop the person signed in to. A sale is refused if the shop holds too little.
+- A sale cannot be voided. Correct it with a return.
+- In `GET /sales/{id}`, `due_cents` is what is owed now and `paid_cents` is the money kept after refunds. Each line has an `id`, which returns need, and a `returned_qty`.
+- `POST /sales/{id}/receipts` returns the receipt's `number` and what is still due.
 
 ## Returns
+
+`POST /returns` returns `id`, `number`, `total_cents` and `refund_cents`.
 
 | Route | Body |
 |---|---|
@@ -92,16 +120,21 @@ A key that was used for different content is refused with `idempotency_key_reuse
 | Route | Body |
 |---|---|
 | `GET /products?q=` | An exact code or barcode comes back alone with `"exact": true`. Otherwise up to 30 similar products |
+| `GET /products/{id}` | One product |
 | `POST /products` | `code`, `barcode`, `name`, `brand`, `group`, `subgroup`, `sale_unit`, `purchase_unit`, `units_per_purchase_unit`, `prices`, `active` |
-| `PUT /products/{id}` | The same fields. Replaces everything except prices that are left out. Needs `can_change_prices` |
+| `PUT /products/{id}` | The same fields, all given. `null` empties one. Only `prices` can be left out. Needs `can_change_prices` |
 | `PUT /products/{id}/prices` | `{"1": 50000, "4": null}`. Only the levels given change. `null` or `0` removes one. Needs `can_change_prices` |
 | `GET /products/{id}/prices` | Owner. Who changed which price, and when |
 | `GET /products/{id}/stock` | Quantity in every shop |
 | `POST /stock-adjustments` **key** | Owner. `shop_id`, `product_id`, `reason`, `qty_change`, `unit_cost_cents` |
 
+A product has the fields above plus `id`, `prices` such as `{"1": 50000}`, and `stock_here` for the caller's shop.
+
+Search looks in the name, code and brand. Every word must be there, in any order. Spaces, letter case, and Burmese or Latin digits make no difference. Only people with `can_change_prices` find products that are off sale by name.
+
 Do not sell a result with `"active": false`: it is off sale. Do not pick a result with `"exact": false` without asking.
 
-`reason` is `opening` for stock held before this system, or `count` for a counting difference. Only `count` changes profit. Added stock needs `unit_cost_cents`.
+`reason` is `opening` for stock held before this system, or `count` for a counting difference. Only `count` changes profit. Added stock needs `unit_cost_cents`. The reply is `{"on_hand"}`.
 
 ## Customers and suppliers
 
@@ -109,9 +142,9 @@ Do not sell a result with `"active": false`: it is off sale. Do not pick a resul
 |---|---|
 | `GET /parties/customers?q=` | Searches names, or phones when `q` has no letters |
 | `POST /parties/customers` | `name`, `phone`, `address`, `allow_duplicate` |
-| `PUT /parties/customers/{id}` | The same fields |
+| `PUT /parties/customers/{id}` | `name`, `phone` and `address`, all given |
 
-Use `/parties/suppliers` for suppliers. A phone number already on file returns `possible_duplicate` with the matches. Send `"allow_duplicate": true` only after staff have looked at them.
+Use `/parties/suppliers` for suppliers. Any staff member can add and change both. Searches return up to 30. A phone number already on file returns `possible_duplicate` with the matches. Send `"allow_duplicate": true` only after staff have looked at them.
 
 ## Purchases and transport costs
 
@@ -120,7 +153,7 @@ Use `/parties/suppliers` for suppliers. A phone number already on file returns `
 | `POST /purchases/preview` | Shows costs beside current prices. Saves nothing |
 | `POST /purchases` **key** | `supplier_id`, `lines`, `freight_cents` |
 | `GET /purchases`, `GET /purchases/{id}` | |
-| `POST /purchases/{id}/void` **key** | Owner. `{"reason", "true_unit_costs"}` |
+| `POST /purchases/{id}/void` **key** | Owner. `{"reason"}` |
 
 ```json
 {
@@ -136,7 +169,16 @@ Use `/parties/suppliers` for suppliers. A phone number already on file returns `
 - `qty` and `unit_price_cents` are per purchase unit, such as a box. Stock rises by `qty` times `units_per_purchase_unit`.
 - Transport is shared by stock quantity. To share it by hand, put `freight_cents` on every line. The lines must add up to the voucher's `freight_cents`.
 - `new_prices` changes only the levels it names. Leave it out to keep every price.
-- If goods from a wrongly priced purchase were already sold, voiding it can answer `true_unit_cost_needed`. Send the real cost of the goods that remain, such as `"true_unit_costs": {"7": 10000}`. The difference is booked so that profit comes out right.
+- Changing prices this way needs `can_change_prices`. Recording a purchase does not.
+- Each line of the reply and the preview has `stock_qty`, `amount_cents`, `freight_cents`, `unit_freight_cents` and `landed_unit_cost_cents`. The two unit costs are rounded down for display.
+
+### Undoing a wrong purchase
+
+Voiding a purchase works even after some of its goods were sold, returned or sent to another shop. The server works out what every shop's stock and sales would have cost without it. It books the difference today as `cost_corrections_cents`, in the shop that gained or lost it.
+
+If fewer goods remain than the purchase brought in, the answer is `goods_already_used`. Enter the correct purchase first, then void the wrong one. That order is always safe.
+
+Prices set with `new_prices` stay as they are. Change them back by hand.
 
 ## Moving stock between shops
 
@@ -157,6 +199,23 @@ The sending shop posts it. The goods arrive at once, at the sender's cost.
 | `GET /reports/today` | Sales, returns, money received and money due for one shop |
 | `GET /reports/profit?from=&to=&shop_id=` | Owner. Profit per shop |
 | `GET /reports/debts` | Owner. Who owes what, to which shop |
+
+Today's report has `vouchers`, `sales_cents`, `returns_cents`, `net_sales_cents`, `received_cents`, `refunded_cents`, `net_received_cents`, `due_from_today_cents` and `expenses_cents`. Expenses are not taken off `net_received_cents`, so cash in the drawer is one minus the other if everything was paid in cash.
+
+The profit report has one row per shop in `shops`:
+
+| Field | Meaning |
+|---|---|
+| `net_sales_cents` | Sales minus returns |
+| `cost_of_goods_cents` | What those goods cost, with transport |
+| `gross_profit_cents` | The first minus the second |
+| `expenses_cents` | |
+| `stock_count_changes_cents` | Value gained or lost by counting |
+| `cost_corrections_cents` | Value gained or lost by undoing wrong purchases |
+| `net_profit_cents` | Gross profit, minus expenses, plus the two lines above |
+| `net_received_cents` | Money received minus refunds |
+
+The debts report has one row per customer and shop, with `vouchers`, `oldest` and `due_cents`.
 
 Sales and money received are separate figures. A credit sale adds to the first only. A later payment adds to the second only.
 
@@ -188,7 +247,7 @@ All three are off for new staff. The owner has all of them.
 
 ## CSV files
 
-The first row must hold these exact column names. Columns can be in any order. Amounts are in kyat, such as `1500` or `1,500.50`.
+The first row must hold these exact column names. Columns can be in any order. An error names the record, counted from the first row after the names. Amounts are in kyat, such as `1500` or `1,500.50`.
 
 | File | Needed | Optional |
 |---|---|---|

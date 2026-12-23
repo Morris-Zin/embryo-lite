@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use embryo_lite::ops;
 use serde_json::{Value, json};
@@ -66,6 +66,25 @@ fn post(address: &str, path: &str, token: &str, key: &str, body: &Value) -> Opti
     let body = serde_json::from_str(body).ok()?;
     assert!(head.starts_with("HTTP/1.1 200"), "{path}: {head} {body}");
     Some(body)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stalled_client_cannot_hold_up_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("stop.db");
+    let mut server = Server::start(&db);
+    let mut stalled = TcpStream::connect(&server.address).unwrap();
+    stalled.write_all(b"POST /login HTTP/1.1\r\nhost:").unwrap();
+    thread::sleep(Duration::from_millis(200));
+
+    let asked = Instant::now();
+    let pid = server.process.id().to_string();
+    assert!(Command::new("kill").arg(pid).status().unwrap().success());
+    assert!(server.process.wait().unwrap().success());
+    assert!(asked.elapsed() < Duration::from_secs(10));
+    // Everything is in the one file, so copying it after a stop is safe.
+    assert!(!dir.path().join("stop.db-wal").exists());
 }
 
 #[test]

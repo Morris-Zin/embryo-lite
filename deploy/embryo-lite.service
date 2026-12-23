@@ -1,6 +1,8 @@
 [Unit]
 Description=Embryo Lite shop server
 After=network.target
+# Keep trying, however often it stops.
+StartLimitIntervalSec=0
 
 [Service]
 User=embryo
@@ -13,6 +15,7 @@ Environment=EMBRYO_BIND=127.0.0.1:8088
 ExecStart=/usr/local/bin/embryo-lite serve
 Restart=always
 RestartSec=1
+TimeoutStopSec=15
 MemoryMax=512M
 
 NoNewPrivileges=true

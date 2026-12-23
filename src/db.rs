@@ -28,8 +28,9 @@ impl Pool {
 /// One writer and a few readers over a single SQLite file.
 #[derive(Clone)]
 pub struct Db {
-    writer: Arc<Pool>,
+    // Closed first: only the writer can tidy the log file away when it closes last.
     readers: Arc<Pool>,
+    writer: Arc<Pool>,
 }
 
 impl Db {

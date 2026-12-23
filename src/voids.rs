@@ -1,7 +1,5 @@
 //! Owner-only undo for purchases, expenses and receipts. Sales are undone with a return.
 
-use std::collections::BTreeMap;
-
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
@@ -12,6 +10,7 @@ use serde_json::{Value, json};
 use crate::App;
 use crate::auth::Session;
 use crate::clock;
+use crate::costs;
 use crate::error::{ApiError, ApiResult};
 use crate::parties::required;
 use crate::products::{self, Source};
@@ -21,9 +20,6 @@ use crate::vouchers::{parse, post_once};
 #[serde(deny_unknown_fields)]
 struct Void {
     reason: String,
-    /// For a purchase: product id to what one remaining unit really cost, in cents.
-    #[serde(default)]
-    true_unit_costs: BTreeMap<i64, i64>,
 }
 
 #[derive(Clone, Copy)]
@@ -101,12 +97,12 @@ async fn void(
         if voided {
             return Err(ApiError::conflict("already_voided"));
         }
+        db.execute(&format!("UPDATE {} SET voided = 1 WHERE id = ?1", kind.table()), [id])?;
         match kind {
-            Kind::Purchase => take_back_goods(db, session, id, &input.true_unit_costs)?,
+            Kind::Purchase => take_back_goods(db, session, id)?,
             Kind::Receipt => owe_again(db, id)?,
             Kind::Expense => {}
         }
-        db.execute(&format!("UPDATE {} SET voided = 1 WHERE id = ?1", kind.table()), [id])?;
         db.execute(
             "INSERT INTO voids (kind, ref_id, user_id, reason, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![kind.name(), id, session.user_id, reason, clock::now()],
@@ -137,13 +133,9 @@ fn owe_again(db: &Connection, id: i64) -> ApiResult<()> {
     Ok(())
 }
 
-/// Removes exactly the quantity and landed cost the purchase added.
-fn take_back_goods(
-    db: &Connection,
-    session: &Session,
-    id: i64,
-    true_costs: &BTreeMap<i64, i64>,
-) -> ApiResult<()> {
+/// Removes the goods, then corrects every shop's stock value and profit as if the
+/// purchase had never been entered.
+fn take_back_goods(db: &Connection, session: &Session, id: i64) -> ApiResult<()> {
     let shop: i64 = db.query_row("SELECT shop_id FROM purchases WHERE id = ?1", [id], |row| {
         row.get(0)
     })?;
@@ -163,8 +155,8 @@ fn take_back_goods(
         .query_map([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
         .collect::<Result<_, _>>()?;
     for (product, qty, value) in lines {
-        let true_cost = true_costs.get(&product).copied();
-        products::undo_stock_in(db, source, product, (qty, value), true_cost)?;
+        products::undo_stock_in(db, source, product, qty, value)?;
+        costs::correct(db, source, product)?;
     }
     Ok(())
 }

@@ -1,0 +1,68 @@
+//! Makes text that looks the same be the same.
+
+use unicode_normalization::UnicodeNormalization;
+
+/// One spelling for each visible text. Burmese marks can be typed in more than one
+/// order, and copied text can carry invisible characters.
+pub fn clean(value: &str) -> String {
+    let visible: String = value
+        .nfc()
+        .filter(|c| !matches!(c, '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}'))
+        .collect();
+    visible.trim().to_owned()
+}
+
+/// Burmese digits as Latin ones, because scanners and labels mix both.
+pub fn latin_digits(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| match c {
+            '\u{1040}'..='\u{1049}' => char::from(b'0' + (c as u32 - 0x1040) as u8),
+            other => other,
+        })
+        .collect()
+}
+
+pub fn code(value: &str) -> String {
+    latin_digits(&clean(value))
+}
+
+/// What searches look through. Spaces are left out because Burmese is typed with
+/// and without them.
+pub fn search_text<'a>(parts: impl IntoIterator<Item = &'a str>) -> String {
+    let joined: Vec<String> = parts.into_iter().map(|part| words(part).concat()).collect();
+    joined.join("\n")
+}
+
+/// The pieces of a search. A match must contain every one of them.
+pub fn words(value: &str) -> Vec<String> {
+    code(value)
+        .to_lowercase()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// An SQL condition that `search_text` contains every word, and the words to bind.
+/// The condition's placeholders start at `?1`.
+pub fn contains_all(query: &str) -> (String, Vec<String>) {
+    let words: Vec<String> = words(query).into_iter().take(8).collect();
+    let mut clause = String::from("1");
+    for index in 1..=words.len() {
+        clause += &format!(" AND instr(search_text, ?{index})");
+    }
+    (clause, words)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_that_looks_the_same_is_the_same() {
+        assert_eq!(clean("ခွင\u{1037}\u{103A}"), clean("ခွင\u{103A}\u{1037}"));
+        assert_eq!(clean(" K1\u{200B} "), "K1");
+        assert_eq!(code("၈၈၅၀"), "8850");
+        assert_eq!(search_text(["ကော်ဖီမစ် ထုပ်", "A 1"]), "ကော်ဖီမစ်ထုပ်\na1");
+    }
+}

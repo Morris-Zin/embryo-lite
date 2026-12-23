@@ -14,12 +14,17 @@ install -d -o embryo -g embryo -m 700 /var/lib/embryo
 systemctl daemon-reload
 ```
 
-Create the owner account. Type the password when it waits for one.
+Create the owner account. Run this line by itself, then type the password. It shows as you type.
 
 ```bash
 sudo -u embryo env EMBRYO_DB=/var/lib/embryo/embryo.db embryo-lite create-owner owner
+```
+
+Start the server. The last command should print `ok`.
+
+```bash
 systemctl enable --now embryo-lite.service embryo-backup.timer
-curl http://127.0.0.1:8088/health
+curl --retry 5 --retry-connrefused http://127.0.0.1:8088/health
 ```
 
 ## Put HTTPS in front
@@ -30,21 +35,29 @@ Allow only SSH, port 80 and port 443 in the firewall. Keep Caddy on the same mac
 
 ## Backups
 
-A checked backup is made every night in `/var/lib/embryo/backups`, and the newest 14 are kept. These are on the same disk, so **also copy them somewhere else**. A lost server takes its local backups with it.
+A checked backup is made every night in `/var/lib/embryo/backups`, and the newest 14 are kept. These are on the same disk, so **also copy them somewhere else**. A lost server takes its local backups with it. Copy only finished backups, never the live `embryo.db`.
 
-To restore, as root:
+To make one at any time, as root:
+
+```bash
+systemctl start embryo-backup.service
+```
+
+To restore, as root, run these one at a time and stop if one fails. Put the backup's name in the fourth line.
 
 ```bash
 systemctl stop embryo-lite
 cd /var/lib/embryo
-mkdir replaced && mv embryo.db* replaced/
-install -o embryo -g embryo -m 600 backups/<file>.db embryo.db
-sudo -u embryo env EMBRYO_DB=embryo.db embryo-lite check
+old="replaced-$(date +%s)"; mkdir "$old" && mv embryo.db* "$old"/
+install -o embryo -g embryo -m 600 backups/NAME.db embryo.db
+sudo -u embryo env EMBRYO_DB=/var/lib/embryo/embryo.db embryo-lite check
 systemctl start embryo-lite
 ```
 
-Move the `-wal` and `-shm` files away together with the old database, as above. Sales made after the backup are not in it.
+The third line moves the old database's `-wal` and `-shm` files away with it. Left behind, they would damage the restored one.
+
+Vouchers entered after the backup are gone, and their numbers will be used again. Enter those vouchers again from the printed receipts before anyone takes returns.
 
 ## Updating
 
-Back up, replace `/usr/local/bin/embryo-lite`, then run `systemctl restart embryo-lite`. The program refuses to open a database made by a different version of its tables instead of guessing.
+Run `systemctl start embryo-backup.service`, replace `/usr/local/bin/embryo-lite`, then run `systemctl restart embryo-lite`. The program refuses to open a database made by a different version of its tables instead of guessing.

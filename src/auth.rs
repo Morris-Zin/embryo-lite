@@ -13,6 +13,7 @@ use crate::App;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::guesses::Client;
+use crate::text;
 
 const SESSION_SECONDS: i64 = 16 * 60 * 60;
 const MIN_PASSWORD: usize = 8;
@@ -239,7 +240,7 @@ pub async fn login(
     Client(client): Client,
     Json(input): Json<Login>,
 ) -> ApiResult<Json<Value>> {
-    let username = input.username.trim().to_owned();
+    let username = text::clean(&input.username).to_lowercase();
     let found = {
         let username = username.clone();
         app.db.read(move |db| account(db, &username)).await?

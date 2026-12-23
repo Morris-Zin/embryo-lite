@@ -1,12 +1,14 @@
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, params, params_from_iter};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::App;
 use crate::auth::Session;
 use crate::error::{ApiError, ApiResult};
+use crate::text;
+use crate::vouchers::{parse, require_all};
 
 #[derive(Clone, Copy)]
 pub enum Kind {
@@ -64,34 +66,23 @@ pub fn normal_phone(value: &str) -> String {
         || long.starts_with("959") && long.len() >= 10;
     match long.strip_prefix("95") {
         Some(rest) if international => format!("0{}", rest.trim_start_matches('0')),
+        // Spreadsheets drop the leading 0 of a mobile number.
+        _ if digits.starts_with('9') && digits.len() >= 9 => format!("0{digits}"),
         _ => digits,
     }
-}
-
-/// A "contains" pattern. Nobody types more than 200 characters into a search box.
-pub fn like(value: &str) -> String {
-    let mut pattern = String::from("%");
-    for c in value.trim().chars().take(200) {
-        if matches!(c, '%' | '_' | '\\') {
-            pattern.push('\\');
-        }
-        pattern.push(c);
-    }
-    pattern.push('%');
-    pattern
 }
 
 pub fn required(value: &str, code: &'static str) -> ApiResult<String> {
     optional(Some(value), 200)?.ok_or_else(|| ApiError::invalid(code))
 }
 
-/// Trims text and refuses anything longer than `max` characters. Empty becomes `None`.
+/// Cleans text and refuses anything longer than `max` characters. Empty becomes `None`.
 pub fn optional(value: Option<&str>, max: usize) -> ApiResult<Option<String>> {
-    let text = value.unwrap_or_default().trim();
+    let text = text::clean(value.unwrap_or_default());
     if text.chars().count() > max {
         return Err(ApiError::invalid("text_too_long").with(json!({ "max": max })));
     }
-    Ok((!text.is_empty()).then(|| text.to_owned()))
+    Ok((!text.is_empty()).then_some(text))
 }
 
 /// A name, phone and address ready to store.
@@ -134,10 +125,15 @@ impl Party {
             self.check_new(db, kind, 0)?;
         }
         db.prepare_cached(&format!(
-            "INSERT INTO {} (name, phone, address) VALUES (?1, ?2, ?3)",
+            "INSERT INTO {} (name, phone, address, search_text) VALUES (?1, ?2, ?3, ?4)",
             kind.table()
         ))?
-        .execute([&self.name, &self.phone, &self.address])?;
+        .execute([
+            &self.name,
+            &self.phone,
+            &self.address,
+            &text::search_text([&*self.name]),
+        ])?;
         Ok(db.last_insert_rowid())
     }
 }
@@ -177,16 +173,12 @@ pub async fn search(
         .read(move |db| {
             let phone = normal_phone(&query.q);
             // "Shop 5" is a name. Searching phones for "5" would bury the right customer.
-            let rows = if phone.is_empty() || query.q.chars().any(char::is_alphabetic) {
-                find(db, kind, "name LIKE ?1 ESCAPE '\\'", [like(&query.q)])?
-            } else {
-                find(
-                    db,
-                    kind,
-                    "name LIKE ?1 ESCAPE '\\' OR phone LIKE ?2",
-                    [like(&query.q), like(&phone)],
-                )?
-            };
+            let (mut clause, mut args) = text::contains_all(&query.q);
+            if !phone.is_empty() && !query.q.chars().any(char::is_alphabetic) {
+                args.push(phone);
+                clause += &format!(" OR instr(phone, ?{})", args.len());
+            }
+            let rows = find(db, kind, &clause, params_from_iter(args))?;
             Ok(Json(json!(rows)))
         })
         .await
@@ -196,8 +188,10 @@ pub async fn update(
     State(app): State<App>,
     session: Session,
     Path((kind, id)): Path<(String, i64)>,
-    Json(input): Json<NewParty>,
+    Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
+    require_all(&body, &["name", "phone", "address"])?;
+    let input: NewParty = parse(&body)?;
     let kind = Kind::parse(&kind)?;
     let party = Party::check(&input.name, &input.phone, &input.address)?;
     app.write_as(session, move |db, _| {
@@ -206,10 +200,16 @@ pub async fn update(
         }
         let changed = db.execute(
             &format!(
-                "UPDATE {} SET name = ?2, phone = ?3, address = ?4 WHERE id = ?1",
+                "UPDATE {} SET name = ?2, phone = ?3, address = ?4, search_text = ?5 WHERE id = ?1",
                 kind.table()
             ),
-            params![id, party.name, party.phone, party.address],
+            params![
+                id,
+                party.name,
+                party.phone,
+                party.address,
+                text::search_text([&*party.name])
+            ],
         )?;
         if changed == 0 {
             return Err(ApiError::not_found());
@@ -246,6 +246,7 @@ mod tests {
             "+95 9 123 456 789",
             "959123456789",
             "+95 09 123 456 789",
+            "9123456789",
             "0095 9 123456789",
             "၀၉၁၂၃၄၅၆၇၈၉",
         ] {

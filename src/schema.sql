@@ -38,7 +38,8 @@ CREATE TABLE customers (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL,
     phone TEXT NOT NULL,
-    address TEXT NOT NULL DEFAULT ''
+    address TEXT NOT NULL DEFAULT '',
+    search_text TEXT NOT NULL
 ) STRICT;
 CREATE INDEX customers_phone ON customers(phone);
 
@@ -46,7 +47,8 @@ CREATE TABLE suppliers (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL,
     phone TEXT NOT NULL,
-    address TEXT NOT NULL DEFAULT ''
+    address TEXT NOT NULL DEFAULT '',
+    search_text TEXT NOT NULL
 ) STRICT;
 CREATE INDEX suppliers_phone ON suppliers(phone);
 
@@ -61,7 +63,9 @@ CREATE TABLE products (
     sale_unit TEXT NOT NULL,
     purchase_unit TEXT NOT NULL,
     units_per_purchase_unit INTEGER NOT NULL DEFAULT 1 CHECK (units_per_purchase_unit > 0),
-    active INTEGER NOT NULL DEFAULT 1
+    active INTEGER NOT NULL DEFAULT 1,
+    -- Name, code and brand in one spelling, without spaces.
+    search_text TEXT NOT NULL
 ) STRICT;
 
 CREATE TABLE prices (
@@ -99,7 +103,8 @@ CREATE TABLE stock_moves (
     shop_id INTEGER NOT NULL REFERENCES shops(id),
     product_id INTEGER NOT NULL REFERENCES products(id),
     business_date TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('sale', 'return', 'purchase', 'opening', 'count', 'void', 'transfer')),
+    kind TEXT NOT NULL CHECK (kind IN ('sale', 'return', 'purchase', 'opening', 'count', 'void', 'transfer',
+                                     'correction', 'transfer_correction')),
     ref_id INTEGER,
     qty INTEGER NOT NULL,
     value_cents INTEGER NOT NULL,
@@ -108,6 +113,7 @@ CREATE TABLE stock_moves (
 CREATE INDEX stock_moves_product ON stock_moves(product_id, id);
 CREATE INDEX stock_moves_ref ON stock_moves(kind, ref_id);
 CREATE INDEX stock_moves_count ON stock_moves(shop_id, business_date) WHERE kind = 'count';
+CREATE INDEX stock_moves_correction ON stock_moves(shop_id, business_date) WHERE kind = 'correction';
 
 CREATE TABLE sales (
     id INTEGER PRIMARY KEY,
@@ -135,6 +141,8 @@ CREATE TABLE sale_lines (
     unit_price_cents INTEGER NOT NULL,
     amount_cents INTEGER NOT NULL,
     cost_cents INTEGER NOT NULL,
+    -- Set when a voided purchase changed what these goods really cost.
+    right_cost_cents INTEGER,
     returned_qty INTEGER NOT NULL DEFAULT 0,
     CHECK (returned_qty BETWEEN 0 AND qty)
 ) STRICT;
