@@ -339,6 +339,8 @@ const CHECKS: &[(&str, &str)] = &[
 ];
 
 fn problems(db: &Connection) -> rusqlite::Result<Vec<String>> {
+    // One moment in time, because people may be selling while this runs.
+    let db = &db.unchecked_transaction()?;
     let mut found = Vec::new();
     let integrity: String = db.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
     if integrity != "ok" {

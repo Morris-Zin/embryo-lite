@@ -67,7 +67,9 @@ pub fn normal_phone(value: &str) -> String {
     match long.strip_prefix("95") {
         Some(rest) if international => format!("0{}", rest.trim_start_matches('0')),
         // Spreadsheets drop the leading 0 of a mobile number.
-        _ if digits.starts_with('9') && digits.len() >= 9 => format!("0{digits}"),
+        _ if !international && digits.starts_with('9') && (9..=10).contains(&digits.len()) => {
+            format!("0{digits}")
+        }
         _ => digits,
     }
 }
@@ -175,8 +177,12 @@ pub async fn search(
             // "Shop 5" is a name. Searching phones for "5" would bury the right customer.
             let (mut clause, mut args) = text::contains_all(&query.q);
             if !phone.is_empty() && !query.q.chars().any(char::is_alphabetic) {
-                args.push(phone);
-                clause += &format!(" OR instr(phone, ?{})", args.len());
+                // Part of a number may look like a whole one, so the typed digits count too.
+                let typed = text::latin_digits(&query.q).replace(|c: char| !c.is_ascii_digit(), "");
+                for part in [phone, typed] {
+                    args.push(part);
+                    clause += &format!(" OR instr(phone, ?{})", args.len());
+                }
             }
             let rows = find(db, kind, &clause, params_from_iter(args))?;
             Ok(Json(json!(rows)))
@@ -252,6 +258,7 @@ mod tests {
         ] {
             assert_eq!(normal_phone(written), "09123456789", "{written}");
         }
+        assert_eq!(normal_phone("+91 22 2345 678"), "91222345678");
         assert_eq!(normal_phone("+95 1 234567"), normal_phone("01 234567"));
     }
 }

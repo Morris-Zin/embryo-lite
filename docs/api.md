@@ -21,9 +21,11 @@ Every error is `{"error": "<code>", "detail": ...}`. Show your own text for each
 
 | Status | Meaning |
 |---|---|
+| 400 | Broken JSON, or a bad number in the address |
 | 401 | Not signed in, or access was removed |
 | 403 | Not allowed |
 | 404 | Does not exist, or is outside your shop or history |
+| 405, 413, 415 | A mistake in the app: wrong method, too much data, or not sent as JSON |
 | 409 | Conflicts with current data, such as `not_enough_stock` |
 | 422 | The request itself is wrong |
 | 429 | Too many wrong passwords. Wait a minute |
@@ -43,6 +45,7 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `paid_more_than_due` | | `due_cents` |
 | `returned_more_than_sold` | | `sale_line_id`, `returnable` |
 | `customer_has_unpaid_sales` | A return without its sale, while money is owed | |
+| `cost_unknown` | A return without its sale, of goods that never had a cost | `product_id` |
 | `possible_duplicate` | The phone number is on file | The matching records |
 | `already_exists` | A code, barcode or name is taken | `product_id` and `name`, or `field` |
 | `goods_already_used` | A voided purchase's goods are gone | `product_id`, `on_hand`, `needed` |
@@ -174,9 +177,9 @@ Use `/parties/suppliers` for suppliers. Any staff member can add and change both
 
 ### Undoing a wrong purchase
 
-Voiding a purchase works even after some of its goods were sold, returned or sent to another shop. The server works out what every shop's stock and sales would have cost without it. It books the difference today as `cost_corrections_cents`, in the shop that gained or lost it.
+Voiding a purchase works even after some of its goods were sold, returned or sent to another shop. The server works out what every shop's stock and sales would have cost without it. Goods that only the wrong purchase explains take the cost of the next purchase entered. The server then books the difference today as `cost_corrections_cents`, in the shop that gained or lost it.
 
-If fewer goods remain than the purchase brought in, the answer is `goods_already_used`. Enter the correct purchase first, then void the wrong one. That order is always safe.
+If fewer goods remain than the purchase brought in, the answer is `goods_already_used`. Enter the correct purchase first, then void the wrong one. This is the best order whenever the goods really arrived.
 
 Prices set with `new_prices` stay as they are. Change them back by hand.
 

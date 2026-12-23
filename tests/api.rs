@@ -1590,6 +1590,42 @@ async fn a_wrong_purchase_that_is_sold_out_is_replaced_and_then_undone() {
 }
 
 #[tokio::test]
+async fn a_wrong_cost_does_not_survive_in_goods_that_moved_or_came_back() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 15_000 })).await;
+    let supplier = t.party("suppliers", "09222222").await;
+    let customer = t.party("customers", "09111111").await;
+    let first = t.login("owner", "owner-password", Some(t.retail)).await;
+    let second = t.login("owner", "owner-password", Some(t.wholesale)).await;
+    let buy = |price: i64| {
+        json!({ "supplier_id": supplier,
+        "lines": [{ "product_id": pen, "qty": 20, "unit_price_cents": price }] })
+    };
+    let send = |to: i64, qty: i64| json!({ "to_shop_id": to, "lines": [{ "product_id": pen, "qty": qty }] });
+    t.opening(t.wholesale, pen, 10, 100).await;
+    let wrong = t.ok("POST", "/purchases", &first, buy(900)).await["id"].clone();
+    t.ok("POST", "/transfers", &first, send(t.wholesale, 10))
+        .await;
+    let sale = json!({ "lines": [{ "product_id": pen, "qty": 5 }], "paid_cents": 75_000 });
+    t.ok("POST", "/sales", &first, sale).await;
+    t.ok("POST", "/transfers", &second, send(t.retail, 20))
+        .await;
+    t.ok("POST", "/purchases", &first, buy(90)).await;
+    let void = format!("/purchases/{wrong}/void");
+    t.ok("POST", &void, &t.owner, json!({ "reason": "typo" }))
+        .await;
+    assert_eq!(t.number("SELECT SUM(value_cents) FROM stock"), 2_350);
+    assert_eq!(profits(&t).await, [74_550, 0]);
+
+    // Loose goods, twice in one return, at a shop that holds none.
+    let back = json!({ "customer_id": customer, "lines": [
+        { "product_id": pen, "qty": 1, "unit_price_cents": 1 },
+        { "product_id": pen, "qty": 3, "unit_price_cents": 1 }] });
+    t.ok("POST", "/returns", &second, back).await;
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
 async fn text_that_looks_the_same_is_found_and_never_doubled() {
     let t = Shops::open().await;
     let product = |code: &str, name: &str| json!({ "code": code, "name": name, "brand": "Sun", "sale_unit": "pcs" });

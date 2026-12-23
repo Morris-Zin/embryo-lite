@@ -7,7 +7,7 @@ use tokio::sync::Semaphore;
 
 use crate::error::{ApiError, ApiResult};
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const READERS: usize = 3;
 
 struct Pool {

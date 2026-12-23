@@ -9,7 +9,11 @@ pub fn clean(value: &str) -> String {
         .nfc()
         .filter(|c| !matches!(c, '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}'))
         .collect();
-    visible.trim().to_owned()
+    // Unicode leaves these two marks in either order, though they look the same.
+    visible
+        .trim()
+        .replace("\u{1036}\u{102F}", "\u{102F}\u{1036}")
+        .replace("\u{1036}\u{1030}", "\u{1030}\u{1036}")
 }
 
 /// Burmese digits as Latin ones, because scanners and labels mix both.
@@ -61,6 +65,7 @@ mod tests {
     #[test]
     fn text_that_looks_the_same_is_the_same() {
         assert_eq!(clean("ခွင\u{1037}\u{103A}"), clean("ခွင\u{103A}\u{1037}"));
+        assert_eq!(clean("က\u{1036}\u{102F}"), clean("က\u{102F}\u{1036}"));
         assert_eq!(clean(" K1\u{200B} "), "K1");
         assert_eq!(code("၈၈၅၀"), "8850");
         assert_eq!(search_text(["ကော်ဖီမစ် ထုပ်", "A 1"]), "ကော်ဖီမစ်ထုပ်\na1");

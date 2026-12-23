@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
-const SEEDS: [u64; 5] = [1, 7, 42, 1234, 987_654_321];
+/// 1009 reaches a shortage with no entered cost anywhere.
+const SEEDS: [u64; 6] = [1, 7, 42, 1009, 1234, 987_654_321];
 const STEPS: usize = 400;
 const FULL_CHECK_EVERY: usize = 80;
 const SHOPS: usize = 3;
@@ -65,6 +66,8 @@ struct Line {
 struct Sale {
     id: i64,
     shop: usize,
+    /// Made out to the customer who buys on credit.
+    named: bool,
     lines: Vec<Line>,
     total: i64,
     returned: i64,
@@ -106,47 +109,67 @@ struct Totals {
     corrections: i64,
 }
 
-/// One stock movement of a product, as booked, kept so that history can be replayed.
+/// One stock movement of a product, kept so that history can be replayed.
 #[derive(Clone, Copy)]
 struct Move {
     shop: usize,
     qty: i64,
     kind: Kind,
+    /// Value as booked at the time.
+    booked: i64,
+    /// Value as the last replay found it.
+    value: i64,
 }
 
-/// Values are the ones booked at the time. A sale line is (sale index, line index).
 #[derive(Clone, Copy)]
 enum Kind {
-    /// Purchase index and landed value.
-    Bought(usize, i64),
+    /// Purchase index.
+    Bought(usize),
     /// Opening stock or a positive count.
-    Added(i64),
+    Added,
     Removed,
-    /// To the next shop.
-    Sent(i64),
+    /// To this shop.
+    Sent(usize),
+    /// Sale index and line index.
     Sold((usize, usize)),
-    Returned((usize, usize), i64),
+    Returned((usize, usize)),
+    /// Returned without its sale.
+    Loose,
 }
 
 impl Move {
-    /// How the movement changes the quantity held by `shop`.
-    fn change(&self, shop: usize) -> i64 {
-        match self.kind {
-            Kind::Sent(_) if shop == next_shop(self.shop) => self.qty,
-            _ if shop != self.shop => 0,
-            Kind::Sent(_) | Kind::Removed | Kind::Sold(_) => -self.qty,
-            _ => self.qty,
-        }
+    fn has_entered_cost(&self) -> bool {
+        matches!(self.kind, Kind::Bought(_) | Kind::Added)
+    }
+
+    /// Whether goods arrive somewhere.
+    fn is_inflow(&self) -> bool {
+        !matches!(self.kind, Kind::Removed | Kind::Sold(_))
     }
 }
 
-/// The history of one product played again.
+/// One shop's stock of one product during a replay.
+#[derive(Clone, Copy, Default)]
+struct Held {
+    qty: i64,
+    value: i64,
+    /// Units that left before an entered cost brought them in.
+    borrowed: i64,
+    /// Quantity and value that price the borrowed units.
+    rate: (i64, i64),
+}
+
+/// The history of one product played again. Voided purchases are not in `moves`.
+///
+/// A replay is made only while a purchase is voided, so every movement was recorded before the
+/// last void: all of them may price borrowed units, and those are given back at the end.
 #[derive(Default)]
 struct Replay {
-    /// Quantity, negative while short, and value of each shop.
-    held: [(i64, i64); SHOPS],
-    /// Value and quantity of the inflow that prices a short shop's missing units.
-    estimate: [Option<(i64, i64)>; SHOPS],
+    held: [Held; SHOPS],
+    /// Quantity and value of the latest inflow.
+    latest: Option<(i64, i64)>,
+    /// The right value of each movement.
+    values: Vec<i64>,
     /// Net value received by transfer.
     moved: [i64; SHOPS],
     /// Cost, quantity sold and quantity returned of each sale line.
@@ -158,85 +181,143 @@ impl Replay {
     fn of(moves: &[Move]) -> Self {
         let mut replay = Self::default();
         for (i, step) in moves.iter().enumerate() {
-            let (shop, qty, rest) = (step.shop, step.qty, &moves[i..]);
-            match step.kind {
-                Kind::Bought(_, value) | Kind::Added(value) => replay.put(shop, qty, value),
-                Kind::Removed => {
-                    replay.take(shop, qty, rest);
+            let (shop, qty) = (step.shop, step.qty);
+            let value = match step.kind {
+                Kind::Bought(_) | Kind::Added => {
+                    replay.enter(shop, qty, step.booked);
+                    step.booked
                 }
-                Kind::Sent(_) => {
-                    let cost = replay.take(shop, qty, rest);
-                    replay.put(next_shop(shop), qty, cost);
+                Kind::Removed => replay.take(moves, i),
+                Kind::Sent(to) => {
+                    let cost = replay.take(moves, i);
+                    replay.add(to, qty, cost);
                     replay.moved[shop] -= cost;
-                    replay.moved[next_shop(shop)] += cost;
+                    replay.moved[to] += cost;
+                    cost
                 }
                 Kind::Sold(line) => {
-                    let cost = replay.take(shop, qty, rest);
+                    let cost = replay.take(moves, i);
                     replay.lines.insert(line, (cost, qty, 0));
+                    cost
                 }
-                Kind::Returned(line, _) => {
+                Kind::Returned(line) => {
                     let (cost, sold, back) = replay.lines.get_mut(&line).unwrap();
                     let value = *cost * (*back + qty) / *sold - *cost * *back / *sold;
                     *back += qty;
-                    replay.put(shop, qty, value);
+                    replay.add(shop, qty, value);
+                    value
                 }
+                Kind::Loose => {
+                    let value = replay.loose_cost(moves, i);
+                    replay.add(shop, qty, value);
+                    value
+                }
+            };
+            if step.is_inflow() {
+                replay.latest = Some((qty, value));
             }
+            replay.values.push(value);
         }
+        replay.give_back();
         replay
     }
 
-    /// Goods arriving at a short shop first make up the missing units, value and all.
-    fn put(&mut self, shop: usize, qty: i64, value: i64) {
-        let (held, worth) = self.held[shop];
-        let owed = (-held).clamp(0, qty);
-        self.held[shop] = (held + qty, worth + value - value * owed / qty);
-        if held + qty >= 0 {
-            self.estimate[shop] = None;
+    /// Goods with an entered cost first repay what the shop borrowed.
+    fn enter(&mut self, shop: usize, qty: i64, value: i64) {
+        let held = &mut self.held[shop];
+        let repaid = held.borrowed.min(qty);
+        if repaid > 0 {
+            self.noted
+                .insert("borrowed goods repaid by an entered cost");
         }
+        held.borrowed -= repaid;
+        held.qty += qty - repaid;
+        held.value += value - value * repaid / qty;
     }
 
-    /// `rest` starts with the movement that takes the goods.
-    fn take(&mut self, shop: usize, qty: i64, rest: &[Move]) -> i64 {
-        let (held, worth) = self.held[shop];
-        let there = held.max(0);
-        if qty <= there {
-            let cost = worth * qty / there;
-            self.held[shop] = (held - qty, worth - cost);
-            return cost;
+    /// Transfers and returns never repay.
+    fn add(&mut self, shop: usize, qty: i64, value: i64) {
+        let held = &mut self.held[shop];
+        if held.borrowed > 0 {
+            self.noted
+                .insert("transfer or return into a shop that borrowed");
         }
-        self.noted.insert("void of goods since replaced");
-        let (value, units) = match self.estimate[shop] {
-            Some(estimate) => estimate,
-            None => self.look_ahead(shop, rest),
+        held.qty += qty;
+        held.value += value;
+    }
+
+    /// Cost of the goods that movement `i` takes out, borrowing what is missing.
+    fn take(&mut self, moves: &[Move], i: usize) -> i64 {
+        let Move {
+            shop, qty, booked, ..
+        } = moves[i];
+        let mut held = self.held[shop];
+        if held.qty < qty {
+            self.noted.insert("shop borrowed goods");
+            if held.borrowed == 0 {
+                held.rate = self.entered_cost(moves, i).unwrap_or_else(|| {
+                    self.noted.insert("borrowed at the booked cost");
+                    (qty, booked)
+                });
+            }
+            let missing = qty - held.qty;
+            held.qty += missing;
+            held.value += held.rate.1 * missing / held.rate.0;
+            held.borrowed += missing;
+        }
+        let cost = held.value * qty / held.qty;
+        held.qty -= qty;
+        held.value -= cost;
+        self.held[shop] = held;
+        cost
+    }
+
+    /// Quantity and value of the entered cost that stands in for movement `i`.
+    fn entered_cost(&mut self, moves: &[Move], i: usize) -> Option<(i64, i64)> {
+        let shop = moves[i].shop;
+        let (before, after) = (&moves[..i], &moves[i + 1..]);
+        let entered = |m: &&Move| m.has_entered_cost();
+        let (found, source) = if let Some(m) = after.iter().filter(entered).find(|m| m.shop == shop)
+        {
+            (m, "cost from a later entry in the shop")
+        } else if let Some(m) = after.iter().find(entered) {
+            (m, "cost from a later entry in another shop")
+        } else {
+            (before.iter().rfind(entered)?, "cost from an earlier entry")
         };
-        self.estimate[shop] = Some((value, units));
-        self.held[shop] = (held - qty, 0);
-        worth + value * (qty - there) / units
+        self.noted.insert(source);
+        Some((found.qty, found.booked))
     }
 
-    /// The first entered inflow before the shortage ends, else the first inflow of any kind.
-    fn look_ahead(&mut self, shop: usize, rest: &[Move]) -> (i64, i64) {
-        let mut held = self.held[shop].0;
-        let mut first = None;
-        for step in rest {
-            let qty = step.change(shop);
-            held += qty;
-            if qty <= 0 {
-                continue;
+    fn loose_cost(&mut self, moves: &[Move], i: usize) -> i64 {
+        let Move {
+            shop, qty, booked, ..
+        } = moves[i];
+        let held = self.held[shop];
+        let value = match self.latest {
+            _ if held.qty > 0 => held.value * qty / held.qty,
+            Some((units, value)) => value * qty / units,
+            None => {
+                self.noted.insert("loose return replayed before any inflow");
+                let found = self.entered_cost(moves, i);
+                found.map_or(booked, |(units, value)| value * qty / units)
             }
-            match step.kind {
-                Kind::Bought(_, value) | Kind::Added(value) => return (value, qty),
-                Kind::Sent(value) | Kind::Returned(_, value) => {
-                    first.get_or_insert((value, qty));
-                }
-                Kind::Removed | Kind::Sold(_) => unreachable!("not an inflow"),
-            }
-            if held >= 0 {
-                break;
+        };
+        if value != booked {
+            self.noted.insert("void re-costing a loose return");
+        }
+        value
+    }
+
+    fn give_back(&mut self) {
+        for held in &mut self.held {
+            if held.borrowed > 0 {
+                self.noted.insert("borrowed goods given back at the void");
+                held.value -= held.value * held.borrowed / held.qty;
+                held.qty -= held.borrowed;
+                held.borrowed = 0;
             }
         }
-        self.noted.insert("shortage priced by a transfer or return");
-        first.expect("a shortage ends with an inflow")
     }
 }
 
@@ -255,8 +336,11 @@ enum Op {
     VoidExpense(usize),
     /// Product, quantity change, unit cost, and whether it is a count.
     Adjust(usize, i64, i64, bool),
-    /// Product and quantity, sent to the next shop.
-    Transfer(usize, i64),
+    /// Receiving shop and lines of (product, quantity).
+    Transfer(usize, Vec<(usize, i64)>),
+    /// A return without its sale: lines of (product, quantity, unit price), and whether it is by
+    /// the customer who buys on credit.
+    Loose(Vec<(usize, i64, i64)>, bool),
 }
 
 impl Op {
@@ -272,6 +356,7 @@ impl Op {
             Op::Adjust(.., true) => "count",
             Op::Adjust(.., false) => "opening",
             Op::Transfer(..) => "transfer",
+            Op::Loose(..) => "loose return",
         }
     }
 }
@@ -294,18 +379,40 @@ struct Model {
     noted: BTreeSet<&'static str>,
 }
 
-fn next_shop(shop: usize) -> usize {
-    (shop + 1) % SHOPS
-}
-
 impl Model {
     fn put(&mut self, shop: usize, product: usize, qty: i64, value: i64) {
         let held = &mut self.stock[shop][product];
         *held = (held.0 + qty, held.1 + value);
     }
 
-    fn record(&mut self, shop: usize, product: usize, qty: i64, kind: Kind) {
-        self.log[product].push(Move { shop, qty, kind });
+    fn record(&mut self, shop: usize, product: usize, qty: i64, kind: Kind, booked: i64) {
+        let value = booked;
+        self.log[product].push(Move {
+            shop,
+            qty,
+            kind,
+            booked,
+            value,
+        });
+    }
+
+    fn is_voided(&self, step: &Move) -> bool {
+        matches!(step.kind, Kind::Bought(p) if self.purchases[p].voided)
+    }
+
+    /// Cost of goods coming back without their sale, or `None` if they never had one.
+    fn loose_cost(&mut self, shop: usize, product: usize, qty: i64) -> Option<i64> {
+        let (held, value) = self.stock[shop][product];
+        if held > 0 {
+            self.noted.insert("loose return of goods the shop holds");
+            return Some(value * qty / held);
+        }
+        let mut inflows = self.log[product].iter().rev().filter(|m| m.is_inflow());
+        let latest = inflows.find(|m| !self.is_voided(m))?;
+        let cost = latest.value * qty / latest.qty;
+        self.noted
+            .insert("loose return of goods the shop has none of");
+        Some(cost)
     }
 
     /// Units of each product that a purchase brought in, with their entered value.
@@ -328,22 +435,28 @@ impl Model {
     /// Re-costs every shop's stock of one product on the purchase just voided.
     fn recost(&mut self, index: usize, product: usize, removed: (i64, i64)) {
         let at = self.purchases[index].shop;
+        let mut kept = Vec::new();
         let mut moves = Vec::new();
-        for &step in &self.log[product] {
-            match step.kind {
-                Kind::Bought(p, _) if self.purchases[p].voided => {
-                    if p != index {
-                        self.noted.insert("second void of a product");
-                    }
-                }
-                _ => moves.push(step),
+        for (i, step) in self.log[product].iter().enumerate() {
+            if !self.is_voided(step) {
+                kept.push(i);
+                moves.push(*step);
+            } else if !matches!(step.kind, Kind::Bought(p) if p == index) {
+                self.noted.insert("second void of a product");
             }
         }
         let replay = Replay::of(&moves);
+        for (&i, &value) in kept.iter().zip(&replay.values) {
+            self.log[product][i].value = value;
+        }
         self.put(at, product, -removed.0, -removed.1);
         for shop in 0..SHOPS {
             let (held, value) = self.stock[shop][product];
-            let (again, worth) = replay.held[shop];
+            let Held {
+                qty: again,
+                value: worth,
+                ..
+            } = replay.held[shop];
             assert_eq!(again, held, "the replay lost track of the quantity");
             let transferred = replay.moved[shop] - self.moved[shop][product];
             if transferred != 0 {
@@ -381,17 +494,19 @@ impl Model {
                     total += qty * price;
                     let (id, amount, returned, recosted) = (0, qty * price, 0, false);
                     let line = (self.sales.len(), sold.len());
-                    self.record(shop, product, qty, Kind::Sold(line));
                     match self.take(shop, product, qty) {
-                        Some(cost) => sold.push(Line {
-                            id,
-                            product,
-                            qty,
-                            amount,
-                            cost,
-                            returned,
-                            recosted,
-                        }),
+                        Some(cost) => {
+                            self.record(shop, product, qty, Kind::Sold(line), cost);
+                            sold.push(Line {
+                                id,
+                                product,
+                                qty,
+                                amount,
+                                cost,
+                                returned,
+                                recosted,
+                            });
+                        }
                         None => broken.push("not_enough_stock"),
                     }
                 }
@@ -414,9 +529,11 @@ impl Model {
                 totals.received += paid;
                 totals.cost += sold.iter().map(|line| line.cost).sum::<i64>();
                 let (id, lines, returned, paid) = (0, sold, 0, *paid);
+                let named = *customer;
                 self.sales.push(Sale {
                     id,
                     shop,
+                    named,
                     lines,
                     total,
                     returned,
@@ -455,7 +572,7 @@ impl Model {
                         self.noted.insert("return after a re-cost");
                     }
                     self.put(shop, product, qty, back);
-                    self.record(shop, product, qty, Kind::Returned((*sale, index), back));
+                    self.record(shop, product, qty, Kind::Returned((*sale, index)), back);
                 }
                 let refund = (total - record.due()).max(0);
                 record.returned += total;
@@ -487,8 +604,11 @@ impl Model {
                     let landed = qty * price + shares[i];
                     self.put(shop, product, quantities[i], landed);
                     added.push((product, quantities[i], landed));
-                    let bought = Kind::Bought(self.purchases.len(), landed);
-                    self.record(shop, product, quantities[i], bought);
+                    let bought = Kind::Bought(self.purchases.len());
+                    self.record(shop, product, quantities[i], bought, landed);
+                    if landed == 0 {
+                        self.noted.insert("zero-cost purchase");
+                    }
                     shown.push(
                         json!({ "stock_qty": quantities[i], "amount_cents": qty * price,
                         "freight_cents": shares[i] }),
@@ -540,15 +660,51 @@ impl Model {
                 expense.voided = true;
                 Ok(json!({ "id": expense.id, "voided": true }))
             }
-            Op::Transfer(product, qty) => {
-                let cost = self
-                    .take(shop, *product, *qty)
-                    .ok_or(vec!["not_enough_stock"])?;
-                self.put(next_shop(shop), *product, *qty, cost);
-                self.moved[shop][*product] -= cost;
-                self.moved[next_shop(shop)][*product] += cost;
-                self.record(shop, *product, *qty, Kind::Sent(cost));
+            Op::Transfer(to, lines) => {
+                let mut named = BTreeSet::new();
+                for &(product, qty) in lines {
+                    let cost = self
+                        .take(shop, product, qty)
+                        .ok_or(vec!["not_enough_stock"])?;
+                    self.put(*to, product, qty, cost);
+                    self.moved[shop][product] -= cost;
+                    self.moved[*to][product] += cost;
+                    self.record(shop, product, qty, Kind::Sent(*to), cost);
+                    if !named.insert(product) {
+                        self.noted.insert("transfer naming a product twice");
+                    }
+                }
                 Ok(json!({}))
+            }
+            Op::Loose(lines, debtor) => {
+                let mut broken = Vec::new();
+                let owes = |s: &Sale| s.shop == shop && s.named && s.due() > 0;
+                if *debtor && self.sales.iter().any(owes) {
+                    broken.push("customer_has_unpaid_sales");
+                }
+                let (mut total, mut cost) = (0, 0);
+                let mut named = BTreeSet::new();
+                for &(product, qty, price) in lines {
+                    let Some(back) = self.loose_cost(shop, product, qty) else {
+                        broken.push("cost_unknown");
+                        continue;
+                    };
+                    self.put(shop, product, qty, back);
+                    self.record(shop, product, qty, Kind::Loose, back);
+                    total += qty * price;
+                    cost += back;
+                    if !named.insert(product) {
+                        self.noted.insert("loose return naming a product twice");
+                    }
+                }
+                if !broken.is_empty() {
+                    return Err(broken);
+                }
+                let totals = &mut self.totals[shop];
+                totals.returns += total;
+                totals.refunded += total;
+                totals.cost -= cost;
+                Ok(json!({ "total_cents": total, "refund_cents": total }))
             }
             Op::Adjust(product, change, unit, count) => {
                 let value = if *change > 0 {
@@ -560,11 +716,18 @@ impl Model {
                         .ok_or(vec!["not_enough_stock"])?
                 };
                 let kind = if *change > 0 {
-                    Kind::Added(value)
+                    Kind::Added
                 } else {
                     Kind::Removed
                 };
-                self.record(shop, *product, change.abs(), kind);
+                self.record(shop, *product, change.abs(), kind, value.abs());
+                if value == 0 && *change > 0 {
+                    self.noted.insert(if *count {
+                        "zero-cost count"
+                    } else {
+                        "zero-cost opening"
+                    });
+                }
                 if *count {
                     self.totals[shop].counts += value;
                 }
@@ -583,7 +746,7 @@ impl Model {
         let product = rng.below(UNITS.len());
         let choice = rng.below(100);
         let op = match choice {
-            0..28 => {
+            0..27 => {
                 let lines: Vec<_> = (0..1 + rng.below(3))
                     .map(|_| {
                         let product = rng.below(UNITS.len());
@@ -601,7 +764,7 @@ impl Model {
                 let paid = rng.pick(&[total, total, 0, part, part, total + 1]);
                 Op::Sale(lines, paid, rng.chance(80))
             }
-            28..38 if !self.sales.is_empty() => {
+            27..35 if !self.sales.is_empty() => {
                 let mut sale = rng.index(self.sales.len());
                 if rng.chance(80) {
                     let owing: Vec<usize> = (0..self.sales.len())
@@ -616,7 +779,7 @@ impl Model {
                 let amount = rng.pick(&[due, due / 3, due / 7 + 1, due + 1, 0]);
                 Op::Receipt(sale, amount)
             }
-            38..52 if !self.sales.is_empty() => {
+            35..45 if !self.sales.is_empty() => {
                 let sale = rng.index(self.sales.len());
                 shop = self.sales[sale].shop;
                 let sold = &self.sales[sale].lines;
@@ -634,7 +797,18 @@ impl Model {
                     .collect();
                 Op::Return(sale, lines)
             }
-            52..68 => {
+            45..53 => {
+                let mut lines: Vec<(usize, i64, i64)> = Vec::new();
+                for _ in 0..1 + rng.below(3) {
+                    let product = match lines.first() {
+                        Some(first) if rng.chance(50) => first.0,
+                        _ => rng.below(UNITS.len()),
+                    };
+                    lines.push((product, rng.pick(&[1, 3, 7, 11]), rng.pick(&PRICES)));
+                }
+                Op::Loose(lines, rng.chance(15))
+            }
+            53..67 => {
                 let same = rng.pick(&[3, 7, 11]);
                 let mut lines: Vec<_> = (0..1 + rng.below(4))
                     .map(|_| {
@@ -649,10 +823,14 @@ impl Model {
                 if rng.chance(6) {
                     lines[0].1 = 0;
                 }
-                let freight = rng.pick(&[0, 1, 2, 100, 1_000, 10_007, 300_001]);
+                let mut freight = rng.pick(&[0, 1, 2, 100, 1_000, 10_007, 300_001]);
+                if rng.chance(8) {
+                    freight = 0;
+                    lines.iter_mut().for_each(|line| line.2 = 0);
+                }
                 Op::Purchase(lines, freight)
             }
-            68..79 if !self.purchases.is_empty() => {
+            67..79 if !self.purchases.is_empty() => {
                 let all = self.purchases.len();
                 // Mostly one that can be voided, of any age, so its goods have often moved on.
                 let open: Vec<usize> = (0..all)
@@ -666,11 +844,25 @@ impl Model {
                     rng.index(all)
                 })
             }
-            79..84 => Op::Expense(rng.pick(&[0, 97, 1_009, 7_919])),
-            84..89 if !self.expenses.is_empty() => Op::VoidExpense(rng.index(self.expenses.len())),
-            89..94 => {
-                let held = self.stock[shop][product].0;
-                Op::Transfer(product, rng.pick(&[1, 3, 7, held.max(1), held + 1]))
+            79..83 => Op::Expense(rng.pick(&[0, 97, 1_009, 7_919])),
+            83..86 if !self.expenses.is_empty() => Op::VoidExpense(rng.index(self.expenses.len())),
+            86..94 => {
+                let to = (shop + 1 + rng.below(SHOPS - 1)) % SHOPS;
+                let mut lines: Vec<(usize, i64)> = Vec::new();
+                for _ in 0..1 + rng.below(3) {
+                    let product = match lines.first() {
+                        Some(first) if rng.chance(35) => first.0,
+                        _ => rng.below(UNITS.len()),
+                    };
+                    let held = self.stock[shop][product].0;
+                    let qty = if rng.chance(8) {
+                        held + 1
+                    } else {
+                        rng.pick(&[1, 3, 7, held.max(1)]).min(held.max(1))
+                    };
+                    lines.push((product, qty));
+                }
+                Op::Transfer(to, lines)
             }
             _ => {
                 let held = self.stock[shop][product].0;
@@ -679,7 +871,8 @@ impl Model {
                 } else {
                     -rng.pick(&[1, 3, 7, held.max(1), held + 1])
                 };
-                Op::Adjust(product, change, rng.pick(&PRICES), rng.chance(60))
+                let unit = if rng.chance(10) { 0 } else { rng.pick(&PRICES) };
+                Op::Adjust(product, change, unit, rng.chance(60))
             }
         };
         (shop, op)
@@ -703,6 +896,8 @@ struct Server {
     shops: Vec<i64>,
     products: Vec<i64>,
     customer: i64,
+    /// A second customer, who never buys on credit.
+    cash_customer: i64,
     supplier: i64,
 }
 
@@ -773,6 +968,7 @@ impl Server {
             shops: Vec::new(),
             products: Vec::new(),
             customer: 0,
+            cash_customer: 0,
             supplier: 0,
         };
         let login = json!({ "username": "owner", "password": "owner-password" });
@@ -798,6 +994,9 @@ impl Server {
             .made("/parties/customers", owner, party.clone())
             .await;
         let supplier = server.made("/parties/suppliers", owner, party).await;
+        let party = json!({ "name": "Another", "phone": "09222222" });
+        let cash = server.made("/parties/customers", owner, party).await;
+        server.cash_customer = cash["id"].as_i64().unwrap();
         server.customer = customer["id"].as_i64().unwrap();
         server.supplier = supplier["id"].as_i64().unwrap();
         server
@@ -846,11 +1045,25 @@ impl Server {
                 let id = model.expenses.get(*index).map_or(MISSING, |e| e.id);
                 (format!("/expenses/{id}/void"), wrong)
             }
-            Op::Transfer(product, qty) => (
-                "/transfers".into(),
-                json!({ "to_shop_id": self.shops[next_shop(shop)],
-                    "lines": [{ "product_id": self.products[*product], "qty": qty }] }),
-            ),
+            Op::Transfer(to, lines) => {
+                let line = |&(p, qty): &(usize, i64)| json!({ "product_id": self.products[p], "qty": qty });
+                let lines: Vec<Value> = lines.iter().map(line).collect();
+                (
+                    "/transfers".into(),
+                    json!({ "to_shop_id": self.shops[*to], "lines": lines }),
+                )
+            }
+            Op::Loose(lines, debtor) => {
+                let customer = if *debtor {
+                    self.customer
+                } else {
+                    self.cash_customer
+                };
+                (
+                    "/returns".into(),
+                    json!({ "customer_id": customer, "lines": items(lines) }),
+                )
+            }
             Op::Adjust(product, change, unit, count) => (
                 "/stock-adjustments".into(),
                 json!({
@@ -961,6 +1174,11 @@ impl Server {
             assert_subset(&today, &self.get(s, "/reports/today").await);
         }
         self.check_profit(model).await;
+        self.check_books();
+    }
+
+    /// The server's own consistency check finds nothing wrong.
+    fn check_books(&self) {
         assert_eq!(
             ops::check(&self.dir.path().join("model.db")).unwrap(),
             Vec::<String>::new()
@@ -1064,9 +1282,13 @@ async fn run(seed: u64, seen: &mut Seen) {
                     assert_subset(&fields, &body);
                     model = next;
                     server.learn_ids(&mut model, &op, &body).await;
-                    if matches!(op, Op::VoidPurchase(_)) {
+                    if matches!(op, Op::VoidPurchase(_) | Op::Loose(..)) {
                         server.check_stock(&model);
                         server.check_profit(&model).await;
+                        // Often enough to catch a false alarm, without slowing every seed.
+                        if seed % 2 == 1 {
+                            server.check_books();
+                        }
                     }
                     seen.extend(model.noted.iter().map(|&name| (name, true)));
                     posted.push((call, body));
@@ -1114,6 +1336,7 @@ async fn the_server_agrees_with_the_reference_model() {
         "count",
         "opening",
         "transfer",
+        "loose return",
     ];
     let refusals = [
         "reused key",
@@ -1127,19 +1350,36 @@ async fn the_server_agrees_with_the_reference_model() {
         "not_found",
         "invalid_amount",
         "invalid_quantity",
+        "customer_has_unpaid_sales",
+        "cost_unknown",
     ];
-    let voids = [
-        "void of goods since replaced",
-        "shortage priced by a transfer or return",
+    let situations = [
+        "shop borrowed goods",
+        "borrowed goods repaid by an entered cost",
+        "borrowed goods given back at the void",
+        "transfer or return into a shop that borrowed",
+        "cost from a later entry in the shop",
+        "cost from a later entry in another shop",
+        "cost from an earlier entry",
+        "borrowed at the booked cost",
         "void re-costing a transfer",
+        "void re-costing a loose return",
         "second void of a product",
         "return after a re-cost",
+        "loose return of goods the shop holds",
+        "loose return of goods the shop has none of",
+        "loose return naming a product twice",
+        "loose return replayed before any inflow",
+        "transfer naming a product twice",
+        "zero-cost purchase",
+        "zero-cost opening",
+        "zero-cost count",
     ];
     let wanted = both
         .iter()
         .flat_map(|&name| [(name, true), (name, false)])
         .chain(refusals.map(|name| (name, false)))
-        .chain(voids.map(|name| (name, true)))
+        .chain(situations.map(|name| (name, true)))
         .chain([("retry", true)]);
     let missing: Vec<_> = wanted.filter(|item| !seen.contains(item)).collect();
     assert!(missing.is_empty(), "never exercised: {missing:?}");

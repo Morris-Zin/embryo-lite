@@ -428,7 +428,8 @@ struct ReturnLine {
     product: i64,
     qty: i64,
     amount: i64,
-    cost: i64,
+    /// Known for goods from a sale. Otherwise worked out as the goods go in.
+    cost: Option<i64>,
 }
 
 pub async fn give_back(
@@ -497,7 +498,7 @@ fn post_linked_return(
             product,
             qty,
             amount: part(amount),
-            cost: part(cost),
+            cost: Some(part(cost)),
         });
     }
     let total = money::sum(returned.iter().map(|line| line.amount))?;
@@ -556,7 +557,7 @@ fn post_unlinked_return(
             product: line.product_id,
             qty,
             amount: money::times(money::check_cents(line.unit_price_cents)?, qty)?,
-            cost: current_cost(db, shop, line.product_id, qty)?,
+            cost: None,
         });
     }
     let total = money::sum(returned.iter().map(|line| line.amount))?;
@@ -566,7 +567,7 @@ fn post_unlinked_return(
 /// Cost of `qty` units at this shop's average, or at the latest cost anywhere if none are held.
 fn current_cost(db: &Connection, shop: i64, product: i64, qty: i64) -> ApiResult<i64> {
     let known = match products::on_hand(db, shop, product)? {
-        (0, _) => costs::replay(db, product)?.last_in.ok_or_else(|| {
+        (0, _) => costs::latest(db, product)?.ok_or_else(|| {
             ApiError::invalid("cost_unknown").with(json!({ "product_id": product }))
         })?,
         held => held,
@@ -586,11 +587,10 @@ fn save_return(
     let shop = session.shop()?;
     let date = clock::text(clock::today());
     let number = next_number(db, shop, "RT")?;
-    let cost = money::sum(lines.iter().map(|line| line.cost))?;
     db.execute(
         "INSERT INTO sale_returns (number, shop_id, sale_id, customer_id, user_id, business_date,
                                    total_cents, cost_cents, refund_cents)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8)",
         params![
             number,
             shop,
@@ -599,7 +599,6 @@ fn save_return(
             session.user_id,
             date,
             total,
-            cost,
             refund
         ],
     )?;
@@ -611,13 +610,23 @@ fn save_return(
         kind: "return",
         ref_id: Some(id),
     };
+    let mut costs = Vec::with_capacity(lines.len());
     for line in lines {
-        products::stock_in(db, source, line.product, line.qty, line.cost)?;
+        let cost = match line.cost {
+            Some(cost) => cost,
+            None => current_cost(db, shop, line.product, line.qty)?,
+        };
+        costs.push(cost);
+        products::stock_in(db, source, line.product, line.qty, cost)?;
         db.prepare_cached(
             "INSERT INTO sale_return_lines (return_id, sale_line_id, product_id, qty, amount_cents, cost_cents)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?
-        .execute(params![id, line.sale_line, line.product, line.qty, line.amount, line.cost])?;
+        .execute(params![id, line.sale_line, line.product, line.qty, line.amount, cost])?;
     }
+    db.execute(
+        "UPDATE sale_returns SET cost_cents = ?2 WHERE id = ?1",
+        [id, money::sum(costs)?],
+    )?;
     Ok(json!({ "id": id, "number": number, "total_cents": total, "refund_cents": refund }))
 }
