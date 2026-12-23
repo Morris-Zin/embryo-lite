@@ -8,6 +8,7 @@ description = "Small, fast back office server for retail and wholesale shops"
 [dependencies]
 argon2 = "0.5"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+csv = "1"
 getrandom = "0.3"
 hex = "0.4"
 rusqlite = { version = "0.37", features = ["bundled"] }
@@ -25,3 +26,10 @@ tower = { version = "0.5", features = ["util"] }
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# Password hashing is far too slow for tests without this.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

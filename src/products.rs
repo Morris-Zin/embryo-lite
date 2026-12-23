@@ -10,6 +10,7 @@ use crate::App;
 use crate::auth::Session;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
+use crate::history::object;
 use crate::money;
 use crate::parties::{Search, like, required};
 
@@ -18,17 +19,17 @@ pub type Prices = BTreeMap<i64, i64>;
 
 #[derive(Deserialize)]
 pub struct NewProduct {
-    code: String,
-    barcode: Option<String>,
-    name: String,
-    brand: Option<String>,
-    group: Option<String>,
-    subgroup: Option<String>,
-    sale_unit: String,
-    purchase_unit: Option<String>,
-    units_per_purchase_unit: Option<i64>,
+    pub code: String,
+    pub barcode: Option<String>,
+    pub name: String,
+    pub brand: Option<String>,
+    pub group: Option<String>,
+    pub subgroup: Option<String>,
+    pub sale_unit: String,
+    pub purchase_unit: Option<String>,
+    pub units_per_purchase_unit: Option<i64>,
     #[serde(default)]
-    prices: Prices,
+    pub prices: Prices,
 }
 
 pub fn set_prices(
@@ -70,6 +71,13 @@ pub fn price_at(db: &Connection, product: i64, level: i64) -> ApiResult<Option<i
         .optional()?)
 }
 
+/// Whether `price` is one of the product's stored prices.
+pub fn is_listed(db: &Connection, product: i64, price: i64) -> ApiResult<bool> {
+    Ok(db
+        .prepare_cached("SELECT 1 FROM prices WHERE product_id = ?1 AND price_cents = ?2")?
+        .exists([product, price])?)
+}
+
 pub fn prices(db: &Connection, product: i64) -> ApiResult<Prices> {
     Ok(db
         .prepare_cached("SELECT level, price_cents FROM prices WHERE product_id = ?1")?
@@ -77,42 +85,136 @@ pub fn prices(db: &Connection, product: i64) -> ApiResult<Prices> {
         .collect::<Result<_, _>>()?)
 }
 
-pub async fn create(
-    State(app): State<App>,
-    session: Session,
-    Json(input): Json<NewProduct>,
-) -> ApiResult<Json<Value>> {
+/// A product's own fields, checked and trimmed.
+struct Details {
+    code: String,
+    barcode: Option<String>,
+    name: String,
+    brand: Option<String>,
+    group: Option<String>,
+    subgroup: Option<String>,
+    sale_unit: String,
+    purchase_unit: String,
+    factor: i64,
+}
+
+fn tidy(value: Option<String>) -> Option<String> {
+    value
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+}
+
+fn check(input: NewProduct) -> ApiResult<(Details, Prices)> {
     let code = required(&input.code, "code_required")?;
     let name = required(&input.name, "name_required")?;
     let sale_unit = required(&input.sale_unit, "unit_required")?;
     let purchase_unit = input.purchase_unit.unwrap_or_else(|| sale_unit.clone());
     let purchase_unit = required(&purchase_unit, "unit_required")?;
     let factor = money::check_qty(input.units_per_purchase_unit.unwrap_or(1))?;
-    let barcode = input
-        .barcode
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty());
+    let details = Details {
+        code,
+        barcode: tidy(input.barcode),
+        name,
+        brand: tidy(input.brand),
+        group: tidy(input.group),
+        subgroup: tidy(input.subgroup),
+        sale_unit,
+        purchase_unit,
+        factor,
+    };
+    Ok((details, input.prices))
+}
+
+pub fn insert(db: &Connection, user: &Session, input: NewProduct) -> ApiResult<i64> {
+    let (new, prices) = check(input)?;
+    db.prepare_cached(
+        "INSERT INTO products (code, barcode, name, brand, product_group, subgroup,
+                               sale_unit, purchase_unit, units_per_purchase_unit)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+    )?
+    .execute(params![
+        new.code,
+        new.barcode,
+        new.name,
+        new.brand,
+        new.group,
+        new.subgroup,
+        new.sale_unit,
+        new.purchase_unit,
+        new.factor
+    ])?;
+    let id = db.last_insert_rowid();
+    set_prices(db, user, id, &prices)?;
+    Ok(id)
+}
+
+pub async fn create(
+    State(app): State<App>,
+    session: Session,
+    Json(input): Json<NewProduct>,
+) -> ApiResult<Json<Value>> {
+    app.db
+        .write(move |db| Ok(Json(json!({ "id": insert(db, &session, input)? }))))
+        .await
+}
+
+#[derive(Deserialize)]
+pub struct ProductUpdate {
+    #[serde(flatten)]
+    product: NewProduct,
+    active: bool,
+}
+
+/// Replaces a product's details. Needs the price right, because staff must not
+/// be able to turn one product into another by accident.
+pub async fn update(
+    State(app): State<App>,
+    session: Session,
+    Path(id): Path<i64>,
+    Json(input): Json<ProductUpdate>,
+) -> ApiResult<Json<Value>> {
+    if !session.can_change_prices {
+        return Err(ApiError::forbidden());
+    }
+    let (new, prices) = check(input.product)?;
     app.db
         .write(move |db| {
-            db.execute(
-                "INSERT INTO products (code, barcode, name, brand, product_group, subgroup,
-                                       sale_unit, purchase_unit, units_per_purchase_unit)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            let changed = db.execute(
+                "UPDATE products SET code = ?2, barcode = ?3, name = ?4, brand = ?5, product_group = ?6,
+                     subgroup = ?7, sale_unit = ?8, purchase_unit = ?9, units_per_purchase_unit = ?10,
+                     active = ?11
+                 WHERE id = ?1",
                 params![
-                    code,
-                    barcode,
-                    name,
-                    input.brand,
-                    input.group,
-                    input.subgroup,
-                    sale_unit,
-                    purchase_unit,
-                    factor
+                    id, new.code, new.barcode, new.name, new.brand, new.group, new.subgroup,
+                    new.sale_unit, new.purchase_unit, new.factor, input.active
                 ],
             )?;
-            let id = db.last_insert_rowid();
-            set_prices(db, &session, id, &input.prices)?;
+            if changed == 0 {
+                return Err(ApiError::not_found());
+            }
+            set_prices(db, &session, id, &prices)?;
             Ok(Json(json!({ "id": id })))
+        })
+        .await
+}
+
+pub async fn price_history(
+    State(app): State<App>,
+    session: Session,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    session.require_owner()?;
+    app.db
+        .read(move |db| {
+            let rows: Vec<Value> = db
+                .prepare_cached(
+                    "SELECT c.level, c.old_cents, c.new_cents, u.username, c.created_at
+                     FROM price_changes c JOIN users u ON u.id = c.user_id
+                     WHERE c.product_id = ?1 ORDER BY c.id DESC LIMIT 100",
+                )?
+                .query_map([id], object)?
+                .collect::<Result<_, _>>()?;
+            Ok(Json(json!(rows)))
         })
         .await
 }
@@ -143,11 +245,11 @@ pub async fn search(
     app.db
         .read(move |db| {
             let q = query.q.trim();
-            let mut found = list(db, "code = ?1 OR barcode = ?1", q)?;
+            let mut found = list(db, "(code = ?1 OR barcode = ?1) AND active = 1", q)?;
             if found.is_empty() {
                 found = list(
                     db,
-                    "name LIKE ?1 ESCAPE '\\' OR code LIKE ?1 ESCAPE '\\'",
+                    "(name LIKE ?1 ESCAPE '\\' OR code LIKE ?1 ESCAPE '\\') AND active = 1",
                     &like(q),
                 )?;
             }
@@ -270,6 +372,28 @@ pub fn stock_out(db: &Connection, source: Source, product: i64, qty: i64) -> Api
     .execute([source.shop, product, qty, cost])?;
     record_move(db, source, product, -qty, -cost)?;
     Ok(cost)
+}
+
+/// Undoes an earlier receipt at its original cost. Refused once the goods are partly
+/// used in a way that would leave stock without value or value without stock.
+pub fn stock_remove_exact(
+    db: &Connection,
+    source: Source,
+    product: i64,
+    qty: i64,
+    value: i64,
+) -> ApiResult<()> {
+    let (held, held_value) = on_hand(db, source.shop, product)?;
+    let (left, left_value) = (held - qty, held_value - value);
+    if left < 0 || left_value < 0 || (left == 0 && left_value != 0) {
+        return Err(ApiError::conflict("goods_already_used")
+            .with(json!({ "product_id": product, "on_hand": held })));
+    }
+    db.prepare_cached(
+        "UPDATE stock SET qty = ?3, value_cents = ?4 WHERE shop_id = ?1 AND product_id = ?2",
+    )?
+    .execute([source.shop, product, left, left_value])?;
+    record_move(db, source, product, -qty, -value)
 }
 
 fn record_move(

@@ -1,6 +1,6 @@
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -9,6 +9,7 @@ use crate::App;
 use crate::auth::Session;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
+use crate::history::{Filter, object};
 use crate::money;
 use crate::products::{self, Source};
 use crate::vouchers::{next_number, parse, post_once};
@@ -19,6 +20,8 @@ pub const MAX_LINES: usize = 500;
 #[serde(deny_unknown_fields)]
 struct NewSale {
     customer_id: Option<i64>,
+    /// Price number for the whole voucher. A line can still name its own.
+    price_level: Option<i64>,
     lines: Vec<NewSaleLine>,
     /// Money taken now. The rest stays on the customer's account.
     paid_cents: i64,
@@ -64,12 +67,19 @@ fn post_sale(db: &Connection, session: &Session, input: NewSale) -> ApiResult<Va
     let mut priced = Vec::with_capacity(input.lines.len());
     for line in &input.lines {
         let qty = money::check_qty(line.qty)?;
-        let level = line.price_level.unwrap_or(default_level);
+        let level = line
+            .price_level
+            .or(input.price_level)
+            .unwrap_or(default_level);
         let list_price = products::price_at(db, line.product_id, level)?;
         let unit_price = line.unit_price_cents.or(list_price).ok_or_else(|| {
             ApiError::invalid("price_missing")
                 .with(json!({ "product_id": line.product_id, "price_level": level }))
         })?;
+        if !session.can_type_prices && !products::is_listed(db, line.product_id, unit_price)? {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, "price_not_allowed")
+                .with(json!({ "product_id": line.product_id })));
+        }
         let amount = money::times(money::check_cents(unit_price)?, qty)?;
         priced.push((line.product_id, qty, list_price, unit_price, amount));
     }
@@ -198,14 +208,23 @@ impl Sale {
         let sql = format!("{} WHERE s.id = ?1 AND s.business_date >= ?2", Self::SELECT);
         db.prepare_cached(&sql)?
             .query_row(
-                params![id, session.earliest_sale(db, shop)?],
+                params![id, session.earliest_visible(db, shop)?],
                 Self::from_row,
             )
             .optional()?
             .ok_or_else(ApiError::not_found)
     }
 
-    /// Money and returns can only be posted by the shop that made the sale.
+    /// A debt can be paid long after the sale left the caller's history.
+    fn payable(db: &Connection, session: &Session, id: i64) -> ApiResult<Self> {
+        let sql = format!("{} WHERE s.id = ?1 AND s.shop_id = ?2", Self::SELECT);
+        db.prepare_cached(&sql)?
+            .query_row([id, session.shop()?], Self::from_row)
+            .optional()?
+            .ok_or_else(ApiError::not_found)
+    }
+
+    /// Returns can only be posted by the shop that made the sale.
     fn postable(db: &Connection, session: &Session, id: i64) -> ApiResult<Self> {
         let sale = Self::visible(db, session, id)?;
         let shop: i64 = db.query_row("SELECT shop_id FROM sales WHERE id = ?1", [id], |row| {
@@ -216,14 +235,6 @@ impl Sale {
         }
         Ok(sale)
     }
-}
-
-#[derive(Deserialize)]
-pub struct SaleFilter {
-    shop_id: Option<i64>,
-    from: Option<String>,
-    to: Option<String>,
-    before_id: Option<i64>,
 }
 
 pub fn checked_date(value: Option<&str>, fallback: String) -> ApiResult<String> {
@@ -238,14 +249,14 @@ pub fn checked_date(value: Option<&str>, fallback: String) -> ApiResult<String> 
 pub async fn list(
     State(app): State<App>,
     session: Session,
-    Query(filter): Query<SaleFilter>,
+    Query(filter): Query<Filter>,
 ) -> ApiResult<Json<Value>> {
     app.db
         .read(move |db| {
             let shop = session.readable_shop(filter.shop_id)?;
             let today = clock::text(clock::today());
             let from = checked_date(filter.from.as_deref(), today.clone())?
-                .max(session.earliest_sale(db, shop)?);
+                .max(session.earliest_visible(db, shop)?);
             let to = checked_date(filter.to.as_deref(), today)?;
             let sql = format!(
                 "{} WHERE s.shop_id = ?1 AND s.business_date BETWEEN ?2 AND ?3 AND s.id < ?4
@@ -258,6 +269,28 @@ pub async fn list(
                     params![shop, from, to, filter.before_id.unwrap_or(i64::MAX)],
                     |row| Sale::from_row(row).map(|sale| sale.json()),
                 )?
+                .collect::<Result<_, _>>()?;
+            Ok(Json(json!(rows)))
+        })
+        .await
+}
+
+/// What a customer still owes this shop: voucher, date and amount only, at any age.
+pub async fn unpaid(
+    State(app): State<App>,
+    session: Session,
+    Path(customer): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    app.db
+        .read(move |db| {
+            let rows: Vec<Value> = db
+                .prepare_cached(
+                    "SELECT id, number, business_date AS date,
+                            total_cents - returned_cents - paid_cents AS due_cents
+                     FROM sales WHERE customer_id = ?1 AND shop_id = ?2
+                       AND paid_cents < total_cents - returned_cents ORDER BY id",
+                )?
+                .query_map([customer, session.shop()?], object)?
                 .collect::<Result<_, _>>()?;
             Ok(Json(json!(rows)))
         })
@@ -316,7 +349,7 @@ pub async fn pay(
     let input: NewReceipt = parse(&body)?;
     let route = format!("receipt/{id}");
     post_once(&app, session, &headers, &route, body, move |db, session| {
-        let sale = Sale::postable(db, session, id)?;
+        let sale = Sale::payable(db, session, id)?;
         let amount = money::check_cents(input.amount_cents)?;
         if amount == 0 {
             return Err(ApiError::invalid("invalid_amount"));
@@ -473,6 +506,12 @@ fn post_unlinked_return(
     let mut returned = Vec::with_capacity(lines.len());
     for line in lines {
         let qty = money::check_qty(line.qty)?;
+        // Without a voucher to check against, staff can refund at most the highest list price.
+        let highest = products::prices(db, line.product_id)?.into_values().max();
+        if !session.can_type_prices && highest.is_none_or(|price| line.unit_price_cents > price) {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, "price_not_allowed")
+                .with(json!({ "product_id": line.product_id })));
+        }
         returned.push(ReturnLine {
             sale_line: None,
             product: line.product_id,

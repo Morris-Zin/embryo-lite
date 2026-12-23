@@ -1,0 +1,122 @@
+//! Owner-only undo for purchases and expenses. Sales are undone with a return.
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::HeaderMap;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::App;
+use crate::auth::Session;
+use crate::clock;
+use crate::error::{ApiError, ApiResult};
+use crate::parties::required;
+use crate::products::{self, Source};
+use crate::vouchers::{parse, post_once};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Void {
+    reason: String,
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Purchase,
+    Expense,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Purchase => "purchase",
+            Self::Expense => "expense",
+        }
+    }
+
+    fn table(self) -> &'static str {
+        match self {
+            Self::Purchase => "purchases",
+            Self::Expense => "expenses",
+        }
+    }
+}
+
+pub async fn purchase(
+    app: State<App>,
+    session: Session,
+    id: Path<i64>,
+    headers: HeaderMap,
+    body: Json<Value>,
+) -> ApiResult<Json<Value>> {
+    void(app.0, session, Kind::Purchase, id.0, &headers, body.0).await
+}
+
+pub async fn expense(
+    app: State<App>,
+    session: Session,
+    id: Path<i64>,
+    headers: HeaderMap,
+    body: Json<Value>,
+) -> ApiResult<Json<Value>> {
+    void(app.0, session, Kind::Expense, id.0, &headers, body.0).await
+}
+
+async fn void(
+    app: App,
+    session: Session,
+    kind: Kind,
+    id: i64,
+    headers: &HeaderMap,
+    body: Value,
+) -> ApiResult<Json<Value>> {
+    session.require_owner()?;
+    let reason = required(&parse::<Void>(&body)?.reason, "reason_required")?;
+    let route = format!("void/{}/{id}", kind.name());
+    post_once(&app, session, headers, &route, body, move |db, session| {
+        let voided: bool = db
+            .query_row(&format!("SELECT voided FROM {} WHERE id = ?1", kind.table()), [id], |row| row.get(0))
+            .optional()?
+            .ok_or_else(ApiError::not_found)?;
+        if voided {
+            return Err(ApiError::conflict("already_voided"));
+        }
+        if matches!(kind, Kind::Purchase) {
+            take_back_goods(db, session, id)?;
+        }
+        db.execute(&format!("UPDATE {} SET voided = 1 WHERE id = ?1", kind.table()), [id])?;
+        db.execute(
+            "INSERT INTO voids (kind, ref_id, user_id, reason, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![kind.name(), id, session.user_id, reason, clock::now()],
+        )?;
+        Ok(json!({ "id": id, "voided": true }))
+    })
+    .await
+}
+
+/// Removes exactly the quantity and landed cost the purchase added.
+fn take_back_goods(db: &Connection, session: &Session, id: i64) -> ApiResult<()> {
+    let shop: i64 = db.query_row("SELECT shop_id FROM purchases WHERE id = ?1", [id], |row| {
+        row.get(0)
+    })?;
+    let date = clock::text(clock::today());
+    let source = Source {
+        shop,
+        user: session.user_id,
+        date: &date,
+        kind: "void",
+        ref_id: Some(id),
+    };
+    let lines: Vec<(i64, i64, i64)> = db
+        .prepare_cached(
+            "SELECT product_id, SUM(stock_qty), SUM(amount_cents + freight_cents)
+             FROM purchase_lines WHERE purchase_id = ?1 GROUP BY product_id",
+        )?
+        .query_map([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    for (product, qty, value) in lines {
+        products::stock_remove_exact(db, source, product, qty, value)?;
+    }
+    Ok(())
+}

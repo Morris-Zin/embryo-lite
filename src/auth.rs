@@ -29,10 +29,24 @@ pub struct Session {
     pub user_id: i64,
     pub role: Role,
     pub can_change_prices: bool,
+    pub can_type_prices: bool,
     shop_id: Option<i64>,
 }
 
 impl Session {
+    /// The owner's rights, for jobs run on the server itself.
+    pub fn owner(db: &Connection) -> ApiResult<Self> {
+        Ok(Self {
+            user_id: db.query_row("SELECT id FROM users WHERE role = 'owner'", [], |row| {
+                row.get(0)
+            })?,
+            role: Role::Owner,
+            can_change_prices: true,
+            can_type_prices: true,
+            shop_id: None,
+        })
+    }
+
     pub fn is_owner(&self) -> bool {
         self.role == Role::Owner
     }
@@ -60,8 +74,8 @@ impl Session {
         }
     }
 
-    /// Earliest sale date this session may see in `shop`.
-    pub fn earliest_sale(&self, db: &Connection, shop: i64) -> ApiResult<String> {
+    /// Earliest voucher date this session may see in `shop`.
+    pub fn earliest_visible(&self, db: &Connection, shop: i64) -> ApiResult<String> {
         if self.is_owner() {
             return Ok("0000-01-01".into());
         }
@@ -80,7 +94,7 @@ impl FromRequestParts<App> for Session {
         app.db
             .read(move |db| {
                 db.prepare_cached(
-                    "SELECT u.id, u.role, u.can_change_prices, s.shop_id
+                    "SELECT u.id, u.role, u.can_change_prices, u.can_type_prices, s.shop_id
                      FROM sessions s JOIN users u ON u.id = s.user_id
                      WHERE s.token_hash = ?1 AND s.expires_at > ?2 AND u.active = 1
                        AND (u.role = 'owner' OR EXISTS (
@@ -97,7 +111,8 @@ impl FromRequestParts<App> for Session {
                             Role::Staff
                         },
                         can_change_prices: role == "owner" || row.get(2)?,
-                        shop_id: row.get(3)?,
+                        can_type_prices: role == "owner" || row.get(3)?,
+                        shop_id: row.get(4)?,
                     })
                 })
                 .optional()?
@@ -143,7 +158,7 @@ pub fn hash_password(password: &str) -> ApiResult<String> {
         .map_err(ApiError::internal)
 }
 
-fn password_matches(password: &str, stored: &str) -> bool {
+pub fn password_matches(password: &str, stored: &str) -> bool {
     PasswordHash::new(stored)
         .is_ok_and(|hash| hasher().verify_password(password.as_bytes(), &hash).is_ok())
 }
@@ -260,6 +275,26 @@ fn choose_shop(
         (None, [only]) => Ok(Some(*only)),
         (None, _) => Err(ApiError::invalid("choose_a_shop").with(json!({ "shop_ids": shops }))),
     }
+}
+
+pub async fn me(State(app): State<App>, session: Session) -> ApiResult<Json<Value>> {
+    app.db
+        .read(move |db| {
+            let username: String = db.query_row(
+                "SELECT username FROM users WHERE id = ?1",
+                [session.user_id],
+                |row| row.get(0),
+            )?;
+            Ok(Json(json!({
+                "user_id": session.user_id,
+                "username": username,
+                "owner": session.is_owner(),
+                "shop_id": session.shop_id,
+                "can_change_prices": session.can_change_prices,
+                "can_type_prices": session.can_type_prices,
+            })))
+        })
+        .await
 }
 
 pub async fn logout(State(app): State<App>, parts: Parts) -> ApiResult<StatusCode> {

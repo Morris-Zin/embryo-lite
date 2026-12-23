@@ -108,7 +108,7 @@ pub async fn today(
                 "refunded_cents": refunded,
                 "net_received_cents": received - refunded,
                 "due_from_today_cents": sum("sales", "total_cents - returned_cents - paid_cents")?,
-                "expenses_cents": sum("expenses", "amount_cents")?,
+                "expenses_cents": sum("expenses", "CASE WHEN voided THEN 0 ELSE amount_cents END")?,
             })))
         })
         .await
@@ -138,7 +138,7 @@ pub async fn profit(
                     "sales",
                     "(SELECT SUM(cost_cents) FROM sale_lines WHERE sale_id = sales.id)",
                 )? - sum("sale_returns", "cost_cents")?;
-                let expenses = sum("expenses", "amount_cents")?;
+                let expenses = sum("expenses", "CASE WHEN voided THEN 0 ELSE amount_cents END")?;
                 let count_changes = sum("stock_moves", "CASE WHEN kind = 'count' THEN value_cents ELSE 0 END")?;
                 rows.push(json!({
                     "shop_id": shop,

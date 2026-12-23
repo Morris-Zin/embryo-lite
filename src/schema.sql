@@ -12,7 +12,10 @@ CREATE TABLE users (
     username TEXT NOT NULL UNIQUE,
     password_hash TEXT NOT NULL,
     role TEXT NOT NULL CHECK (role IN ('owner', 'staff')),
+    -- Change the stored price list.
     can_change_prices INTEGER NOT NULL DEFAULT 0,
+    -- Sell or take back goods at a price that is not on the list.
+    can_type_prices INTEGER NOT NULL DEFAULT 0,
     active INTEGER NOT NULL DEFAULT 1,
     failed_logins INTEGER NOT NULL DEFAULT 0,
     locked_until INTEGER NOT NULL DEFAULT 0
@@ -57,7 +60,8 @@ CREATE TABLE products (
     subgroup TEXT,
     sale_unit TEXT NOT NULL,
     purchase_unit TEXT NOT NULL,
-    units_per_purchase_unit INTEGER NOT NULL DEFAULT 1 CHECK (units_per_purchase_unit > 0)
+    units_per_purchase_unit INTEGER NOT NULL DEFAULT 1 CHECK (units_per_purchase_unit > 0),
+    active INTEGER NOT NULL DEFAULT 1
 ) STRICT;
 
 CREATE TABLE prices (
@@ -77,6 +81,8 @@ CREATE TABLE price_changes (
     created_at INTEGER NOT NULL
 ) STRICT;
 
+CREATE INDEX price_changes_product ON price_changes(product_id, id);
+
 CREATE TABLE stock (
     shop_id INTEGER NOT NULL REFERENCES shops(id),
     product_id INTEGER NOT NULL REFERENCES products(id),
@@ -92,7 +98,7 @@ CREATE TABLE stock_moves (
     shop_id INTEGER NOT NULL REFERENCES shops(id),
     product_id INTEGER NOT NULL REFERENCES products(id),
     business_date TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('sale', 'return', 'purchase', 'opening', 'count')),
+    kind TEXT NOT NULL CHECK (kind IN ('sale', 'return', 'purchase', 'opening', 'count', 'void')),
     ref_id INTEGER,
     qty INTEGER NOT NULL,
     value_cents INTEGER NOT NULL,
@@ -116,6 +122,7 @@ CREATE TABLE sales (
     CHECK (paid_cents BETWEEN 0 AND total_cents - returned_cents)
 ) STRICT;
 CREATE INDEX sales_shop_date ON sales(shop_id, business_date);
+CREATE INDEX sales_unpaid ON sales(customer_id, shop_id) WHERE paid_cents < total_cents - returned_cents;
 
 CREATE TABLE sale_lines (
     id INTEGER PRIMARY KEY,
@@ -155,6 +162,8 @@ CREATE TABLE sale_return_lines (
     cost_cents INTEGER NOT NULL
 ) STRICT;
 
+CREATE INDEX sale_return_lines_return ON sale_return_lines(return_id);
+
 CREATE TABLE receipts (
     id INTEGER PRIMARY KEY,
     number TEXT NOT NULL UNIQUE,
@@ -174,7 +183,8 @@ CREATE TABLE purchases (
     user_id INTEGER NOT NULL REFERENCES users(id),
     business_date TEXT NOT NULL,
     goods_cents INTEGER NOT NULL,
-    freight_cents INTEGER NOT NULL
+    freight_cents INTEGER NOT NULL,
+    voided INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE INDEX purchases_shop_date ON purchases(shop_id, business_date);
 
@@ -198,9 +208,21 @@ CREATE TABLE expenses (
     business_date TEXT NOT NULL,
     category TEXT NOT NULL,
     note TEXT NOT NULL DEFAULT '',
-    amount_cents INTEGER NOT NULL CHECK (amount_cents > 0)
+    amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+    voided INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE INDEX expenses_shop_date ON expenses(shop_id, business_date);
+
+-- Who undid what, and why.
+CREATE TABLE voids (
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('purchase', 'expense')),
+    ref_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    reason TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE (kind, ref_id)
+) STRICT;
 
 CREATE TABLE counters (
     shop_id INTEGER NOT NULL REFERENCES shops(id),

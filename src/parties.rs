@@ -9,7 +9,7 @@ use crate::auth::Session;
 use crate::error::{ApiError, ApiResult};
 
 #[derive(Clone, Copy)]
-enum Kind {
+pub enum Kind {
     Customers,
     Suppliers,
 }
@@ -49,7 +49,7 @@ pub struct Search {
 }
 
 /// Digits only, in Latin numerals, with the +95 country code written as a leading 0.
-fn normal_phone(value: &str) -> String {
+pub fn normal_phone(value: &str) -> String {
     let digits: String = value
         .chars()
         .filter_map(|c| match c {
@@ -129,6 +129,35 @@ pub async fn search(
                 )?
             };
             Ok(Json(json!(rows)))
+        })
+        .await
+}
+
+pub async fn update(
+    State(app): State<App>,
+    _: Session,
+    Path((kind, id)): Path<(String, i64)>,
+    Json(input): Json<NewParty>,
+) -> ApiResult<Json<Value>> {
+    let kind = Kind::parse(&kind)?;
+    let name = required(&input.name, "name_required")?;
+    let phone = normal_phone(&input.phone);
+    if phone.is_empty() {
+        return Err(ApiError::invalid("phone_required"));
+    }
+    app.db
+        .write(move |db| {
+            let changed = db.execute(
+                &format!(
+                    "UPDATE {} SET name = ?2, phone = ?3, address = ?4 WHERE id = ?1",
+                    kind.table()
+                ),
+                params![id, name, phone, input.address.trim()],
+            )?;
+            if changed == 0 {
+                return Err(ApiError::not_found());
+            }
+            Ok(Json(json!({ "id": id })))
         })
         .await
 }

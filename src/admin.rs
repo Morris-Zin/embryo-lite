@@ -1,14 +1,14 @@
 //! Owner-only setup: shops, staff and stock corrections.
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::HeaderMap;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::App;
-use crate::auth::{Session, hash_password};
+use crate::auth::{Session, hash_password, password_matches};
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::money;
@@ -25,22 +25,53 @@ pub struct NewShop {
     default_price_level: Option<i64>,
 }
 
+impl NewShop {
+    /// Code, name, history days and default price level, all checked.
+    fn checked(self) -> ApiResult<(String, String, i64, i64)> {
+        let days = self.history_days.unwrap_or(1);
+        let level = self.default_price_level.unwrap_or(1);
+        if !(1..=366).contains(&days) {
+            return Err(ApiError::invalid("invalid_history_days"));
+        }
+        if !(1..=5).contains(&level) {
+            return Err(ApiError::invalid("invalid_price_level"));
+        }
+        let code = required(&self.code, "code_required")?;
+        let name = required(&self.name, "name_required")?;
+        Ok((code, name, days, level))
+    }
+}
+
+pub async fn update_shop(
+    State(app): State<App>,
+    session: Session,
+    Path(id): Path<i64>,
+    Json(input): Json<NewShop>,
+) -> ApiResult<Json<Value>> {
+    session.require_owner()?;
+    let (code, name, days, level) = input.checked()?;
+    app.db
+        .write(move |db| {
+            let changed = db.execute(
+                "UPDATE shops SET code = ?2, name = ?3, history_days = ?4, default_price_level = ?5
+                 WHERE id = ?1",
+                params![id, code, name, days, level],
+            )?;
+            if changed == 0 {
+                return Err(ApiError::not_found());
+            }
+            Ok(Json(json!({ "id": id })))
+        })
+        .await
+}
+
 pub async fn create_shop(
     State(app): State<App>,
     session: Session,
     Json(input): Json<NewShop>,
 ) -> ApiResult<Json<Value>> {
     session.require_owner()?;
-    let code = required(&input.code, "code_required")?;
-    let name = required(&input.name, "name_required")?;
-    let days = input.history_days.unwrap_or(1);
-    let level = input.default_price_level.unwrap_or(1);
-    if !(1..=366).contains(&days) {
-        return Err(ApiError::invalid("invalid_history_days"));
-    }
-    if !(1..=5).contains(&level) {
-        return Err(ApiError::invalid("invalid_price_level"));
-    }
+    let (code, name, days, level) = input.checked()?;
     app.db
         .write(move |db| {
             db.execute(
@@ -56,12 +87,14 @@ pub async fn list_shops(State(app): State<App>, _: Session) -> ApiResult<Json<Va
     app.db
         .read(|db| {
             let rows: Vec<Value> = db
-                .prepare_cached("SELECT id, code, name FROM shops ORDER BY id")?
+                .prepare_cached("SELECT id, code, name, history_days, default_price_level FROM shops ORDER BY id")?
                 .query_map([], |row| {
                     Ok(json!({
                         "id": row.get::<_, i64>(0)?,
                         "code": row.get::<_, String>(1)?,
                         "name": row.get::<_, String>(2)?,
+                        "history_days": row.get::<_, i64>(3)?,
+                        "default_price_level": row.get::<_, i64>(4)?,
                     }))
                 })?
                 .collect::<Result<_, _>>()?;
@@ -78,6 +111,8 @@ pub struct NewStaff {
     shop_ids: Vec<i64>,
     #[serde(default)]
     can_change_prices: bool,
+    #[serde(default)]
+    can_type_prices: bool,
 }
 
 pub async fn create_staff(
@@ -97,9 +132,9 @@ pub async fn create_staff(
     app.db
         .write(move |db| {
             db.execute(
-                "INSERT INTO users (username, password_hash, role, can_change_prices)
-                 VALUES (?1, ?2, 'staff', ?3)",
-                params![username, hash, input.can_change_prices],
+                "INSERT INTO users (username, password_hash, role, can_change_prices, can_type_prices)
+                 VALUES (?1, ?2, 'staff', ?3, ?4)",
+                params![username, hash, input.can_change_prices, input.can_type_prices],
             )?;
             let id = db.last_insert_rowid();
             for shop in input.shop_ids {
@@ -119,6 +154,7 @@ pub struct StaffUpdate {
     user_id: i64,
     shop_ids: Vec<i64>,
     can_change_prices: bool,
+    can_type_prices: bool,
     active: bool,
 }
 
@@ -132,8 +168,8 @@ pub async fn update_staff(
     app.db
         .write(move |db| {
             let changed = db.execute(
-                "UPDATE users SET can_change_prices = ?2, active = ?3 WHERE id = ?1 AND role = 'staff'",
-                params![input.user_id, input.can_change_prices, input.active],
+                "UPDATE users SET can_change_prices = ?2, active = ?3, can_type_prices = ?4 WHERE id = ?1 AND role = 'staff'",
+                params![input.user_id, input.can_change_prices, input.active, input.can_type_prices],
             )?;
             if changed == 0 {
                 return Err(ApiError::not_found());
@@ -146,6 +182,93 @@ pub async fn update_staff(
                 )?;
             }
             Ok(Json(json!({ "id": input.user_id })))
+        })
+        .await
+}
+
+pub async fn list_staff(State(app): State<App>, session: Session) -> ApiResult<Json<Value>> {
+    session.require_owner()?;
+    app.db
+        .read(|db| {
+            let mut staff: Vec<Value> = db
+                .prepare(
+                    "SELECT id, username, can_change_prices, can_type_prices, active
+                     FROM users WHERE role = 'staff' ORDER BY username",
+                )?
+                .query_map([], |row| {
+                    Ok(json!({
+                        "id": row.get::<_, i64>(0)?,
+                        "username": row.get::<_, String>(1)?,
+                        "can_change_prices": row.get::<_, bool>(2)?,
+                        "can_type_prices": row.get::<_, bool>(3)?,
+                        "active": row.get::<_, bool>(4)?,
+                    }))
+                })?
+                .collect::<Result<_, _>>()?;
+            for person in &mut staff {
+                let shops: Vec<i64> = db
+                    .prepare_cached(
+                        "SELECT shop_id FROM user_shops WHERE user_id = ?1 ORDER BY shop_id",
+                    )?
+                    .query_map([person["id"].as_i64()], |row| row.get(0))?
+                    .collect::<Result<_, _>>()?;
+                person["shop_ids"] = json!(shops);
+            }
+            Ok(Json(json!(staff)))
+        })
+        .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewPassword {
+    /// Left out: the caller's own password.
+    user_id: Option<i64>,
+    /// Needed when changing your own password.
+    current_password: Option<String>,
+    password: String,
+}
+
+/// Changes a password and signs that person out everywhere.
+pub async fn set_password(
+    State(app): State<App>,
+    session: Session,
+    Json(input): Json<NewPassword>,
+) -> ApiResult<Json<Value>> {
+    let user = input.user_id.unwrap_or(session.user_id);
+    let own = user == session.user_id;
+    if !own {
+        session.require_owner()?;
+    }
+    let _turn = app.logins.acquire().await.map_err(ApiError::internal)?;
+    let stored: String = app
+        .db
+        .read(move |db| {
+            db.query_row(
+                "SELECT password_hash FROM users WHERE id = ?1",
+                [user],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(ApiError::not_found)
+        })
+        .await?;
+    let hash = tokio::task::spawn_blocking(move || {
+        if own && !password_matches(&input.current_password.unwrap_or_default(), &stored) {
+            return Err(ApiError::forbidden());
+        }
+        hash_password(&input.password)
+    })
+    .await
+    .map_err(ApiError::internal)??;
+    app.db
+        .write(move |db| {
+            db.execute(
+                "UPDATE users SET password_hash = ?2, failed_logins = 0, locked_until = 0 WHERE id = ?1",
+                params![user, hash],
+            )?;
+            db.execute("DELETE FROM sessions WHERE user_id = ?1", [user])?;
+            Ok(Json(json!({ "user_id": user })))
         })
         .await
 }

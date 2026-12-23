@@ -1,10 +1,16 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::{env, io};
 
-use embryo_lite::{App, admin, router};
+use embryo_lite::{App, admin, ops, router};
 
-const USAGE: &str = "usage: embryo-lite serve | embryo-lite create-owner <username>";
+const USAGE: &str = "usage:
+  embryo-lite serve
+  embryo-lite create-owner <username>
+  embryo-lite import products|customers|suppliers <file.csv>
+  embryo-lite import stock <shop code> <file.csv>
+  embryo-lite backup <new file>
+  embryo-lite check";
 
 fn main() -> ExitCode {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -46,8 +52,26 @@ async fn run() -> Result<(), String> {
                 .await
                 .map_err(|error| error.code.to_owned())
         }
+        ["import", kind, file] => import(&path, kind, None, file).await,
+        ["import", kind, shop, file] => import(&path, kind, Some(shop), file).await,
+        ["backup", target] => ops::backup(&path, Path::new(target)),
+        ["check"] => {
+            let problems = ops::check(&path)?;
+            if problems.is_empty() {
+                println!("everything adds up");
+                Ok(())
+            } else {
+                Err(problems.join("\n"))
+            }
+        }
         _ => Err(USAGE.to_owned()),
     }
+}
+
+async fn import(path: &Path, kind: &str, shop: Option<&str>, file: &str) -> Result<(), String> {
+    let count = ops::import(&App::open(path)?, kind, shop, Path::new(file)).await?;
+    println!("imported {count} rows");
+    Ok(())
 }
 
 async fn serve(app: App) -> Result<(), String> {
