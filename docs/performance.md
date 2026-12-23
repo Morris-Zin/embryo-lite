@@ -7,8 +7,8 @@ Measured with a release build held to two processor cores. The database held 329
 | State | Memory |
 |---|---|
 | Just started | 13 MB at most |
-| After the load below | 37 MB |
-| 300 connections at once | 47 MB |
+| After the load below | 40 MB |
+| 300 connections at once | 41 MB |
 
 ## A busy day
 
@@ -16,10 +16,10 @@ Measured with a release build held to two processor cores. The database held 329
 
 | Request | Half are faster than | 95% are faster than |
 |---|---|---|
-| Post a 10-line sale | 2.2 ms | 4.4 ms |
-| Scan a product | 0.9 ms | 1.4 ms |
-| Search products by name | 5.7 ms | 7.5 ms |
-| Today's report | 2.8 ms | 5.3 ms |
+| Post a 10-line sale | 2.4 ms | 4.8 ms |
+| Scan a product | 0.9 ms | 1.9 ms |
+| Search products by name | 6.4 ms | 9.4 ms |
+| Today's report | 6.6 ms | 10.2 ms |
 
 ## The limit
 
@@ -27,13 +27,15 @@ One kind of request at a time, as fast as the load tool could send:
 
 | Request | Per second |
 |---|---|
-| Post a 10-line sale | 430 |
-| Scan a product | 14,483 |
-| Search customers by name | 2,431 |
-| Search products by name | 346 |
-| Today's report | 915 |
-| Profit for one month, all shops | 11 |
+| Post a 10-line sale | 611 |
+| Scan a product | 12,407 |
+| Search customers by name | 2,649 |
+| Search products by name | 361 |
+| Today's report | 208 |
+| Profit for one month, all shops | 5 |
 
 Undoing a wrong purchase of the busiest product, with 58,684 stock movements, took 0.6 seconds. Other vouchers wait during that time.
 
-`check` took 40 seconds and `backup`, which includes it, 42 seconds. Selling continues while they run.
+The load test had posted thousands of sales on that one day, far more than a real day holds, which slows the reports about today.
+
+`check` took 47 seconds and `backup`, which includes it, a little longer. Selling continues while they run. Upgrading this database from the version before took 10 seconds, including the copy it keeps.
