@@ -216,7 +216,7 @@ The owner can also settle missing goods before anyone has counted. Lists show a 
 | `back_to_sender` | Missing | Returns to the sender's stock |
 | `lost_by_sender`, `lost_by_receiver` | Missing | That shop bears the loss, as a stock count change |
 | `also_sent` | Extra | Leaves the sender's stock and joins the receiver's |
-| `found` | Extra | Goods settled as lost turned up. They join the receiver's stock as a stock count change |
+| `found` | Extra | For goods settled as lost that turned up. They join the receiver's stock as a stock count change |
 | `miscounted` | Extra | No stock changes |
 
 For the owner, `GET /products/{id}/stock` also has `on_the_way_qty` per shop.

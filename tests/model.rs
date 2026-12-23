@@ -12,8 +12,8 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
-/// 2020 reaches a shortage with no entered cost anywhere.
-const SEEDS: [u64; 6] = [1, 7, 42, 1234, 2020, 987_654_321];
+/// 2020 reaches a shortage with no entered cost anywhere, 13 extra goods that never had a cost.
+const SEEDS: [u64; 6] = [1, 13, 42, 1234, 2020, 987_654_321];
 const STEPS: usize = 400;
 const FULL_CHECK_EVERY: usize = 80;
 const SHOPS: usize = 3;
@@ -124,6 +124,12 @@ struct Carried {
     way: (i64, i64),
     /// A void has changed the value of what is on the way.
     recosted: bool,
+    /// How many counts have named this product.
+    counts: u32,
+    /// Some of it was settled as lost.
+    lost: bool,
+    /// A recount has taken back units put down to miscounting.
+    shrunk: bool,
 }
 
 impl Carried {
@@ -136,6 +142,9 @@ impl Carried {
             ignored: 0,
             way: (sent, value),
             recosted: false,
+            counts: 0,
+            lost: false,
+            shrunk: false,
         }
     }
 
@@ -172,6 +181,10 @@ impl Transfer {
         }
     }
 
+    fn recounted(&self) -> bool {
+        self.lines.iter().any(|line| line.counts > 1)
+    }
+
     fn line_of(&self, product: usize) -> Option<usize> {
         self.lines.iter().position(|line| line.product == product)
     }
@@ -184,14 +197,16 @@ enum Fate {
     LostBySender,
     LostByReceiver,
     AlsoSent,
+    Found,
     Miscounted,
 }
 
-const FATES: [Fate; 5] = [
+const FATES: [Fate; 6] = [
     Fate::BackToSender,
     Fate::LostBySender,
     Fate::LostByReceiver,
     Fate::AlsoSent,
+    Fate::Found,
     Fate::Miscounted,
 ];
 
@@ -202,12 +217,13 @@ impl Fate {
             Fate::LostBySender => "lost_by_sender",
             Fate::LostByReceiver => "lost_by_receiver",
             Fate::AlsoSent => "also_sent",
+            Fate::Found => "found",
             Fate::Miscounted => "miscounted",
         }
     }
 
     fn is_for_missing(self) -> bool {
-        !matches!(self, Fate::AlsoSent | Fate::Miscounted)
+        !matches!(self, Fate::AlsoSent | Fate::Found | Fate::Miscounted)
     }
 }
 
@@ -227,7 +243,7 @@ struct Move {
 enum Kind {
     /// Purchase index.
     Bought(usize),
-    /// Opening stock or a positive count.
+    /// Opening stock, a positive count, or goods found again.
     Added,
     Removed,
     /// Onto the way, by transfer index.
@@ -530,18 +546,26 @@ impl Model {
         matches!(step.kind, Kind::Bought(p) if self.purchases[p].voided)
     }
 
-    /// Cost of goods coming back without their sale, or `None` if they never had one.
-    fn loose_cost(&mut self, shop: usize, product: usize, qty: i64) -> Option<i64> {
+    /// Value of goods coming into a shop with no price of their own, and whether the shop's
+    /// stock gave it. `None` if the product never came in anywhere.
+    fn current_value(&self, shop: usize, product: usize, qty: i64) -> Option<(i64, bool)> {
         let (held, value) = self.stock[shop][product];
         if held > 0 {
-            self.noted.insert("loose return of goods the shop holds");
-            return Some(value * qty / held);
+            return Some((value * qty / held, true));
         }
         let mut inflows = self.log[product].iter().rev().filter(|m| m.is_inflow());
         let latest = inflows.find(|m| !self.is_voided(m))?;
-        let cost = latest.value * qty / latest.qty;
-        self.noted
-            .insert("loose return of goods the shop has none of");
+        Some((latest.value * qty / latest.qty, false))
+    }
+
+    /// Cost of goods coming back without their sale, or `None` if they never had one.
+    fn loose_cost(&mut self, shop: usize, product: usize, qty: i64) -> Option<i64> {
+        let (cost, held) = self.current_value(shop, product, qty)?;
+        self.noted.insert(if held {
+            "loose return of goods the shop holds"
+        } else {
+            "loose return of goods the shop has none of"
+        });
         Some(cost)
     }
 
@@ -716,6 +740,11 @@ impl Model {
             if qty > line.sent {
                 self.noted.insert("extra count");
             }
+            let higher = line.counted.is_some_and(|before| qty > before);
+            if line.shrunk && higher {
+                self.noted
+                    .insert("higher recount after miscounted units were taken back");
+            }
             if line.counted.is_some() && arriving > 0 {
                 self.noted.insert("second count bringing more goods");
             }
@@ -725,6 +754,15 @@ impl Model {
             let line = &mut self.transfers[index].lines[i];
             line.received += arriving;
             line.counted = Some(qty);
+            line.counts += 1;
+            if qty - line.received < line.ignored {
+                self.noted.insert("recount below the miscounted settlement");
+                line.ignored = qty - line.received;
+                line.shrunk = true;
+            }
+        }
+        if self.transfers[index].recounted() {
+            self.noted.insert("transfer counted again");
         }
         Ok(json!({}))
     }
@@ -765,6 +803,25 @@ impl Model {
                     let cost = self.take(shop, product, qty).unwrap();
                     self.record(shop, product, qty, Kind::Removed, cost);
                     self.totals[shop].counts -= cost;
+                    self.transfers[index].lines[i].lost = true;
+                }
+                Fate::Found => {
+                    let Some((value, held)) = self.current_value(to, product, qty) else {
+                        broken.push("cost_unknown");
+                        continue;
+                    };
+                    self.noted.insert(if held {
+                        "found goods the receiver holds"
+                    } else {
+                        "found goods the receiver has none of"
+                    });
+                    if self.transfers[index].lines[i].lost {
+                        self.noted.insert("found after a loss");
+                    }
+                    self.put(to, product, qty, value);
+                    self.record(to, product, qty, Kind::Added, value);
+                    self.totals[to].counts += value;
+                    self.transfers[index].lines[i].received += qty;
                 }
                 Fate::AlsoSent => {
                     let Some(cost) = self.take(from, product, qty) else {
@@ -1075,8 +1132,16 @@ impl Model {
     /// Exact, short or over, sometimes leaving a product out or going below what is in stock.
     fn generate_count(&self, rng: &mut Rng) -> (usize, Op) {
         let waiting = rng.chance(70);
+        // Sometimes one with a loss or a miscount behind it, even if it is done.
+        let revisit = rng.chance(25);
         let index = self.some_transfer(rng, |t| {
-            t.status() == if waiting { "on_the_way" } else { "different" }
+            if revisit {
+                t.lines
+                    .iter()
+                    .any(|line| line.lost || line.ignored > 0 || line.shrunk)
+            } else {
+                t.status() == if waiting { "on_the_way" } else { "different" }
+            }
         });
         let transfer = &self.transfers[index];
         let again = transfer.lines.iter().any(|line| line.counted.is_some());
@@ -1087,7 +1152,13 @@ impl Model {
                 continue;
             }
             let whole = line.sent.max(line.received);
-            let qty = if line.received > 0 && rng.chance(6) {
+            let counted = line.counted.unwrap_or(0);
+            let qty = if line.ignored > 0 && rng.chance(60) {
+                // Fewer than before, down to what is already in stock.
+                line.received + rng.below((counted - line.received) as usize) as i64
+            } else if (line.shrunk || line.lost) && rng.chance(60) {
+                counted.max(line.received) + rng.pick(&[1, 3])
+            } else if line.received > 0 && rng.chance(6) {
                 line.received - 1
             } else if (45..70).contains(&mode) && rng.chance(70) {
                 line.received + rng.below((whole - line.received + 1) as usize) as i64
@@ -1098,7 +1169,11 @@ impl Model {
             };
             lines.push((line.product, qty));
         }
-        let product = rng.below(UNITS.len());
+        // Sometimes a product that never had a cost, so it cannot be found later.
+        let unpriced = (0..UNITS.len()).find(|&p| self.current_value(transfer.to, p, 1).is_none());
+        let product = unpriced
+            .filter(|_| rng.chance(50))
+            .unwrap_or_else(|| rng.below(UNITS.len()));
         if mode >= 70 && rng.chance(50) && transfer.line_of(product).is_none() {
             lines.push((product, rng.pick(&[0, 1, 3])));
         }
@@ -1126,6 +1201,14 @@ impl Model {
                 let line = open[(first + i) % open.len()];
                 let fate = if rng.chance(8) || !line.is_open() {
                     rng.pick(&FATES)
+                } else if line.extra() > 0
+                    && (line.lost
+                        || self
+                            .current_value(self.transfers[index].to, line.product, 1)
+                            .is_none())
+                    && rng.chance(60)
+                {
+                    Fate::Found
                 } else if line.way.0 > 0 {
                     rng.pick(&FATES[..3])
                 } else {
@@ -1557,6 +1640,7 @@ impl Server {
         let path = format!("/transfers/{}", transfer.id);
         let shown = self.get(transfer.from, &path).await;
         assert_eq!(shown["status"], transfer.status(), "{shown}");
+        assert_eq!(shown["recounted"], transfer.recounted(), "{shown}");
         let lines = shown["lines"].as_array().unwrap();
         assert_eq!(lines.len(), transfer.lines.len(), "{shown}");
         for line in &transfer.lines {
@@ -1752,6 +1836,9 @@ async fn run(seed: u64, seen: &mut Seen) {
                     if matches!(op, Op::Settle(..)) && codes.contains(&"not_enough_stock") {
                         seen.insert(("also sent beyond the sender's stock", false));
                     }
+                    if matches!(op, Op::Settle(..)) && codes.contains(&"cost_unknown") {
+                        seen.insert(("found goods that never had a cost", false));
+                    }
                     assert_eq!(server.post(&call).await, (status, body), "refused retry");
                 }
             }
@@ -1831,6 +1918,7 @@ fn the_server_agrees_with_the_reference_model() {
         "already_received",
         "more_than_the_difference",
         "also sent beyond the sender's stock",
+        "found goods that never had a cost",
     ];
     let situations = [
         "shop borrowed goods",
@@ -1860,6 +1948,12 @@ fn the_server_agrees_with_the_reference_model() {
         "loss borne by the receiver",
         "extra goods also sent",
         "extra goods miscounted",
+        "transfer counted again",
+        "recount below the miscounted settlement",
+        "higher recount after miscounted units were taken back",
+        "found goods the receiver holds",
+        "found goods the receiver has none of",
+        "found after a loss",
         "void while goods are on the way",
         "void re-costing goods on the way",
         "arrival of goods re-costed on the way",
