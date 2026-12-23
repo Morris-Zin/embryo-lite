@@ -236,8 +236,7 @@ pub fn check(database: &Path) -> Result<Vec<String>, String> {
 }
 
 fn open_existing(path: &Path) -> Result<Connection, String> {
-    let connection = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let connection = open_any_version(path)?;
     match db::version(&connection)? {
         db::SCHEMA_VERSION => Ok(connection),
         other => Err(format!(
@@ -246,6 +245,21 @@ fn open_existing(path: &Path) -> Result<Connection, String> {
             db::SCHEMA_VERSION
         )),
     }
+}
+
+pub fn open_any_version(path: &Path) -> Result<Connection, String> {
+    if !path.exists() {
+        return Err(format!(
+            "there is no database at {}. create-owner makes a new one.",
+            path.display()
+        ));
+    }
+    let connection = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    if db::version(&connection)? == 0 {
+        return Err(format!("{} is not a shop database", path.display()));
+    }
+    Ok(connection)
 }
 
 const CHECKS: &[(&str, &str)] = &[
@@ -346,8 +360,24 @@ const CHECKS: &[(&str, &str)] = &[
          WHERE l.received_qty <>
              (SELECT COALESCE(SUM(qty), 0) FROM stock_moves WHERE kind = 'transfer' AND ref_id = t.id
                   AND shop_id = t.to_shop_id AND product_id = l.product_id)
-             - (SELECT COALESCE(SUM(qty), 0) FROM transfer_events WHERE transfer_id = t.id
-                  AND product_id = l.product_id AND kind = 'lost_by_receiver')",
+             + (SELECT COALESCE(SUM(CASE kind WHEN 'found' THEN qty ELSE -qty END), 0)
+                FROM transfer_events WHERE transfer_id = t.id AND product_id = l.product_id
+                  AND kind IN ('found', 'lost_by_receiver'))",
+    ),
+    (
+        "transfer counts do not match what was recorded",
+        "SELECT COUNT(*) FROM transfer_lines l WHERE counted_qty IS NOT
+             (SELECT qty FROM transfer_events WHERE transfer_id = l.transfer_id
+                  AND product_id = l.product_id AND kind = 'counted' ORDER BY id DESC LIMIT 1)
+             OR ignored_qty > MIN(MAX(0, COALESCE(counted_qty, 0) - received_qty),
+                 (SELECT COALESCE(SUM(qty), 0) FROM transfer_events WHERE transfer_id = l.transfer_id
+                  AND product_id = l.product_id AND kind = 'miscounted'))",
+    ),
+    (
+        "transferred goods without a voucher line",
+        "SELECT COUNT(*) FROM (SELECT DISTINCT ref_id, product_id FROM stock_moves WHERE kind = 'transfer') m
+         WHERE NOT EXISTS (SELECT 1 FROM transfer_lines
+             WHERE transfer_id = m.ref_id AND product_id = m.product_id)",
     ),
     (
         "stock movements without a voucher",

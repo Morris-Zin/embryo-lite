@@ -1,5 +1,24 @@
 -- Transfers used to arrive at once. Now the receiving shop counts them, so finished
 -- transfers become lines that were counted in full. Repeated products become one line.
+CREATE TABLE new_transfers (
+    id INTEGER PRIMARY KEY,
+    number TEXT NOT NULL UNIQUE,
+    shop_id INTEGER NOT NULL REFERENCES shops(id),
+    to_shop_id INTEGER NOT NULL REFERENCES shops(id),
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    business_date TEXT NOT NULL,
+    -- When it was last counted or settled.
+    last_date TEXT NOT NULL,
+    CHECK (shop_id <> to_shop_id)
+) STRICT;
+INSERT INTO new_transfers
+    SELECT id, number, shop_id, to_shop_id, user_id, business_date, business_date FROM transfers;
+DROP TABLE transfers;
+ALTER TABLE new_transfers RENAME TO transfers;
+CREATE INDEX transfers_from ON transfers(shop_id, business_date);
+CREATE INDEX transfers_to ON transfers(to_shop_id, business_date);
+CREATE INDEX transfers_last ON transfers(last_date);
+
 CREATE TABLE new_lines (
     id INTEGER PRIMARY KEY,
     transfer_id INTEGER NOT NULL REFERENCES transfers(id),
@@ -37,10 +56,13 @@ CREATE TABLE transfer_events (
     transfer_id INTEGER NOT NULL REFERENCES transfers(id),
     product_id INTEGER NOT NULL REFERENCES products(id),
     kind TEXT NOT NULL CHECK (kind IN ('counted', 'back_to_sender', 'lost_by_sender',
-                                       'lost_by_receiver', 'also_sent', 'miscounted')),
+                                       'lost_by_receiver', 'also_sent', 'found', 'miscounted')),
     qty INTEGER NOT NULL CHECK (qty >= 0),
     note TEXT NOT NULL DEFAULT '',
     user_id INTEGER NOT NULL REFERENCES users(id),
     created_at INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX transfer_events_transfer ON transfer_events(transfer_id);
+INSERT INTO transfer_events (transfer_id, product_id, kind, qty, user_id, created_at)
+    SELECT l.transfer_id, l.product_id, 'counted', l.qty, t.user_id, unixepoch(t.business_date)
+    FROM transfer_lines l JOIN transfers t ON t.id = l.transfer_id ORDER BY l.id;

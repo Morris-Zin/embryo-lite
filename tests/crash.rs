@@ -68,11 +68,28 @@ fn post(address: &str, path: &str, token: &str, key: &str, body: &Value) -> Opti
     Some(body)
 }
 
+fn create_owner(db: &Path) {
+    let mut owner = Command::new(SERVER)
+        .args(["create-owner", "owner"])
+        .env("EMBRYO_DB", db)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    owner
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"owner-password\n")
+        .unwrap();
+    assert!(owner.wait().unwrap().success());
+}
+
 #[cfg(unix)]
 #[test]
 fn a_stalled_client_cannot_hold_up_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("stop.db");
+    create_owner(&db);
     let mut server = Server::start(&db);
     let mut stalled = TcpStream::connect(&server.address).unwrap();
     stalled.write_all(b"POST /login HTTP/1.1\r\nhost:").unwrap();
@@ -91,19 +108,7 @@ fn a_stalled_client_cannot_hold_up_a_restart() {
 fn confirmed_sales_survive_a_killed_server() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("crash.db");
-    let mut owner = Command::new(SERVER)
-        .args(["create-owner", "owner"])
-        .env("EMBRYO_DB", &db)
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    owner
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"owner-password\n")
-        .unwrap();
-    assert!(owner.wait().unwrap().success());
+    create_owner(&db);
 
     let server = Server::start(&db);
     let login = |shop: Value| {

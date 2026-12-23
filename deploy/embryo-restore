@@ -1,24 +1,50 @@
 #!/bin/sh
 # Puts a backup in place of the live database. The live one is moved aside, never deleted.
-# The backup is prepared and checked first, so the server only stops for the swap.
+# The backup is prepared and checked first, so the server only stops for the swap. If the
+# swap fails, everything is put back and the server starts again.
 set -eu
 backup="${1:?give the backup file}"
 home=/var/lib/embryo
-new="$home/restore-$(date -u +%Y%m%dT%H%M%SZ)"
 as_embryo() { runuser -u embryo -- env EMBRYO_DB="$new/embryo.db" /usr/local/bin/embryo-lite "$1"; }
 
-install -d -o embryo -g embryo -m 700 "$new" "$new/before"
+exec 9> "$home/.restore.lock"
+flock -n 9 || { echo "another restore is running" >&2; exit 1; }
+new=$(mktemp -d "$home/restore-$(date -u +%Y%m%dT%H%M%SZ)-XXXX")
+mkdir "$new/before"
+chown embryo:embryo "$new" "$new/before"
 install -o embryo -g embryo -m 600 "$backup" "$new/embryo.db"
 as_embryo upgrade
 as_embryo check
+if [ -e "$new/embryo.db-wal" ]; then
+    echo "the backup is still open in another program" >&2
+    exit 1
+fi
 
+undo() {
+    trap - EXIT
+    echo "the restore failed; putting the old database back" >&2
+    if [ -e "$new/before/embryo.db" ]; then
+        # Whatever is in place now belongs to the backup, not to the old database.
+        systemctl stop embryo-lite.service || true
+        mkdir -p "$new/failed"
+        for part in embryo.db embryo.db-wal embryo.db-shm; do
+            if [ -e "$home/$part" ]; then mv "$home/$part" "$new/failed/"; fi
+        done
+    fi
+    for part in embryo.db embryo.db-wal embryo.db-shm; do
+        if [ -e "$new/before/$part" ]; then mv "$new/before/$part" "$home/"; fi
+    done
+    systemctl start embryo-lite.service
+    echo "the old database is back and the server is running" >&2
+    exit 1
+}
+trap undo EXIT
 systemctl stop embryo-lite.service
 # The log files belong to the old database. Left behind, they would damage the new one.
-for part in embryo.db embryo.db-wal embryo.db-shm; do
+for part in embryo.db-wal embryo.db-shm embryo.db; do
     if [ -e "$home/$part" ]; then mv "$home/$part" "$new/before/"; fi
 done
-for part in embryo.db embryo.db-wal; do
-    if [ -e "$new/$part" ]; then mv "$new/$part" "$home/"; fi
-done
+mv "$new/embryo.db" "$home/"
 systemctl start embryo-lite.service
+trap - EXIT
 echo "restored $backup; the database it replaced is in $new/before"

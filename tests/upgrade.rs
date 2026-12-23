@@ -72,7 +72,10 @@ fn an_older_database_is_upgraded_and_the_old_one_is_kept() {
     drop(database);
     assert!(ops::check(&old).unwrap_err().contains("version 2"));
 
+    // What a killed attempt left behind must not get in the way.
+    std::fs::write(dir.path().join("old.db.upgrade.part"), "half").unwrap();
     drop(App::open(&old).unwrap());
+    assert!(!dir.path().join("old.db.upgrade.part").exists());
     assert_eq!(ops::check(&old).unwrap(), Vec::<String>::new());
     let lines =
         "SELECT group_concat(product_id || ':' || qty || ':' || received_qty) FROM transfer_lines";
@@ -101,4 +104,15 @@ fn a_database_from_a_newer_or_forgotten_version_is_left_alone() {
         let error = App::open(&path).err().unwrap();
         assert!(error.contains(&format!("version {version}")), "{error}");
     }
+    let foreign = dir.path().join("foreign.db");
+    Connection::open(&foreign)
+        .unwrap()
+        .execute_batch("CREATE TABLE other (id INTEGER)")
+        .unwrap();
+    assert!(App::open(&foreign).is_err());
+    let missing = dir.path().join("missing.db");
+    assert!(App::open_existing(&missing).is_err());
+    assert!(!missing.exists());
+    std::fs::write(&missing, "").unwrap();
+    assert!(App::open_existing(&missing).is_err());
 }

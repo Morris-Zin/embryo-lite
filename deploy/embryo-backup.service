@@ -1,5 +1,8 @@
 [Unit]
 Description=Back up the shop database
+# The copy to a second place needs the network, also when a missed night runs at boot.
+Wants=network-online.target
+After=network-online.target
 
 [Service]
 Type=oneshot
@@ -9,7 +12,7 @@ StateDirectory=embryo
 StateDirectoryMode=0700
 Environment=EMBRYO_DB=/var/lib/embryo/embryo.db
 # Both files are optional. See docs/deploy.md.
-Environment=RCLONE_CONFIG=/etc/embryo/rclone.conf
+Environment=RCLONE_CONFIG=/var/lib/embryo/rclone.conf
 EnvironmentFile=-/etc/embryo/backup.env
 ExecStart=/usr/local/bin/embryo-backup /var/lib/embryo/backups
 NoNewPrivileges=true

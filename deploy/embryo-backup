@@ -1,5 +1,5 @@
 #!/bin/sh
-# Makes one checked backup, keeps the newest 14, and copies the new one to a second place
+# Makes one checked backup, keeps the newest 14, and copies them to a second place
 # when EMBRYO_COPY_TO names one, such as "offsite:shop-backups".
 set -eu
 folder="${1:?give the backup folder}"
@@ -12,8 +12,9 @@ find "$folder" -maxdepth 1 -name 'embryo-*.db' | sort -r | tail -n +15 | while r
     rm -- "${old:?}"
 done
 if [ -n "${EMBRYO_COPY_TO:-}" ]; then
-    # rclone compares checksums after the upload and fails if they differ.
-    rclone copy --immutable "$name" "$EMBRYO_COPY_TO"
+    # The whole folder, so a night when the network failed is caught up on the next one.
+    # rclone compares checksums after each upload and fails if they differ.
+    rclone copy --immutable --include 'embryo-*.db' "$folder" "$EMBRYO_COPY_TO"
     echo "copied to $EMBRYO_COPY_TO"
 else
     echo "only on this machine: set EMBRYO_COPY_TO to keep a second copy"

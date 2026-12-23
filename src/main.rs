@@ -45,14 +45,14 @@ async fn run() -> Result<(), String> {
         .collect::<Vec<_>>()
         .as_slice()
     {
-        ["serve"] => serve(App::open(&path)?).await,
+        ["serve"] => serve(App::open_existing(&path)?).await,
         ["create-owner", username] => {
             admin::create_owner(&App::open(&path)?, username, &ask_password()?)
                 .await
                 .map_err(|error| error.code.to_owned())
         }
         ["reset-password", username] => {
-            admin::reset_password(&App::open(&path)?, username, &ask_password()?)
+            admin::reset_password(&App::open_existing(&path)?, username, &ask_password()?)
                 .await
                 .map_err(|error| error.code.to_owned())
         }
@@ -64,7 +64,7 @@ async fn run() -> Result<(), String> {
             Ok(())
         }
         // Any start does this. On its own it prepares a restored backup.
-        ["upgrade"] => App::open(&path).map(drop),
+        ["upgrade"] => App::open_existing(&path).map(drop),
         ["check"] => {
             let problems = ops::check(&path)?;
             if problems.is_empty() {
@@ -88,7 +88,7 @@ fn ask_password() -> Result<String, String> {
 }
 
 async fn import(path: &Path, kind: &str, shop: Option<&str>, file: &str) -> Result<(), String> {
-    let count = ops::import(&App::open(path)?, kind, shop, Path::new(file)).await?;
+    let count = ops::import(&App::open_existing(path)?, kind, shop, Path::new(file)).await?;
     println!("imported {count} rows");
     Ok(())
 }

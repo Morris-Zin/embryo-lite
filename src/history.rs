@@ -43,7 +43,11 @@ pub fn object(row: &Row) -> rusqlite::Result<Value> {
     for (index, name) in names.into_iter().enumerate() {
         let value = match row.get_ref(index)? {
             ValueRef::Null => Value::Null,
-            ValueRef::Integer(number) if name == "voided" || name == "active" => json!(number != 0),
+            ValueRef::Integer(number)
+                if matches!(name, "voided" | "active" | "different" | "recounted") =>
+            {
+                json!(number != 0)
+            }
             ValueRef::Integer(number) => json!(number),
             ValueRef::Text(text) => json!(String::from_utf8_lossy(text)),
             other => {

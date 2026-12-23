@@ -222,10 +222,13 @@ CREATE TABLE transfers (
     to_shop_id INTEGER NOT NULL REFERENCES shops(id),
     user_id INTEGER NOT NULL REFERENCES users(id),
     business_date TEXT NOT NULL,
+    -- When it was last counted or settled.
+    last_date TEXT NOT NULL,
     CHECK (shop_id <> to_shop_id)
 ) STRICT;
 CREATE INDEX transfers_from ON transfers(shop_id, business_date);
 CREATE INDEX transfers_to ON transfers(to_shop_id, business_date);
+CREATE INDEX transfers_last ON transfers(last_date);
 
 CREATE TABLE transfer_lines (
     id INTEGER PRIMARY KEY,
@@ -258,7 +261,7 @@ CREATE TABLE transfer_events (
     transfer_id INTEGER NOT NULL REFERENCES transfers(id),
     product_id INTEGER NOT NULL REFERENCES products(id),
     kind TEXT NOT NULL CHECK (kind IN ('counted', 'back_to_sender', 'lost_by_sender',
-                                       'lost_by_receiver', 'also_sent', 'miscounted')),
+                                       'lost_by_receiver', 'also_sent', 'found', 'miscounted')),
     qty INTEGER NOT NULL CHECK (qty >= 0),
     note TEXT NOT NULL DEFAULT '',
     user_id INTEGER NOT NULL REFERENCES users(id),

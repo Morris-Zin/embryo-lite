@@ -1,10 +1,12 @@
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use tokio::sync::Semaphore;
 
+use crate::clock;
 use crate::error::{ApiError, ApiResult};
 
 pub const SCHEMA_VERSION: i64 = 3;
@@ -48,10 +50,10 @@ impl Db {
 
     fn open_writer(path: &Path) -> rusqlite::Result<Connection> {
         let writer = Connection::open(path)?;
+        tune(&writer)?;
         writer.pragma_update(None, "journal_mode", "WAL")?;
         // A confirmed voucher must survive a power cut.
         writer.pragma_update(None, "synchronous", "FULL")?;
-        tune(&writer)?;
         Ok(writer)
     }
 
@@ -168,36 +170,64 @@ fn migrate(connection: &mut Connection, path: &Path) -> Result<(), String> {
     if found == SCHEMA_VERSION {
         return Ok(());
     }
-    if found != 0 && !(OLDEST_VERSION..SCHEMA_VERSION).contains(&found) {
+    if found == 0 {
+        return in_one_step(connection, 0, |tx| {
+            if tx.prepare("SELECT 1 FROM sqlite_master")?.exists([])? {
+                return Err(refused("this is not a shop database"));
+            }
+            tx.execute_batch(include_str!("schema.sql"))
+        });
+    }
+    if !(OLDEST_VERSION..SCHEMA_VERSION).contains(&found) {
         return Err(format!(
             "this program cannot open database version {found}, only {OLDEST_VERSION} to {SCHEMA_VERSION}"
         ));
     }
-    if found != 0 {
-        keep_copy(connection, path, found)?;
+    let kept = keep_copy(connection, path, found)?;
+    let upgraded = in_one_step(connection, found, |tx| {
+        for sql in &UPGRADES[(found - OLDEST_VERSION) as usize..] {
+            tx.execute_batch(sql)?;
+        }
+        if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
+            return Err(refused("rows point to missing records"));
+        }
+        Ok(())
+    });
+    if upgraded.is_err() {
+        // Nothing changed, and a retry makes its own copy. Many retries must not fill the disk.
+        let _ = fs::remove_file(&kept);
+    } else {
+        eprintln!(
+            "upgraded the database; the old one is kept as {}",
+            kept.display()
+        );
     }
-    let upgrade = |connection: &mut Connection| -> rusqlite::Result<()> {
+    upgraded
+}
+
+fn refused(reason: &str) -> rusqlite::Error {
+    rusqlite::Error::InvalidParameterName(reason.to_owned())
+}
+
+/// Runs a change of the tables whole or not at all, and only once if two programs start together.
+fn in_one_step(
+    connection: &mut Connection,
+    from: i64,
+    change: impl FnOnce(&Transaction) -> rusqlite::Result<()>,
+) -> Result<(), String> {
+    let run = |connection: &mut Connection| -> rusqlite::Result<()> {
         // Rebuilding a table would otherwise trip over rows that point to it.
         connection.pragma_update(None, "foreign_keys", false)?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Exclusive)?;
-        if found == 0 {
-            tx.execute_batch(include_str!("schema.sql"))?;
-        } else {
-            for sql in &UPGRADES[(found - OLDEST_VERSION) as usize..] {
-                tx.execute_batch(sql)?;
-            }
+        let now: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if now == from {
+            change(&tx)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
-        let broken = tx.prepare("PRAGMA foreign_key_check")?.exists([])?;
-        if broken {
-            return Err(rusqlite::Error::InvalidParameterName(
-                "rows point to missing records".to_owned(),
-            ));
-        }
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         connection.pragma_update(None, "foreign_keys", true)
     };
-    upgrade(connection).map_err(|error| format!("cannot prepare the database: {error}"))
+    run(connection).map_err(|error| format!("cannot prepare the database: {error}"))
 }
 
 pub fn version(connection: &Connection) -> Result<i64, String> {
@@ -206,17 +236,38 @@ pub fn version(connection: &Connection) -> Result<i64, String> {
         .map_err(|error| error.to_string())
 }
 
-fn keep_copy(connection: &Connection, path: &Path, version: i64) -> Result<(), String> {
-    let mut copy = path.as_os_str().to_owned();
-    copy.push(format!(".version{version}"));
-    let copy = Path::new(&copy);
-    if copy.exists() {
-        return Err(format!("move {} away first", copy.display()));
+fn beside(path: &Path, ending: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(ending);
+    PathBuf::from(name)
+}
+
+fn keep_copy(connection: &Connection, path: &Path, version: i64) -> Result<PathBuf, String> {
+    // What an interrupted attempt left behind is useless and may be large.
+    let part = beside(path, ".upgrade.part");
+    for leftover in [beside(&part, "-journal"), part.clone()] {
+        if leftover.exists() {
+            fs::remove_file(&leftover).map_err(|error| error.to_string())?;
+        }
     }
-    let name = copy.to_str().ok_or("the database path is not valid text")?;
-    connection
+    let name = part.to_str().ok_or("the database path is not valid text")?;
+    let copied = connection
         .execute("VACUUM INTO ?1", [name])
-        .map_err(|error| format!("cannot copy the database before the upgrade: {error}"))?;
-    eprintln!("upgrading the database; the old one is kept as {name}");
-    Ok(())
+        .map_err(|error| error.to_string())
+        .and_then(|_| {
+            let file = fs::File::open(&part).map_err(|error| error.to_string())?;
+            file.sync_all().map_err(|error| error.to_string())
+        });
+    if let Err(error) = copied {
+        let _ = fs::remove_file(&part);
+        return Err(format!(
+            "cannot copy the database before the upgrade: {error}"
+        ));
+    }
+    let mut kept = beside(path, &format!(".version{version}"));
+    if kept.exists() {
+        kept = beside(path, &format!(".version{version}-{}", clock::now()));
+    }
+    fs::rename(&part, &kept).map_err(|error| error.to_string())?;
+    Ok(kept)
 }

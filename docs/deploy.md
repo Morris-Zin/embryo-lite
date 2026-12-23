@@ -47,20 +47,20 @@ Copy only finished backups, never the live `embryo.db`.
 
 A lost server takes its own backups with it. [rclone](https://rclone.org) can copy each new backup to cloud storage such as Backblaze B2, Cloudflare R2 or Google Drive.
 
-1. Install it with `apt install rclone`, then `install -d -o root -g embryo -m 750 /etc/embryo`.
-2. Run `rclone --config /etc/embryo/rclone.conf config`. Add your storage, then add a second remote of type `crypt` on top of it, named `offsite`. Everything is then encrypted before it leaves the server.
+1. Install it with `apt install rclone`.
+2. Run `sudo -u embryo rclone --config /var/lib/embryo/rclone.conf config`. Add your storage, then add a second remote of type `crypt` on top of it, named `offsite`. Everything is then encrypted before it leaves the server.
 3. Keep the crypt passwords somewhere other than this server. Without them the copies cannot be read.
 4. Run these:
 
 ```bash
-chown root:embryo /etc/embryo/rclone.conf && chmod 640 /etc/embryo/rclone.conf
+mkdir -p /etc/embryo
 echo 'EMBRYO_COPY_TO=offsite:backups' > /etc/embryo/backup.env
 systemctl start embryo-backup.service && journalctl -u embryo-backup -n 5
 ```
 
 The last line should say `copied to offsite:backups`. Set how long the storage keeps old copies in its own settings.
 
-`systemctl list-units --failed` shows a night when the backup or the copy failed. Look at it now and then.
+`systemctl list-units --failed` shows when the last backup or copy failed. A copy that failed one night is caught up on the next.
 
 ### Restoring
 
@@ -70,7 +70,7 @@ As root, with a backup from the server or fetched with `rclone copy`:
 embryo-restore /var/lib/embryo/backups/NAME.db
 ```
 
-It checks the backup before it stops the server. The database it replaces is moved aside, not deleted. **Try this once before you need it.**
+It checks the backup before it stops the server. The database it replaces is moved aside, not deleted. If anything fails, it puts the old database back and starts the server again. **Try this once before you need it.**
 
 Vouchers entered after the backup are gone, and their numbers will be used again. Enter those vouchers again from the printed receipts before anyone takes returns.
 
@@ -82,4 +82,11 @@ Vouchers entered after the backup are gone, and their numbers will be used again
 
 If the new version stores data differently, it upgrades the database when it starts. It first keeps the old one as `embryo.db.version2`, or whichever version it was. The older program can only open that copy.
 
-To go back, stop the server, put the old program back, and restore `embryo.db.version2` in the same way as a backup. Vouchers entered since the update are lost, so decide early.
+To go back, as root:
+
+```bash
+install -m 755 /root/embryo-lite.old /usr/local/bin/embryo-lite
+embryo-restore /var/lib/embryo/embryo.db.version2
+```
+
+Vouchers entered since the update are lost, so decide early.

@@ -363,6 +363,16 @@ pub fn disagreements(db: &Connection) -> ApiResult<usize> {
                 .exists([shop, product, right.qty, right.value])?;
             wrong += usize::from(!same);
         }
+        let on_the_way: Vec<(i64, i64, i64)> = db
+            .prepare_cached(
+                "SELECT transfer_id, left_qty, left_cents FROM transfer_lines
+                 WHERE product_id = ?1 AND left_qty > 0",
+            )?
+            .query_map([product], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        for (transfer, qty, value) in on_the_way {
+            wrong += usize::from(history.on_the_way.get(&transfer) != Some(&(qty, value)));
+        }
     }
     Ok(wrong)
 }

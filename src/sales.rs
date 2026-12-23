@@ -565,7 +565,7 @@ fn post_unlinked_return(
 }
 
 /// Cost of `qty` units at this shop's average, or at the latest cost anywhere if none are held.
-fn current_cost(db: &Connection, shop: i64, product: i64, qty: i64) -> ApiResult<i64> {
+pub fn current_cost(db: &Connection, shop: i64, product: i64, qty: i64) -> ApiResult<i64> {
     let known = match products::on_hand(db, shop, product)? {
         (0, _) => costs::latest(db, product)?.ok_or_else(|| {
             ApiError::invalid("cost_unknown").with(json!({ "product_id": product }))

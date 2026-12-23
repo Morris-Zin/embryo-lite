@@ -19,7 +19,7 @@ The server listens on `127.0.0.1:8088` and keeps its data in `embryo.db`. Change
 | Command | What it does |
 |---|---|
 | `serve` | Runs the server |
-| `create-owner <username>` | Creates the one owner account |
+| `create-owner <username>` | Creates the database if there is none, and the one owner account |
 | `reset-password <username>` | Sets a new password and signs that person out |
 | `import products\|customers\|suppliers <file.csv>` | Adds every row, or none if any row is wrong |
 | `import stock <shop code> <file.csv>` | Adds opening stock for one shop |

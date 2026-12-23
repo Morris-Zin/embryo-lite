@@ -39,6 +39,14 @@ pub struct App {
 }
 
 impl App {
+    /// Opens a database that must be there already. A missing one means a wrong path or a
+    /// failed restore, and starting with an empty shop would hide that.
+    pub fn open_existing(path: &Path) -> Result<Self, String> {
+        drop(ops::open_any_version(path)?);
+        Self::open(path)
+    }
+
+    /// Opens a database, creating it if needed.
     pub fn open(path: &Path) -> Result<Self, String> {
         let db = db::Db::open(path)?;
         let decoy =

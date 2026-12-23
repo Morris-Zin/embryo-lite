@@ -1683,8 +1683,14 @@ async fn a_short_delivery_stays_open_until_it_is_explained() {
     // One pen is missing, and two caps nobody wrote down came along.
     let counted = json!({ "lines": [line(pen, 6), line(cap, 2)] });
     let answer = t.ok("POST", &count, &receiver, counted).await;
-    assert_eq!(answer["lines"][0]["missing_qty"], 2);
-    assert_eq!(answer["lines"][2]["extra_qty"], 2);
+    // They learn that something differs, not what the right number was.
+    assert_eq!(answer["lines"][0]["different"], true);
+    assert_eq!(answer["lines"][0]["missing_qty"], Value::Null);
+    let shown = t
+        .ok("GET", &format!("/transfers/{sent}"), &t.owner, Value::Null)
+        .await;
+    assert_eq!(shown["lines"][0]["missing_qty"], 2);
+    assert_eq!(shown["lines"][2]["extra_qty"], 2);
     assert_eq!(t.stock(pen, t.retail).await, 6);
     assert_eq!(t.stock(cap, t.retail).await, 0);
     assert_adds_up(&t);
@@ -1725,6 +1731,34 @@ async fn a_short_delivery_stays_open_until_it_is_explained() {
         .await;
     assert_eq!(shown["events"].as_array().unwrap().len(), 6);
     assert_eq!(shown["events"][0]["qty"], 6);
+    assert_eq!(shown["recounted"], true);
+
+    // The lost pen turns up after all, and a wrong high count is not forgiven twice.
+    let all = json!({ "lines": [line(pen, 8), line(cap, 1)] });
+    t.ok("POST", &count, &receiver, all).await;
+    t.ok("POST", &settle, &t.owner, decide(pen, 1, "found"))
+        .await;
+    assert_eq!(profits(&t).await, [100, -100]);
+    t.ok(
+        "POST",
+        &count,
+        &receiver,
+        json!({ "lines": [line(cap, 2)] }),
+    )
+    .await;
+    let open = t
+        .ok("GET", "/transfers?open=true", &t.owner, Value::Null)
+        .await;
+    assert_eq!(open[0]["status"], "different");
+    t.ok("POST", &settle, &t.owner, decide(cap, 1, "miscounted"))
+        .await;
+    assert_adds_up(&t);
+
+    // A finished transfer follows the shop's history, for counting as for looking.
+    t.sql("UPDATE transfers SET last_date = '2020-01-01'");
+    let again = json!({ "lines": [line(pen, 9)] });
+    t.refused("POST", &count, &receiver, again, "not_found")
+        .await;
     assert_adds_up(&t);
 }
 
