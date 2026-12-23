@@ -1,0 +1,78 @@
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::{env, io};
+
+use embryo_lite::{App, admin, router};
+
+const USAGE: &str = "usage: embryo-lite serve | embryo-lite create-owner <username>";
+
+fn main() -> ExitCode {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(6)
+        .enable_all()
+        .build();
+    let result = match runtime {
+        Ok(runtime) => runtime.block_on(run()),
+        Err(error) => Err(error.to_string()),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<(), String> {
+    let path = env::var_os("EMBRYO_DB").map_or_else(|| PathBuf::from("embryo.db"), PathBuf::from);
+    let args: Vec<String> = env::args().skip(1).collect();
+    match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["serve"] => serve(App::open(&path)?).await,
+        ["create-owner", username] => {
+            eprintln!("Type the owner's password, then press Enter:");
+            let mut password = String::new();
+            io::stdin()
+                .read_line(&mut password)
+                .map_err(|error| error.to_string())?;
+            let password = password.trim_end_matches(['\r', '\n']);
+            admin::create_owner(&App::open(&path)?, username, password)
+                .await
+                .map_err(|error| error.code.to_owned())
+        }
+        _ => Err(USAGE.to_owned()),
+    }
+}
+
+async fn serve(app: App) -> Result<(), String> {
+    let address = env::var("EMBRYO_BIND").unwrap_or_else(|_| "127.0.0.1:8088".to_owned());
+    let listener = tokio::net::TcpListener::bind(&address)
+        .await
+        .map_err(|error| format!("cannot listen on {address}: {error}"))?;
+    println!("listening on {address}");
+    axum::serve(listener, router(app))
+        .with_graceful_shutdown(stop_signal())
+        .await
+        .map_err(|error| error.to_string())
+}
+
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}

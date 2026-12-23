@@ -1,0 +1,220 @@
+CREATE TABLE shops (
+    id INTEGER PRIMARY KEY,
+    code TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    -- Business days of sales history staff can see. 1 means today only.
+    history_days INTEGER NOT NULL DEFAULT 1 CHECK (history_days BETWEEN 1 AND 366),
+    default_price_level INTEGER NOT NULL DEFAULT 1 CHECK (default_price_level BETWEEN 1 AND 5)
+) STRICT;
+
+CREATE TABLE users (
+    id INTEGER PRIMARY KEY,
+    username TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('owner', 'staff')),
+    can_change_prices INTEGER NOT NULL DEFAULT 0,
+    active INTEGER NOT NULL DEFAULT 1,
+    failed_logins INTEGER NOT NULL DEFAULT 0,
+    locked_until INTEGER NOT NULL DEFAULT 0
+) STRICT;
+
+CREATE TABLE user_shops (
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    shop_id INTEGER NOT NULL REFERENCES shops(id),
+    PRIMARY KEY (user_id, shop_id)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    shop_id INTEGER REFERENCES shops(id),
+    expires_at INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE customers (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    phone TEXT NOT NULL,
+    address TEXT NOT NULL DEFAULT ''
+) STRICT;
+CREATE INDEX customers_phone ON customers(phone);
+
+CREATE TABLE suppliers (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    phone TEXT NOT NULL,
+    address TEXT NOT NULL DEFAULT ''
+) STRICT;
+CREATE INDEX suppliers_phone ON suppliers(phone);
+
+CREATE TABLE products (
+    id INTEGER PRIMARY KEY,
+    code TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    barcode TEXT UNIQUE,
+    name TEXT NOT NULL,
+    brand TEXT,
+    product_group TEXT,
+    subgroup TEXT,
+    sale_unit TEXT NOT NULL,
+    purchase_unit TEXT NOT NULL,
+    units_per_purchase_unit INTEGER NOT NULL DEFAULT 1 CHECK (units_per_purchase_unit > 0)
+) STRICT;
+
+CREATE TABLE prices (
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    level INTEGER NOT NULL CHECK (level BETWEEN 1 AND 5),
+    price_cents INTEGER NOT NULL CHECK (price_cents >= 0),
+    PRIMARY KEY (product_id, level)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE price_changes (
+    id INTEGER PRIMARY KEY,
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    level INTEGER NOT NULL,
+    old_cents INTEGER,
+    new_cents INTEGER NOT NULL,
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    created_at INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE stock (
+    shop_id INTEGER NOT NULL REFERENCES shops(id),
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    qty INTEGER NOT NULL CHECK (qty >= 0),
+    value_cents INTEGER NOT NULL CHECK (value_cents >= 0),
+    PRIMARY KEY (shop_id, product_id),
+    CHECK (qty > 0 OR value_cents = 0)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX stock_product ON stock(product_id);
+
+CREATE TABLE stock_moves (
+    id INTEGER PRIMARY KEY,
+    shop_id INTEGER NOT NULL REFERENCES shops(id),
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    business_date TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('sale', 'return', 'purchase', 'opening', 'count')),
+    ref_id INTEGER,
+    qty INTEGER NOT NULL,
+    value_cents INTEGER NOT NULL,
+    user_id INTEGER NOT NULL REFERENCES users(id)
+) STRICT;
+CREATE INDEX stock_moves_product ON stock_moves(product_id, id);
+CREATE INDEX stock_moves_count ON stock_moves(shop_id, business_date) WHERE kind = 'count';
+
+CREATE TABLE sales (
+    id INTEGER PRIMARY KEY,
+    number TEXT NOT NULL UNIQUE,
+    shop_id INTEGER NOT NULL REFERENCES shops(id),
+    customer_id INTEGER REFERENCES customers(id),
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    business_date TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    total_cents INTEGER NOT NULL,
+    returned_cents INTEGER NOT NULL DEFAULT 0,
+    -- Money received minus money refunded for this voucher.
+    paid_cents INTEGER NOT NULL DEFAULT 0,
+    CHECK (paid_cents BETWEEN 0 AND total_cents - returned_cents)
+) STRICT;
+CREATE INDEX sales_shop_date ON sales(shop_id, business_date);
+
+CREATE TABLE sale_lines (
+    id INTEGER PRIMARY KEY,
+    sale_id INTEGER NOT NULL REFERENCES sales(id),
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    qty INTEGER NOT NULL CHECK (qty > 0),
+    list_price_cents INTEGER,
+    unit_price_cents INTEGER NOT NULL,
+    amount_cents INTEGER NOT NULL,
+    cost_cents INTEGER NOT NULL,
+    returned_qty INTEGER NOT NULL DEFAULT 0,
+    CHECK (returned_qty BETWEEN 0 AND qty)
+) STRICT;
+CREATE INDEX sale_lines_sale ON sale_lines(sale_id);
+
+CREATE TABLE sale_returns (
+    id INTEGER PRIMARY KEY,
+    number TEXT NOT NULL UNIQUE,
+    shop_id INTEGER NOT NULL REFERENCES shops(id),
+    sale_id INTEGER REFERENCES sales(id),
+    customer_id INTEGER REFERENCES customers(id),
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    business_date TEXT NOT NULL,
+    total_cents INTEGER NOT NULL,
+    cost_cents INTEGER NOT NULL,
+    refund_cents INTEGER NOT NULL
+) STRICT;
+CREATE INDEX sale_returns_shop_date ON sale_returns(shop_id, business_date);
+
+CREATE TABLE sale_return_lines (
+    id INTEGER PRIMARY KEY,
+    return_id INTEGER NOT NULL REFERENCES sale_returns(id),
+    sale_line_id INTEGER REFERENCES sale_lines(id),
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    qty INTEGER NOT NULL CHECK (qty > 0),
+    amount_cents INTEGER NOT NULL,
+    cost_cents INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE receipts (
+    id INTEGER PRIMARY KEY,
+    number TEXT NOT NULL UNIQUE,
+    shop_id INTEGER NOT NULL REFERENCES shops(id),
+    sale_id INTEGER NOT NULL REFERENCES sales(id),
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    business_date TEXT NOT NULL,
+    amount_cents INTEGER NOT NULL CHECK (amount_cents > 0)
+) STRICT;
+CREATE INDEX receipts_shop_date ON receipts(shop_id, business_date);
+
+CREATE TABLE purchases (
+    id INTEGER PRIMARY KEY,
+    number TEXT NOT NULL UNIQUE,
+    shop_id INTEGER NOT NULL REFERENCES shops(id),
+    supplier_id INTEGER NOT NULL REFERENCES suppliers(id),
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    business_date TEXT NOT NULL,
+    goods_cents INTEGER NOT NULL,
+    freight_cents INTEGER NOT NULL
+) STRICT;
+CREATE INDEX purchases_shop_date ON purchases(shop_id, business_date);
+
+CREATE TABLE purchase_lines (
+    id INTEGER PRIMARY KEY,
+    purchase_id INTEGER NOT NULL REFERENCES purchases(id),
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    purchase_qty INTEGER NOT NULL CHECK (purchase_qty > 0),
+    stock_qty INTEGER NOT NULL CHECK (stock_qty > 0),
+    unit_price_cents INTEGER NOT NULL,
+    amount_cents INTEGER NOT NULL,
+    freight_cents INTEGER NOT NULL
+) STRICT;
+CREATE INDEX purchase_lines_purchase ON purchase_lines(purchase_id);
+
+CREATE TABLE expenses (
+    id INTEGER PRIMARY KEY,
+    number TEXT NOT NULL UNIQUE,
+    shop_id INTEGER NOT NULL REFERENCES shops(id),
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    business_date TEXT NOT NULL,
+    category TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    amount_cents INTEGER NOT NULL CHECK (amount_cents > 0)
+) STRICT;
+CREATE INDEX expenses_shop_date ON expenses(shop_id, business_date);
+
+CREATE TABLE counters (
+    shop_id INTEGER NOT NULL REFERENCES shops(id),
+    kind TEXT NOT NULL,
+    last INTEGER NOT NULL,
+    PRIMARY KEY (shop_id, kind)
+) STRICT, WITHOUT ROWID;
+
+-- A retried request with the same key returns the first answer and posts nothing.
+CREATE TABLE requests (
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    key TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    response TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, key)
+) STRICT, WITHOUT ROWID;

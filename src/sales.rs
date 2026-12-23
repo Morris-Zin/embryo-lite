@@ -1,0 +1,553 @@
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::App;
+use crate::auth::Session;
+use crate::clock;
+use crate::error::{ApiError, ApiResult};
+use crate::money;
+use crate::products::{self, Source};
+use crate::vouchers::{next_number, parse, post_once};
+
+pub const MAX_LINES: usize = 500;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewSale {
+    customer_id: Option<i64>,
+    lines: Vec<NewSaleLine>,
+    /// Money taken now. The rest stays on the customer's account.
+    paid_cents: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewSaleLine {
+    product_id: i64,
+    qty: i64,
+    price_level: Option<i64>,
+    /// A price typed by staff. The list price is stored beside it.
+    unit_price_cents: Option<i64>,
+}
+
+pub fn check_lines<T>(lines: &[T]) -> ApiResult<()> {
+    if lines.is_empty() || lines.len() > MAX_LINES {
+        return Err(ApiError::invalid("invalid_line_count"));
+    }
+    Ok(())
+}
+
+pub async fn create(
+    State(app): State<App>,
+    session: Session,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let input: NewSale = parse(&body)?;
+    post_once(&app, session, &headers, "sale", body, move |db, session| {
+        post_sale(db, session, input)
+    })
+    .await
+}
+
+fn post_sale(db: &Connection, session: &Session, input: NewSale) -> ApiResult<Value> {
+    let shop = session.shop()?;
+    check_lines(&input.lines)?;
+    let default_level: i64 = db
+        .prepare_cached("SELECT default_price_level FROM shops WHERE id = ?1")?
+        .query_row([shop], |row| row.get(0))?;
+
+    let mut priced = Vec::with_capacity(input.lines.len());
+    for line in &input.lines {
+        let qty = money::check_qty(line.qty)?;
+        let level = line.price_level.unwrap_or(default_level);
+        let list_price = products::price_at(db, line.product_id, level)?;
+        let unit_price = line.unit_price_cents.or(list_price).ok_or_else(|| {
+            ApiError::invalid("price_missing")
+                .with(json!({ "product_id": line.product_id, "price_level": level }))
+        })?;
+        let amount = money::times(money::check_cents(unit_price)?, qty)?;
+        priced.push((line.product_id, qty, list_price, unit_price, amount));
+    }
+    let total = money::sum(priced.iter().map(|line| line.4))?;
+    let paid = money::check_cents(input.paid_cents)?;
+    if paid > total {
+        return Err(ApiError::invalid("paid_more_than_total"));
+    }
+    if paid < total && input.customer_id.is_none() {
+        return Err(ApiError::invalid("credit_needs_customer"));
+    }
+
+    let date = clock::text(clock::today());
+    let number = next_number(db, shop, "S")?;
+    db.execute(
+        "INSERT INTO sales (number, shop_id, customer_id, user_id, business_date, created_at,
+                            total_cents, paid_cents)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            number,
+            shop,
+            input.customer_id,
+            session.user_id,
+            date,
+            clock::now(),
+            total,
+            paid
+        ],
+    )?;
+    let sale = db.last_insert_rowid();
+    let source = Source {
+        shop,
+        user: session.user_id,
+        date: &date,
+        kind: "sale",
+        ref_id: Some(sale),
+    };
+    for (product, qty, list_price, unit_price, amount) in priced {
+        let cost = products::stock_out(db, source, product, qty)?;
+        db.prepare_cached(
+            "INSERT INTO sale_lines (sale_id, product_id, qty, list_price_cents, unit_price_cents,
+                                     amount_cents, cost_cents)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?
+        .execute(params![
+            sale, product, qty, list_price, unit_price, amount, cost
+        ])?;
+    }
+    if paid > 0 {
+        record_receipt(db, session, shop, sale, paid, &date)?;
+    }
+    Ok(json!({
+        "id": sale, "number": number, "total_cents": total,
+        "paid_cents": paid, "due_cents": total - paid,
+    }))
+}
+
+fn record_receipt(
+    db: &Connection,
+    session: &Session,
+    shop: i64,
+    sale: i64,
+    amount: i64,
+    date: &str,
+) -> ApiResult<String> {
+    let number = next_number(db, shop, "R")?;
+    db.execute(
+        "INSERT INTO receipts (number, shop_id, sale_id, user_id, business_date, amount_cents)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![number, shop, sale, session.user_id, date, amount],
+    )?;
+    Ok(number)
+}
+
+struct Sale {
+    id: i64,
+    number: String,
+    customer_id: Option<i64>,
+    customer: Option<String>,
+    date: String,
+    total: i64,
+    returned: i64,
+    paid: i64,
+}
+
+impl Sale {
+    const SELECT: &str = "SELECT s.id, s.number, s.customer_id, c.name, s.business_date,
+                                 s.total_cents, s.returned_cents, s.paid_cents
+                          FROM sales s LEFT JOIN customers c ON c.id = s.customer_id";
+
+    fn from_row(row: &Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            number: row.get(1)?,
+            customer_id: row.get(2)?,
+            customer: row.get(3)?,
+            date: row.get(4)?,
+            total: row.get(5)?,
+            returned: row.get(6)?,
+            paid: row.get(7)?,
+        })
+    }
+
+    fn due(&self) -> i64 {
+        self.total - self.returned - self.paid
+    }
+
+    fn json(&self) -> Value {
+        json!({
+            "id": self.id, "number": self.number, "customer_id": self.customer_id,
+            "customer": self.customer, "date": self.date, "total_cents": self.total,
+            "returned_cents": self.returned, "paid_cents": self.paid, "due_cents": self.due(),
+        })
+    }
+
+    /// A sale outside the caller's shop or history looks the same as one that does not exist.
+    fn visible(db: &Connection, session: &Session, id: i64) -> ApiResult<Self> {
+        let shop: i64 = db
+            .prepare_cached("SELECT shop_id FROM sales WHERE id = ?1")?
+            .query_row([id], |row| row.get(0))
+            .optional()?
+            .ok_or_else(ApiError::not_found)?;
+        session
+            .readable_shop(Some(shop))
+            .map_err(|_| ApiError::not_found())?;
+        let sql = format!("{} WHERE s.id = ?1 AND s.business_date >= ?2", Self::SELECT);
+        db.prepare_cached(&sql)?
+            .query_row(
+                params![id, session.earliest_sale(db, shop)?],
+                Self::from_row,
+            )
+            .optional()?
+            .ok_or_else(ApiError::not_found)
+    }
+
+    /// Money and returns can only be posted by the shop that made the sale.
+    fn postable(db: &Connection, session: &Session, id: i64) -> ApiResult<Self> {
+        let sale = Self::visible(db, session, id)?;
+        let shop: i64 = db.query_row("SELECT shop_id FROM sales WHERE id = ?1", [id], |row| {
+            row.get(0)
+        })?;
+        if shop != session.shop()? {
+            return Err(ApiError::invalid("sale_from_another_shop"));
+        }
+        Ok(sale)
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SaleFilter {
+    shop_id: Option<i64>,
+    from: Option<String>,
+    to: Option<String>,
+    before_id: Option<i64>,
+}
+
+pub fn checked_date(value: Option<&str>, fallback: String) -> ApiResult<String> {
+    match value {
+        None => Ok(fallback),
+        Some(text) => clock::parse(text)
+            .map(clock::text)
+            .ok_or_else(|| ApiError::invalid("invalid_date")),
+    }
+}
+
+pub async fn list(
+    State(app): State<App>,
+    session: Session,
+    Query(filter): Query<SaleFilter>,
+) -> ApiResult<Json<Value>> {
+    app.db
+        .read(move |db| {
+            let shop = session.readable_shop(filter.shop_id)?;
+            let today = clock::text(clock::today());
+            let from = checked_date(filter.from.as_deref(), today.clone())?
+                .max(session.earliest_sale(db, shop)?);
+            let to = checked_date(filter.to.as_deref(), today)?;
+            let sql = format!(
+                "{} WHERE s.shop_id = ?1 AND s.business_date BETWEEN ?2 AND ?3 AND s.id < ?4
+                 ORDER BY s.id DESC LIMIT 100",
+                Sale::SELECT
+            );
+            let rows: Vec<Value> = db
+                .prepare_cached(&sql)?
+                .query_map(
+                    params![shop, from, to, filter.before_id.unwrap_or(i64::MAX)],
+                    |row| Sale::from_row(row).map(|sale| sale.json()),
+                )?
+                .collect::<Result<_, _>>()?;
+            Ok(Json(json!(rows)))
+        })
+        .await
+}
+
+pub async fn show(
+    State(app): State<App>,
+    session: Session,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    app.db
+        .read(move |db| {
+            let sale = Sale::visible(db, &session, id)?;
+            let lines: Vec<Value> = db
+                .prepare_cached(
+                    "SELECT l.id, l.product_id, p.code, p.name, p.sale_unit, l.qty,
+                            l.unit_price_cents, l.amount_cents, l.returned_qty
+                     FROM sale_lines l JOIN products p ON p.id = l.product_id
+                     WHERE l.sale_id = ?1 ORDER BY l.id",
+                )?
+                .query_map([id], |row| {
+                    Ok(json!({
+                        "id": row.get::<_, i64>(0)?,
+                        "product_id": row.get::<_, i64>(1)?,
+                        "code": row.get::<_, String>(2)?,
+                        "name": row.get::<_, String>(3)?,
+                        "unit": row.get::<_, String>(4)?,
+                        "qty": row.get::<_, i64>(5)?,
+                        "unit_price_cents": row.get::<_, i64>(6)?,
+                        "amount_cents": row.get::<_, i64>(7)?,
+                        "returned_qty": row.get::<_, i64>(8)?,
+                    }))
+                })?
+                .collect::<Result<_, _>>()?;
+            let mut result = sale.json();
+            result["lines"] = json!(lines);
+            Ok(Json(result))
+        })
+        .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewReceipt {
+    amount_cents: i64,
+}
+
+pub async fn pay(
+    State(app): State<App>,
+    session: Session,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let input: NewReceipt = parse(&body)?;
+    let route = format!("receipt/{id}");
+    post_once(&app, session, &headers, &route, body, move |db, session| {
+        let sale = Sale::postable(db, session, id)?;
+        let amount = money::check_cents(input.amount_cents)?;
+        if amount == 0 {
+            return Err(ApiError::invalid("invalid_amount"));
+        }
+        if amount > sale.due() {
+            return Err(
+                ApiError::invalid("paid_more_than_due").with(json!({ "due_cents": sale.due() }))
+            );
+        }
+        db.execute(
+            "UPDATE sales SET paid_cents = paid_cents + ?2 WHERE id = ?1",
+            [id, amount],
+        )?;
+        let date = clock::text(clock::today());
+        let number = record_receipt(db, session, session.shop()?, id, amount, &date)?;
+        Ok(json!({ "number": number, "due_cents": sale.due() - amount }))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum NewReturn {
+    /// Goods from a known sale. Prices and costs come from that sale.
+    Linked {
+        sale_id: i64,
+        lines: Vec<LinkedLine>,
+    },
+    /// Goods without a voucher. The customer and price must be given.
+    Unlinked {
+        customer_id: i64,
+        lines: Vec<UnlinkedLine>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LinkedLine {
+    sale_line_id: i64,
+    qty: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnlinkedLine {
+    product_id: i64,
+    qty: i64,
+    unit_price_cents: i64,
+}
+
+struct ReturnLine {
+    sale_line: Option<i64>,
+    product: i64,
+    qty: i64,
+    amount: i64,
+    cost: i64,
+}
+
+pub async fn give_back(
+    State(app): State<App>,
+    session: Session,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let input: NewReturn = parse(&body)?;
+    post_once(
+        &app,
+        session,
+        &headers,
+        "return",
+        body,
+        move |db, session| match input {
+            NewReturn::Linked { sale_id, lines } => {
+                post_linked_return(db, session, sale_id, &lines)
+            }
+            NewReturn::Unlinked { customer_id, lines } => {
+                post_unlinked_return(db, session, customer_id, &lines)
+            }
+        },
+    )
+    .await
+}
+
+fn post_linked_return(
+    db: &Connection,
+    session: &Session,
+    sale_id: i64,
+    lines: &[LinkedLine],
+) -> ApiResult<Value> {
+    check_lines(lines)?;
+    let sale = Sale::postable(db, session, sale_id)?;
+    let mut returned = Vec::with_capacity(lines.len());
+    for line in lines {
+        let qty = money::check_qty(line.qty)?;
+        let (product, sold, amount, cost, before): (i64, i64, i64, i64, i64) = db
+            .prepare_cached(
+                "SELECT product_id, qty, amount_cents, cost_cents, returned_qty
+                 FROM sale_lines WHERE id = ?1 AND sale_id = ?2",
+            )?
+            .query_row([line.sale_line_id, sale_id], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .optional()?
+            .ok_or_else(ApiError::not_found)?;
+        if qty > sold - before {
+            return Err(ApiError::conflict("returned_more_than_sold")
+                .with(json!({ "sale_line_id": line.sale_line_id, "returnable": sold - before })));
+        }
+        db.prepare_cached("UPDATE sale_lines SET returned_qty = returned_qty + ?2 WHERE id = ?1")?
+            .execute([line.sale_line_id, qty])?;
+        // Differences of running totals, so several part returns add up to the full line.
+        let part =
+            |total| money::share(total, before + qty, sold) - money::share(total, before, sold);
+        returned.push(ReturnLine {
+            sale_line: Some(line.sale_line_id),
+            product,
+            qty,
+            amount: part(amount),
+            cost: part(cost),
+        });
+    }
+    let total = money::sum(returned.iter().map(|line| line.amount))?;
+    // The return first clears what the customer still owes. Only the rest is cash back.
+    let refund = (total - sale.due()).max(0);
+    db.execute(
+        "UPDATE sales SET returned_cents = returned_cents + ?2, paid_cents = paid_cents - ?3 WHERE id = ?1",
+        [sale_id, total, refund],
+    )?;
+    save_return(
+        db,
+        session,
+        Some(sale_id),
+        sale.customer_id,
+        &returned,
+        total,
+        refund,
+    )
+}
+
+fn post_unlinked_return(
+    db: &Connection,
+    session: &Session,
+    customer: i64,
+    lines: &[UnlinkedLine],
+) -> ApiResult<Value> {
+    check_lines(lines)?;
+    let shop = session.shop()?;
+    let mut returned = Vec::with_capacity(lines.len());
+    for line in lines {
+        let qty = money::check_qty(line.qty)?;
+        returned.push(ReturnLine {
+            sale_line: None,
+            product: line.product_id,
+            qty,
+            amount: money::times(money::check_cents(line.unit_price_cents)?, qty)?,
+            cost: current_cost(db, shop, line.product_id, qty)?,
+        });
+    }
+    let total = money::sum(returned.iter().map(|line| line.amount))?;
+    save_return(db, session, None, Some(customer), &returned, total, total)
+}
+
+/// Cost of `qty` units at this shop's average, or at the latest cost anywhere if none are held.
+fn current_cost(db: &Connection, shop: i64, product: i64, qty: i64) -> ApiResult<i64> {
+    let (held, value) = match products::on_hand(db, shop, product)? {
+        (0, _) => db
+            .prepare_cached(
+                "SELECT qty, value_cents FROM stock_moves
+                 WHERE product_id = ?1 AND qty > 0 ORDER BY id DESC LIMIT 1",
+            )?
+            .query_row([product], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?
+            .ok_or_else(|| {
+                ApiError::invalid("cost_unknown").with(json!({ "product_id": product }))
+            })?,
+        held => held,
+    };
+    let cost = i128::from(value) * i128::from(qty) / i128::from(held);
+    money::check_cents(i64::try_from(cost).unwrap_or(-1))
+}
+
+fn save_return(
+    db: &Connection,
+    session: &Session,
+    sale: Option<i64>,
+    customer: Option<i64>,
+    lines: &[ReturnLine],
+    total: i64,
+    refund: i64,
+) -> ApiResult<Value> {
+    let shop = session.shop()?;
+    let date = clock::text(clock::today());
+    let number = next_number(db, shop, "RT")?;
+    let cost = money::sum(lines.iter().map(|line| line.cost))?;
+    db.execute(
+        "INSERT INTO sale_returns (number, shop_id, sale_id, customer_id, user_id, business_date,
+                                   total_cents, cost_cents, refund_cents)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            number,
+            shop,
+            sale,
+            customer,
+            session.user_id,
+            date,
+            total,
+            cost,
+            refund
+        ],
+    )?;
+    let id = db.last_insert_rowid();
+    let source = Source {
+        shop,
+        user: session.user_id,
+        date: &date,
+        kind: "return",
+        ref_id: Some(id),
+    };
+    for line in lines {
+        products::stock_in(db, source, line.product, line.qty, line.cost)?;
+        db.prepare_cached(
+            "INSERT INTO sale_return_lines (return_id, sale_line_id, product_id, qty, amount_cents, cost_cents)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?
+        .execute(params![id, line.sale_line, line.product, line.qty, line.amount, line.cost])?;
+    }
+    Ok(json!({ "id": id, "number": number, "total_cents": total, "refund_cents": refund }))
+}
