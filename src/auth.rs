@@ -4,7 +4,7 @@ use axum::Json;
 use axum::extract::{FromRequestParts, State};
 use axum::http::request::Parts;
 use axum::http::{StatusCode, header};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -12,10 +12,9 @@ use sha2::{Digest, Sha256};
 use crate::App;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
+use crate::guesses::Client;
 
 const SESSION_SECONDS: i64 = 16 * 60 * 60;
-const FAILURES_BEFORE_LOCK: i64 = 5;
-const LOCK_SECONDS: i64 = 60;
 const MIN_PASSWORD: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -30,7 +29,9 @@ pub struct Session {
     pub role: Role,
     pub can_change_prices: bool,
     pub can_type_prices: bool,
+    pub can_take_old_returns: bool,
     shop_id: Option<i64>,
+    token_hash: String,
 }
 
 impl Session {
@@ -43,7 +44,9 @@ impl Session {
             role: Role::Owner,
             can_change_prices: true,
             can_type_prices: true,
+            can_take_old_returns: true,
             shop_id: None,
+            token_hash: String::new(),
         })
     }
 
@@ -86,39 +89,56 @@ impl Session {
     }
 }
 
+impl Session {
+    fn load(db: &Connection, token_hash: String) -> ApiResult<Self> {
+        db.prepare_cached(
+            "SELECT u.id, u.role, u.can_change_prices, u.can_type_prices, u.can_take_old_returns, s.shop_id
+             FROM sessions s JOIN users u ON u.id = s.user_id
+             WHERE s.token_hash = ?1 AND s.expires_at > ?2 AND u.active = 1
+               AND (u.role = 'owner' OR EXISTS (
+                   SELECT 1 FROM user_shops a WHERE a.user_id = u.id AND a.shop_id = s.shop_id))",
+        )?
+        .query_row(params![token_hash, clock::now()], |row| {
+            let role: String = row.get(1)?;
+            let owner = role == "owner";
+            Ok(Session {
+                user_id: row.get(0)?,
+                role: if owner { Role::Owner } else { Role::Staff },
+                can_change_prices: owner || row.get(2)?,
+                can_type_prices: owner || row.get(3)?,
+                can_take_old_returns: owner || row.get(4)?,
+                shop_id: row.get(5)?,
+                token_hash: token_hash.clone(),
+            })
+        })
+        .optional()?
+        .ok_or_else(ApiError::unauthorized)
+    }
+}
+
+impl App {
+    /// Writes on behalf of a signed-in person. Their rights are read again inside the
+    /// transaction, so losing access also stops a request that was already on its way.
+    pub async fn write_as<T, F>(&self, session: Session, work: F) -> ApiResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Transaction, &Session) -> ApiResult<T> + Send + 'static,
+    {
+        self.db
+            .write(move |db| {
+                let session = Session::load(db, session.token_hash)?;
+                work(db, &session)
+            })
+            .await
+    }
+}
+
 impl FromRequestParts<App> for Session {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, app: &App) -> Result<Self, ApiError> {
         let hash = token_hash(bearer(parts)?);
-        app.db
-            .read(move |db| {
-                db.prepare_cached(
-                    "SELECT u.id, u.role, u.can_change_prices, u.can_type_prices, s.shop_id
-                     FROM sessions s JOIN users u ON u.id = s.user_id
-                     WHERE s.token_hash = ?1 AND s.expires_at > ?2 AND u.active = 1
-                       AND (u.role = 'owner' OR EXISTS (
-                           SELECT 1 FROM user_shops a
-                           WHERE a.user_id = u.id AND a.shop_id = s.shop_id))",
-                )?
-                .query_row(params![hash, clock::now()], |row| {
-                    let role: String = row.get(1)?;
-                    Ok(Session {
-                        user_id: row.get(0)?,
-                        role: if role == "owner" {
-                            Role::Owner
-                        } else {
-                            Role::Staff
-                        },
-                        can_change_prices: role == "owner" || row.get(2)?,
-                        can_type_prices: role == "owner" || row.get(3)?,
-                        shop_id: row.get(4)?,
-                    })
-                })
-                .optional()?
-                .ok_or_else(ApiError::unauthorized)
-            })
-            .await
+        app.db.read(move |db| Session::load(db, hash)).await
     }
 }
 
@@ -176,59 +196,67 @@ struct Account {
     owner: bool,
 }
 
-pub async fn login(State(app): State<App>, Json(input): Json<Login>) -> ApiResult<Json<Value>> {
-    // One password check at a time keeps memory flat when every shop opens at once.
-    let _turn = app.logins.acquire().await.map_err(ApiError::internal)?;
+fn account(db: &Connection, username: &str) -> ApiResult<Option<Account>> {
+    Ok(db
+        .query_row(
+            "SELECT id, password_hash, role FROM users WHERE username = ?1 AND active = 1",
+            [username],
+            |row| {
+                let role: String = row.get(2)?;
+                Ok(Account {
+                    id: row.get(0)?,
+                    hash: row.get(1)?,
+                    owner: role == "owner",
+                })
+            },
+        )
+        .optional()?)
+}
 
-    let username = input.username.clone();
-    // The attempt is counted before the slow check, so parallel guesses cannot skip the lock.
-    let account = app
-        .db
-        .write(move |db| {
-            let found = db
-                .query_row(
-                    "SELECT id, password_hash, role, locked_until FROM users
-                     WHERE username = ?1 AND active = 1",
-                    [&username],
-                    |row| {
-                        let role: String = row.get(2)?;
-                        let account = Account {
-                            id: row.get(0)?,
-                            hash: row.get(1)?,
-                            owner: role == "owner",
-                        };
-                        Ok((account, row.get::<_, i64>(3)?))
-                    },
-                )
-                .optional()?;
-            let Some((account, locked_until)) = found else {
-                return Ok(None);
-            };
-            if locked_until > clock::now() {
-                return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "try_again_later"));
-            }
-            db.execute(
-                "UPDATE users SET
-                     locked_until = CASE WHEN failed_logins + 1 >= ?2 THEN ?3 ELSE 0 END,
-                     failed_logins = CASE WHEN failed_logins + 1 >= ?2 THEN 0 ELSE failed_logins + 1 END
-                 WHERE id = ?1",
-                params![account.id, FAILURES_BEFORE_LOCK, clock::now() + LOCK_SECONDS],
-            )?;
-            Ok(Some(account))
-        })
-        .await?;
+/// Runs slow password work, one job at a time, so memory stays flat when every shop
+/// opens at once. The turn is held until the work ends, even if the client leaves.
+pub async fn password_job<T, F>(app: &App, work: F) -> ApiResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> ApiResult<T> + Send + 'static,
+{
+    let turn = app
+        .password_turn
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(ApiError::internal)?;
+    tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        work()
+    })
+    .await
+    .map_err(ApiError::internal)?
+}
 
-    let stored = account.as_ref().map_or_else(
+pub async fn login(
+    State(app): State<App>,
+    Client(client): Client,
+    Json(input): Json<Login>,
+) -> ApiResult<Json<Value>> {
+    let username = input.username.trim().to_owned();
+    let found = {
+        let username = username.clone();
+        app.db.read(move |db| account(db, &username)).await?
+    };
+    let stored = found.as_ref().map_or_else(
         || app.decoy_hash.to_string(),
         |account| account.hash.clone(),
     );
-    let password = input.password;
-    let matches = tokio::task::spawn_blocking(move || password_matches(&password, &stored))
-        .await
-        .map_err(ApiError::internal)?;
-    let Some(account) = account.filter(|_| matches) else {
-        return Err(ApiError::new(StatusCode::UNAUTHORIZED, "wrong_login"));
-    };
+    let (guesses, password) = (app.guesses.clone(), input.password);
+    let known = found.is_some();
+    password_job(&app, move || {
+        guesses.check(client, &username, || {
+            known && password_matches(&password, &stored)
+        })
+    })
+    .await?;
+    let account = found.ok_or_else(ApiError::unauthorized)?;
 
     let token = hex::encode(random::<32>()?);
     let hash = token_hash(&token);
@@ -236,20 +264,17 @@ pub async fn login(State(app): State<App>, Json(input): Json<Login>) -> ApiResul
     let shop_id = app
         .db
         .write(move |db| {
-            db.execute(
-                "UPDATE users SET failed_logins = 0, locked_until = 0 WHERE id = ?1",
-                [account.id],
-            )?;
             let shop_id = choose_shop(db, &account, requested)?;
-            db.execute(
-                "DELETE FROM sessions WHERE expires_at <= ?1",
-                [clock::now()],
-            )?;
-            db.execute(
+            db.execute("DELETE FROM sessions WHERE expires_at <= ?1", [clock::now()])?;
+            // Re-checks the password hash, in case it changed while this login was running.
+            let created = db.execute(
                 "INSERT INTO sessions (token_hash, user_id, shop_id, expires_at)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![hash, account.id, shop_id, clock::now() + SESSION_SECONDS],
+                 SELECT ?1, id, ?3, ?4 FROM users WHERE id = ?2 AND active = 1 AND password_hash = ?5",
+                params![hash, account.id, shop_id, clock::now() + SESSION_SECONDS, account.hash],
             )?;
+            if created == 0 {
+                return Err(ApiError::unauthorized());
+            }
             Ok(shop_id)
         })
         .await?;
@@ -292,6 +317,7 @@ pub async fn me(State(app): State<App>, session: Session) -> ApiResult<Json<Valu
                 "shop_id": session.shop_id,
                 "can_change_prices": session.can_change_prices,
                 "can_type_prices": session.can_type_prices,
+                "can_take_old_returns": session.can_take_old_returns,
             })))
         })
         .await

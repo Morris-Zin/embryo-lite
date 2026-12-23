@@ -15,7 +15,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn parse(value: &str) -> ApiResult<Self> {
+    pub fn parse(value: &str) -> ApiResult<Self> {
         match value {
             "customers" => Ok(Self::Customers),
             "suppliers" => Ok(Self::Suppliers),
@@ -58,8 +58,10 @@ pub fn normal_phone(value: &str) -> String {
             _ => None,
         })
         .collect();
-    match digits.strip_prefix("959") {
-        Some(rest) if value.trim_start().starts_with('+') || rest.len() >= 7 => format!("09{rest}"),
+    let international =
+        value.trim_start().starts_with('+') || digits.starts_with("959") && digits.len() >= 10;
+    match digits.strip_prefix("95") {
+        Some(rest) if international => format!("0{rest}"),
         _ => digits,
     }
 }
@@ -77,11 +79,64 @@ pub fn like(value: &str) -> String {
 }
 
 pub fn required(value: &str, code: &'static str) -> ApiResult<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > 200 {
-        return Err(ApiError::invalid(code));
+    optional(Some(value), 200)?.ok_or_else(|| ApiError::invalid(code))
+}
+
+/// Trims text and refuses anything longer than `max` characters. Empty becomes `None`.
+pub fn optional(value: Option<&str>, max: usize) -> ApiResult<Option<String>> {
+    let text = value.unwrap_or_default().trim();
+    if text.chars().count() > max {
+        return Err(ApiError::invalid("text_too_long").with(json!({ "max": max })));
     }
-    Ok(trimmed.to_owned())
+    Ok((!text.is_empty()).then(|| text.to_owned()))
+}
+
+/// A name, phone and address ready to store.
+pub struct Party {
+    name: String,
+    phone: String,
+    address: String,
+}
+
+impl Party {
+    pub fn check(name: &str, phone: &str, address: &str) -> ApiResult<Self> {
+        let phone = normal_phone(phone);
+        if phone.is_empty() || phone.len() > 20 {
+            return Err(ApiError::invalid("phone_required"));
+        }
+        Ok(Self {
+            name: required(name, "name_required")?,
+            phone,
+            address: optional(Some(address), 500)?.unwrap_or_default(),
+        })
+    }
+
+    /// Refuses a phone number that another record already uses.
+    fn check_new(&self, db: &Connection, kind: Kind, own_id: i64) -> ApiResult<()> {
+        let matches = find(
+            db,
+            kind,
+            "phone = ?1 AND id <> ?2",
+            params![self.phone, own_id],
+        )?;
+        if matches.is_empty() {
+            Ok(())
+        } else {
+            Err(ApiError::conflict("possible_duplicate").with(json!(matches)))
+        }
+    }
+
+    pub fn insert(&self, db: &Connection, kind: Kind, allow_duplicate: bool) -> ApiResult<i64> {
+        if !allow_duplicate {
+            self.check_new(db, kind, 0)?;
+        }
+        db.prepare_cached(&format!(
+            "INSERT INTO {} (name, phone, address) VALUES (?1, ?2, ?3)",
+            kind.table()
+        ))?
+        .execute([&self.name, &self.phone, &self.address])?;
+        Ok(db.last_insert_rowid())
+    }
 }
 
 fn find(
@@ -118,7 +173,8 @@ pub async fn search(
     app.db
         .read(move |db| {
             let phone = normal_phone(&query.q);
-            let rows = if phone.is_empty() {
+            // "Shop 5" is a name. Searching phones for "5" would bury the right customer.
+            let rows = if phone.is_empty() || query.q.chars().any(char::is_alphabetic) {
                 find(db, kind, "name LIKE ?1 ESCAPE '\\'", [like(&query.q)])?
             } else {
                 find(
@@ -135,63 +191,45 @@ pub async fn search(
 
 pub async fn update(
     State(app): State<App>,
-    _: Session,
+    session: Session,
     Path((kind, id)): Path<(String, i64)>,
     Json(input): Json<NewParty>,
 ) -> ApiResult<Json<Value>> {
     let kind = Kind::parse(&kind)?;
-    let name = required(&input.name, "name_required")?;
-    let phone = normal_phone(&input.phone);
-    if phone.is_empty() {
-        return Err(ApiError::invalid("phone_required"));
-    }
-    app.db
-        .write(move |db| {
-            let changed = db.execute(
-                &format!(
-                    "UPDATE {} SET name = ?2, phone = ?3, address = ?4 WHERE id = ?1",
-                    kind.table()
-                ),
-                params![id, name, phone, input.address.trim()],
-            )?;
-            if changed == 0 {
-                return Err(ApiError::not_found());
-            }
-            Ok(Json(json!({ "id": id })))
-        })
-        .await
+    let party = Party::check(&input.name, &input.phone, &input.address)?;
+    app.write_as(session, move |db, _| {
+        if !input.allow_duplicate {
+            party.check_new(db, kind, id)?;
+        }
+        let changed = db.execute(
+            &format!(
+                "UPDATE {} SET name = ?2, phone = ?3, address = ?4 WHERE id = ?1",
+                kind.table()
+            ),
+            params![id, party.name, party.phone, party.address],
+        )?;
+        if changed == 0 {
+            return Err(ApiError::not_found());
+        }
+        Ok(Json(json!({ "id": id })))
+    })
+    .await
 }
 
 pub async fn create(
     State(app): State<App>,
-    _: Session,
+    session: Session,
     Path(kind): Path<String>,
     Json(input): Json<NewParty>,
 ) -> ApiResult<Json<Value>> {
     let kind = Kind::parse(&kind)?;
-    let name = required(&input.name, "name_required")?;
-    let phone = normal_phone(&input.phone);
-    if phone.is_empty() {
-        return Err(ApiError::invalid("phone_required"));
-    }
-    app.db
-        .write(move |db| {
-            if !input.allow_duplicate {
-                let matches = find(db, kind, "phone = ?1", [&phone])?;
-                if !matches.is_empty() {
-                    return Err(ApiError::conflict("possible_duplicate").with(json!(matches)));
-                }
-            }
-            db.execute(
-                &format!(
-                    "INSERT INTO {} (name, phone, address) VALUES (?1, ?2, ?3)",
-                    kind.table()
-                ),
-                params![name, phone, input.address.trim()],
-            )?;
-            Ok(Json(json!({ "id": db.last_insert_rowid() })))
-        })
-        .await
+    let party = Party::check(&input.name, &input.phone, &input.address)?;
+    app.write_as(session, move |db, _| {
+        Ok(Json(
+            json!({ "id": party.insert(db, kind, input.allow_duplicate)? }),
+        ))
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -208,5 +246,6 @@ mod tests {
         ] {
             assert_eq!(normal_phone(written), "09123456789", "{written}");
         }
+        assert_eq!(normal_phone("+95 1 234567"), normal_phone("01 234567"));
     }
 }

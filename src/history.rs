@@ -25,7 +25,7 @@ const RETURNS: &str = "SELECT v.id, v.number, v.business_date AS date, v.sale_id
     FROM sale_returns v LEFT JOIN customers c ON c.id = v.customer_id";
 
 const RECEIPTS: &str = "SELECT v.id, v.number, v.business_date AS date, v.sale_id,
-        s.number AS sale_number, c.name AS customer, v.amount_cents
+        s.number AS sale_number, c.name AS customer, v.amount_cents, v.voided
     FROM receipts v JOIN sales s ON s.id = v.sale_id LEFT JOIN customers c ON c.id = s.customer_id";
 
 const PURCHASES: &str = "SELECT v.id, v.number, v.business_date AS date, v.supplier_id,

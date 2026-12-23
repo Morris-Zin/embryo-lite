@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde::Deserialize;
 
 use crate::App;
@@ -11,10 +11,11 @@ use crate::auth::Session;
 use crate::clock;
 use crate::error::ApiResult;
 use crate::money;
-use crate::parties::normal_phone;
+use crate::parties::{Kind, Party};
 use crate::products::{self, NewProduct, Source};
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ProductRow {
     code: String,
     barcode: Option<String>,
@@ -33,6 +34,7 @@ struct ProductRow {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PartyRow {
     name: String,
     phone: String,
@@ -40,6 +42,7 @@ struct PartyRow {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StockRow {
     code: String,
     qty: i64,
@@ -99,7 +102,8 @@ fn import_rows(
     let owner = Session::owner(db).map_err(|_| "create the owner account first".to_owned())?;
     match kind {
         "products" => each(bytes, |row: ProductRow| add_product(db, &owner, row)),
-        "customers" | "suppliers" => each(bytes, |row: PartyRow| add_party(db, kind, &row)),
+        "customers" => each(bytes, |row: PartyRow| add_party(db, Kind::Customers, &row)),
+        "suppliers" => each(bytes, |row: PartyRow| add_party(db, Kind::Suppliers, &row)),
         "stock" => {
             let code = shop.ok_or("name the shop: import stock <shop code> <file>")?;
             let shop: i64 = db
@@ -137,7 +141,7 @@ fn add_product(db: &Connection, owner: &Session, row: ProductRow) -> Result<(), 
     let columns = [row.price1, row.price2, row.price3, row.price4, row.price5];
     for (level, price) in (1..).zip(columns) {
         if let Some(price) = price {
-            prices.insert(level, kyat(&price)?);
+            prices.insert(level, Some(kyat(&price)?));
         }
     }
     let code = row.code.clone();
@@ -152,29 +156,18 @@ fn add_product(db: &Connection, owner: &Session, row: ProductRow) -> Result<(), 
         purchase_unit: row.purchase_unit,
         units_per_purchase_unit: row.units_per_purchase_unit,
         prices,
+        active: None,
     };
     products::insert(db, owner, product)
         .map(drop)
         .map_err(|error| format!("{code}: {}", error.code))
 }
 
-fn add_party(db: &Connection, table: &str, row: &PartyRow) -> Result<(), String> {
-    let phone = normal_phone(&row.phone);
-    if row.name.is_empty() || phone.is_empty() {
-        return Err("name and phone are both needed".to_owned());
-    }
-    db.prepare_cached(&format!(
-        "INSERT INTO {table} (name, phone, address) VALUES (?1, ?2, ?3)"
-    ))
-    .and_then(|mut insert| {
-        insert.execute(params![
-            row.name,
-            phone,
-            row.address.as_deref().unwrap_or("")
-        ])
-    })
-    .map(drop)
-    .map_err(|error| error.to_string())
+fn add_party(db: &Connection, kind: Kind, row: &PartyRow) -> Result<(), String> {
+    Party::check(&row.name, &row.phone, row.address.as_deref().unwrap_or(""))
+        .and_then(|party| party.insert(db, kind, false))
+        .map(drop)
+        .map_err(|error| format!("{} {}: {}", row.name, row.phone, error.code))
 }
 
 fn add_stock(db: &Connection, owner: &Session, shop: i64, row: &StockRow) -> Result<(), String> {
@@ -214,6 +207,9 @@ pub fn backup(database: &Path, target: &Path) -> Result<(), String> {
         .execute("VACUUM INTO ?1", [target])
         .map_err(|error| error.to_string())?;
     let copy = open_existing(Path::new(target))?;
+    std::fs::File::open(target)
+        .and_then(|file| file.sync_all())
+        .map_err(|error| error.to_string())?;
     let problems = problems(&copy).map_err(|error| error.to_string())?;
     if problems.is_empty() {
         Ok(())
@@ -254,7 +250,7 @@ const CHECKS: &[(&str, &str)] = &[
     (
         "money received on sales does not match receipts and refunds",
         "SELECT COUNT(*) FROM sales s WHERE paid_cents <>
-             (SELECT COALESCE(SUM(amount_cents), 0) FROM receipts WHERE sale_id = s.id)
+             (SELECT COALESCE(SUM(amount_cents), 0) FROM receipts WHERE sale_id = s.id AND voided = 0)
              - (SELECT COALESCE(SUM(refund_cents), 0) FROM sale_returns WHERE sale_id = s.id)",
     ),
     (
@@ -270,18 +266,50 @@ const CHECKS: &[(&str, &str)] = &[
     (
         "return totals do not match their lines",
         "SELECT COUNT(*) FROM sale_returns r WHERE (total_cents, cost_cents) <>
-             (SELECT SUM(amount_cents), SUM(cost_cents) FROM sale_return_lines WHERE return_id = r.id)",
+             (SELECT COALESCE(SUM(amount_cents), 0), COALESCE(SUM(cost_cents), 0) FROM sale_return_lines WHERE return_id = r.id)",
     ),
     (
         "purchase totals do not match their lines",
         "SELECT COUNT(*) FROM purchases p WHERE (goods_cents, freight_cents) <>
-             (SELECT SUM(amount_cents), SUM(freight_cents) FROM purchase_lines WHERE purchase_id = p.id)",
+             (SELECT COALESCE(SUM(amount_cents), 0), COALESCE(SUM(freight_cents), 0) FROM purchase_lines WHERE purchase_id = p.id)",
     ),
     (
-        "sale costs do not match stock movements",
-        "SELECT COUNT(*) FROM sales s WHERE
-             (SELECT SUM(cost_cents) FROM sale_lines WHERE sale_id = s.id) <>
-             (SELECT -SUM(value_cents) FROM stock_moves WHERE kind = 'sale' AND ref_id = s.id)",
+        "sales do not match stock movements",
+        "SELECT COUNT(*) FROM sales v WHERE
+             (SELECT COALESCE(SUM(-qty), 0), COALESCE(SUM(-cost_cents), 0) FROM sale_lines WHERE sale_id = v.id) <>
+             (SELECT COALESCE(SUM(qty), 0), COALESCE(SUM(value_cents), 0) FROM stock_moves
+              WHERE kind = 'sale' AND ref_id = v.id)",
+    ),
+    (
+        "returns do not match stock movements",
+        "SELECT COUNT(*) FROM sale_returns v WHERE
+             (SELECT COALESCE(SUM(qty), 0), COALESCE(SUM(cost_cents), 0) FROM sale_return_lines WHERE return_id = v.id) <>
+             (SELECT COALESCE(SUM(qty), 0), COALESCE(SUM(value_cents), 0) FROM stock_moves
+              WHERE kind = 'return' AND ref_id = v.id)",
+    ),
+    (
+        "purchases do not match stock movements",
+        "SELECT COUNT(*) FROM purchases v WHERE
+             (SELECT COALESCE(SUM(stock_qty), 0), COALESCE(SUM(amount_cents + freight_cents), 0) FROM purchase_lines WHERE purchase_id = v.id) <>
+             (SELECT COALESCE(SUM(qty), 0), COALESCE(SUM(value_cents), 0) FROM stock_moves
+              WHERE kind = 'purchase' AND ref_id = v.id)",
+    ),
+    (
+        "voided purchases do not match stock movements",
+        "SELECT COUNT(*) FROM purchases v WHERE
+             (SELECT COALESCE(SUM(-stock_qty), 0) * v.voided, COALESCE(SUM(-amount_cents - freight_cents), 0) * v.voided
+              FROM purchase_lines WHERE purchase_id = v.id) <>
+             (SELECT COALESCE(SUM(qty), 0), COALESCE(SUM(value_cents), 0) FROM stock_moves
+              WHERE kind = 'void' AND ref_id = v.id)",
+    ),
+    (
+        "transfers do not match stock movements",
+        "SELECT COUNT(*) FROM transfers v WHERE
+             (SELECT COALESCE(SUM(qty), 0), COALESCE(SUM(cost_cents), 0) FROM transfer_lines WHERE transfer_id = v.id) <>
+             (SELECT COALESCE(SUM(qty), 0), COALESCE(SUM(value_cents), 0) FROM stock_moves
+              WHERE kind = 'transfer' AND ref_id = v.id AND shop_id = v.to_shop_id)
+             OR (SELECT SUM(qty) <> 0 OR SUM(value_cents) <> 0 FROM stock_moves
+                 WHERE kind = 'transfer' AND ref_id = v.id)",
     ),
 ];
 

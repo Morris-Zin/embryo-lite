@@ -12,12 +12,14 @@ use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::history::object;
 use crate::money;
-use crate::parties::{Search, like, required};
+use crate::parties::{Search, like, optional, required};
 
 /// Price level (1 to 5) to price in cents. Levels left out stay as they are.
-pub type Prices = BTreeMap<i64, i64>;
+/// Zero or `null` removes that level, so an empty price can never sell goods for free.
+pub type Prices = BTreeMap<i64, Option<i64>>;
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NewProduct {
     pub code: String,
     pub barcode: Option<String>,
@@ -30,6 +32,8 @@ pub struct NewProduct {
     pub units_per_purchase_unit: Option<i64>,
     #[serde(default)]
     pub prices: Prices,
+    /// Left out: on sale.
+    pub active: Option<bool>,
 }
 
 pub fn set_prices(
@@ -42,19 +46,25 @@ pub fn set_prices(
         if !(1..=5).contains(&level) {
             return Err(ApiError::invalid("invalid_price_level"));
         }
-        money::check_cents(price)?;
+        let price = price.filter(|price| *price != 0);
         let old = price_at(db, product, level)?;
-        if old == Some(price) {
+        if old == price {
             continue;
         }
         if !session.can_change_prices {
             return Err(ApiError::forbidden());
         }
-        db.execute(
-            "INSERT INTO prices (product_id, level, price_cents) VALUES (?1, ?2, ?3)
-             ON CONFLICT DO UPDATE SET price_cents = excluded.price_cents",
-            [product, level, price],
-        )?;
+        match price {
+            Some(price) => db.execute(
+                "INSERT INTO prices (product_id, level, price_cents) VALUES (?1, ?2, ?3)
+                 ON CONFLICT DO UPDATE SET price_cents = excluded.price_cents",
+                [product, level, money::check_cents(price)?],
+            )?,
+            None => db.execute(
+                "DELETE FROM prices WHERE product_id = ?1 AND level = ?2",
+                [product, level],
+            )?,
+        };
         db.execute(
             "INSERT INTO price_changes (product_id, level, old_cents, new_cents, user_id, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -78,7 +88,7 @@ pub fn is_listed(db: &Connection, product: i64, price: i64) -> ApiResult<bool> {
         .exists([product, price])?)
 }
 
-pub fn prices(db: &Connection, product: i64) -> ApiResult<Prices> {
+pub fn prices(db: &Connection, product: i64) -> ApiResult<BTreeMap<i64, i64>> {
     Ok(db
         .prepare_cached("SELECT level, price_cents FROM prices WHERE product_id = ?1")?
         .query_map([product], |row| Ok((row.get(0)?, row.get(1)?)))?
@@ -96,12 +106,7 @@ struct Details {
     sale_unit: String,
     purchase_unit: String,
     factor: i64,
-}
-
-fn tidy(value: Option<String>) -> Option<String> {
-    value
-        .map(|text| text.trim().to_owned())
-        .filter(|text| !text.is_empty())
+    active: bool,
 }
 
 fn check(input: NewProduct) -> ApiResult<(Details, Prices)> {
@@ -113,24 +118,39 @@ fn check(input: NewProduct) -> ApiResult<(Details, Prices)> {
     let factor = money::check_qty(input.units_per_purchase_unit.unwrap_or(1))?;
     let details = Details {
         code,
-        barcode: tidy(input.barcode),
+        barcode: optional(input.barcode.as_deref(), 200)?,
         name,
-        brand: tidy(input.brand),
-        group: tidy(input.group),
-        subgroup: tidy(input.subgroup),
+        brand: optional(input.brand.as_deref(), 200)?,
+        group: optional(input.group.as_deref(), 200)?,
+        subgroup: optional(input.subgroup.as_deref(), 200)?,
         sale_unit,
         purchase_unit,
         factor,
+        active: input.active.unwrap_or(true),
     };
     Ok((details, input.prices))
 }
 
+/// A code must never equal another product's barcode, or one scan would mean two products.
+fn check_scans(db: &Connection, new: &Details, own_id: i64) -> ApiResult<()> {
+    let clash = db
+        .prepare_cached(
+            "SELECT 1 FROM products WHERE id <> ?1 AND (barcode = ?2 OR code = ?3 OR code = ?2 OR barcode = ?3)",
+        )?
+        .exists(params![own_id, new.code, new.barcode])?;
+    if clash {
+        return Err(ApiError::conflict("already_exists"));
+    }
+    Ok(())
+}
+
 pub fn insert(db: &Connection, user: &Session, input: NewProduct) -> ApiResult<i64> {
     let (new, prices) = check(input)?;
+    check_scans(db, &new, 0)?;
     db.prepare_cached(
         "INSERT INTO products (code, barcode, name, brand, product_group, subgroup,
-                               sale_unit, purchase_unit, units_per_purchase_unit)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                               sale_unit, purchase_unit, units_per_purchase_unit, active)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
     )?
     .execute(params![
         new.code,
@@ -141,7 +161,8 @@ pub fn insert(db: &Connection, user: &Session, input: NewProduct) -> ApiResult<i
         new.subgroup,
         new.sale_unit,
         new.purchase_unit,
-        new.factor
+        new.factor,
+        new.active
     ])?;
     let id = db.last_insert_rowid();
     set_prices(db, user, id, &prices)?;
@@ -153,16 +174,10 @@ pub async fn create(
     session: Session,
     Json(input): Json<NewProduct>,
 ) -> ApiResult<Json<Value>> {
-    app.db
-        .write(move |db| Ok(Json(json!({ "id": insert(db, &session, input)? }))))
-        .await
-}
-
-#[derive(Deserialize)]
-pub struct ProductUpdate {
-    #[serde(flatten)]
-    product: NewProduct,
-    active: bool,
+    app.write_as(session, move |db, session| {
+        Ok(Json(json!({ "id": insert(db, session, input)? })))
+    })
+    .await
 }
 
 /// Replaces a product's details. Needs the price right, because staff must not
@@ -171,14 +186,14 @@ pub async fn update(
     State(app): State<App>,
     session: Session,
     Path(id): Path<i64>,
-    Json(input): Json<ProductUpdate>,
+    Json(input): Json<NewProduct>,
 ) -> ApiResult<Json<Value>> {
-    if !session.can_change_prices {
-        return Err(ApiError::forbidden());
-    }
-    let (new, prices) = check(input.product)?;
-    app.db
-        .write(move |db| {
+    let (new, prices) = check(input)?;
+    app.write_as(session, move |db, session| {
+            if !session.can_change_prices {
+                return Err(ApiError::forbidden());
+            }
+            check_scans(db, &new, id)?;
             let changed = db.execute(
                 "UPDATE products SET code = ?2, barcode = ?3, name = ?4, brand = ?5, product_group = ?6,
                      subgroup = ?7, sale_unit = ?8, purchase_unit = ?9, units_per_purchase_unit = ?10,
@@ -186,13 +201,13 @@ pub async fn update(
                  WHERE id = ?1",
                 params![
                     id, new.code, new.barcode, new.name, new.brand, new.group, new.subgroup,
-                    new.sale_unit, new.purchase_unit, new.factor, input.active
+                    new.sale_unit, new.purchase_unit, new.factor, new.active
                 ],
             )?;
             if changed == 0 {
                 return Err(ApiError::not_found());
             }
-            set_prices(db, &session, id, &prices)?;
+            set_prices(db, session, id, &prices)?;
             Ok(Json(json!({ "id": id })))
         })
         .await
@@ -225,15 +240,14 @@ pub async fn change_prices(
     Path(id): Path<i64>,
     Json(input): Json<Prices>,
 ) -> ApiResult<Json<Value>> {
-    app.db
-        .write(move |db| {
-            db.query_row("SELECT 1 FROM products WHERE id = ?1", [id], |_| Ok(()))
-                .optional()?
-                .ok_or_else(ApiError::not_found)?;
-            set_prices(db, &session, id, &input)?;
-            Ok(Json(json!(prices(db, id)?)))
-        })
-        .await
+    app.write_as(session, move |db, session| {
+        db.query_row("SELECT 1 FROM products WHERE id = ?1", [id], |_| Ok(()))
+            .optional()?
+            .ok_or_else(ApiError::not_found)?;
+        set_prices(db, session, id, &input)?;
+        Ok(Json(json!(prices(db, id)?)))
+    })
+    .await
 }
 
 /// An exact code or barcode wins outright, so a scan never picks a similar product.
@@ -245,11 +259,17 @@ pub async fn search(
     app.db
         .read(move |db| {
             let q = query.q.trim();
-            let mut found = list(db, "(code = ?1 OR barcode = ?1) AND active = 1", q)?;
+            // People who maintain products must be able to find ones that are off sale.
+            let shown = if session.can_change_prices {
+                ""
+            } else {
+                " AND active = 1"
+            };
+            let mut found = list(db, &format!("(code = ?1 OR barcode = ?1){shown}"), q)?;
             if found.is_empty() {
                 found = list(
                     db,
-                    "(name LIKE ?1 ESCAPE '\\' OR code LIKE ?1 ESCAPE '\\') AND active = 1",
+                    &format!("(name LIKE ?1 ESCAPE '\\' OR code LIKE ?1 ESCAPE '\\'){shown}"),
                     &like(q),
                 )?;
             }
@@ -270,7 +290,7 @@ pub async fn search(
 fn list(db: &Connection, clause: &str, arg: &str) -> ApiResult<Vec<Value>> {
     let sql = format!(
         "SELECT id, code, barcode, name, brand, product_group, subgroup, sale_unit,
-                purchase_unit, units_per_purchase_unit
+                purchase_unit, units_per_purchase_unit, active
          FROM products WHERE {clause} ORDER BY name, id LIMIT 30"
     );
     let rows = db
@@ -287,6 +307,7 @@ fn list(db: &Connection, clause: &str, arg: &str) -> ApiResult<Vec<Value>> {
                 "sale_unit": row.get::<_, String>(7)?,
                 "purchase_unit": row.get::<_, String>(8)?,
                 "units_per_purchase_unit": row.get::<_, i64>(9)?,
+                "active": row.get::<_, bool>(10)?,
             }))
         })?
         .collect::<Result<_, _>>()?;
@@ -347,6 +368,11 @@ pub fn stock_in(
     qty: i64,
     value: i64,
 ) -> ApiResult<()> {
+    let (_, held_value) = on_hand(db, source.shop, product)?;
+    // Keeps every total far inside 64 bits.
+    if held_value + value > money::MAX_CENTS * 1_000 {
+        return Err(ApiError::invalid("invalid_amount"));
+    }
     db.prepare_cached(
         "INSERT INTO stock (shop_id, product_id, qty, value_cents) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT DO UPDATE SET qty = qty + excluded.qty,

@@ -3,6 +3,7 @@ mod auth;
 mod clock;
 mod db;
 mod error;
+mod guesses;
 mod history;
 mod money;
 pub mod ops;
@@ -11,6 +12,7 @@ mod products;
 mod purchases;
 mod reports;
 mod sales;
+mod transfers;
 mod voids;
 mod vouchers;
 
@@ -27,7 +29,8 @@ pub use error::ApiError;
 #[derive(Clone)]
 pub struct App {
     db: db::Db,
-    logins: Arc<Semaphore>,
+    password_turn: Arc<Semaphore>,
+    guesses: Arc<guesses::Guesses>,
     /// Checked when a username does not exist, so both cases take equally long.
     decoy_hash: Arc<str>,
 }
@@ -39,7 +42,8 @@ impl App {
             auth::hash_password("no account has this").map_err(|error| error.code.to_owned())?;
         Ok(Self {
             db,
-            logins: Arc::new(Semaphore::new(1)),
+            password_turn: Arc::new(Semaphore::new(1)),
+            guesses: Arc::default(),
             decoy_hash: decoy.into(),
         })
     }
@@ -88,15 +92,19 @@ fn masters() -> Router<App> {
         )
         .route("/products/{id}/stock", get(products::stock_everywhere))
         .route("/stock-adjustments", post(admin::adjust_stock))
+        .route("/transfers", get(transfers::list).post(transfers::create))
+        .route("/transfers/{id}", get(transfers::show))
 }
 
 fn selling() -> Router<App> {
     Router::new()
         .route("/sales", get(sales::list).post(sales::create))
         .route("/sales/{id}", get(sales::show))
+        .route("/sales/by-number/{number}", get(sales::find_for_return))
         .route("/sales/{id}/receipts", post(sales::pay))
         .route("/customers/{id}/unpaid", get(sales::unpaid))
         .route("/receipts", get(history::receipts))
+        .route("/receipts/{id}/void", post(voids::receipt))
         .route("/returns", get(history::returns).post(sales::give_back))
         .route("/returns/{id}", get(history::show_return))
 }
@@ -121,4 +129,5 @@ fn money_out_and_reports() -> Router<App> {
         .route("/expenses/{id}/void", post(voids::expense))
         .route("/reports/today", get(reports::today))
         .route("/reports/profit", get(reports::profit))
+        .route("/reports/debts", get(reports::debts))
 }

@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::{env, io};
@@ -7,6 +8,7 @@ use embryo_lite::{App, admin, ops, router};
 const USAGE: &str = "usage:
   embryo-lite serve
   embryo-lite create-owner <username>
+  embryo-lite reset-password <username>
   embryo-lite import products|customers|suppliers <file.csv>
   embryo-lite import stock <shop code> <file.csv>
   embryo-lite backup <new file>
@@ -42,13 +44,12 @@ async fn run() -> Result<(), String> {
     {
         ["serve"] => serve(App::open(&path)?).await,
         ["create-owner", username] => {
-            eprintln!("Type the owner's password, then press Enter:");
-            let mut password = String::new();
-            io::stdin()
-                .read_line(&mut password)
-                .map_err(|error| error.to_string())?;
-            let password = password.trim_end_matches(['\r', '\n']);
-            admin::create_owner(&App::open(&path)?, username, password)
+            admin::create_owner(&App::open(&path)?, username, &ask_password()?)
+                .await
+                .map_err(|error| error.code.to_owned())
+        }
+        ["reset-password", username] => {
+            admin::reset_password(&App::open(&path)?, username, &ask_password()?)
                 .await
                 .map_err(|error| error.code.to_owned())
         }
@@ -68,6 +69,15 @@ async fn run() -> Result<(), String> {
     }
 }
 
+fn ask_password() -> Result<String, String> {
+    eprintln!("Type the new password, then press Enter:");
+    let mut password = String::new();
+    io::stdin()
+        .read_line(&mut password)
+        .map_err(|error| error.to_string())?;
+    Ok(password.trim_end_matches(['\r', '\n']).to_owned())
+}
+
 async fn import(path: &Path, kind: &str, shop: Option<&str>, file: &str) -> Result<(), String> {
     let count = ops::import(&App::open(path)?, kind, shop, Path::new(file)).await?;
     println!("imported {count} rows");
@@ -80,7 +90,8 @@ async fn serve(app: App) -> Result<(), String> {
         .await
         .map_err(|error| format!("cannot listen on {address}: {error}"))?;
     println!("listening on {address}");
-    axum::serve(listener, router(app))
+    let service = router(app).into_make_service_with_connect_info::<SocketAddr>();
+    axum::serve(listener, service)
         .with_graceful_shutdown(stop_signal())
         .await
         .map_err(|error| error.to_string())

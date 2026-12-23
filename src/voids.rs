@@ -1,4 +1,4 @@
-//! Owner-only undo for purchases and expenses. Sales are undone with a return.
+//! Owner-only undo for purchases, expenses and receipts. Sales are undone with a return.
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -25,6 +25,7 @@ struct Void {
 enum Kind {
     Purchase,
     Expense,
+    Receipt,
 }
 
 impl Kind {
@@ -32,6 +33,7 @@ impl Kind {
         match self {
             Self::Purchase => "purchase",
             Self::Expense => "expense",
+            Self::Receipt => "receipt",
         }
     }
 
@@ -39,6 +41,7 @@ impl Kind {
         match self {
             Self::Purchase => "purchases",
             Self::Expense => "expenses",
+            Self::Receipt => "receipts",
         }
     }
 }
@@ -63,6 +66,16 @@ pub async fn expense(
     void(app.0, session, Kind::Expense, id.0, &headers, body.0).await
 }
 
+pub async fn receipt(
+    app: State<App>,
+    session: Session,
+    id: Path<i64>,
+    headers: HeaderMap,
+    body: Json<Value>,
+) -> ApiResult<Json<Value>> {
+    void(app.0, session, Kind::Receipt, id.0, &headers, body.0).await
+}
+
 async fn void(
     app: App,
     session: Session,
@@ -82,8 +95,10 @@ async fn void(
         if voided {
             return Err(ApiError::conflict("already_voided"));
         }
-        if matches!(kind, Kind::Purchase) {
-            take_back_goods(db, session, id)?;
+        match kind {
+            Kind::Purchase => take_back_goods(db, session, id)?,
+            Kind::Receipt => owe_again(db, id)?,
+            Kind::Expense => {}
         }
         db.execute(&format!("UPDATE {} SET voided = 1 WHERE id = ?1", kind.table()), [id])?;
         db.execute(
@@ -93,6 +108,27 @@ async fn void(
         Ok(json!({ "id": id, "voided": true }))
     })
     .await
+}
+
+/// Puts the money back on the customer's account.
+fn owe_again(db: &Connection, id: i64) -> ApiResult<()> {
+    let (sale, amount, paid, customer): (i64, i64, i64, Option<i64>) = db.query_row(
+        "SELECT s.id, r.amount_cents, s.paid_cents, s.customer_id
+         FROM receipts r JOIN sales s ON s.id = r.sale_id WHERE r.id = ?1",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    if customer.is_none() {
+        return Err(ApiError::invalid("credit_needs_customer"));
+    }
+    if amount > paid {
+        return Err(ApiError::conflict("money_already_refunded"));
+    }
+    db.execute(
+        "UPDATE sales SET paid_cents = paid_cents - ?2 WHERE id = ?1",
+        [sale, amount],
+    )?;
+    Ok(())
 }
 
 /// Removes exactly the quantity and landed cost the purchase added.

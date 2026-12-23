@@ -16,9 +16,9 @@ CREATE TABLE users (
     can_change_prices INTEGER NOT NULL DEFAULT 0,
     -- Sell or take back goods at a price that is not on the list.
     can_type_prices INTEGER NOT NULL DEFAULT 0,
-    active INTEGER NOT NULL DEFAULT 1,
-    failed_logins INTEGER NOT NULL DEFAULT 0,
-    locked_until INTEGER NOT NULL DEFAULT 0
+    -- Take back goods without a voucher, or from a sale outside the shop's history.
+    can_take_old_returns INTEGER NOT NULL DEFAULT 0,
+    active INTEGER NOT NULL DEFAULT 1
 ) STRICT;
 
 CREATE TABLE user_shops (
@@ -67,7 +67,7 @@ CREATE TABLE products (
 CREATE TABLE prices (
     product_id INTEGER NOT NULL REFERENCES products(id),
     level INTEGER NOT NULL CHECK (level BETWEEN 1 AND 5),
-    price_cents INTEGER NOT NULL CHECK (price_cents >= 0),
+    price_cents INTEGER NOT NULL CHECK (price_cents > 0),
     PRIMARY KEY (product_id, level)
 ) STRICT, WITHOUT ROWID;
 
@@ -76,7 +76,8 @@ CREATE TABLE price_changes (
     product_id INTEGER NOT NULL REFERENCES products(id),
     level INTEGER NOT NULL,
     old_cents INTEGER,
-    new_cents INTEGER NOT NULL,
+    -- Empty when the price was removed.
+    new_cents INTEGER,
     user_id INTEGER NOT NULL REFERENCES users(id),
     created_at INTEGER NOT NULL
 ) STRICT;
@@ -98,13 +99,14 @@ CREATE TABLE stock_moves (
     shop_id INTEGER NOT NULL REFERENCES shops(id),
     product_id INTEGER NOT NULL REFERENCES products(id),
     business_date TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('sale', 'return', 'purchase', 'opening', 'count', 'void')),
+    kind TEXT NOT NULL CHECK (kind IN ('sale', 'return', 'purchase', 'opening', 'count', 'void', 'transfer')),
     ref_id INTEGER,
     qty INTEGER NOT NULL,
     value_cents INTEGER NOT NULL,
     user_id INTEGER NOT NULL REFERENCES users(id)
 ) STRICT;
 CREATE INDEX stock_moves_product ON stock_moves(product_id, id);
+CREATE INDEX stock_moves_ref ON stock_moves(kind, ref_id);
 CREATE INDEX stock_moves_count ON stock_moves(shop_id, business_date) WHERE kind = 'count';
 
 CREATE TABLE sales (
@@ -150,6 +152,7 @@ CREATE TABLE sale_returns (
     cost_cents INTEGER NOT NULL,
     refund_cents INTEGER NOT NULL
 ) STRICT;
+CREATE INDEX sale_returns_sale ON sale_returns(sale_id);
 CREATE INDEX sale_returns_shop_date ON sale_returns(shop_id, business_date);
 
 CREATE TABLE sale_return_lines (
@@ -163,6 +166,7 @@ CREATE TABLE sale_return_lines (
 ) STRICT;
 
 CREATE INDEX sale_return_lines_return ON sale_return_lines(return_id);
+CREATE INDEX sale_return_lines_sale_line ON sale_return_lines(sale_line_id);
 
 CREATE TABLE receipts (
     id INTEGER PRIMARY KEY,
@@ -171,8 +175,10 @@ CREATE TABLE receipts (
     sale_id INTEGER NOT NULL REFERENCES sales(id),
     user_id INTEGER NOT NULL REFERENCES users(id),
     business_date TEXT NOT NULL,
-    amount_cents INTEGER NOT NULL CHECK (amount_cents > 0)
+    amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+    voided INTEGER NOT NULL DEFAULT 0
 ) STRICT;
+CREATE INDEX receipts_sale ON receipts(sale_id);
 CREATE INDEX receipts_shop_date ON receipts(shop_id, business_date);
 
 CREATE TABLE purchases (
@@ -200,6 +206,28 @@ CREATE TABLE purchase_lines (
 ) STRICT;
 CREATE INDEX purchase_lines_purchase ON purchase_lines(purchase_id);
 
+-- Goods sent from one shop to another. They arrive at once, at the sender's cost.
+CREATE TABLE transfers (
+    id INTEGER PRIMARY KEY,
+    number TEXT NOT NULL UNIQUE,
+    shop_id INTEGER NOT NULL REFERENCES shops(id),
+    to_shop_id INTEGER NOT NULL REFERENCES shops(id),
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    business_date TEXT NOT NULL,
+    CHECK (shop_id <> to_shop_id)
+) STRICT;
+CREATE INDEX transfers_from ON transfers(shop_id, business_date);
+CREATE INDEX transfers_to ON transfers(to_shop_id, business_date);
+
+CREATE TABLE transfer_lines (
+    id INTEGER PRIMARY KEY,
+    transfer_id INTEGER NOT NULL REFERENCES transfers(id),
+    product_id INTEGER NOT NULL REFERENCES products(id),
+    qty INTEGER NOT NULL CHECK (qty > 0),
+    cost_cents INTEGER NOT NULL
+) STRICT;
+CREATE INDEX transfer_lines_transfer ON transfer_lines(transfer_id);
+
 CREATE TABLE expenses (
     id INTEGER PRIMARY KEY,
     number TEXT NOT NULL UNIQUE,
@@ -216,7 +244,7 @@ CREATE INDEX expenses_shop_date ON expenses(shop_id, business_date);
 -- Who undid what, and why.
 CREATE TABLE voids (
     id INTEGER PRIMARY KEY,
-    kind TEXT NOT NULL CHECK (kind IN ('purchase', 'expense')),
+    kind TEXT NOT NULL CHECK (kind IN ('purchase', 'expense', 'receipt')),
     ref_id INTEGER NOT NULL,
     user_id INTEGER NOT NULL REFERENCES users(id),
     reason TEXT NOT NULL,
@@ -233,10 +261,8 @@ CREATE TABLE counters (
 
 -- A retried request with the same key returns the first answer and posts nothing.
 CREATE TABLE requests (
-    user_id INTEGER NOT NULL REFERENCES users(id),
-    key TEXT NOT NULL,
+    key TEXT PRIMARY KEY,
     fingerprint TEXT NOT NULL,
     response TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    PRIMARY KEY (user_id, key)
+    created_at INTEGER NOT NULL
 ) STRICT, WITHOUT ROWID;

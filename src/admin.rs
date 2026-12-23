@@ -1,5 +1,7 @@
 //! Owner-only setup: shops, staff and stock corrections.
 
+use std::collections::BTreeSet;
+
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
@@ -8,9 +10,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::App;
-use crate::auth::{Session, hash_password, password_matches};
+use crate::auth::{Session, hash_password, password_job, password_matches};
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
+use crate::guesses::Client;
 use crate::money;
 use crate::parties::required;
 use crate::products::{self, Source};
@@ -50,19 +53,28 @@ pub async fn update_shop(
 ) -> ApiResult<Json<Value>> {
     session.require_owner()?;
     let (code, name, days, level) = input.checked()?;
-    app.db
-        .write(move |db| {
-            let changed = db.execute(
-                "UPDATE shops SET code = ?2, name = ?3, history_days = ?4, default_price_level = ?5
+    app.write_as(session, move |db, _| {
+        // Old voucher numbers carry the code, so giving it away would repeat them.
+        let in_use: bool = db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM counters c JOIN shops s ON s.id = c.shop_id
+                                WHERE s.id = ?1 AND s.code <> ?2)",
+            params![id, code],
+            |row| row.get(0),
+        )?;
+        if in_use {
+            return Err(ApiError::conflict("shop_code_in_use"));
+        }
+        let changed = db.execute(
+            "UPDATE shops SET code = ?2, name = ?3, history_days = ?4, default_price_level = ?5
                  WHERE id = ?1",
-                params![id, code, name, days, level],
-            )?;
-            if changed == 0 {
-                return Err(ApiError::not_found());
-            }
-            Ok(Json(json!({ "id": id })))
-        })
-        .await
+            params![id, code, name, days, level],
+        )?;
+        if changed == 0 {
+            return Err(ApiError::not_found());
+        }
+        Ok(Json(json!({ "id": id })))
+    })
+    .await
 }
 
 pub async fn create_shop(
@@ -72,8 +84,7 @@ pub async fn create_shop(
 ) -> ApiResult<Json<Value>> {
     session.require_owner()?;
     let (code, name, days, level) = input.checked()?;
-    app.db
-        .write(move |db| {
+    app.write_as(session, move |db, _| {
             db.execute(
                 "INSERT INTO shops (code, name, history_days, default_price_level) VALUES (?1, ?2, ?3, ?4)",
                 params![code, name, days, level],
@@ -113,6 +124,8 @@ pub struct NewStaff {
     can_change_prices: bool,
     #[serde(default)]
     can_type_prices: bool,
+    #[serde(default)]
+    can_take_old_returns: bool,
 }
 
 pub async fn create_staff(
@@ -123,21 +136,15 @@ pub async fn create_staff(
     session.require_owner()?;
     let username = required(&input.username, "username_required")?;
     let password = input.password;
-    let hash = {
-        let _turn = app.logins.acquire().await.map_err(ApiError::internal)?;
-        tokio::task::spawn_blocking(move || hash_password(&password))
-            .await
-            .map_err(ApiError::internal)??
-    };
-    app.db
-        .write(move |db| {
+    let hash = password_job(&app, move || hash_password(&password)).await?;
+    app.write_as(session, move |db, _| {
             db.execute(
-                "INSERT INTO users (username, password_hash, role, can_change_prices, can_type_prices)
-                 VALUES (?1, ?2, 'staff', ?3, ?4)",
-                params![username, hash, input.can_change_prices, input.can_type_prices],
+                "INSERT INTO users (username, password_hash, role, can_change_prices, can_type_prices, can_take_old_returns)
+                 VALUES (?1, ?2, 'staff', ?3, ?4, ?5)",
+                params![username, hash, input.can_change_prices, input.can_type_prices, input.can_take_old_returns],
             )?;
             let id = db.last_insert_rowid();
-            for shop in input.shop_ids {
+            for shop in BTreeSet::from_iter(input.shop_ids) {
                 db.execute(
                     "INSERT INTO user_shops (user_id, shop_id) VALUES (?1, ?2)",
                     [id, shop],
@@ -155,6 +162,7 @@ pub struct StaffUpdate {
     shop_ids: Vec<i64>,
     can_change_prices: bool,
     can_type_prices: bool,
+    can_take_old_returns: bool,
     active: bool,
 }
 
@@ -165,25 +173,34 @@ pub async fn update_staff(
     Json(input): Json<StaffUpdate>,
 ) -> ApiResult<Json<Value>> {
     session.require_owner()?;
-    app.db
-        .write(move |db| {
-            let changed = db.execute(
-                "UPDATE users SET can_change_prices = ?2, active = ?3, can_type_prices = ?4 WHERE id = ?1 AND role = 'staff'",
-                params![input.user_id, input.can_change_prices, input.active, input.can_type_prices],
+    app.write_as(session, move |db, _| {
+        let changed = db.execute(
+            "UPDATE users SET can_change_prices = ?2, active = ?3, can_type_prices = ?4,
+                     can_take_old_returns = ?5 WHERE id = ?1 AND role = 'staff'",
+            params![
+                input.user_id,
+                input.can_change_prices,
+                input.active,
+                input.can_type_prices,
+                input.can_take_old_returns
+            ],
+        )?;
+        if changed == 0 {
+            return Err(ApiError::not_found());
+        }
+        if !input.active {
+            db.execute("DELETE FROM sessions WHERE user_id = ?1", [input.user_id])?;
+        }
+        db.execute("DELETE FROM user_shops WHERE user_id = ?1", [input.user_id])?;
+        for shop in BTreeSet::from_iter(input.shop_ids) {
+            db.execute(
+                "INSERT INTO user_shops (user_id, shop_id) VALUES (?1, ?2)",
+                [input.user_id, shop],
             )?;
-            if changed == 0 {
-                return Err(ApiError::not_found());
-            }
-            db.execute("DELETE FROM user_shops WHERE user_id = ?1", [input.user_id])?;
-            for shop in input.shop_ids {
-                db.execute(
-                    "INSERT INTO user_shops (user_id, shop_id) VALUES (?1, ?2)",
-                    [input.user_id, shop],
-                )?;
-            }
-            Ok(Json(json!({ "id": input.user_id })))
-        })
-        .await
+        }
+        Ok(Json(json!({ "id": input.user_id })))
+    })
+    .await
 }
 
 pub async fn list_staff(State(app): State<App>, session: Session) -> ApiResult<Json<Value>> {
@@ -192,7 +209,7 @@ pub async fn list_staff(State(app): State<App>, session: Session) -> ApiResult<J
         .read(|db| {
             let mut staff: Vec<Value> = db
                 .prepare(
-                    "SELECT id, username, can_change_prices, can_type_prices, active
+                    "SELECT id, username, can_change_prices, can_type_prices, active, can_take_old_returns
                      FROM users WHERE role = 'staff' ORDER BY username",
                 )?
                 .query_map([], |row| {
@@ -202,6 +219,7 @@ pub async fn list_staff(State(app): State<App>, session: Session) -> ApiResult<J
                         "can_change_prices": row.get::<_, bool>(2)?,
                         "can_type_prices": row.get::<_, bool>(3)?,
                         "active": row.get::<_, bool>(4)?,
+                        "can_take_old_returns": row.get::<_, bool>(5)?,
                     }))
                 })?
                 .collect::<Result<_, _>>()?;
@@ -233,6 +251,7 @@ pub struct NewPassword {
 pub async fn set_password(
     State(app): State<App>,
     session: Session,
+    Client(client): Client,
     Json(input): Json<NewPassword>,
 ) -> ApiResult<Json<Value>> {
     let user = input.user_id.unwrap_or(session.user_id);
@@ -240,35 +259,57 @@ pub async fn set_password(
     if !own {
         session.require_owner()?;
     }
-    let _turn = app.logins.acquire().await.map_err(ApiError::internal)?;
-    let stored: String = app
+    let (username, stored): (String, String) = app
         .db
         .read(move |db| {
             db.query_row(
-                "SELECT password_hash FROM users WHERE id = ?1",
+                "SELECT username, password_hash FROM users WHERE id = ?1",
                 [user],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?
             .ok_or_else(ApiError::not_found)
         })
         .await?;
-    let hash = tokio::task::spawn_blocking(move || {
-        if own && !password_matches(&input.current_password.unwrap_or_default(), &stored) {
-            return Err(ApiError::forbidden());
+    let guesses = app.guesses.clone();
+    let hash = password_job(&app, move || {
+        if own {
+            let current = input.current_password.unwrap_or_default();
+            guesses.check(client, &username, || password_matches(&current, &stored))?;
         }
         hash_password(&input.password)
     })
+    .await?;
+    app.write_as(session, move |db, _| {
+        store_password(db, user, &hash)?;
+        Ok(Json(json!({ "user_id": user })))
+    })
     .await
-    .map_err(ApiError::internal)??;
+}
+
+fn store_password(db: &Connection, user: i64, hash: &str) -> ApiResult<()> {
+    db.execute(
+        "UPDATE users SET password_hash = ?2 WHERE id = ?1",
+        params![user, hash],
+    )?;
+    db.execute("DELETE FROM sessions WHERE user_id = ?1", [user])?;
+    Ok(())
+}
+
+/// For someone at the server, such as an owner who forgot their password.
+pub async fn reset_password(app: &App, username: &str, password: &str) -> ApiResult<()> {
+    let (username, hash) = (username.trim().to_owned(), hash_password(password)?);
     app.db
         .write(move |db| {
-            db.execute(
-                "UPDATE users SET password_hash = ?2, failed_logins = 0, locked_until = 0 WHERE id = ?1",
-                params![user, hash],
-            )?;
-            db.execute("DELETE FROM sessions WHERE user_id = ?1", [user])?;
-            Ok(Json(json!({ "user_id": user })))
+            let user = db
+                .query_row(
+                    "SELECT id FROM users WHERE username = ?1",
+                    [username],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or_else(ApiError::not_found)?;
+            store_password(db, user, &hash)
         })
         .await
 }

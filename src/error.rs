@@ -58,7 +58,9 @@ impl From<rusqlite::Error> for ApiError {
         use rusqlite::ffi;
         if let rusqlite::Error::SqliteFailure(failure, _) = &error {
             match failure.extended_code {
-                ffi::SQLITE_CONSTRAINT_UNIQUE => return Self::conflict("already_exists"),
+                ffi::SQLITE_CONSTRAINT_UNIQUE | ffi::SQLITE_CONSTRAINT_PRIMARYKEY => {
+                    return Self::conflict("already_exists");
+                }
                 ffi::SQLITE_CONSTRAINT_FOREIGNKEY => return Self::invalid("unknown_reference"),
                 _ => {}
             }

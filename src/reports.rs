@@ -9,8 +9,9 @@ use crate::App;
 use crate::auth::Session;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
+use crate::history::object;
 use crate::money;
-use crate::parties::required;
+use crate::parties::{optional, required};
 use crate::sales::checked_date;
 use crate::vouchers::{next_number, parse, post_once};
 
@@ -33,6 +34,7 @@ pub async fn add_expense(
     post_once(&app, session, &headers, "expense", body, move |db, session| {
         let shop = session.shop()?;
         let category = required(&input.category, "category_required")?;
+        let note = optional(Some(&input.note), 500)?.unwrap_or_default();
         let amount = money::check_cents(input.amount_cents)?;
         if amount == 0 {
             return Err(ApiError::invalid("invalid_amount"));
@@ -43,7 +45,7 @@ pub async fn add_expense(
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 number, shop, session.user_id, clock::text(clock::today()), category,
-                input.note.trim(), amount
+                note, amount
             ],
         )?;
         Ok(json!({ "id": db.last_insert_rowid(), "number": number }))
@@ -62,6 +64,8 @@ pub struct Period {
     from: Option<String>,
     to: Option<String>,
 }
+
+const VALID_AMOUNT: &str = "CASE WHEN voided THEN 0 ELSE amount_cents END";
 
 /// Adds up `column` for one shop between two dates, both included.
 fn total(
@@ -95,7 +99,7 @@ pub async fn today(
             let sum = |table, column| total(db, table, column, shop, &day, &day);
             let sales = sum("sales", "total_cents")?;
             let returns = sum("sale_returns", "total_cents")?;
-            let received = sum("receipts", "amount_cents")?;
+            let received = sum("receipts", VALID_AMOUNT)?;
             let refunded = sum("sale_returns", "refund_cents")?;
             Ok(Json(json!({
                 "date": day,
@@ -108,7 +112,7 @@ pub async fn today(
                 "refunded_cents": refunded,
                 "net_received_cents": received - refunded,
                 "due_from_today_cents": sum("sales", "total_cents - returned_cents - paid_cents")?,
-                "expenses_cents": sum("expenses", "CASE WHEN voided THEN 0 ELSE amount_cents END")?,
+                "expenses_cents": sum("expenses", VALID_AMOUNT)?,
             })))
         })
         .await
@@ -138,8 +142,13 @@ pub async fn profit(
                     "sales",
                     "(SELECT SUM(cost_cents) FROM sale_lines WHERE sale_id = sales.id)",
                 )? - sum("sale_returns", "cost_cents")?;
-                let expenses = sum("expenses", "CASE WHEN voided THEN 0 ELSE amount_cents END")?;
-                let count_changes = sum("stock_moves", "CASE WHEN kind = 'count' THEN value_cents ELSE 0 END")?;
+                let expenses = sum("expenses", VALID_AMOUNT)?;
+                let count_changes: i64 = db
+                    .prepare_cached(
+                        "SELECT COALESCE(SUM(value_cents), 0) FROM stock_moves
+                         WHERE kind = 'count' AND shop_id = ?1 AND business_date BETWEEN ?2 AND ?3",
+                    )?
+                    .query_row(params![shop, from, to], |row| row.get(0))?;
                 rows.push(json!({
                     "shop_id": shop,
                     "shop": name,
@@ -149,10 +158,31 @@ pub async fn profit(
                     "expenses_cents": expenses,
                     "stock_count_changes_cents": count_changes,
                     "net_profit_cents": net_sales - cost - expenses + count_changes,
-                    "net_received_cents": sum("receipts", "amount_cents")? - sum("sale_returns", "refund_cents")?,
+                    "net_received_cents": sum("receipts", VALID_AMOUNT)? - sum("sale_returns", "refund_cents")?,
                 }));
             }
             Ok(Json(json!({ "from": from, "to": to, "shops": rows })))
+        })
+        .await
+}
+
+/// Owner only. Who owes how much, to which shop, and since when.
+pub async fn debts(State(app): State<App>, session: Session) -> ApiResult<Json<Value>> {
+    session.require_owner()?;
+    app.db
+        .read(|db| {
+            let rows: Vec<Value> = db
+                .prepare_cached(
+                    "SELECT s.customer_id, c.name AS customer, c.phone, s.shop_id, h.name AS shop,
+                            COUNT(*) AS vouchers, MIN(s.business_date) AS oldest,
+                            SUM(s.total_cents - s.returned_cents - s.paid_cents) AS due_cents
+                     FROM sales s JOIN customers c ON c.id = s.customer_id JOIN shops h ON h.id = s.shop_id
+                     WHERE s.paid_cents < s.total_cents - s.returned_cents
+                     GROUP BY s.customer_id, s.shop_id ORDER BY due_cents DESC LIMIT 500",
+                )?
+                .query_map([], object)?
+                .collect::<Result<_, _>>()?;
+            Ok(Json(json!(rows)))
         })
         .await
 }

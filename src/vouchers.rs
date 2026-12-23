@@ -24,7 +24,8 @@ pub fn next_number(db: &Connection, shop: i64, kind: &str) -> ApiResult<String> 
 }
 
 /// Posts a voucher once. The caller sends an `Idempotency-Key`; sending the same
-/// key again returns the stored answer, even if the first reply was lost.
+/// key again returns the stored answer, even if the first reply was lost or a
+/// colleague in the same shop resends it.
 pub async fn post_once<F>(
     app: &App,
     session: Session,
@@ -46,39 +47,33 @@ where
         "{route}\n{:?}\n{body}",
         session.shop().ok()
     )));
-    app.db
-        .write(move |db| {
-            let earlier: Option<(String, String)> = db
-                .prepare_cached(
-                    "SELECT fingerprint, response FROM requests WHERE user_id = ?1 AND key = ?2",
-                )?
-                .query_row(params![session.user_id, key], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })
-                .optional()?;
-            if let Some((seen, response)) = earlier {
-                if seen != fingerprint {
-                    return Err(ApiError::conflict("idempotency_key_reused"));
-                }
-                return serde_json::from_str(&response)
-                    .map(axum::Json)
-                    .map_err(ApiError::internal);
+    app.write_as(session, move |db, session| {
+        let earlier: Option<(String, String)> = db
+            .prepare_cached("SELECT fingerprint, response FROM requests WHERE key = ?1")?
+            .query_row([&key], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        if let Some((seen, response)) = earlier {
+            if seen != fingerprint {
+                return Err(ApiError::conflict("idempotency_key_reused"));
             }
-            let response = work(db, &session)?;
-            db.prepare_cached(
-                "INSERT INTO requests (user_id, key, fingerprint, response, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-            )?
-            .execute(params![
-                session.user_id,
-                key,
-                fingerprint,
-                response.to_string(),
-                clock::now()
-            ])?;
-            Ok(axum::Json(response))
-        })
-        .await
+            return serde_json::from_str(&response)
+                .map(axum::Json)
+                .map_err(ApiError::internal);
+        }
+        let response = work(db, session)?;
+        db.prepare_cached(
+            "INSERT INTO requests (key, fingerprint, response, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+        )?
+        .execute(params![
+            key,
+            fingerprint,
+            response.to_string(),
+            clock::now()
+        ])?;
+        Ok(axum::Json(response))
+    })
+    .await
 }
 
 pub fn parse<T: serde::de::DeserializeOwned>(body: &Value) -> ApiResult<T> {

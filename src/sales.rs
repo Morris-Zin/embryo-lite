@@ -23,8 +23,12 @@ struct NewSale {
     /// Price number for the whole voucher. A line can still name its own.
     price_level: Option<i64>,
     lines: Vec<NewSaleLine>,
-    /// Money taken now. The rest stays on the customer's account.
+    /// Money taken now.
     paid_cents: i64,
+    /// What the till says is still owed. If a price changed since the till showed it,
+    /// the sale is refused instead of quietly creating a debt.
+    #[serde(default)]
+    due_cents: i64,
 }
 
 #[derive(Deserialize)]
@@ -67,6 +71,15 @@ fn post_sale(db: &Connection, session: &Session, input: NewSale) -> ApiResult<Va
     let mut priced = Vec::with_capacity(input.lines.len());
     for line in &input.lines {
         let qty = money::check_qty(line.qty)?;
+        let active: bool = db
+            .prepare_cached("SELECT active FROM products WHERE id = ?1")?
+            .query_row([line.product_id], |row| row.get(0))
+            .optional()?
+            .ok_or_else(|| ApiError::invalid("unknown_reference"))?;
+        if !active {
+            return Err(ApiError::invalid("product_off_sale")
+                .with(json!({ "product_id": line.product_id })));
+        }
         let level = line
             .price_level
             .or(input.price_level)
@@ -88,7 +101,11 @@ fn post_sale(db: &Connection, session: &Session, input: NewSale) -> ApiResult<Va
     if paid > total {
         return Err(ApiError::invalid("paid_more_than_total"));
     }
-    if paid < total && input.customer_id.is_none() {
+    let due = total - paid;
+    if due != input.due_cents {
+        return Err(ApiError::conflict("total_changed").with(json!({ "total_cents": total })));
+    }
+    if due > 0 && input.customer_id.is_none() {
         return Err(ApiError::invalid("credit_needs_customer"));
     }
 
@@ -133,7 +150,7 @@ fn post_sale(db: &Connection, session: &Session, input: NewSale) -> ApiResult<Va
     }
     Ok(json!({
         "id": sale, "number": number, "total_cents": total,
-        "paid_cents": paid, "due_cents": total - paid,
+        "paid_cents": paid, "due_cents": due,
     }))
 }
 
@@ -215,8 +232,8 @@ impl Sale {
             .ok_or_else(ApiError::not_found)
     }
 
-    /// A debt can be paid long after the sale left the caller's history.
-    fn payable(db: &Connection, session: &Session, id: i64) -> ApiResult<Self> {
+    /// A sale of the caller's own shop, however old.
+    fn own(db: &Connection, session: &Session, id: i64) -> ApiResult<Self> {
         let sql = format!("{} WHERE s.id = ?1 AND s.shop_id = ?2", Self::SELECT);
         db.prepare_cached(&sql)?
             .query_row([id, session.shop()?], Self::from_row)
@@ -224,17 +241,34 @@ impl Sale {
             .ok_or_else(ApiError::not_found)
     }
 
-    /// Returns can only be posted by the shop that made the sale.
-    fn postable(db: &Connection, session: &Session, id: i64) -> ApiResult<Self> {
-        let sale = Self::visible(db, session, id)?;
-        let shop: i64 = db.query_row("SELECT shop_id FROM sales WHERE id = ?1", [id], |row| {
-            row.get(0)
-        })?;
-        if shop != session.shop()? {
-            return Err(ApiError::invalid("sale_from_another_shop"));
+    /// Goods come back to the shop that sold them. Older sales need the extra right.
+    fn returnable(db: &Connection, session: &Session, id: i64) -> ApiResult<Self> {
+        let sale = Self::own(db, session, id)?;
+        if !session.can_take_old_returns
+            && sale.date < session.earliest_visible(db, session.shop()?)?
+        {
+            return Err(ApiError::not_found());
         }
         Ok(sale)
     }
+}
+
+/// Finds one older sale by the number on the customer's receipt, to take goods back.
+pub async fn find_for_return(
+    State(app): State<App>,
+    session: Session,
+    Path(number): Path<String>,
+) -> ApiResult<Json<Value>> {
+    app.db
+        .read(move |db| {
+            let id = db
+                .prepare_cached("SELECT id FROM sales WHERE number = ?1")?
+                .query_row([number], |row| row.get(0))
+                .optional()?
+                .ok_or_else(ApiError::not_found)?;
+            with_lines(db, &Sale::returnable(db, &session, id)?).map(Json)
+        })
+        .await
 }
 
 pub fn checked_date(value: Option<&str>, fallback: String) -> ApiResult<String> {
@@ -303,34 +337,23 @@ pub async fn show(
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     app.db
-        .read(move |db| {
-            let sale = Sale::visible(db, &session, id)?;
-            let lines: Vec<Value> = db
-                .prepare_cached(
-                    "SELECT l.id, l.product_id, p.code, p.name, p.sale_unit, l.qty,
-                            l.unit_price_cents, l.amount_cents, l.returned_qty
-                     FROM sale_lines l JOIN products p ON p.id = l.product_id
-                     WHERE l.sale_id = ?1 ORDER BY l.id",
-                )?
-                .query_map([id], |row| {
-                    Ok(json!({
-                        "id": row.get::<_, i64>(0)?,
-                        "product_id": row.get::<_, i64>(1)?,
-                        "code": row.get::<_, String>(2)?,
-                        "name": row.get::<_, String>(3)?,
-                        "unit": row.get::<_, String>(4)?,
-                        "qty": row.get::<_, i64>(5)?,
-                        "unit_price_cents": row.get::<_, i64>(6)?,
-                        "amount_cents": row.get::<_, i64>(7)?,
-                        "returned_qty": row.get::<_, i64>(8)?,
-                    }))
-                })?
-                .collect::<Result<_, _>>()?;
-            let mut result = sale.json();
-            result["lines"] = json!(lines);
-            Ok(Json(result))
-        })
+        .read(move |db| with_lines(db, &Sale::visible(db, &session, id)?).map(Json))
         .await
+}
+
+fn with_lines(db: &Connection, sale: &Sale) -> ApiResult<Value> {
+    let lines: Vec<Value> = db
+        .prepare_cached(
+            "SELECT l.id, l.product_id, p.code, p.name, p.sale_unit AS unit, l.qty,
+                    l.unit_price_cents, l.amount_cents, l.returned_qty
+             FROM sale_lines l JOIN products p ON p.id = l.product_id
+             WHERE l.sale_id = ?1 ORDER BY l.id",
+        )?
+        .query_map([sale.id], object)?
+        .collect::<Result<_, _>>()?;
+    let mut result = sale.json();
+    result["lines"] = json!(lines);
+    Ok(result)
 }
 
 #[derive(Deserialize)]
@@ -349,7 +372,7 @@ pub async fn pay(
     let input: NewReceipt = parse(&body)?;
     let route = format!("receipt/{id}");
     post_once(&app, session, &headers, &route, body, move |db, session| {
-        let sale = Sale::payable(db, session, id)?;
+        let sale = Sale::own(db, session, id)?;
         let amount = money::check_cents(input.amount_cents)?;
         if amount == 0 {
             return Err(ApiError::invalid("invalid_amount"));
@@ -440,7 +463,7 @@ fn post_linked_return(
     lines: &[LinkedLine],
 ) -> ApiResult<Value> {
     check_lines(lines)?;
-    let sale = Sale::postable(db, session, sale_id)?;
+    let sale = Sale::returnable(db, session, sale_id)?;
     let mut returned = Vec::with_capacity(lines.len());
     for line in lines {
         let qty = money::check_qty(line.qty)?;
@@ -501,12 +524,28 @@ fn post_unlinked_return(
     customer: i64,
     lines: &[UnlinkedLine],
 ) -> ApiResult<Value> {
+    if !session.can_take_old_returns {
+        return Err(ApiError::forbidden());
+    }
     check_lines(lines)?;
     let shop = session.shop()?;
+    let owes: bool = db
+        .prepare_cached(
+            "SELECT 1 FROM sales WHERE customer_id = ?1 AND shop_id = ?2
+               AND paid_cents < total_cents - returned_cents",
+        )?
+        .exists([customer, shop])?;
+    if owes {
+        // Cash back here would leave the debt standing. The sale's own return clears it first.
+        return Err(ApiError::conflict("customer_has_unpaid_sales"));
+    }
     let mut returned = Vec::with_capacity(lines.len());
     for line in lines {
         let qty = money::check_qty(line.qty)?;
-        // Without a voucher to check against, staff can refund at most the highest list price.
+        if line.unit_price_cents <= 0 {
+            return Err(ApiError::invalid("invalid_amount"));
+        }
+        // There is no voucher to check against, so the highest list price is the limit.
         let highest = products::prices(db, line.product_id)?.into_values().max();
         if !session.can_type_prices && highest.is_none_or(|price| line.unit_price_cents > price) {
             return Err(ApiError::new(StatusCode::FORBIDDEN, "price_not_allowed")
