@@ -865,7 +865,12 @@ async fn run(seed: u64, seen: &mut Seen) {
 #[tokio::test]
 async fn the_server_agrees_with_the_reference_model() {
     let mut seen = Seen::new();
-    for seed in SEEDS {
+    // For a longer search, set MODEL_SEEDS to a range such as 1000..1200.
+    let extra = std::env::var("MODEL_SEEDS").map_or(0..0, |range| {
+        let (start, end) = range.split_once("..").expect("a range");
+        start.parse().unwrap()..end.parse().unwrap()
+    });
+    for seed in SEEDS.into_iter().chain(extra) {
         run(seed, &mut seen).await;
     }
     let both = [

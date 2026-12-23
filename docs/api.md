@@ -1,0 +1,197 @@
+# API guide
+
+Requests and replies are JSON. Amounts are whole cents (`150000` is 1,500 kyat). Quantities are whole units. Dates are `YYYY-MM-DD` in Myanmar time.
+
+## Signing in
+
+`POST /login` with `{"username", "password", "shop_id"}` returns `{"token", "shop_id"}`. Send the token as `Authorization: Bearer <token>`. It lasts 16 hours.
+
+`shop_id` can be left out by staff with one shop. Staff with several get `choose_a_shop` and the list to choose from. The owner can leave it out, but needs one to post vouchers.
+
+| Route | Notes |
+|---|---|
+| `GET /health` | Answers `ok`. No sign-in needed |
+| `POST /logout` | |
+| `GET /me` | Who is signed in, their shop and rights |
+| `PUT /password` | `{"current_password", "password"}`. The owner can send `{"user_id", "password"}` for someone else |
+
+## Errors
+
+Every error is `{"error": "<code>", "detail": ...}`. Show your own text for each code.
+
+| Status | Meaning |
+|---|---|
+| 401 | Not signed in, or access was removed |
+| 403 | Not allowed |
+| 404 | Does not exist, or is outside your shop or history |
+| 409 | Conflicts with current data, such as `not_enough_stock` |
+| 422 | The request itself is wrong |
+| 429 | Too many wrong passwords. Wait a minute |
+
+## Posting vouchers safely
+
+Routes marked **key** need an `Idempotency-Key` header of 8 to 100 characters.
+
+1. Make a new random key when staff press Save.
+2. If no reply arrives, send the same request with the same key until one does.
+3. Never make a new key for a voucher whose outcome is unknown.
+
+A key that was used for different content is refused with `idempotency_key_reused`.
+
+## Selling
+
+| Route | Body |
+|---|---|
+| `POST /sales` **key** | `customer_id`, `price_level`, `lines`, `paid_cents`, `due_cents` |
+| `GET /sales` | List. See [Lists](#lists) |
+| `GET /sales/{id}` | One sale with its lines |
+| `POST /sales/{id}/receipts` **key** | `{"amount_cents"}`, for money paid later |
+| `GET /customers/{id}/unpaid` | What this customer still owes this shop |
+| `GET /receipts` | List |
+| `POST /receipts/{id}/void` **key** | Owner. `{"reason"}` |
+
+```json
+{
+  "customer_id": 12,
+  "price_level": 2,
+  "lines": [{ "product_id": 7, "qty": 3 }],
+  "paid_cents": 100000,
+  "due_cents": 20000
+}
+```
+
+- The price comes from `price_level` on the line, then on the sale, then the shop's default.
+- A line can carry `unit_price_cents` instead. It must be one of the product's listed prices, unless the person has `can_type_prices`.
+- `paid_cents` plus `due_cents` must equal the total the server calculates. If not, the reply is `total_changed` with the right total. This stops a price change from becoming a debt nobody noticed. Leave out `due_cents` for a fully paid sale.
+- A sale with money due needs a customer.
+- Stock comes from the shop the person signed in to. A sale is refused if the shop holds too little.
+
+## Returns
+
+| Route | Body |
+|---|---|
+| `POST /returns` **key** | One of the two forms below |
+| `GET /returns`, `GET /returns/{id}` | |
+| `GET /sales/by-number/{number}` | Finds the sale printed on a customer's receipt |
+
+```json
+{ "sale_id": 90, "lines": [{ "sale_line_id": 301, "qty": 1 }] }
+```
+
+```json
+{ "customer_id": 12, "lines": [{ "product_id": 7, "qty": 1, "unit_price_cents": 40000 }] }
+```
+
+- Use the first form whenever the sale is known. It uses the original price and refuses more than was sold.
+- A return first lowers what the customer still owes. `refund_cents` in the reply is the cash to hand back.
+- `can_take_old_returns` is needed for a sale outside the shop's history, and for the second form.
+- The second form is refused while the customer owes money to the shop.
+
+## Products
+
+| Route | Body |
+|---|---|
+| `GET /products?q=` | An exact code or barcode comes back alone with `"exact": true`. Otherwise up to 30 similar products |
+| `POST /products` | `code`, `barcode`, `name`, `brand`, `group`, `subgroup`, `sale_unit`, `purchase_unit`, `units_per_purchase_unit`, `prices`, `active` |
+| `PUT /products/{id}` | The same fields. Replaces everything except prices that are left out. Needs `can_change_prices` |
+| `PUT /products/{id}/prices` | `{"1": 50000, "4": null}`. Only the levels given change. `null` or `0` removes one. Needs `can_change_prices` |
+| `GET /products/{id}/prices` | Owner. Who changed which price, and when |
+| `GET /products/{id}/stock` | Quantity in every shop |
+| `POST /stock-adjustments` **key** | Owner. `shop_id`, `product_id`, `reason`, `qty_change`, `unit_cost_cents` |
+
+Do not sell a result with `"active": false`: it is off sale. Do not pick a result with `"exact": false` without asking.
+
+`reason` is `opening` for stock held before this system, or `count` for a counting difference. Only `count` changes profit. Added stock needs `unit_cost_cents`.
+
+## Customers and suppliers
+
+| Route | Body |
+|---|---|
+| `GET /parties/customers?q=` | Searches names, or phones when `q` has no letters |
+| `POST /parties/customers` | `name`, `phone`, `address`, `allow_duplicate` |
+| `PUT /parties/customers/{id}` | The same fields |
+
+Use `/parties/suppliers` for suppliers. A phone number already on file returns `possible_duplicate` with the matches. Send `"allow_duplicate": true` only after staff have looked at them.
+
+## Purchases and transport costs
+
+| Route | Body |
+|---|---|
+| `POST /purchases/preview` | Shows costs beside current prices. Saves nothing |
+| `POST /purchases` **key** | `supplier_id`, `lines`, `freight_cents` |
+| `GET /purchases`, `GET /purchases/{id}` | |
+| `POST /purchases/{id}/void` **key** | Owner. `{"reason", "true_unit_costs"}` |
+
+```json
+{
+  "supplier_id": 3,
+  "freight_cents": 300000,
+  "lines": [
+    { "product_id": 7, "qty": 10, "unit_price_cents": 100000, "new_prices": { "1": 160000 } },
+    { "product_id": 8, "qty": 20, "unit_price_cents": 50000 }
+  ]
+}
+```
+
+- `qty` and `unit_price_cents` are per purchase unit, such as a box. Stock rises by `qty` times `units_per_purchase_unit`.
+- Transport is shared by stock quantity. To share it by hand, put `freight_cents` on every line. The lines must add up to the voucher's `freight_cents`.
+- `new_prices` changes only the levels it names. Leave it out to keep every price.
+- If goods from a wrongly priced purchase were already sold, voiding it can answer `true_unit_cost_needed`. Send the real cost of the goods that remain, such as `"true_unit_costs": {"7": 10000}`. The difference is booked so that profit comes out right.
+
+## Moving stock between shops
+
+| Route | Body |
+|---|---|
+| `POST /transfers` **key** | `{"to_shop_id", "lines": [{"product_id", "qty"}]}` |
+| `GET /transfers`, `GET /transfers/{id}` | Sent and received |
+
+The sending shop posts it. The goods arrive at once, at the sender's cost.
+
+## Expenses and reports
+
+| Route | Notes |
+|---|---|
+| `POST /expenses` **key** | `category`, `note`, `amount_cents` |
+| `GET /expenses` | |
+| `POST /expenses/{id}/void` **key** | Owner. `{"reason"}` |
+| `GET /reports/today` | Sales, returns, money received and money due for one shop |
+| `GET /reports/profit?from=&to=&shop_id=` | Owner. Profit per shop |
+| `GET /reports/debts` | Owner. Who owes what, to which shop |
+
+Sales and money received are separate figures. A credit sale adds to the first only. A later payment adds to the second only.
+
+Transport is part of the cost of goods. Do not also enter it as an expense.
+
+## Setup
+
+These are for the owner, except `GET /shops`.
+
+| Route | Body |
+|---|---|
+| `GET /shops`, `POST /shops`, `PUT /shops/{id}` | `code`, `name`, `history_days`, `default_price_level` |
+| `GET /staff`, `POST /staff` | `username`, `password`, `shop_ids`, and the rights below |
+| `PUT /staff` | `user_id`, `shop_ids`, `active`, and all three rights |
+
+`history_days` is how many business days of vouchers staff can see. `1` means today only. A shop's `code` starts its voucher numbers and cannot change after the first one.
+
+| Right | Allows |
+|---|---|
+| `can_change_prices` | Changing products and the price list |
+| `can_type_prices` | Selling at a price that is not listed |
+| `can_take_old_returns` | Returns without a voucher, or from an older sale |
+
+All three are off for new staff. The owner has all of them.
+
+## Lists
+
+`GET /sales`, `/receipts`, `/returns`, `/purchases`, `/expenses` and `/transfers` take `from`, `to`, `shop_id` and `before_id`. Without dates they show today. They return up to 100 rows, newest first. For the next page, send the last row's `id` as `before_id`.
+
+## CSV files
+
+The first row must hold these exact column names. Columns can be in any order. Amounts are in kyat, such as `1500` or `1,500.50`.
+
+| File | Needed | Optional |
+|---|---|---|
+| products | `code`, `name`, `sale_unit` | `barcode`, `brand`, `group`, `subgroup`, `purchase_unit`, `units_per_purchase_unit`, `price1` to `price5` |
+| customers, suppliers | `name`, `phone` | `address` |
+| stock | `code`, `qty`, `unit_cost` | |

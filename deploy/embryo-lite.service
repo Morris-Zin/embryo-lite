@@ -1,0 +1,33 @@
+[Unit]
+Description=Embryo Lite shop server
+After=network.target
+
+[Service]
+User=embryo
+Group=embryo
+StateDirectory=embryo
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/embryo
+Environment=EMBRYO_DB=/var/lib/embryo/embryo.db
+Environment=EMBRYO_BIND=127.0.0.1:8088
+ExecStart=/usr/local/bin/embryo-lite serve
+Restart=always
+RestartSec=1
+MemoryMax=512M
+
+NoNewPrivileges=true
+PrivateDevices=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,9 @@
+[Unit]
+Description=Back up the shop database every night at 02:00 Myanmar time
+
+[Timer]
+OnCalendar=*-*-* 02:00:00 Asia/Yangon
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,12 @@
+#!/bin/sh
+# Makes one checked backup and keeps the newest 14.
+set -eu
+folder="${1:?give the backup folder}"
+mkdir -p "$folder"
+name="$folder/embryo-$(date -u +%Y%m%dT%H%M%SZ).db"
+rm -f "${folder:?}"/*.part
+/usr/local/bin/embryo-lite backup "$name.part"
+mv "$name.part" "$name"
+find "$folder" -maxdepth 1 -name 'embryo-*.db' | sort -r | tail -n +15 | while read -r old; do
+    rm -- "${old:?}"
+done

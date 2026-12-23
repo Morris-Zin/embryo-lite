@@ -1,0 +1,17 @@
+[Unit]
+Description=Back up the shop database
+
+[Service]
+Type=oneshot
+User=embryo
+Group=embryo
+StateDirectory=embryo
+StateDirectoryMode=0700
+Environment=EMBRYO_DB=/var/lib/embryo/embryo.db
+ExecStart=/usr/local/bin/embryo-backup /var/lib/embryo/backups
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+Nice=10
+IOSchedulingClass=idle
