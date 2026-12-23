@@ -96,7 +96,9 @@ A refused request does not use up its key. A key that was used for different con
 - A sale with money due needs a customer.
 - Stock comes from the shop the person signed in to. A sale is refused if the shop holds too little.
 - A sale cannot be voided. Correct it with a return.
-- In `GET /sales/{id}`, `due_cents` is what is owed now and `paid_cents` is the money kept after refunds. Each line has an `id`, which returns need, and a `returned_qty`.
+- In `GET /sales/{id}`, `due_cents` is what is owed now and `paid_cents` is the money kept after refunds. Each line has an `id`, which returns need, a `returned_qty`, and the product's `group` and `subgroup`.
+- A line's `price_level` is `null` when the price was typed and is not the price of the chosen number, and for sales made before this was recorded.
+- Sales have `sold_by`, the username, and `customer_phone`, in the list too. Purchases have `supplier_phone`, and `group` and `subgroup` on each line.
 - `POST /sales/{id}/receipts` returns the receipt's `number` and what is still due.
 
 ## Returns
@@ -200,7 +202,7 @@ Prices set with `new_prices` stay as they are. Change them back by hand.
 
 1. **Send.** Goods leave the sender's stock and are on the way. `requested_qty` records what was asked for. With it, `qty` can be `0` when there was none to send.
 2. **Count.** The receiving shop counts what arrived. Until then its staff see which products are coming, but not how many. Every product sent needs a count, and `0` must be typed. A forgotten one gives `count_missing` with `product_ids`. Products that are not on the voucher can be added.
-3. **Compare.** What arrived goes into the receiver's stock, up to the quantity sent, at the sender's cost. The rest shows as `missing_qty` or `extra_qty`. The receiving staff only see `"different": true` on the line, so that they look again instead of typing the expected number.
+3. **Compare.** What arrived goes into the receiver's stock, up to the quantity sent, at the sender's cost. The rest shows as `missing_qty` or `extra_qty`. A count above the quantity sent puts nothing of that product into stock until the shop counts again or the owner settles the extra. Otherwise typing a very high number would show how many were sent. The receiving staff only see `"different": true` on the line, so that they look again instead of typing the expected number.
 4. **Explain.** If goods turn up later, the shop counts again with the new total for that product. Otherwise the owner settles the difference.
 
 A count cannot go below what is already in stock. That gives `already_received`, and a stock count corrects it instead. Every count and decision stays in `events`.

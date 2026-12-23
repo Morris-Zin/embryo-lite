@@ -29,7 +29,7 @@ const RECEIPTS: &str = "SELECT v.id, v.number, v.business_date AS date, v.sale_i
     FROM receipts v JOIN sales s ON s.id = v.sale_id LEFT JOIN customers c ON c.id = s.customer_id";
 
 const PURCHASES: &str = "SELECT v.id, v.number, v.business_date AS date, v.supplier_id,
-        p.name AS supplier, v.goods_cents, v.freight_cents, v.voided
+        p.name AS supplier, p.phone AS supplier_phone, v.goods_cents, v.freight_cents, v.voided
     FROM purchases v JOIN suppliers p ON p.id = v.supplier_id";
 
 const EXPENSES: &str = "SELECT v.id, v.number, v.business_date AS date, v.category, v.note,
@@ -166,7 +166,7 @@ pub async fn show_purchase(
             let mut voucher = visible(db, &session, "purchases", PURCHASES, id)?;
             voucher["lines"] = lines(
                 db,
-                "SELECT l.id, l.product_id, p.code, p.name, p.purchase_unit, p.sale_unit,
+                "SELECT l.id, l.product_id, p.code, p.name, p.product_group AS \"group\", p.subgroup, p.purchase_unit, p.sale_unit,
                         l.purchase_qty AS qty, l.stock_qty, l.unit_price_cents, l.amount_cents, l.freight_cents,
                         l.freight_cents / l.stock_qty AS unit_freight_cents,
                         (l.amount_cents + l.freight_cents) / l.stock_qty AS landed_unit_cost_cents

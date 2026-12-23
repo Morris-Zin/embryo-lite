@@ -374,6 +374,12 @@ const CHECKS: &[(&str, &str)] = &[
                   AND product_id = l.product_id AND kind = 'miscounted'))",
     ),
     (
+        "counted goods never went into stock",
+        "SELECT COUNT(*) FROM transfer_lines
+         WHERE counted_qty > received_qty + ignored_qty
+           AND counted_qty - received_qty - ignored_qty <= left_qty",
+    ),
+    (
         "transferred goods without a voucher line",
         "SELECT COUNT(*) FROM (SELECT DISTINCT ref_id, product_id FROM stock_moves WHERE kind = 'transfer') m
          WHERE NOT EXISTS (SELECT 1 FROM transfer_lines

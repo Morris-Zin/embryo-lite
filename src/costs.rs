@@ -116,6 +116,11 @@ impl Move {
             .ok_or_else(|| ApiError::internal("a transfer has no voucher"))
     }
 
+    /// True when the next movement takes in exactly what this one sent.
+    fn hands_over_to(&self, next: &Self) -> bool {
+        next.kind == self.kind && next.ref_id == self.ref_id && next.qty == -self.qty
+    }
+
     /// Goods whose cost someone entered, rather than goods that moved or came back.
     fn states_a_cost(&self) -> bool {
         self.qty > 0 && matches!(self.kind.as_str(), "purchase" | "opening" | "count")
@@ -207,6 +212,7 @@ pub fn replay(db: &Connection, product: i64) -> ApiResult<History> {
         history.shops.insert(shop?, Shop::default());
     }
     let mut settled = false;
+    let mut handed_over = None;
     for (index, step) in moves.iter().enumerate() {
         if !settled && step.id > last_void {
             history.settle()?;
@@ -232,6 +238,15 @@ pub fn replay(db: &Connection, product: i64) -> ApiResult<History> {
                 }
                 "transfer" => {
                     shop.transferred -= cost;
+                    // Extra goods the owner settled as also sent go straight from one shop
+                    // to the other, past whatever is still on the way.
+                    if moves
+                        .get(index + 1)
+                        .is_some_and(|next| step.hands_over_to(next))
+                    {
+                        handed_over = Some(cost);
+                        continue;
+                    }
                     let goods = history.on_the_way.entry(step.voucher()?).or_default();
                     goods.0 -= step.qty;
                     goods.1 += cost;
@@ -242,13 +257,18 @@ pub fn replay(db: &Connection, product: i64) -> ApiResult<History> {
         }
         let value = match step.kind.as_str() {
             "transfer" => {
-                let goods = history.on_the_way.entry(step.voucher()?).or_default();
-                if goods.0 < step.qty {
-                    return Err(missing());
-                }
-                let cost = money::share(goods.1, step.qty, goods.0);
-                goods.0 -= step.qty;
-                goods.1 -= cost;
+                let cost = if let Some(cost) = handed_over.take() {
+                    cost
+                } else {
+                    let goods = history.on_the_way.entry(step.voucher()?).or_default();
+                    if goods.0 < step.qty {
+                        return Err(missing());
+                    }
+                    let cost = money::share(goods.1, step.qty, goods.0);
+                    goods.0 -= step.qty;
+                    goods.1 -= cost;
+                    cost
+                };
                 shop.transferred += cost;
                 cost
             }

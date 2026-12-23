@@ -9,13 +9,13 @@ use tokio::sync::Semaphore;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
 
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 /// The oldest version that can still be upgraded.
 const OLDEST_VERSION: i64 = 2;
 /// Each step takes the database one version further, starting at `OLDEST_VERSION`.
 /// A released step is never edited: databases that already ran it would differ.
 const UPGRADES: [&str; (SCHEMA_VERSION - OLDEST_VERSION) as usize] =
-    [include_str!("upgrade_3.sql")];
+    [include_str!("upgrade_3.sql"), include_str!("upgrade_4.sql")];
 const READERS: usize = 3;
 
 struct Pool {

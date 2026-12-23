@@ -149,8 +149,23 @@ impl Carried {
     }
 
     /// Units counted that neither arrived nor were explained.
-    fn extra(&self) -> i64 {
+    fn claimed(&self) -> i64 {
         (self.counted.unwrap_or(0) - self.received - self.ignored).max(0)
+    }
+
+    /// Claimed beyond what is on the way.
+    fn extra(&self) -> i64 {
+        (self.claimed() - self.way.0).max(0)
+    }
+
+    /// On the way and not claimed.
+    fn missing(&self) -> i64 {
+        (self.way.0 - self.claimed()).max(0)
+    }
+
+    /// A count too high keeps the goods on the way.
+    fn is_held(&self) -> bool {
+        self.way.0 > 0 && self.extra() > 0
     }
 
     fn is_uncounted(&self) -> bool {
@@ -664,6 +679,19 @@ impl Model {
         self.record(shop, product, qty, Kind::Arrived(transfer), value);
     }
 
+    /// The claimed units reach the receiver, unless the count claims more than is on the way.
+    fn let_in(&mut self, transfer: usize, line: usize) -> i64 {
+        let to = self.transfers[transfer].to;
+        let carried = &self.transfers[transfer].lines[line];
+        let qty = carried.claimed();
+        if carried.extra() > 0 || qty == 0 {
+            return 0;
+        }
+        self.arrive(transfer, line, to, qty);
+        self.transfers[transfer].lines[line].received += qty;
+        qty
+    }
+
     fn send_out(&mut self, from: usize, to: usize, lines: &[(usize, i64, Option<i64>)]) -> Outcome {
         let mut broken = Vec::new();
         let mut asked = [0; UNITS.len()];
@@ -705,7 +733,6 @@ impl Model {
 
     fn count_in(&mut self, index: usize, lines: &[(usize, i64)]) -> Outcome {
         let transfer = &self.transfers[index];
-        let to = transfer.to;
         let mut broken = Vec::new();
         for &(product, qty) in lines {
             let line = transfer.line_of(product).map(|i| &transfer.lines[i]);
@@ -732,8 +759,7 @@ impl Model {
                 lines.push(Carried::new(product, 0, 0));
                 lines.len() - 1
             });
-            let line = &self.transfers[index].lines[i];
-            let arriving = (qty - line.received).min(line.way.0);
+            let line = &mut self.transfers[index].lines[i];
             if qty < line.sent {
                 self.noted.insert("short count");
             }
@@ -741,24 +767,30 @@ impl Model {
                 self.noted.insert("extra count");
             }
             let higher = line.counted.is_some_and(|before| qty > before);
+            let lower = line.counted.is_some_and(|before| qty < before);
             if line.shrunk && higher {
                 self.noted
                     .insert("higher recount after miscounted units were taken back");
             }
-            if line.counted.is_some() && arriving > 0 {
-                self.noted.insert("second count bringing more goods");
-            }
-            if arriving > 0 {
-                self.arrive(index, i, to, arriving);
-            }
-            let line = &mut self.transfers[index].lines[i];
-            line.received += arriving;
+            let (again, held) = (line.counted.is_some(), line.is_held());
             line.counted = Some(qty);
             line.counts += 1;
-            if qty - line.received < line.ignored {
+            // Measured against what had arrived and was on the way before this count.
+            let beyond = (qty - line.received - line.way.0).max(0);
+            if beyond < line.ignored {
                 self.noted.insert("recount below the miscounted settlement");
-                line.ignored = qty - line.received;
+                line.ignored = beyond;
                 line.shrunk = true;
+            }
+            let arrived = self.let_in(index, i);
+            if again && arrived > 0 {
+                self.noted.insert("second count bringing more goods");
+            }
+            let line = &self.transfers[index].lines[i];
+            if line.is_held() {
+                self.noted.insert("count too high holds the goods");
+            } else if held && lower {
+                self.noted.insert("hold ended by a lower recount");
             }
         }
         if self.transfers[index].recounted() {
@@ -776,8 +808,9 @@ impl Model {
                 continue;
             };
             let line = &self.transfers[index].lines[i];
+            let held = line.is_held();
             let open = if fate.is_for_missing() {
-                line.way.0
+                line.missing()
             } else {
                 line.extra()
             };
@@ -839,6 +872,15 @@ impl Model {
                     self.noted.insert("extra goods miscounted");
                     self.transfers[index].lines[i].ignored += qty;
                 }
+            }
+            self.let_in(index, i);
+            if held {
+                self.noted
+                    .insert(if self.transfers[index].lines[i].is_held() {
+                        "a partial settlement leaves the goods held"
+                    } else {
+                        "hold ended by settling the extra"
+                    });
             }
         }
         if !broken.is_empty() {
@@ -1153,7 +1195,10 @@ impl Model {
             }
             let whole = line.sent.max(line.received);
             let counted = line.counted.unwrap_or(0);
-            let qty = if line.ignored > 0 && rng.chance(60) {
+            let qty = if line.is_held() && rng.chance(40) {
+                // Low enough to let the goods in.
+                line.received + rng.below(line.way.0 as usize + 1) as i64
+            } else if line.ignored > 0 && rng.chance(60) {
                 // Fewer than before, down to what is already in stock.
                 line.received + rng.below((counted - line.received) as usize) as i64
             } else if (line.shrunk || line.lost) && rng.chance(60) {
@@ -1201,6 +1246,9 @@ impl Model {
                 let line = open[(first + i) % open.len()];
                 let fate = if rng.chance(8) || !line.is_open() {
                     rng.pick(&FATES)
+                } else if line.is_held() && rng.chance(15) {
+                    // Refused: nothing is missing while the goods are held.
+                    rng.pick(&FATES[..3])
                 } else if line.extra() > 0
                     && (line.lost
                         || self
@@ -1209,13 +1257,13 @@ impl Model {
                     && rng.chance(60)
                 {
                     Fate::Found
-                } else if line.way.0 > 0 {
+                } else if line.missing() > 0 {
                     rng.pick(&FATES[..3])
                 } else {
                     rng.pick(&FATES[3..])
                 };
                 let most = if fate.is_for_missing() {
-                    line.way.0
+                    line.missing()
                 } else {
                     line.extra()
                 };
@@ -1647,7 +1695,7 @@ impl Server {
             let id = self.products[line.product];
             let found = lines.iter().find(|l| l["product_id"] == id);
             let expected = json!({ "sent_qty": line.sent, "counted_qty": line.counted,
-                "missing_qty": line.way.0, "extra_qty": line.extra() });
+                "missing_qty": line.missing(), "extra_qty": line.extra() });
             assert_subset(&expected, found.unwrap_or(&Value::Null));
         }
     }
@@ -1670,6 +1718,13 @@ impl Server {
             for (i, line) in sale.lines.iter().enumerate() {
                 assert_eq!(
                     shown["lines"][i]["returned_qty"], line.returned,
+                    "sale {}",
+                    sale.id
+                );
+                // No product has a list price, so no price is at a level.
+                assert_eq!(
+                    shown["lines"][i].get("price_level"),
+                    Some(&Value::Null),
                     "sale {}",
                     sale.id
                 );
@@ -1833,6 +1888,16 @@ async fn run(seed: u64, seen: &mut Seen) {
                         assert_eq!(status, 409);
                     }
                     seen.extend(codes.iter().map(|&code| (code, false)));
+                    if let Op::Settle(index, lines) = &op {
+                        let transfer = &model.transfers[*index];
+                        let held = |product| {
+                            let line = transfer.line_of(product);
+                            line.is_some_and(|i| transfer.lines[i].is_held())
+                        };
+                        if lines.iter().any(|l| l.2.is_for_missing() && held(l.0)) {
+                            seen.insert(("missing settled while the goods are held", false));
+                        }
+                    }
                     if matches!(op, Op::Settle(..)) && codes.contains(&"not_enough_stock") {
                         seen.insert(("also sent beyond the sender's stock", false));
                     }
@@ -1919,6 +1984,7 @@ fn the_server_agrees_with_the_reference_model() {
         "more_than_the_difference",
         "also sent beyond the sender's stock",
         "found goods that never had a cost",
+        "missing settled while the goods are held",
     ];
     let situations = [
         "shop borrowed goods",
@@ -1948,6 +2014,10 @@ fn the_server_agrees_with_the_reference_model() {
         "loss borne by the receiver",
         "extra goods also sent",
         "extra goods miscounted",
+        "count too high holds the goods",
+        "hold ended by a lower recount",
+        "hold ended by settling the extra",
+        "a partial settlement leaves the goods held",
         "transfer counted again",
         "recount below the miscounted settlement",
         "higher recount after miscounted units were taken back",

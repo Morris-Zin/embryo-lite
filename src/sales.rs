@@ -97,7 +97,15 @@ fn post_sale(db: &Connection, session: &Session, input: NewSale) -> ApiResult<Va
                 .with(json!({ "product_id": line.product_id })));
         }
         let amount = money::times(money::check_cents(unit_price)?, qty)?;
-        priced.push((line.product_id, qty, list_price, unit_price, amount));
+        let sold_at = (list_price == Some(unit_price)).then_some(level);
+        priced.push((
+            line.product_id,
+            qty,
+            list_price,
+            unit_price,
+            amount,
+            sold_at,
+        ));
     }
     let total = money::sum(priced.iter().map(|line| line.4))?;
     let paid = money::check_cents(input.paid_cents)?;
@@ -134,15 +142,15 @@ fn post_sale(db: &Connection, session: &Session, input: NewSale) -> ApiResult<Va
         kind: "sale",
         ref_id: Some(sale),
     };
-    for (product, qty, list_price, unit_price, amount) in priced {
+    for (product, qty, list_price, unit_price, amount, sold_at) in priced {
         let cost = products::stock_out(db, source, product, qty)?;
         db.prepare_cached(
             "INSERT INTO sale_lines (sale_id, product_id, qty, list_price_cents, unit_price_cents,
-                                     amount_cents, cost_cents)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                                     amount_cents, cost_cents, price_level)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?
         .execute(params![
-            sale, product, qty, list_price, unit_price, amount, cost
+            sale, product, qty, list_price, unit_price, amount, cost, sold_at
         ])?;
     }
     if paid > 0 {
@@ -176,6 +184,8 @@ struct Sale {
     number: String,
     customer_id: Option<i64>,
     customer: Option<String>,
+    customer_phone: Option<String>,
+    sold_by: String,
     date: String,
     total: i64,
     returned: i64,
@@ -184,8 +194,8 @@ struct Sale {
 
 impl Sale {
     const SELECT: &str = "SELECT s.id, s.number, s.customer_id, c.name, s.business_date,
-                                 s.total_cents, s.returned_cents, s.paid_cents
-                          FROM sales s LEFT JOIN customers c ON c.id = s.customer_id";
+                                 s.total_cents, s.returned_cents, s.paid_cents, c.phone, u.username
+                          FROM sales s JOIN users u ON u.id = s.user_id LEFT JOIN customers c ON c.id = s.customer_id";
 
     fn from_row(row: &Row) -> rusqlite::Result<Self> {
         Ok(Self {
@@ -197,6 +207,8 @@ impl Sale {
             total: row.get(5)?,
             returned: row.get(6)?,
             paid: row.get(7)?,
+            customer_phone: row.get(8)?,
+            sold_by: row.get(9)?,
         })
     }
 
@@ -207,7 +219,8 @@ impl Sale {
     fn json(&self) -> Value {
         json!({
             "id": self.id, "number": self.number, "customer_id": self.customer_id,
-            "customer": self.customer, "date": self.date, "total_cents": self.total,
+            "customer": self.customer, "customer_phone": self.customer_phone,
+            "sold_by": self.sold_by, "date": self.date, "total_cents": self.total,
             "returned_cents": self.returned, "paid_cents": self.paid, "due_cents": self.due(),
         })
     }
@@ -344,8 +357,8 @@ pub async fn show(
 fn with_lines(db: &Connection, sale: &Sale) -> ApiResult<Value> {
     let lines: Vec<Value> = db
         .prepare_cached(
-            "SELECT l.id, l.product_id, p.code, p.name, p.sale_unit AS unit, l.qty,
-                    l.unit_price_cents, l.amount_cents, l.returned_qty
+            "SELECT l.id, l.product_id, p.code, p.name, p.product_group AS \"group\", p.subgroup,
+                    p.sale_unit AS unit, l.qty, l.price_level, l.unit_price_cents, l.amount_cents, l.returned_qty
              FROM sale_lines l JOIN products p ON p.id = l.product_id
              WHERE l.sale_id = ?1 ORDER BY l.id",
         )?

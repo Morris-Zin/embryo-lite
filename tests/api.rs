@@ -1763,6 +1763,99 @@ async fn a_short_delivery_stays_open_until_it_is_explained() {
 }
 
 #[tokio::test]
+async fn a_count_that_is_too_high_does_not_show_what_was_sent() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 1_000 })).await;
+    t.opening(t.wholesale, pen, 17, 100).await;
+    let sender = t.staff("b", &[t.wholesale], false).await;
+    let receiver = t.staff("a", &[t.retail], false).await;
+    let line = |qty: i64| json!({ "lines": [{ "product_id": pen, "qty": qty }] });
+    let mut send = line(17);
+    send["to_shop_id"] = json!(t.retail);
+    let sent = t.ok("POST", "/transfers", &sender, send.clone()).await["id"].clone();
+    let count = format!("/transfers/{sent}/count");
+    let answer = t.ok("POST", &count, &receiver, line(999)).await;
+    assert_eq!(answer["lines"][0]["different"], true);
+    assert_eq!(answer["lines"][0]["extra_qty"], Value::Null);
+    assert_eq!(t.stock(pen, t.retail).await, 0);
+    let path = format!("/transfers/{sent}");
+    let shown = t.ok("GET", &path, &t.owner, Value::Null).await;
+    assert_eq!(shown["lines"][0]["extra_qty"], 982);
+    assert_eq!(shown["lines"][0]["missing_qty"], 0);
+    assert_adds_up(&t);
+    // A right count ends it.
+    t.ok("POST", &count, &receiver, line(17)).await;
+    assert_eq!(t.stock(pen, t.retail).await, 17);
+    assert_adds_up(&t);
+
+    // Otherwise the owner settles the extra, and the rest goes into stock.
+    t.opening(t.wholesale, pen, 17, 100).await;
+    let sent = t.ok("POST", "/transfers", &sender, send).await["id"].clone();
+    t.opening(t.wholesale, pen, 1, 999).await;
+    let count = format!("/transfers/{sent}/count");
+    t.ok("POST", &count, &receiver, line(20)).await;
+    let settle = format!("/transfers/{sent}/settle");
+    let decide = |qty: i64, outcome: &str| {
+        json!({ "reason": "checked", "lines": [
+            { "product_id": pen, "qty": qty, "outcome": outcome }] })
+    };
+    let lost = decide(1, "lost_by_sender");
+    t.refused("POST", &settle, &t.owner, lost, "more_than_the_difference")
+        .await;
+    // One more was sent, at its own cost, while the others are still held.
+    t.ok("POST", &settle, &t.owner, decide(1, "also_sent"))
+        .await;
+    assert_eq!(t.stock(pen, t.retail).await, 18);
+    assert_adds_up(&t);
+    t.ok("POST", &settle, &t.owner, decide(2, "miscounted"))
+        .await;
+    assert_eq!(t.stock(pen, t.retail).await, 35);
+    let value = "SELECT SUM(value_cents) FROM stock";
+    assert_eq!(t.number(value), 34 * 100 + 999);
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn saved_vouchers_show_who_sold_and_at_which_price() {
+    let t = Shops::open().await;
+    let pen = t.ok("POST", "/products", &t.owner, json!({ "code": "PEN", "name": "Pen",
+        "group": "Paper", "subgroup": "Pens", "sale_unit": "pcs", "prices": { "1": 100, "2": 90 } }))
+        .await["id"].clone();
+    t.opening(t.retail, pen.as_i64().unwrap(), 9, 10).await;
+    let customer = t.party("customers", "09111111").await;
+    let supplier = t.party("suppliers", "09222222").await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    let sale = json!({ "customer_id": customer, "price_level": 2, "paid_cents": 280, "lines": [
+        { "product_id": pen, "qty": 1 },
+        { "product_id": pen, "qty": 1, "price_level": 1 },
+        { "product_id": pen, "qty": 1, "price_level": 1, "unit_price_cents": 90 }] });
+    let sale = t.ok("POST", "/sales", &staff, sale).await["id"].clone();
+    let shown = t
+        .ok("GET", &format!("/sales/{sale}"), &staff, Value::Null)
+        .await;
+    assert_eq!(shown["sold_by"], "a");
+    assert_eq!(shown["customer_phone"], "09111111");
+    let levels: Vec<_> = (0..3)
+        .map(|n| shown["lines"][n]["price_level"].clone())
+        .collect();
+    assert_eq!(levels, [json!(2), json!(1), Value::Null]);
+    assert_eq!(shown["lines"][0]["group"], "Paper");
+    assert_eq!(shown["lines"][0]["subgroup"], "Pens");
+    let list = t.ok("GET", "/sales", &staff, Value::Null).await;
+    assert_eq!(list[0]["sold_by"], "a");
+
+    let buy = json!({ "supplier_id": supplier,
+        "lines": [{ "product_id": pen, "qty": 1, "unit_price_cents": 10 }] });
+    let bought = t.ok("POST", "/purchases", &staff, buy).await["id"].clone();
+    let shown = t
+        .ok("GET", &format!("/purchases/{bought}"), &staff, Value::Null)
+        .await;
+    assert_eq!(shown["supplier_phone"], "09222222");
+    assert_eq!(shown["lines"][0]["group"], "Paper");
+    assert_eq!(shown["lines"][0]["subgroup"], "Pens");
+}
+
+#[tokio::test]
 async fn undoing_a_purchase_also_corrects_goods_on_the_way() {
     let t = Shops::open().await;
     let pen = t.product("PEN", json!({ "1": 15_000 })).await;

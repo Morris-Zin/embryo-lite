@@ -144,6 +144,8 @@ CREATE TABLE sale_lines (
     -- Set when a voided purchase changed what these goods really cost.
     right_cost_cents INTEGER,
     returned_qty INTEGER NOT NULL DEFAULT 0,
+    -- Empty when the price was typed and is not the price of the chosen number.
+    price_level INTEGER CHECK (price_level BETWEEN 1 AND 5),
     CHECK (returned_qty BETWEEN 0 AND qty)
 ) STRICT;
 CREATE INDEX sale_lines_sale ON sale_lines(sale_id);

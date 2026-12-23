@@ -195,9 +195,31 @@ impl Line {
             .optional()?)
     }
 
-    /// Counted goods that nobody can explain yet.
-    fn extra(&self) -> i64 {
+    /// Counted goods that are not in stock yet and that nobody has explained.
+    fn claimed(&self) -> i64 {
         (self.counted.unwrap_or(0) - self.received - self.ignored).max(0)
+    }
+
+    /// Counted goods beyond everything that was sent.
+    fn extra(&self) -> i64 {
+        (self.claimed() - self.left).max(0)
+    }
+
+    /// Goods on the way that the count does not cover.
+    fn missing(&self) -> i64 {
+        (self.left - self.claimed()).max(0)
+    }
+
+    /// Puts counted goods into stock. A count above what was sent moves nothing until it
+    /// is explained: the rise in stock would tell the receiver how many were sent.
+    fn arrive_counted(&mut self, db: &Connection, here: Source, product: i64) -> ApiResult<()> {
+        if self.extra() > 0 {
+            return Ok(());
+        }
+        let qty = self.claimed();
+        self.arrive(db, here, product, qty)?;
+        self.received += qty;
+        Ok(())
     }
 
     /// Takes goods off the road and into a shop, with their share of the cost.
@@ -346,12 +368,11 @@ fn post_count(
         // They are in stock and may be sold. A stock count corrects that instead.
         return Err(ApiError::conflict("already_received").with(json!({ "product_id": product })));
     }
-    let arrived = (input.qty - line.received).min(line.left);
-    line.arrive(db, here, product, arrived)?;
-    line.received += arrived;
     line.counted = Some(input.qty);
     // A lower count takes back what was ignored, so a later higher one is noticed again.
-    line.ignored = line.ignored.min(input.qty - line.received);
+    let beyond_sent = (input.qty - line.received - line.left).max(0);
+    line.ignored = line.ignored.min(beyond_sent);
+    line.arrive_counted(db, here, product)?;
     line.save(db)?;
     record(db, session, transfer, product, "counted", input.qty, note)
 }
@@ -436,7 +457,7 @@ fn post_settlement(
     let mut line = Line::find(db, transfer.id, product)?.ok_or_else(ApiError::not_found)?;
     let open = match input.outcome {
         Outcome::AlsoSent | Outcome::Found | Outcome::Miscounted => line.extra(),
-        _ => line.left,
+        _ => line.missing(),
     };
     if qty > open {
         return Err(ApiError::conflict("more_than_the_difference")
@@ -477,6 +498,8 @@ fn post_settlement(
         }
         Outcome::Miscounted => line.ignored += qty,
     }
+    // With the last extra goods explained, the rest of a high count can go into stock.
+    line.arrive_counted(db, moving(transfer.to), product)?;
     line.save(db)?;
     let kind = input.outcome.name();
     record(db, session, transfer.id, product, kind, qty, reason)
@@ -487,12 +510,14 @@ fn lines(db: &Connection, transfer: i64, hide: bool) -> ApiResult<Vec<Value>> {
     let mut lines: Vec<Value> = db
         .prepare_cached(
             "SELECT l.product_id, p.code, p.name, p.sale_unit AS unit, l.requested_qty,
-                    l.qty AS sent_qty, l.counted_qty, l.left_qty AS missing_qty,
-                    MAX(0, COALESCE(l.counted_qty, 0) - l.received_qty - l.ignored_qty) AS extra_qty,
+                    l.qty AS sent_qty, l.counted_qty,
+                    MAX(0, l.left_qty - l.claimed) AS missing_qty,
+                    MAX(0, l.claimed - l.left_qty) AS extra_qty,
                     l.counted_qty IS NOT NULL
                         AND (l.left_qty > 0 OR l.counted_qty > l.received_qty + l.ignored_qty) AS different
-             FROM transfer_lines l JOIN products p ON p.id = l.product_id
-             WHERE l.transfer_id = ?1 ORDER BY l.id",
+             FROM (SELECT *, MAX(0, COALESCE(counted_qty, 0) - received_qty - ignored_qty) AS claimed
+                   FROM transfer_lines WHERE transfer_id = ?1) l
+             JOIN products p ON p.id = l.product_id ORDER BY l.id",
         )?
         .query_map([transfer], object)?
         .collect::<Result<_, _>>()?;
