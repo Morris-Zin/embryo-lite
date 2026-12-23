@@ -27,11 +27,12 @@ pub struct NewShop {
     name: String,
     history_days: Option<i64>,
     default_price_level: Option<i64>,
+    scan_asks_qty: Option<bool>,
 }
 
 impl NewShop {
-    /// Code, name, history days and default price level, all checked.
-    fn checked(self) -> ApiResult<(String, String, i64, i64)> {
+    /// Code, name, history days, default price level and scan setting, all checked.
+    fn checked(self) -> ApiResult<(String, String, i64, i64, bool)> {
         let days = self.history_days.unwrap_or(1);
         let level = self.default_price_level.unwrap_or(1);
         if !(1..=366).contains(&days) {
@@ -42,7 +43,7 @@ impl NewShop {
         }
         let code = text::code(&required(&self.code, "code_required")?).to_uppercase();
         let name = required(&self.name, "name_required")?;
-        Ok((code, name, days, level))
+        Ok((code, name, days, level, self.scan_asks_qty.unwrap_or(true)))
     }
 }
 
@@ -53,10 +54,13 @@ pub async fn update_shop(
     Json(input): Json<NewShop>,
 ) -> ApiResult<Json<Value>> {
     session.require_owner()?;
-    if input.history_days.is_none() || input.default_price_level.is_none() {
+    if input.history_days.is_none()
+        || input.default_price_level.is_none()
+        || input.scan_asks_qty.is_none()
+    {
         return Err(ApiError::invalid("all_fields_required"));
     }
-    let (code, name, days, level) = input.checked()?;
+    let (code, name, days, level, asks) = input.checked()?;
     app.write_as(session, move |db, _| {
         // Old voucher numbers carry the code, so giving it away would repeat them.
         let in_use: bool = db.query_row(
@@ -69,9 +73,10 @@ pub async fn update_shop(
             return Err(ApiError::conflict("shop_code_in_use"));
         }
         let changed = db.execute(
-            "UPDATE shops SET code = ?2, name = ?3, history_days = ?4, default_price_level = ?5
+            "UPDATE shops SET code = ?2, name = ?3, history_days = ?4, default_price_level = ?5,
+                    scan_asks_qty = ?6
                  WHERE id = ?1",
-            params![id, code, name, days, level],
+            params![id, code, name, days, level, asks],
         )?;
         if changed == 0 {
             return Err(ApiError::not_found());
@@ -87,22 +92,26 @@ pub async fn create_shop(
     Json(input): Json<NewShop>,
 ) -> ApiResult<Json<Value>> {
     session.require_owner()?;
-    let (code, name, days, level) = input.checked()?;
+    let (code, name, days, level, asks) = input.checked()?;
     app.write_as(session, move |db, _| {
-            db.execute(
-                "INSERT INTO shops (code, name, history_days, default_price_level) VALUES (?1, ?2, ?3, ?4)",
-                params![code, name, days, level],
-            )?;
-            Ok(Json(json!({ "id": db.last_insert_rowid() })))
-        })
-        .await
+        db.execute(
+            "INSERT INTO shops (code, name, history_days, default_price_level, scan_asks_qty)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![code, name, days, level, asks],
+        )?;
+        Ok(Json(json!({ "id": db.last_insert_rowid() })))
+    })
+    .await
 }
 
 pub async fn list_shops(State(app): State<App>, _: Session) -> ApiResult<Json<Value>> {
     app.db
         .read(|db| {
             let rows: Vec<Value> = db
-                .prepare_cached("SELECT id, code, name, history_days, default_price_level FROM shops ORDER BY id")?
+                .prepare_cached(
+                    "SELECT id, code, name, history_days, default_price_level, scan_asks_qty
+                     FROM shops ORDER BY id",
+                )?
                 .query_map([], |row| {
                     Ok(json!({
                         "id": row.get::<_, i64>(0)?,
@@ -110,6 +119,7 @@ pub async fn list_shops(State(app): State<App>, _: Session) -> ApiResult<Json<Va
                         "name": row.get::<_, String>(2)?,
                         "history_days": row.get::<_, i64>(3)?,
                         "default_price_level": row.get::<_, i64>(4)?,
+                        "scan_asks_qty": row.get::<_, bool>(5)?,
                     }))
                 })?
                 .collect::<Result<_, _>>()?;

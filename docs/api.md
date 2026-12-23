@@ -134,7 +134,8 @@ A refused request does not use up its key. A key that was used for different con
 | `PUT /products/{id}` | The same fields, all given. `null` empties one. Only `prices` can be left out. Needs `can_change_prices` |
 | `PUT /products/{id}/prices` | `{"1": 50000, "4": null}`. Only the levels given change. `null` or `0` removes one. Needs `can_change_prices` |
 | `GET /products/{id}/prices` | Owner. Who changed which price, and when |
-| `GET /products/{id}/stock` | Quantity in every shop |
+| `GET /products/{id}/stock` | Quantity in every shop. For the owner also `unit_cost_cents` and `on_the_way_qty` |
+| `GET /products/{id}/recent-sales?customer_id=` | The latest sales of this product in the caller's shop, within its history, up to 30 lines. `customer_id` is optional |
 | `POST /stock-adjustments` **key** | Owner. `shop_id`, `product_id`, `reason`, `qty_change`, `unit_cost_cents` |
 
 A product has the fields above plus `id`, `prices` such as `{"1": 50000}`, and `stock_here` for the caller's shop.
@@ -143,7 +144,7 @@ Search looks in the name, code and brand. Every word must be there, in any order
 
 Do not sell a result with `"active": false`: it is off sale. Do not pick a result with `"exact": false` without asking.
 
-`reason` is `opening` for stock held before this system, or `count` for a counting difference. Only `count` changes profit. Added stock needs `unit_cost_cents`. The reply is `{"on_hand"}`.
+`reason` is `opening` for stock held before this system, or `count` for a counting difference. Only `count` changes profit. Added stock needs `unit_cost_cents`. The one in `GET /products/{id}/stock` is a good suggestion: the shop's average cost rounded down, or the latest cost in any shop when it holds none, or `null` when nobody ever entered one. The reply is `{"on_hand"}`.
 
 ## Customers and suppliers
 
@@ -261,9 +262,11 @@ These are for the owner, except `GET /shops`.
 
 | Route | Body |
 |---|---|
-| `GET /shops`, `POST /shops`, `PUT /shops/{id}` | `code`, `name`, `history_days`, `default_price_level` |
+| `GET /shops`, `POST /shops`, `PUT /shops/{id}` | `code`, `name`, `history_days`, `default_price_level`, `scan_asks_qty` |
 | `GET /staff`, `POST /staff` | `username`, `password`, `shop_ids`, and the rights below |
 | `PUT /staff` | `user_id`, `shop_ids`, `active`, and all three rights |
+
+`scan_asks_qty` tells the till what a scan does: `true` asks for the quantity, `false` adds one at once. New shops start with `true`. `PUT` needs every field.
 
 `history_days` is how many business days of vouchers staff can see. `1` means today only. A shop's `code` starts its voucher numbers and cannot change after the first one.
 

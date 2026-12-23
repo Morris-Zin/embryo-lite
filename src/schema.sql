@@ -4,7 +4,9 @@ CREATE TABLE shops (
     name TEXT NOT NULL,
     -- Business days of sales history staff can see. 1 means today only.
     history_days INTEGER NOT NULL DEFAULT 1 CHECK (history_days BETWEEN 1 AND 366),
-    default_price_level INTEGER NOT NULL DEFAULT 1 CHECK (default_price_level BETWEEN 1 AND 5)
+    default_price_level INTEGER NOT NULL DEFAULT 1 CHECK (default_price_level BETWEEN 1 AND 5),
+    -- 1 asks for the quantity after a scan. 0 adds one to the voucher at once.
+    scan_asks_qty INTEGER NOT NULL DEFAULT 1 CHECK (scan_asks_qty IN (0, 1))
 ) STRICT;
 
 CREATE TABLE users (

@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use crate::App;
 use crate::auth::Session;
 use crate::clock;
+use crate::costs;
 use crate::error::{ApiError, ApiResult};
 use crate::history::object;
 use crate::money;
@@ -372,7 +373,7 @@ fn list(db: &Connection, clause: &str, args: impl Params) -> ApiResult<Vec<Value
     Ok(rows)
 }
 
-/// Quantity of one product in every shop. No prices, values or sales.
+/// Quantity of one product in every shop. Costs are for the owner only.
 pub async fn stock_everywhere(
     State(app): State<App>,
     session: Session,
@@ -396,9 +397,21 @@ pub async fn stock_everywhere(
             // Staff are not told, because the receiving shop must count for itself.
             if session.is_owner() {
                 let coming = transfers::on_the_way(db, id)?;
+                // A shop that holds none gets the latest cost known in any shop. Finding that
+                // can mean reading the product's whole history, so only when it is needed.
+                let elsewhere = match rows.iter().any(|row| row["qty"] == 0) {
+                    true => costs::latest(db, id)?
+                        .map(|known| costs::scale(known, 1))
+                        .transpose()?,
+                    false => None,
+                };
                 for row in &mut rows {
                     let shop = row["shop_id"].as_i64().unwrap_or_default();
                     row["on_the_way_qty"] = json!(coming.get(&shop).copied().unwrap_or(0));
+                    row["unit_cost_cents"] = json!(match on_hand(db, shop, id)? {
+                        (0, _) => elsewhere,
+                        held => Some(costs::scale(held, 1)?),
+                    });
                 }
             }
             Ok(Json(json!(rows)))

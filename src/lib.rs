@@ -102,6 +102,7 @@ fn masters() -> Router<App> {
             "/products/{id}/prices",
             get(products::price_history).put(products::change_prices),
         )
+        .route("/products/{id}/recent-sales", get(sales::recent_of_product))
         .route("/products/{id}/stock", get(products::stock_everywhere))
         .route("/stock-adjustments", post(admin::adjust_stock))
         .route("/transfers", get(transfers::list).post(transfers::create))

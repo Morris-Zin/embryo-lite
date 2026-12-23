@@ -322,6 +322,58 @@ pub async fn list(
         .await
 }
 
+#[derive(Deserialize)]
+pub struct Buyer {
+    customer_id: Option<i64>,
+}
+
+/// The latest sales of one product in the caller's shop, to see what it went for before.
+pub async fn recent_of_product(
+    State(app): State<App>,
+    session: Session,
+    Path(product): Path<i64>,
+    Query(buyer): Query<Buyer>,
+) -> ApiResult<Json<Value>> {
+    const ROWS: usize = 30;
+    app.db
+        .read(move |db| {
+            let shop = session.shop()?;
+            let earliest = session.earliest_visible(db, shop)?;
+            // Read one by one from the newest, so a busy product's old sales are not touched.
+            let mut moves = db.prepare_cached(
+                "SELECT m.ref_id FROM stock_moves m JOIN sales s ON s.id = m.ref_id
+                 WHERE m.product_id = ?1 AND m.kind = 'sale' AND m.shop_id = ?2
+                   AND m.business_date >= ?3 AND (?4 IS NULL OR s.customer_id = ?4)
+                 ORDER BY m.id DESC",
+            )?;
+            let mut lines = db.prepare_cached(
+                "SELECT s.id AS sale_id, s.number, s.business_date AS date, c.name AS customer,
+                        l.qty, l.unit_price_cents
+                 FROM sale_lines l JOIN sales s ON s.id = l.sale_id
+                 LEFT JOIN customers c ON c.id = s.customer_id
+                 WHERE l.sale_id = ?1 AND l.product_id = ?2 ORDER BY l.id DESC",
+            )?;
+            let mut rows: Vec<Value> = Vec::with_capacity(ROWS);
+            let mut last = None;
+            let mut sales = moves.query(params![product, shop, earliest, buyer.customer_id])?;
+            while rows.len() < ROWS
+                && let Some(row) = sales.next()?
+            {
+                let sale: i64 = row.get(0)?;
+                // A product on two lines of one sale has two movements in a row.
+                if last.replace(sale) == Some(sale) {
+                    continue;
+                }
+                for line in lines.query_map([sale, product], object)? {
+                    rows.push(line?);
+                }
+            }
+            rows.truncate(ROWS);
+            Ok(Json(json!(rows)))
+        })
+        .await
+}
+
 /// What a customer still owes this shop: voucher, date and amount only, at any age.
 pub async fn unpaid(
     State(app): State<App>,

@@ -1406,7 +1406,7 @@ async fn setup_mistakes_are_refused_clearly() {
         "PUT",
         &shop,
         &t.owner,
-        json!({ "code": "Z", "name": "Shop A", "history_days": 1, "default_price_level": 1 }),
+        json!({ "code": "Z", "name": "Shop A", "history_days": 1, "default_price_level": 1, "scan_asks_qty": true }),
         "shop_code_in_use",
     )
     .await;
@@ -1414,9 +1414,16 @@ async fn setup_mistakes_are_refused_clearly() {
         "PUT",
         &shop,
         &t.owner,
-        json!({ "code": "A", "name": "New name", "history_days": 2, "default_price_level": 1 }),
+        json!({ "code": "A", "name": "New name", "history_days": 2, "default_price_level": 1, "scan_asks_qty": false }),
     )
     .await;
+    let shops = t.ok("GET", "/shops", &staff, Value::Null).await;
+    let asks: Vec<_> = (0..2).map(|n| shops[n]["scan_asks_qty"].clone()).collect();
+    assert_eq!(asks, [false, true]);
+    let forgot =
+        json!({ "code": "A", "name": "New name", "history_days": 2, "default_price_level": 1 });
+    t.refused("PUT", &shop, &t.owner, forgot, "all_fields_required")
+        .await;
 
     let product = |code: &str, barcode: Value| json!({ "code": code, "barcode": barcode, "name": "N", "sale_unit": "pcs" });
     t.refused(
@@ -1853,6 +1860,99 @@ async fn saved_vouchers_show_who_sold_and_at_which_price() {
     assert_eq!(shown["supplier_phone"], "09222222");
     assert_eq!(shown["lines"][0]["group"], "Paper");
     assert_eq!(shown["lines"][0]["subgroup"], "Pens");
+}
+
+#[tokio::test]
+async fn the_till_can_see_what_a_product_sold_for_before() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100, "2": 90 })).await;
+    let ink = t.product("INK", json!({ "1": 100 })).await;
+    let customer = t.party("customers", "09111111").await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    let other = t.staff("b", &[t.wholesale], false).await;
+    for shop in [t.retail, t.wholesale] {
+        t.opening(shop, pen, 50, 7).await;
+    }
+    t.opening(t.retail, ink, 50, 7).await;
+    let sell = |customer: Option<i64>, lines: Value, paid: i64| json!({ "customer_id": customer, "lines": lines, "paid_cents": paid });
+    let line = |product: i64, qty: i64, level: i64| json!({ "product_id": product, "qty": qty, "price_level": level });
+    let twice = json!([line(pen, 1, 1), line(ink, 1, 1), line(pen, 2, 2)]);
+    let known = t
+        .ok("POST", "/sales", &staff, sell(Some(customer), twice, 380))
+        .await;
+    t.ok(
+        "POST",
+        "/sales",
+        &other,
+        sell(None, json!([line(pen, 9, 1)]), 900),
+    )
+    .await;
+    t.ok(
+        "POST",
+        "/sales",
+        &staff,
+        sell(None, json!([line(pen, 3, 1)]), 300),
+    )
+    .await;
+
+    let path = format!("/products/{pen}/recent-sales");
+    let rows = t.ok("GET", &path, &staff, Value::Null).await;
+    let quantities: Vec<_> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["qty"].clone())
+        .collect();
+    assert_eq!(quantities, [3, 2, 1]);
+    assert_eq!(rows[0]["customer"], Value::Null);
+    let theirs = format!("{path}?customer_id={customer}");
+    let rows = t.ok("GET", &theirs, &staff, Value::Null).await;
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    assert_eq!(
+        rows[0],
+        json!({ "sale_id": known["id"], "number": known["number"],
+        "date": rows[0]["date"], "customer": "Someone", "qty": 2, "unit_price_cents": 90 })
+    );
+
+    // Only the newest 30, and nothing from before the days this shop shows.
+    for _ in 0..30 {
+        t.ok(
+            "POST",
+            "/sales",
+            &staff,
+            sell(None, json!([line(pen, 1, 1)]), 100),
+        )
+        .await;
+    }
+    let rows = t.ok("GET", &path, &staff, Value::Null).await;
+    assert_eq!(rows.as_array().unwrap().len(), 30);
+    t.sql("UPDATE sales SET business_date = '2020-01-01'");
+    t.sql("UPDATE stock_moves SET business_date = '2020-01-01'");
+    assert_eq!(t.ok("GET", &path, &staff, Value::Null).await, json!([]));
+}
+
+#[tokio::test]
+async fn only_the_owner_sees_unit_costs_beside_stock() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100 })).await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    let path = format!("/products/{pen}/stock");
+    let rows = t.ok("GET", &path, &t.owner, Value::Null).await;
+    assert_eq!(rows[0]["unit_cost_cents"], Value::Null);
+    t.opening(t.retail, pen, 1, 100).await;
+    t.opening(t.retail, pen, 2, 101).await;
+    for row in t
+        .ok("GET", &path, &t.owner, Value::Null)
+        .await
+        .as_array()
+        .unwrap()
+    {
+        // 302 for three, and the latest known cost where none is held.
+        let cost = if row["shop_id"] == t.retail { 100 } else { 101 };
+        assert_eq!(row["unit_cost_cents"], cost);
+    }
+    let rows = t.ok("GET", &path, &staff, Value::Null).await;
+    assert!(rows[0].get("unit_cost_cents").is_none());
 }
 
 #[tokio::test]
