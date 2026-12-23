@@ -2,6 +2,7 @@
 //! The model is written from the business rules and shares no code with `src/`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -11,8 +12,8 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
-/// 1009 reaches a shortage with no entered cost anywhere.
-const SEEDS: [u64; 6] = [1, 7, 42, 1009, 1234, 987_654_321];
+/// 2020 reaches a shortage with no entered cost anywhere.
+const SEEDS: [u64; 6] = [1, 7, 42, 1234, 2020, 987_654_321];
 const STEPS: usize = 400;
 const FULL_CHECK_EVERY: usize = 80;
 const SHOPS: usize = 3;
@@ -109,6 +110,107 @@ struct Totals {
     corrections: i64,
 }
 
+/// One product on a transfer.
+#[derive(Clone)]
+struct Carried {
+    product: usize,
+    sent: i64,
+    counted: Option<i64>,
+    /// Units that have reached the receiver.
+    received: i64,
+    /// Extra units put down to miscounting.
+    ignored: i64,
+    /// Quantity and value still on the way.
+    way: (i64, i64),
+    /// A void has changed the value of what is on the way.
+    recosted: bool,
+}
+
+impl Carried {
+    fn new(product: usize, sent: i64, value: i64) -> Self {
+        Self {
+            product,
+            sent,
+            counted: None,
+            received: 0,
+            ignored: 0,
+            way: (sent, value),
+            recosted: false,
+        }
+    }
+
+    /// Units counted that neither arrived nor were explained.
+    fn extra(&self) -> i64 {
+        (self.counted.unwrap_or(0) - self.received - self.ignored).max(0)
+    }
+
+    fn is_uncounted(&self) -> bool {
+        self.way.0 > 0 && self.counted.is_none()
+    }
+
+    fn is_open(&self) -> bool {
+        self.way.0 > 0 || self.extra() > 0
+    }
+}
+
+#[derive(Clone)]
+struct Transfer {
+    id: i64,
+    from: usize,
+    to: usize,
+    lines: Vec<Carried>,
+}
+
+impl Transfer {
+    fn status(&self) -> &'static str {
+        if self.lines.iter().any(Carried::is_uncounted) {
+            "on_the_way"
+        } else if self.lines.iter().any(Carried::is_open) {
+            "different"
+        } else {
+            "done"
+        }
+    }
+
+    fn line_of(&self, product: usize) -> Option<usize> {
+        self.lines.iter().position(|line| line.product == product)
+    }
+}
+
+/// How the owner explains a difference.
+#[derive(Clone, Copy, Debug)]
+enum Fate {
+    BackToSender,
+    LostBySender,
+    LostByReceiver,
+    AlsoSent,
+    Miscounted,
+}
+
+const FATES: [Fate; 5] = [
+    Fate::BackToSender,
+    Fate::LostBySender,
+    Fate::LostByReceiver,
+    Fate::AlsoSent,
+    Fate::Miscounted,
+];
+
+impl Fate {
+    fn name(self) -> &'static str {
+        match self {
+            Fate::BackToSender => "back_to_sender",
+            Fate::LostBySender => "lost_by_sender",
+            Fate::LostByReceiver => "lost_by_receiver",
+            Fate::AlsoSent => "also_sent",
+            Fate::Miscounted => "miscounted",
+        }
+    }
+
+    fn is_for_missing(self) -> bool {
+        !matches!(self, Fate::AlsoSent | Fate::Miscounted)
+    }
+}
+
 /// One stock movement of a product, kept so that history can be replayed.
 #[derive(Clone, Copy)]
 struct Move {
@@ -128,8 +230,12 @@ enum Kind {
     /// Opening stock or a positive count.
     Added,
     Removed,
-    /// To this shop.
+    /// Onto the way, by transfer index.
     Sent(usize),
+    /// Off the way into this shop, by transfer index.
+    Arrived(usize),
+    /// Straight to this shop: extra goods the owner says were also sent.
+    Direct(usize),
     /// Sale index and line index.
     Sold((usize, usize)),
     Returned((usize, usize)),
@@ -144,7 +250,7 @@ impl Move {
 
     /// Whether goods arrive somewhere.
     fn is_inflow(&self) -> bool {
-        !matches!(self.kind, Kind::Removed | Kind::Sold(_))
+        !matches!(self.kind, Kind::Removed | Kind::Sold(_) | Kind::Sent(_))
     }
 }
 
@@ -172,6 +278,8 @@ struct Replay {
     values: Vec<i64>,
     /// Net value received by transfer.
     moved: [i64; SHOPS],
+    /// Quantity and value on the way, by transfer index.
+    way: BTreeMap<usize, (i64, i64)>,
     /// Cost, quantity sold and quantity returned of each sale line.
     lines: BTreeMap<(usize, usize), (i64, i64, i64)>,
     noted: BTreeSet<&'static str>,
@@ -188,7 +296,22 @@ impl Replay {
                     step.booked
                 }
                 Kind::Removed => replay.take(moves, i),
-                Kind::Sent(to) => {
+                Kind::Sent(transfer) => {
+                    let cost = replay.take(moves, i);
+                    let way = replay.way.entry(transfer).or_default();
+                    *way = (way.0 + qty, way.1 + cost);
+                    replay.moved[shop] -= cost;
+                    cost
+                }
+                Kind::Arrived(transfer) => {
+                    let way = replay.way.get_mut(&transfer).unwrap();
+                    let value = way.1 * qty / way.0;
+                    *way = (way.0 - qty, way.1 - value);
+                    replay.add(shop, qty, value);
+                    replay.moved[shop] += value;
+                    value
+                }
+                Kind::Direct(to) => {
                     let cost = replay.take(moves, i);
                     replay.add(to, qty, cost);
                     replay.moved[shop] -= cost;
@@ -336,8 +459,12 @@ enum Op {
     VoidExpense(usize),
     /// Product, quantity change, unit cost, and whether it is a count.
     Adjust(usize, i64, i64, bool),
-    /// Receiving shop and lines of (product, quantity).
-    Transfer(usize, Vec<(usize, i64)>),
+    /// Receiving shop and lines of (product, quantity, requested quantity).
+    Transfer(usize, Vec<(usize, i64, Option<i64>)>),
+    /// Transfer index and lines of (product, quantity counted).
+    Count(usize, Vec<(usize, i64)>),
+    /// Transfer index and lines of (product, quantity, explanation).
+    Settle(usize, Vec<(usize, i64, Fate)>),
     /// A return without its sale: lines of (product, quantity, unit price), and whether it is by
     /// the customer who buys on credit.
     Loose(Vec<(usize, i64, i64)>, bool),
@@ -356,6 +483,8 @@ impl Op {
             Op::Adjust(.., true) => "count",
             Op::Adjust(.., false) => "opening",
             Op::Transfer(..) => "transfer",
+            Op::Count(..) => "transfer count",
+            Op::Settle(..) => "settlement",
             Op::Loose(..) => "loose return",
         }
     }
@@ -371,6 +500,7 @@ struct Model {
     sales: Vec<Sale>,
     purchases: Vec<Purchase>,
     expenses: Vec<Expense>,
+    transfers: Vec<Transfer>,
     totals: [Totals; SHOPS],
     /// Movements of each product, and the value each shop has booked as received by transfer.
     log: [Vec<Move>; UNITS.len()],
@@ -466,6 +596,20 @@ impl Model {
             self.stock[shop][product].1 = worth;
             self.moved[shop][product] = replay.moved[shop];
         }
+        for (index, transfer) in self.transfers.iter_mut().enumerate() {
+            for line in transfer.lines.iter_mut().filter(|l| l.product == product) {
+                let (qty, value) = replay.way.get(&index).copied().unwrap_or_default();
+                assert_eq!(qty, line.way.0, "the replay lost track of goods on the way");
+                if qty > 0 {
+                    self.noted.insert("void while goods are on the way");
+                }
+                if value != line.way.1 {
+                    self.noted.insert("void re-costing goods on the way");
+                    line.way.1 = value;
+                    line.recosted = true;
+                }
+            }
+        }
         for ((sale, line), (cost, ..)) in replay.lines {
             let line = &mut self.sales[sale].lines[line];
             line.recosted |= line.cost != cost;
@@ -480,6 +624,170 @@ impl Model {
         let cost = (qty <= held).then(|| value * qty / held)?;
         self.put(shop, product, -qty, -cost);
         Some(cost)
+    }
+
+    /// Units leave the way for `shop`, with their share of its value.
+    fn arrive(&mut self, transfer: usize, line: usize, shop: usize, qty: i64) {
+        let carried = &mut self.transfers[transfer].lines[line];
+        let (left, worth) = carried.way;
+        let (product, value) = (carried.product, worth * qty / left);
+        carried.way = (left - qty, worth - value);
+        if carried.recosted {
+            self.noted.insert("arrival of goods re-costed on the way");
+        }
+        self.put(shop, product, qty, value);
+        self.moved[shop][product] += value;
+        self.record(shop, product, qty, Kind::Arrived(transfer), value);
+    }
+
+    fn send_out(&mut self, from: usize, to: usize, lines: &[(usize, i64, Option<i64>)]) -> Outcome {
+        let mut broken = Vec::new();
+        let mut asked = [0; UNITS.len()];
+        let mut named = BTreeSet::new();
+        for &(product, qty, _) in lines {
+            if !named.insert(product) {
+                broken.push("product_repeated");
+            }
+            asked[product] += qty;
+            if asked[product] > self.stock[from][product].0 {
+                broken.push("not_enough_stock");
+            }
+        }
+        if !broken.is_empty() {
+            return Err(broken);
+        }
+        let index = self.transfers.len();
+        let mut carried = Vec::new();
+        for &(product, qty, _) in lines {
+            let mut cost = 0;
+            if qty > 0 {
+                cost = self.take(from, product, qty).unwrap();
+                self.moved[from][product] -= cost;
+                self.record(from, product, qty, Kind::Sent(index), cost);
+            } else {
+                self.noted.insert("sending none of what was requested");
+            }
+            carried.push(Carried::new(product, qty, cost));
+        }
+        let (id, lines) = (0, carried);
+        self.transfers.push(Transfer {
+            id,
+            from,
+            to,
+            lines,
+        });
+        Ok(json!({}))
+    }
+
+    fn count_in(&mut self, index: usize, lines: &[(usize, i64)]) -> Outcome {
+        let transfer = &self.transfers[index];
+        let to = transfer.to;
+        let mut broken = Vec::new();
+        for &(product, qty) in lines {
+            let line = transfer.line_of(product).map(|i| &transfer.lines[i]);
+            if line.is_some_and(|line| qty < line.received) {
+                broken.push("already_received");
+            }
+        }
+        let counted = |line: &Carried| lines.iter().any(|l| l.0 == line.product);
+        if transfer
+            .lines
+            .iter()
+            .any(|l| l.is_uncounted() && !counted(l))
+        {
+            broken.push("count_missing");
+        }
+        if !broken.is_empty() {
+            return Err(broken);
+        }
+        for &(product, qty) in lines {
+            let found = self.transfers[index].line_of(product);
+            let i = found.unwrap_or_else(|| {
+                self.noted.insert("product added at the count");
+                let lines = &mut self.transfers[index].lines;
+                lines.push(Carried::new(product, 0, 0));
+                lines.len() - 1
+            });
+            let line = &self.transfers[index].lines[i];
+            let arriving = (qty - line.received).min(line.way.0);
+            if qty < line.sent {
+                self.noted.insert("short count");
+            }
+            if qty > line.sent {
+                self.noted.insert("extra count");
+            }
+            if line.counted.is_some() && arriving > 0 {
+                self.noted.insert("second count bringing more goods");
+            }
+            if arriving > 0 {
+                self.arrive(index, i, to, arriving);
+            }
+            let line = &mut self.transfers[index].lines[i];
+            line.received += arriving;
+            line.counted = Some(qty);
+        }
+        Ok(json!({}))
+    }
+
+    fn settle(&mut self, index: usize, lines: &[(usize, i64, Fate)]) -> Outcome {
+        let (from, to) = (self.transfers[index].from, self.transfers[index].to);
+        let mut broken = Vec::new();
+        for &(product, qty, fate) in lines {
+            let Some(i) = self.transfers[index].line_of(product) else {
+                broken.push("more_than_the_difference");
+                continue;
+            };
+            let line = &self.transfers[index].lines[i];
+            let open = if fate.is_for_missing() {
+                line.way.0
+            } else {
+                line.extra()
+            };
+            if qty > open {
+                broken.push("more_than_the_difference");
+                continue;
+            }
+            if line.counted.is_none() {
+                self.noted.insert("settled before any count");
+            }
+            match fate {
+                Fate::BackToSender => {
+                    self.noted.insert("missing goods back to the sender");
+                    self.arrive(index, i, from, qty);
+                }
+                Fate::LostBySender | Fate::LostByReceiver => {
+                    let (shop, note) = match fate {
+                        Fate::LostBySender => (from, "loss borne by the sender"),
+                        _ => (to, "loss borne by the receiver"),
+                    };
+                    self.noted.insert(note);
+                    self.arrive(index, i, shop, qty);
+                    let cost = self.take(shop, product, qty).unwrap();
+                    self.record(shop, product, qty, Kind::Removed, cost);
+                    self.totals[shop].counts -= cost;
+                }
+                Fate::AlsoSent => {
+                    let Some(cost) = self.take(from, product, qty) else {
+                        broken.push("not_enough_stock");
+                        continue;
+                    };
+                    self.noted.insert("extra goods also sent");
+                    self.put(to, product, qty, cost);
+                    self.moved[from][product] -= cost;
+                    self.moved[to][product] += cost;
+                    self.record(from, product, qty, Kind::Direct(to), cost);
+                    self.transfers[index].lines[i].received += qty;
+                }
+                Fate::Miscounted => {
+                    self.noted.insert("extra goods miscounted");
+                    self.transfers[index].lines[i].ignored += qty;
+                }
+            }
+        }
+        if !broken.is_empty() {
+            return Err(broken);
+        }
+        Ok(json!({}))
     }
 
     fn apply(&mut self, shop: usize, op: &Op) -> Outcome {
@@ -660,22 +968,9 @@ impl Model {
                 expense.voided = true;
                 Ok(json!({ "id": expense.id, "voided": true }))
             }
-            Op::Transfer(to, lines) => {
-                let mut named = BTreeSet::new();
-                for &(product, qty) in lines {
-                    let cost = self
-                        .take(shop, product, qty)
-                        .ok_or(vec!["not_enough_stock"])?;
-                    self.put(*to, product, qty, cost);
-                    self.moved[shop][product] -= cost;
-                    self.moved[*to][product] += cost;
-                    self.record(shop, product, qty, Kind::Sent(*to), cost);
-                    if !named.insert(product) {
-                        self.noted.insert("transfer naming a product twice");
-                    }
-                }
-                Ok(json!({}))
-            }
+            Op::Transfer(to, lines) => self.send_out(shop, *to, lines),
+            Op::Count(index, lines) => self.count_in(*index, lines),
+            Op::Settle(index, lines) => self.settle(*index, lines),
             Op::Loose(lines, debtor) => {
                 let mut broken = Vec::new();
                 let owes = |s: &Sale| s.shop == shop && s.named && s.due() > 0;
@@ -741,12 +1036,124 @@ impl Model {
         kept.map(|e| e.amount).sum()
     }
 
+    /// Usually a transfer that fits, sometimes any.
+    fn some_transfer(&self, rng: &mut Rng, fits: impl Fn(&Transfer) -> bool) -> usize {
+        let found: Vec<usize> = (0..self.transfers.len())
+            .filter(|&i| fits(&self.transfers[i]))
+            .collect();
+        if !found.is_empty() && rng.chance(85) {
+            found[rng.index(found.len())]
+        } else {
+            rng.index(self.transfers.len())
+        }
+    }
+
+    fn generate_send(&self, rng: &mut Rng, shop: usize) -> Op {
+        let to = (shop + 1 + rng.below(SHOPS - 1)) % SHOPS;
+        let mut lines: Vec<(usize, i64, Option<i64>)> = Vec::new();
+        for _ in 0..1 + rng.below(3) {
+            let mut product = rng.below(UNITS.len());
+            if !rng.chance(5) {
+                while lines.iter().any(|line| line.0 == product) {
+                    product = (product + 1) % UNITS.len();
+                }
+            }
+            let held = self.stock[shop][product].0;
+            let (qty, requested) = if rng.chance(if held == 0 { 70 } else { 5 }) {
+                (0, Some(rng.pick(&[1, 7])))
+            } else if rng.chance(5) {
+                (held + 1, None)
+            } else {
+                let qty = rng.pick(&[1, 3, 7, held.max(1)]).min(held.max(1));
+                (qty, rng.chance(20).then_some(7))
+            };
+            lines.push((product, qty, requested));
+        }
+        Op::Transfer(to, lines)
+    }
+
+    /// Exact, short or over, sometimes leaving a product out or going below what is in stock.
+    fn generate_count(&self, rng: &mut Rng) -> (usize, Op) {
+        let waiting = rng.chance(70);
+        let index = self.some_transfer(rng, |t| {
+            t.status() == if waiting { "on_the_way" } else { "different" }
+        });
+        let transfer = &self.transfers[index];
+        let again = transfer.lines.iter().any(|line| line.counted.is_some());
+        let mode = rng.below(100);
+        let mut lines = Vec::new();
+        for line in &transfer.lines {
+            if rng.chance(if again { 30 } else { 5 }) {
+                continue;
+            }
+            let whole = line.sent.max(line.received);
+            let qty = if line.received > 0 && rng.chance(6) {
+                line.received - 1
+            } else if (45..70).contains(&mode) && rng.chance(70) {
+                line.received + rng.below((whole - line.received + 1) as usize) as i64
+            } else if mode >= 70 && rng.chance(70) {
+                whole + rng.pick(&[1, 3, 40])
+            } else {
+                whole
+            };
+            lines.push((line.product, qty));
+        }
+        let product = rng.below(UNITS.len());
+        if mode >= 70 && rng.chance(50) && transfer.line_of(product).is_none() {
+            lines.push((product, rng.pick(&[0, 1, 3])));
+        }
+        // A request needs at least one line.
+        if lines.is_empty() {
+            let first = &transfer.lines[0];
+            lines.push((first.product, first.sent.max(first.received)));
+        }
+        (transfer.to, Op::Count(index, lines))
+    }
+
+    fn generate_settle(&self, rng: &mut Rng) -> Op {
+        let counted = rng.chance(80);
+        let index = self.some_transfer(rng, |t| {
+            t.status() == if counted { "different" } else { "on_the_way" }
+        });
+        let all = &self.transfers[index].lines;
+        let mut open: Vec<&Carried> = all.iter().filter(|line| line.is_open()).collect();
+        if open.is_empty() || rng.chance(5) {
+            open = all.iter().collect();
+        }
+        let first = rng.below(open.len());
+        let lines = (0..open.len().min(1 + rng.below(2)))
+            .map(|i| {
+                let line = open[(first + i) % open.len()];
+                let fate = if rng.chance(8) || !line.is_open() {
+                    rng.pick(&FATES)
+                } else if line.way.0 > 0 {
+                    rng.pick(&FATES[..3])
+                } else {
+                    rng.pick(&FATES[3..])
+                };
+                let most = if fate.is_for_missing() {
+                    line.way.0
+                } else {
+                    line.extra()
+                };
+                let qty = if most == 0 || rng.chance(8) {
+                    most + 1
+                } else {
+                    let part = 1 + rng.below(most as usize) as i64;
+                    rng.pick(&[most, part])
+                };
+                (line.product, qty, fate)
+            })
+            .collect();
+        Op::Settle(index, lines)
+    }
+
     fn generate(&self, rng: &mut Rng) -> (usize, Op) {
         let mut shop = rng.below(SHOPS);
         let product = rng.below(UNITS.len());
         let choice = rng.below(100);
         let op = match choice {
-            0..27 => {
+            0..24 => {
                 let lines: Vec<_> = (0..1 + rng.below(3))
                     .map(|_| {
                         let product = rng.below(UNITS.len());
@@ -764,7 +1171,7 @@ impl Model {
                 let paid = rng.pick(&[total, total, 0, part, part, total + 1]);
                 Op::Sale(lines, paid, rng.chance(80))
             }
-            27..35 if !self.sales.is_empty() => {
+            24..30 if !self.sales.is_empty() => {
                 let mut sale = rng.index(self.sales.len());
                 if rng.chance(80) {
                     let owing: Vec<usize> = (0..self.sales.len())
@@ -779,7 +1186,7 @@ impl Model {
                 let amount = rng.pick(&[due, due / 3, due / 7 + 1, due + 1, 0]);
                 Op::Receipt(sale, amount)
             }
-            35..45 if !self.sales.is_empty() => {
+            30..38 if !self.sales.is_empty() => {
                 let sale = rng.index(self.sales.len());
                 shop = self.sales[sale].shop;
                 let sold = &self.sales[sale].lines;
@@ -797,7 +1204,7 @@ impl Model {
                     .collect();
                 Op::Return(sale, lines)
             }
-            45..53 => {
+            38..45 => {
                 let mut lines: Vec<(usize, i64, i64)> = Vec::new();
                 for _ in 0..1 + rng.below(3) {
                     let product = match lines.first() {
@@ -808,7 +1215,7 @@ impl Model {
                 }
                 Op::Loose(lines, rng.chance(15))
             }
-            53..67 => {
+            45..58 => {
                 let same = rng.pick(&[3, 7, 11]);
                 let mut lines: Vec<_> = (0..1 + rng.below(4))
                     .map(|_| {
@@ -830,7 +1237,7 @@ impl Model {
                 }
                 Op::Purchase(lines, freight)
             }
-            67..79 if !self.purchases.is_empty() => {
+            58..69 if !self.purchases.is_empty() => {
                 let all = self.purchases.len();
                 // Mostly one that can be voided, of any age, so its goods have often moved on.
                 let open: Vec<usize> = (0..all)
@@ -844,26 +1251,15 @@ impl Model {
                     rng.index(all)
                 })
             }
-            79..83 => Op::Expense(rng.pick(&[0, 97, 1_009, 7_919])),
-            83..86 if !self.expenses.is_empty() => Op::VoidExpense(rng.index(self.expenses.len())),
-            86..94 => {
-                let to = (shop + 1 + rng.below(SHOPS - 1)) % SHOPS;
-                let mut lines: Vec<(usize, i64)> = Vec::new();
-                for _ in 0..1 + rng.below(3) {
-                    let product = match lines.first() {
-                        Some(first) if rng.chance(35) => first.0,
-                        _ => rng.below(UNITS.len()),
-                    };
-                    let held = self.stock[shop][product].0;
-                    let qty = if rng.chance(8) {
-                        held + 1
-                    } else {
-                        rng.pick(&[1, 3, 7, held.max(1)]).min(held.max(1))
-                    };
-                    lines.push((product, qty));
-                }
-                Op::Transfer(to, lines)
+            69..72 => Op::Expense(rng.pick(&[0, 97, 1_009, 7_919])),
+            72..74 if !self.expenses.is_empty() => Op::VoidExpense(rng.index(self.expenses.len())),
+            74..82 => self.generate_send(rng, shop),
+            82..90 if !self.transfers.is_empty() => {
+                let (to, op) = self.generate_count(rng);
+                shop = to;
+                op
             }
+            90..94 if !self.transfers.is_empty() => self.generate_settle(rng),
             _ => {
                 let held = self.stock[shop][product].0;
                 let change = if rng.chance(55) {
@@ -1046,11 +1442,32 @@ impl Server {
                 (format!("/expenses/{id}/void"), wrong)
             }
             Op::Transfer(to, lines) => {
-                let line = |&(p, qty): &(usize, i64)| json!({ "product_id": self.products[p], "qty": qty });
+                let line = |&(p, qty, requested): &(usize, i64, Option<i64>)| {
+                    let mut line = json!({ "product_id": self.products[p], "qty": qty });
+                    if let Some(requested) = requested {
+                        line["requested_qty"] = requested.into();
+                    }
+                    line
+                };
                 let lines: Vec<Value> = lines.iter().map(line).collect();
                 (
                     "/transfers".into(),
                     json!({ "to_shop_id": self.shops[*to], "lines": lines }),
+                )
+            }
+            Op::Count(index, lines) => {
+                let line = |&(p, qty): &(usize, i64)| json!({ "product_id": self.products[p], "qty": qty });
+                let lines: Vec<Value> = lines.iter().map(line).collect();
+                let id = model.transfers[*index].id;
+                (format!("/transfers/{id}/count"), json!({ "lines": lines }))
+            }
+            Op::Settle(index, lines) => {
+                let line = |&(p, qty, fate): &(usize, i64, Fate)| json!({ "product_id": self.products[p], "qty": qty, "outcome": fate.name() });
+                let lines: Vec<Value> = lines.iter().map(line).collect();
+                let id = model.transfers[*index].id;
+                (
+                    format!("/transfers/{id}/settle"),
+                    json!({ "reason": "wrong", "lines": lines }),
                 )
             }
             Op::Loose(lines, debtor) => {
@@ -1094,6 +1511,7 @@ impl Server {
             }
             Op::Purchase(..) => model.purchases.last_mut().unwrap().id = id.unwrap(),
             Op::Expense(_) => model.expenses.last_mut().unwrap().id = id.unwrap(),
+            Op::Transfer(..) => model.transfers.last_mut().unwrap().id = id.unwrap(),
             _ => {}
         }
     }
@@ -1131,6 +1549,22 @@ impl Server {
                 "net_profit_cents": net - t.cost - expenses + t.counts + t.corrections,
                 "net_received_cents": t.received - t.refunded });
             assert_subset(&row, &profit["shops"][s]);
+        }
+    }
+
+    /// What the owner sees of one transfer.
+    async fn check_transfer(&self, transfer: &Transfer) {
+        let path = format!("/transfers/{}", transfer.id);
+        let shown = self.get(transfer.from, &path).await;
+        assert_eq!(shown["status"], transfer.status(), "{shown}");
+        let lines = shown["lines"].as_array().unwrap();
+        assert_eq!(lines.len(), transfer.lines.len(), "{shown}");
+        for line in &transfer.lines {
+            let id = self.products[line.product];
+            let found = lines.iter().find(|l| l["product_id"] == id);
+            let expected = json!({ "sent_qty": line.sent, "counted_qty": line.counted,
+                "missing_qty": line.way.0, "extra_qty": line.extra() });
+            assert_subset(&expected, found.unwrap_or(&Value::Null));
         }
     }
 
@@ -1172,6 +1606,9 @@ impl Server {
                 "net_received_cents": t.received - t.refunded, "due_from_today_cents": due,
                 "expenses_cents": expenses });
             assert_subset(&today, &self.get(s, "/reports/today").await);
+        }
+        for transfer in &model.transfers {
+            self.check_transfer(transfer).await;
         }
         self.check_profit(model).await;
         self.check_books();
@@ -1282,13 +1719,22 @@ async fn run(seed: u64, seen: &mut Seen) {
                     assert_subset(&fields, &body);
                     model = next;
                     server.learn_ids(&mut model, &op, &body).await;
-                    if matches!(op, Op::VoidPurchase(_) | Op::Loose(..)) {
+                    let touched = match &op {
+                        Op::Transfer(..) => model.transfers.last(),
+                        Op::Count(index, _) | Op::Settle(index, _) => model.transfers.get(*index),
+                        _ => None,
+                    };
+                    if let Some(transfer) = touched {
+                        server.check_transfer(transfer).await;
+                    }
+                    // Often enough to catch a false alarm, without slowing every seed.
+                    let rechecked = matches!(
+                        op,
+                        Op::VoidPurchase(_) | Op::Loose(..) | Op::Count(..) | Op::Settle(..)
+                    );
+                    if rechecked && seed % 2 == 1 {
                         server.check_stock(&model);
-                        server.check_profit(&model).await;
-                        // Often enough to catch a false alarm, without slowing every seed.
-                        if seed % 2 == 1 {
-                            server.check_books();
-                        }
+                        server.check_books();
                     }
                     seen.extend(model.noted.iter().map(|&name| (name, true)));
                     posted.push((call, body));
@@ -1303,28 +1749,54 @@ async fn run(seed: u64, seen: &mut Seen) {
                         assert_eq!(status, 409);
                     }
                     seen.extend(codes.iter().map(|&code| (code, false)));
+                    if matches!(op, Op::Settle(..)) && codes.contains(&"not_enough_stock") {
+                        seen.insert(("also sent beyond the sender's stock", false));
+                    }
                     assert_eq!(server.post(&call).await, (status, body), "refused retry");
                 }
             }
         }
         server.check_stock(&model);
+        server.check_profit(&model).await;
         if (step + 1) % FULL_CHECK_EVERY == 0 || step + 1 == STEPS {
             server.check_all(&model).await;
         }
     }
 }
 
-#[tokio::test]
-async fn the_server_agrees_with_the_reference_model() {
-    let mut seen = Seen::new();
+/// Runs the seeds on every core, each with its own server.
+fn run_all(seeds: &[u64]) -> Seen {
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut seen = Seen::new();
+        while let Some(&seed) = seeds.get(next.fetch_add(1, Ordering::Relaxed)) {
+            runtime.block_on(run(seed, &mut seen));
+        }
+        seen
+    };
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..cores).map(|_| scope.spawn(work)).collect();
+        let joined = workers.into_iter().map(|worker| worker.join());
+        joined
+            .flat_map(|seen| seen.unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+            .collect()
+    })
+}
+
+#[test]
+fn the_server_agrees_with_the_reference_model() {
     // For a longer search, set MODEL_SEEDS to a range such as 1000..1200.
     let extra = std::env::var("MODEL_SEEDS").map_or(0..0, |range| {
         let (start, end) = range.split_once("..").expect("a range");
         start.parse().unwrap()..end.parse().unwrap()
     });
-    for seed in SEEDS.into_iter().chain(extra) {
-        run(seed, &mut seen).await;
-    }
+    let seeds: Vec<u64> = SEEDS.into_iter().chain(extra).collect();
+    let seen = run_all(&seeds);
     let both = [
         "sale",
         "receipt",
@@ -1336,6 +1808,8 @@ async fn the_server_agrees_with_the_reference_model() {
         "count",
         "opening",
         "transfer",
+        "transfer count",
+        "settlement",
         "loose return",
     ];
     let refusals = [
@@ -1352,6 +1826,11 @@ async fn the_server_agrees_with_the_reference_model() {
         "invalid_quantity",
         "customer_has_unpaid_sales",
         "cost_unknown",
+        "product_repeated",
+        "count_missing",
+        "already_received",
+        "more_than_the_difference",
+        "also sent beyond the sender's stock",
     ];
     let situations = [
         "shop borrowed goods",
@@ -1370,7 +1849,20 @@ async fn the_server_agrees_with_the_reference_model() {
         "loose return of goods the shop has none of",
         "loose return naming a product twice",
         "loose return replayed before any inflow",
-        "transfer naming a product twice",
+        "sending none of what was requested",
+        "short count",
+        "extra count",
+        "product added at the count",
+        "second count bringing more goods",
+        "settled before any count",
+        "missing goods back to the sender",
+        "loss borne by the sender",
+        "loss borne by the receiver",
+        "extra goods also sent",
+        "extra goods miscounted",
+        "void while goods are on the way",
+        "void re-costing goods on the way",
+        "arrival of goods re-costed on the way",
         "zero-cost purchase",
         "zero-cost opening",
         "zero-cost count",
