@@ -569,7 +569,9 @@ fn current_cost(db: &Connection, shop: i64, product: i64, qty: i64) -> ApiResult
         (0, _) => db
             .prepare_cached(
                 "SELECT qty, value_cents FROM stock_moves
-                 WHERE product_id = ?1 AND qty > 0 ORDER BY id DESC LIMIT 1",
+                 WHERE product_id = ?1 AND qty > 0
+                   AND NOT (kind = 'purchase' AND ref_id IN (SELECT id FROM purchases WHERE voided = 1))
+                 ORDER BY id DESC LIMIT 1",
             )?
             .query_row([product], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()?

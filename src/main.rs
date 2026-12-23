@@ -89,7 +89,8 @@ async fn serve(app: App) -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(&address)
         .await
         .map_err(|error| format!("cannot listen on {address}: {error}"))?;
-    println!("listening on {address}");
+    let bound = listener.local_addr().map_err(|error| error.to_string())?;
+    println!("listening on {bound}");
     let service = router(app).into_make_service_with_connect_info::<SocketAddr>();
     axum::serve(listener, service)
         .with_graceful_shutdown(stop_signal())

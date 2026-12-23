@@ -302,12 +302,22 @@ impl Model {
                     let sum = removed.entry(product).or_default();
                     *sum = (sum.0 + qty, sum.1 + value);
                 }
+                let mut broken = Vec::new();
                 for (product, (qty, value)) in removed {
                     self.put(at, product, -qty, -value);
                     let (left, worth) = self.stock[at][product];
-                    if left < 0 || worth < 0 || (left == 0 && worth != 0) {
-                        return Err(vec!["goods_already_used"]);
+                    if left < 0 {
+                        broken.push("goods_already_used");
+                    } else if left == 0 {
+                        // Nothing remains, so any leftover value goes to profit.
+                        self.put(at, product, 0, -worth);
+                        self.totals[at].counts -= worth;
+                    } else if worth < 0 {
+                        broken.push("true_unit_cost_needed");
                     }
+                }
+                if !broken.is_empty() {
+                    return Err(broken);
                 }
                 Ok(json!({ "id": id, "voided": true }))
             }
@@ -878,6 +888,7 @@ async fn the_server_agrees_with_the_reference_model() {
         "paid_more_than_due",
         "returned_more_than_sold",
         "goods_already_used",
+        "true_unit_cost_needed",
         "already_voided",
         "not_found",
         "invalid_amount",

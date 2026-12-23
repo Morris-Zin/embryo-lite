@@ -1379,7 +1379,7 @@ async fn setup_mistakes_are_refused_clearly() {
         "PUT",
         &shop,
         &t.owner,
-        json!({ "code": "Z", "name": "Shop A" }),
+        json!({ "code": "Z", "name": "Shop A", "history_days": 1, "default_price_level": 1 }),
         "shop_code_in_use",
     )
     .await;
@@ -1387,7 +1387,7 @@ async fn setup_mistakes_are_refused_clearly() {
         "PUT",
         &shop,
         &t.owner,
-        json!({ "code": "A", "name": "New name", "history_days": 2 }),
+        json!({ "code": "A", "name": "New name", "history_days": 2, "default_price_level": 1 }),
     )
     .await;
 
@@ -1403,6 +1403,16 @@ async fn setup_mistakes_are_refused_clearly() {
     let mut edit = product("PEN", json!("885"));
     edit["prices"] = json!({ "1": 200 });
     edit["active"] = json!(false);
+    t.refused(
+        "PUT",
+        &format!("/products/{pen}"),
+        &t.owner,
+        edit.clone(),
+        "all_fields_required",
+    )
+    .await;
+    edit["purchase_unit"] = json!("box");
+    edit["units_per_purchase_unit"] = json!(12);
     t.ok("PUT", &format!("/products/{pen}"), &t.owner, edit)
         .await;
     t.refused(
@@ -1413,9 +1423,13 @@ async fn setup_mistakes_are_refused_clearly() {
         "already_exists",
     )
     .await;
+    // Scanning it shows it is off sale. A similar product must not appear in its place.
+    t.product("PEN-12", json!({ "1": 900 })).await;
+    let scanned = t.ok("GET", "/products?q=PEN", &staff, Value::Null).await;
+    assert_eq!(scanned.as_array().unwrap().len(), 1);
     assert_eq!(
-        t.ok("GET", "/products?q=PEN", &staff, Value::Null).await,
-        json!([])
+        (&scanned[0]["active"], &scanned[0]["exact"]),
+        (&json!(false), &json!(true))
     );
     assert_eq!(
         t.ok("GET", "/products?q=PEN", &t.owner, Value::Null).await[0]["prices"],
@@ -1465,4 +1479,97 @@ async fn a_name_with_a_digit_does_not_match_every_phone() {
         "possible_duplicate",
     )
     .await;
+}
+
+#[tokio::test]
+async fn a_wrong_purchase_price_can_be_undone_after_some_goods_were_sold() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 15_000 })).await;
+    let supplier = t.party("suppliers", "09222222").await;
+    t.opening(t.retail, pen, 100, 10_000).await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    let wrong = json!({ "supplier_id": supplier,
+        "lines": [{ "product_id": pen, "qty": 10, "unit_price_cents": 1_000_000 }] });
+    let purchase = t.ok("POST", "/purchases", &staff, wrong).await["id"].clone();
+    let sale = json!({ "lines": [{ "product_id": pen, "qty": 50 }], "paid_cents": 750_000 });
+    t.ok("POST", "/sales", &staff, sale).await;
+
+    let void = format!("/purchases/{purchase}/void");
+    let detail = t
+        .refused(
+            "POST",
+            &void,
+            &t.owner,
+            json!({ "reason": "typo" }),
+            "true_unit_cost_needed",
+        )
+        .await;
+    assert_eq!(detail["product_id"], pen);
+    let costs = json!({ (pen.to_string()): 10_000 });
+    t.ok(
+        "POST",
+        &void,
+        &t.owner,
+        json!({ "reason": "typo", "true_unit_costs": costs }),
+    )
+    .await;
+    let report = t.ok("GET", "/reports/profit", &t.owner, Value::Null).await;
+    assert_eq!(report["shops"][0]["net_profit_cents"], 250_000);
+    assert_eq!(t.number("SELECT value_cents FROM stock"), 500_000);
+    assert_eq!(
+        ops::check(&t.dir.path().join("test.db")).unwrap(),
+        Vec::<String>::new()
+    );
+}
+
+#[tokio::test]
+async fn a_loose_return_ignores_the_cost_of_a_voided_purchase() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 150_000 })).await;
+    let supplier = t.party("suppliers", "09222222").await;
+    let customer = t.party("customers", "09111111").await;
+    t.opening(t.retail, pen, 1, 100_000).await;
+    let owner = t.login("owner", "owner-password", Some(t.retail)).await;
+    let sale = json!({ "lines": [{ "product_id": pen, "qty": 1 }], "paid_cents": 150_000 });
+    t.ok("POST", "/sales", &owner, sale).await;
+    let wrong = json!({ "supplier_id": supplier,
+        "lines": [{ "product_id": pen, "qty": 1, "unit_price_cents": 10_000_000 }] });
+    let purchase = t.ok("POST", "/purchases", &owner, wrong).await["id"].clone();
+    t.ok(
+        "POST",
+        &format!("/purchases/{purchase}/void"),
+        &owner,
+        json!({ "reason": "typo" }),
+    )
+    .await;
+    let back = json!({ "customer_id": customer,
+        "lines": [{ "product_id": pen, "qty": 1, "unit_price_cents": 150_000 }] });
+    t.ok("POST", "/returns", &owner, back).await;
+    let report = t.ok("GET", "/reports/profit", &owner, Value::Null).await;
+    assert_eq!(report["shops"][0]["net_profit_cents"], 0);
+}
+
+#[tokio::test]
+async fn long_searches_and_letter_case_are_handled() {
+    let t = Shops::open().await;
+    let long = "x".repeat(20_000);
+    assert_eq!(
+        t.ok("GET", &format!("/products?q={long}"), &t.owner, Value::Null)
+            .await,
+        json!([])
+    );
+    let product = |code: &str, barcode: Value| json!({ "code": code, "barcode": barcode, "name": "N", "sale_unit": "pcs" });
+    t.ok("POST", "/products", &t.owner, product("Q1", json!("ABC")))
+        .await;
+    t.refused(
+        "POST",
+        "/products",
+        &t.owner,
+        product("abc", Value::Null),
+        "already_exists",
+    )
+    .await;
+    t.sql("INSERT INTO stock_moves (shop_id, product_id, business_date, kind, ref_id, qty, value_cents, user_id)
+           VALUES (1, 1, '2026-01-01', 'sale', 999, 0, 0, 1)");
+    assert_eq!(ops::check(&t.dir.path().join("test.db")).unwrap().len(), 1);
 }

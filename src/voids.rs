@@ -1,5 +1,7 @@
 //! Owner-only undo for purchases, expenses and receipts. Sales are undone with a return.
 
+use std::collections::BTreeMap;
+
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
@@ -19,6 +21,9 @@ use crate::vouchers::{parse, post_once};
 #[serde(deny_unknown_fields)]
 struct Void {
     reason: String,
+    /// For a purchase: product id to what one remaining unit really cost, in cents.
+    #[serde(default)]
+    true_unit_costs: BTreeMap<i64, i64>,
 }
 
 #[derive(Clone, Copy)]
@@ -85,7 +90,8 @@ async fn void(
     body: Value,
 ) -> ApiResult<Json<Value>> {
     session.require_owner()?;
-    let reason = required(&parse::<Void>(&body)?.reason, "reason_required")?;
+    let input: Void = parse(&body)?;
+    let reason = required(&input.reason, "reason_required")?;
     let route = format!("void/{}/{id}", kind.name());
     post_once(&app, session, headers, &route, body, move |db, session| {
         let voided: bool = db
@@ -96,7 +102,7 @@ async fn void(
             return Err(ApiError::conflict("already_voided"));
         }
         match kind {
-            Kind::Purchase => take_back_goods(db, session, id)?,
+            Kind::Purchase => take_back_goods(db, session, id, &input.true_unit_costs)?,
             Kind::Receipt => owe_again(db, id)?,
             Kind::Expense => {}
         }
@@ -132,7 +138,12 @@ fn owe_again(db: &Connection, id: i64) -> ApiResult<()> {
 }
 
 /// Removes exactly the quantity and landed cost the purchase added.
-fn take_back_goods(db: &Connection, session: &Session, id: i64) -> ApiResult<()> {
+fn take_back_goods(
+    db: &Connection,
+    session: &Session,
+    id: i64,
+    true_costs: &BTreeMap<i64, i64>,
+) -> ApiResult<()> {
     let shop: i64 = db.query_row("SELECT shop_id FROM purchases WHERE id = ?1", [id], |row| {
         row.get(0)
     })?;
@@ -152,7 +163,8 @@ fn take_back_goods(db: &Connection, session: &Session, id: i64) -> ApiResult<()>
         .query_map([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
         .collect::<Result<_, _>>()?;
     for (product, qty, value) in lines {
-        products::stock_remove_exact(db, source, product, qty, value)?;
+        let true_cost = true_costs.get(&product).copied();
+        products::undo_stock_in(db, source, product, (qty, value), true_cost)?;
     }
     Ok(())
 }

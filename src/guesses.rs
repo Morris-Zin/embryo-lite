@@ -86,15 +86,16 @@ impl Guesses {
             if failures.len() >= MAX_TRACKED {
                 failures.retain(|_, entry| entry.until > now);
             }
+            // A flood of made-up names must not shut everyone else out.
+            if failures.len() >= MAX_TRACKED {
+                failures.clear();
+            }
             let blocked = |key, limit| {
                 failures
                     .get(key)
                     .is_some_and(|entry| entry.until > now && entry.count >= limit)
             };
-            if blocked(&person, PER_PERSON)
-                || blocked(&address, PER_ADDRESS)
-                || failures.len() >= MAX_TRACKED
-            {
+            if blocked(&person, PER_PERSON) || blocked(&address, PER_ADDRESS) {
                 return Err(ApiError::new(
                     StatusCode::TOO_MANY_REQUESTS,
                     "try_again_later",
@@ -119,5 +120,26 @@ impl Guesses {
             entry.until = now + WINDOW_SECONDS;
         }
         Err(ApiError::new(StatusCode::UNAUTHORIZED, "wrong_login"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_flood_of_names_never_blocks_someone_else() {
+        let guesses = Guesses::default();
+        for index in 0..12_000_u32 {
+            let stranger = IpAddr::V4(Ipv4Addr::from(index));
+            assert!(
+                guesses
+                    .check(stranger, &index.to_string(), || false)
+                    .is_err()
+            );
+        }
+        let owner = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
+        assert!(guesses.check(owner, "owner", || true).is_ok());
+        assert!(guesses.failures.lock().unwrap().len() <= MAX_TRACKED + 2);
     }
 }

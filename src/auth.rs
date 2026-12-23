@@ -252,7 +252,9 @@ pub async fn login(
     let known = found.is_some();
     password_job(&app, move || {
         guesses.check(client, &username, || {
-            known && password_matches(&password, &stored)
+            // Always does the slow work, so timing does not reveal which names exist.
+            let matches = password_matches(&password, &stored);
+            matches && known
         })
     })
     .await?;

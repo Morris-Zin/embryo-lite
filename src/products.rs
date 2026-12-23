@@ -188,6 +188,13 @@ pub async fn update(
     Path(id): Path<i64>,
     Json(input): Json<NewProduct>,
 ) -> ApiResult<Json<Value>> {
+    // This replaces everything, so a forgotten field must not quietly reset itself.
+    if input.active.is_none()
+        || input.purchase_unit.is_none()
+        || input.units_per_purchase_unit.is_none()
+    {
+        return Err(ApiError::invalid("all_fields_required"));
+    }
     let (new, prices) = check(input)?;
     app.write_as(session, move |db, session| {
             if !session.can_change_prices {
@@ -259,23 +266,24 @@ pub async fn search(
     app.db
         .read(move |db| {
             let q = query.q.trim();
-            // People who maintain products must be able to find ones that are off sale.
-            let shown = if session.can_change_prices {
-                ""
-            } else {
-                " AND active = 1"
-            };
-            let mut found = list(db, &format!("(code = ?1 OR barcode = ?1){shown}"), q)?;
-            if found.is_empty() {
-                found = list(
-                    db,
-                    &format!("(name LIKE ?1 ESCAPE '\\' OR code LIKE ?1 ESCAPE '\\'){shown}"),
-                    &like(q),
-                )?;
+            // A scanned product that is off sale is shown as such, never swapped for a similar one.
+            let mut found = list(db, "code = ?1 OR barcode = ?1", q)?;
+            let exact = !found.is_empty();
+            if !exact {
+                // People who maintain products must be able to find the ones that are off sale.
+                let shown = if session.can_change_prices {
+                    ""
+                } else {
+                    " AND active = 1"
+                };
+                let clause =
+                    format!("(name LIKE ?1 ESCAPE '\\' OR code LIKE ?1 ESCAPE '\\'){shown}");
+                found = list(db, &clause, &like(q))?;
             }
             let shop = session.shop().ok();
             for product in &mut found {
                 let id = product["id"].as_i64().unwrap_or_default();
+                product["exact"] = json!(exact);
                 product["prices"] = json!(prices(db, id)?);
                 product["stock_here"] = match shop {
                     Some(shop) => json!(on_hand(db, shop, id)?.0),
@@ -400,26 +408,46 @@ pub fn stock_out(db: &Connection, source: Source, product: i64, qty: i64) -> Api
     Ok(cost)
 }
 
-/// Undoes an earlier receipt at its original cost. Refused once the goods are partly
-/// used in a way that would leave stock without value or value without stock.
-pub fn stock_remove_exact(
+/// Undoes a purchase line at its original cost.
+///
+/// When some of the goods were already sold at the wrong average cost, taking the full
+/// value out may leave the rest with a nonsense value. The owner then states what the
+/// remaining goods cost per unit, and the difference is booked as a count correction,
+/// which puts the profit right.
+pub fn undo_stock_in(
     db: &Connection,
     source: Source,
     product: i64,
-    qty: i64,
-    value: i64,
+    (qty, value): (i64, i64),
+    true_unit_cost: Option<i64>,
 ) -> ApiResult<()> {
     let (held, held_value) = on_hand(db, source.shop, product)?;
     let (left, left_value) = (held - qty, held_value - value);
-    if left < 0 || left_value < 0 || (left == 0 && left_value != 0) {
-        return Err(ApiError::conflict("goods_already_used")
-            .with(json!({ "product_id": product, "on_hand": held })));
+    let detail = json!({ "product_id": product, "on_hand": held });
+    if left < 0 {
+        return Err(ApiError::conflict("goods_already_used").with(detail));
     }
+    let right_value = match true_unit_cost {
+        _ if left == 0 => 0,
+        Some(unit) => money::times(money::check_cents(unit)?, left)?,
+        None if left_value < 0 => {
+            return Err(ApiError::conflict("true_unit_cost_needed").with(detail));
+        }
+        None => left_value,
+    };
     db.prepare_cached(
         "UPDATE stock SET qty = ?3, value_cents = ?4 WHERE shop_id = ?1 AND product_id = ?2",
     )?
-    .execute([source.shop, product, left, left_value])?;
-    record_move(db, source, product, -qty, -value)
+    .execute([source.shop, product, left, right_value])?;
+    record_move(db, source, product, -qty, -value)?;
+    if right_value != left_value {
+        let correction = Source {
+            kind: "count",
+            ..source
+        };
+        record_move(db, correction, product, 0, right_value - left_value)?;
+    }
+    Ok(())
 }
 
 fn record_move(

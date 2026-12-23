@@ -53,7 +53,7 @@ CREATE INDEX suppliers_phone ON suppliers(phone);
 CREATE TABLE products (
     id INTEGER PRIMARY KEY,
     code TEXT NOT NULL UNIQUE COLLATE NOCASE,
-    barcode TEXT UNIQUE,
+    barcode TEXT UNIQUE COLLATE NOCASE,
     name TEXT NOT NULL,
     brand TEXT,
     product_group TEXT,

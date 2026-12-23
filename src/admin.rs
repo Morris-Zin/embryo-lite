@@ -52,6 +52,9 @@ pub async fn update_shop(
     Json(input): Json<NewShop>,
 ) -> ApiResult<Json<Value>> {
     session.require_owner()?;
+    if input.history_days.is_none() || input.default_price_level.is_none() {
+        return Err(ApiError::invalid("all_fields_required"));
+    }
     let (code, name, days, level) = input.checked()?;
     app.write_as(session, move |db, _| {
         // Old voucher numbers carry the code, so giving it away would repeat them.

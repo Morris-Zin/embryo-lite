@@ -311,6 +311,16 @@ const CHECKS: &[(&str, &str)] = &[
              OR (SELECT SUM(qty) <> 0 OR SUM(value_cents) <> 0 FROM stock_moves
                  WHERE kind = 'transfer' AND ref_id = v.id)",
     ),
+    (
+        "stock movements without a voucher",
+        "SELECT COUNT(*) FROM stock_moves m WHERE CASE kind
+             WHEN 'sale' THEN NOT EXISTS (SELECT 1 FROM sales WHERE id = m.ref_id)
+             WHEN 'return' THEN NOT EXISTS (SELECT 1 FROM sale_returns WHERE id = m.ref_id)
+             WHEN 'purchase' THEN NOT EXISTS (SELECT 1 FROM purchases WHERE id = m.ref_id)
+             WHEN 'void' THEN NOT EXISTS (SELECT 1 FROM purchases WHERE id = m.ref_id AND voided = 1)
+             WHEN 'transfer' THEN NOT EXISTS (SELECT 1 FROM transfers WHERE id = m.ref_id)
+             ELSE 0 END",
+    ),
 ];
 
 fn problems(db: &Connection) -> rusqlite::Result<Vec<String>> {

@@ -58,17 +58,20 @@ pub fn normal_phone(value: &str) -> String {
             _ => None,
         })
         .collect();
-    let international =
-        value.trim_start().starts_with('+') || digits.starts_with("959") && digits.len() >= 10;
-    match digits.strip_prefix("95") {
-        Some(rest) if international => format!("0{rest}"),
+    let long = digits.strip_prefix("00").unwrap_or(&digits);
+    let international = value.trim_start().starts_with('+')
+        || long.len() < digits.len()
+        || long.starts_with("959") && long.len() >= 10;
+    match long.strip_prefix("95") {
+        Some(rest) if international => format!("0{}", rest.trim_start_matches('0')),
         _ => digits,
     }
 }
 
+/// A "contains" pattern. Nobody types more than 200 characters into a search box.
 pub fn like(value: &str) -> String {
     let mut pattern = String::from("%");
-    for c in value.trim().chars() {
+    for c in value.trim().chars().take(200) {
         if matches!(c, '%' | '_' | '\\') {
             pattern.push('\\');
         }
@@ -242,6 +245,8 @@ mod tests {
             "09 123-456-789",
             "+95 9 123 456 789",
             "959123456789",
+            "+95 09 123 456 789",
+            "0095 9 123456789",
             "၀၉၁၂၃၄၅၆၇၈၉",
         ] {
             assert_eq!(normal_phone(written), "09123456789", "{written}");
