@@ -7,7 +7,13 @@ use tokio::sync::Semaphore;
 
 use crate::error::{ApiError, ApiResult};
 
-const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
+/// The oldest version that can still be upgraded.
+const OLDEST_VERSION: i64 = 2;
+/// Each step takes the database one version further, starting at `OLDEST_VERSION`.
+/// A released step is never edited: databases that already ran it would differ.
+const UPGRADES: [&str; (SCHEMA_VERSION - OLDEST_VERSION) as usize] =
+    [include_str!("upgrade_3.sql")];
 const READERS: usize = 3;
 
 struct Pool {
@@ -34,14 +40,22 @@ pub struct Db {
 }
 
 impl Db {
-    pub fn open(path: &Path) -> rusqlite::Result<Self> {
-        let mut writer = Connection::open(path)?;
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let mut writer = Self::open_writer(path).map_err(|error| error.to_string())?;
+        migrate(&mut writer, path)?;
+        Self::with_readers(path, writer).map_err(|error| error.to_string())
+    }
+
+    fn open_writer(path: &Path) -> rusqlite::Result<Connection> {
+        let writer = Connection::open(path)?;
         writer.pragma_update(None, "journal_mode", "WAL")?;
         // A confirmed voucher must survive a power cut.
         writer.pragma_update(None, "synchronous", "FULL")?;
         tune(&writer)?;
-        migrate(&mut writer)?;
+        Ok(writer)
+    }
 
+    fn with_readers(path: &Path, writer: Connection) -> rusqlite::Result<Self> {
         let mut readers = Vec::with_capacity(READERS);
         for _ in 0..READERS {
             let reader = Connection::open_with_flags(
@@ -147,16 +161,62 @@ fn tune(connection: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn migrate(connection: &mut Connection) -> rusqlite::Result<()> {
-    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version == 0 {
-        tx.execute_batch(include_str!("schema.sql"))?;
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-    } else if version != SCHEMA_VERSION {
-        return Err(rusqlite::Error::InvalidParameterName(format!(
-            "database schema {version} does not match this program ({SCHEMA_VERSION})"
-        )));
+/// Creates the tables, or brings an older database up to date. The file as it was is
+/// kept beside it first, so going back to the older program stays possible.
+fn migrate(connection: &mut Connection, path: &Path) -> Result<(), String> {
+    let found = version(connection)?;
+    if found == SCHEMA_VERSION {
+        return Ok(());
     }
-    tx.commit()
+    if found != 0 && !(OLDEST_VERSION..SCHEMA_VERSION).contains(&found) {
+        return Err(format!(
+            "this program cannot open database version {found}, only {OLDEST_VERSION} to {SCHEMA_VERSION}"
+        ));
+    }
+    if found != 0 {
+        keep_copy(connection, path, found)?;
+    }
+    let upgrade = |connection: &mut Connection| -> rusqlite::Result<()> {
+        // Rebuilding a table would otherwise trip over rows that point to it.
+        connection.pragma_update(None, "foreign_keys", false)?;
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Exclusive)?;
+        if found == 0 {
+            tx.execute_batch(include_str!("schema.sql"))?;
+        } else {
+            for sql in &UPGRADES[(found - OLDEST_VERSION) as usize..] {
+                tx.execute_batch(sql)?;
+            }
+        }
+        let broken = tx.prepare("PRAGMA foreign_key_check")?.exists([])?;
+        if broken {
+            return Err(rusqlite::Error::InvalidParameterName(
+                "rows point to missing records".to_owned(),
+            ));
+        }
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()?;
+        connection.pragma_update(None, "foreign_keys", true)
+    };
+    upgrade(connection).map_err(|error| format!("cannot prepare the database: {error}"))
+}
+
+pub fn version(connection: &Connection) -> Result<i64, String> {
+    connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|error| error.to_string())
+}
+
+fn keep_copy(connection: &Connection, path: &Path, version: i64) -> Result<(), String> {
+    let mut copy = path.as_os_str().to_owned();
+    copy.push(format!(".version{version}"));
+    let copy = Path::new(&copy);
+    if copy.exists() {
+        return Err(format!("move {} away first", copy.display()));
+    }
+    let name = copy.to_str().ok_or("the database path is not valid text")?;
+    connection
+        .execute("VACUUM INTO ?1", [name])
+        .map_err(|error| format!("cannot copy the database before the upgrade: {error}"))?;
+    eprintln!("upgrading the database; the old one is kept as {name}");
+    Ok(())
 }

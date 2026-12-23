@@ -24,6 +24,7 @@ The server listens on `127.0.0.1:8088` and keeps its data in `embryo.db`. Change
 | `import products\|customers\|suppliers <file.csv>` | Adds every row, or none if any row is wrong |
 | `import stock <shop code> <file.csv>` | Adds opening stock for one shop |
 | `backup <new file>` | Copies the live database and checks the copy |
+| `upgrade` | Brings an older database up to date and stops. `serve` does this too |
 | `check` | Recalculates every total from the vouchers and reports differences |
 
 CSV columns are listed in [the API guide](docs/api.md#csv-files).

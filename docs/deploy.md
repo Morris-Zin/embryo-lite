@@ -8,7 +8,7 @@ Build on a machine with Rust and the same or an older Linux version, then copy `
 
 ```bash
 useradd --system --home-dir /var/lib/embryo --shell /usr/sbin/nologin embryo
-install -m 755 embryo-lite deploy/embryo-backup /usr/local/bin/
+install -m 755 embryo-lite deploy/embryo-backup deploy/embryo-restore /usr/local/bin/
 install -m 644 deploy/*.service deploy/*.timer /etc/systemd/system/
 install -d -o embryo -g embryo -m 700 /var/lib/embryo
 systemctl daemon-reload
@@ -35,29 +35,51 @@ Allow only SSH, port 80 and port 443 in the firewall. Keep Caddy on the same mac
 
 ## Backups
 
-A checked backup is made every night in `/var/lib/embryo/backups`, and the newest 14 are kept. These are on the same disk, so **also copy them somewhere else**. A lost server takes its local backups with it. Copy only finished backups, never the live `embryo.db`.
-
-To make one at any time, as root:
+A checked backup is made every night in `/var/lib/embryo/backups`, and the newest 14 are kept. To make one at any time, as root:
 
 ```bash
 systemctl start embryo-backup.service
 ```
 
-To restore, as root, run these one at a time and stop if one fails. Put the backup's name in the fourth line.
+Copy only finished backups, never the live `embryo.db`.
+
+### A second place
+
+A lost server takes its own backups with it. [rclone](https://rclone.org) can copy each new backup to cloud storage such as Backblaze B2, Cloudflare R2 or Google Drive.
+
+1. Install it with `apt install rclone`, then `install -d -o root -g embryo -m 750 /etc/embryo`.
+2. Run `rclone --config /etc/embryo/rclone.conf config`. Add your storage, then add a second remote of type `crypt` on top of it, named `offsite`. Everything is then encrypted before it leaves the server.
+3. Keep the crypt passwords somewhere other than this server. Without them the copies cannot be read.
+4. Run these:
 
 ```bash
-systemctl stop embryo-lite
-cd /var/lib/embryo
-old="replaced-$(date +%s)"; mkdir "$old" && mv embryo.db* "$old"/
-install -o embryo -g embryo -m 600 backups/NAME.db embryo.db
-sudo -u embryo env EMBRYO_DB=/var/lib/embryo/embryo.db embryo-lite check
-systemctl start embryo-lite
+chown root:embryo /etc/embryo/rclone.conf && chmod 640 /etc/embryo/rclone.conf
+echo 'EMBRYO_COPY_TO=offsite:backups' > /etc/embryo/backup.env
+systemctl start embryo-backup.service && journalctl -u embryo-backup -n 5
 ```
 
-The third line moves the old database's `-wal` and `-shm` files away with it. Left behind, they would damage the restored one.
+The last line should say `copied to offsite:backups`. Set how long the storage keeps old copies in its own settings.
+
+`systemctl list-units --failed` shows a night when the backup or the copy failed. Look at it now and then.
+
+### Restoring
+
+As root, with a backup from the server or fetched with `rclone copy`:
+
+```bash
+embryo-restore /var/lib/embryo/backups/NAME.db
+```
+
+It checks the backup before it stops the server. The database it replaces is moved aside, not deleted. **Try this once before you need it.**
 
 Vouchers entered after the backup are gone, and their numbers will be used again. Enter those vouchers again from the printed receipts before anyone takes returns.
 
 ## Updating
 
-Run `systemctl start embryo-backup.service`, replace `/usr/local/bin/embryo-lite`, then run `systemctl restart embryo-lite`. The program refuses to open a database made by a different version of its tables instead of guessing.
+1. Run `systemctl start embryo-backup.service`.
+2. Keep the old program: `cp /usr/local/bin/embryo-lite /root/embryo-lite.old`.
+3. Install the new one and run `systemctl restart embryo-lite`.
+
+If the new version stores data differently, it upgrades the database when it starts. It first keeps the old one as `embryo.db.version2`, or whichever version it was. The older program can only open that copy.
+
+To go back, stop the server, put the old program back, and restore `embryo.db.version2` in the same way as a backup. Vouchers entered since the update are lost, so decide early.

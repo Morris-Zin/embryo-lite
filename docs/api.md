@@ -48,6 +48,10 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `cost_unknown` | A return without its sale, of goods that never had a cost | `product_id` |
 | `possible_duplicate` | The phone number is on file | The matching records |
 | `already_exists` | A code, barcode or name is taken | `product_id` and `name`, or `field` |
+| `count_missing` | A product that was sent has no count | `product_ids` |
+| `already_received` | A new count is below what is already in stock | `product_id`, `received_qty` |
+| `more_than_the_difference` | Settling more than is open | `product_id`, `open_qty` |
+| `product_repeated` | One product on two transfer lines | `product_id` |
 | `goods_already_used` | A voided purchase's goods are gone | `product_id`, `on_hand`, `needed` |
 | `already_voided` | | |
 | `all_fields_required` | A change left fields out | `missing` |
@@ -187,10 +191,30 @@ Prices set with `new_prices` stay as they are. Change them back by hand.
 
 | Route | Body |
 |---|---|
-| `POST /transfers` **key** | `{"to_shop_id", "lines": [{"product_id", "qty"}]}` |
-| `GET /transfers`, `GET /transfers/{id}` | Sent and received |
+| `POST /transfers` **key** | `to_shop_id`, `lines` with `product_id`, `qty` and optional `requested_qty`. The sending shop posts it |
+| `GET /transfers` | Sent and received |
+| `GET /transfers?open=true` | Only those that still need someone, however old. An owner signed in without a shop sees every shop's |
+| `GET /transfers/{id}` | One transfer with its lines and `events` |
+| `POST /transfers/{id}/count` **key** | `lines` with `product_id` and `qty`, and an optional `note`. The receiving shop posts it |
+| `POST /transfers/{id}/settle` **key** | Owner. `reason`, and `lines` with `product_id`, `qty` and `outcome` |
 
-The sending shop posts it. The goods arrive at once, at the sender's cost.
+1. **Send.** Goods leave the sender's stock and are on the way. `requested_qty` records what was asked for. With it, `qty` can be `0` when there was none to send.
+2. **Count.** The receiving shop counts what arrived. Until then its staff see which products are coming but `sent_qty` is `null`, so that they really count. Every product sent needs a count, and `0` must be typed. A forgotten one gives `count_missing` with `product_ids`. Products that are not on the voucher can be added.
+3. **Compare.** What arrived goes into the receiver's stock, up to the quantity sent, at the sender's cost. The rest shows as `missing_qty` or `extra_qty`.
+4. **Explain.** If goods turn up later, the shop counts again with the new total for that product. Otherwise the owner settles the difference.
+
+A count cannot go below what is already in stock. That gives `already_received`, and a stock count corrects it instead. Every count and decision stays in `events`.
+
+`status` is `on_the_way`, `different` or `done`.
+
+| `outcome` | For | What happens |
+|---|---|---|
+| `back_to_sender` | Missing | Returns to the sender's stock |
+| `lost_by_sender`, `lost_by_receiver` | Missing | That shop bears the loss, as a stock count change |
+| `also_sent` | Extra | Leaves the sender's stock and joins the receiver's |
+| `miscounted` | Extra | No stock changes |
+
+For the owner, `GET /products/{id}/stock` also has `on_the_way_qty` per shop.
 
 ## Expenses and reports
 

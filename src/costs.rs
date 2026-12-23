@@ -17,6 +17,7 @@ struct Move {
     id: i64,
     shop: i64,
     kind: String,
+    ref_id: Option<i64>,
     qty: i64,
     value: i64,
 }
@@ -47,6 +48,8 @@ struct SaleLine {
 pub struct History {
     pub shops: BTreeMap<i64, Shop>,
     lines: HashMap<i64, SaleLine>,
+    /// Goods on the way, by transfer.
+    on_the_way: HashMap<i64, Cost>,
     /// The latest goods that came in anywhere.
     last_in: Option<Cost>,
 }
@@ -108,6 +111,11 @@ impl Shop {
 }
 
 impl Move {
+    fn voucher(&self) -> ApiResult<i64> {
+        self.ref_id
+            .ok_or_else(|| ApiError::internal("a transfer has no voucher"))
+    }
+
     /// Goods whose cost someone entered, rather than goods that moved or came back.
     fn states_a_cost(&self) -> bool {
         self.qty > 0 && matches!(self.kind.as_str(), "purchase" | "opening" | "count")
@@ -154,7 +162,7 @@ pub fn latest(db: &Connection, product: i64) -> ApiResult<Option<Cost>> {
 pub fn replay(db: &Connection, product: i64) -> ApiResult<History> {
     let moves: Vec<Move> = db
         .prepare_cached(
-            "SELECT m.id, m.shop_id, m.kind, m.qty, m.value_cents FROM stock_moves m
+            "SELECT m.id, m.shop_id, m.kind, m.ref_id, m.qty, m.value_cents FROM stock_moves m
              LEFT JOIN purchases p ON m.kind = 'purchase' AND p.id = m.ref_id
              WHERE m.product_id = ?1 AND COALESCE(p.voided, 0) = 0
                AND m.qty <> 0
@@ -166,8 +174,9 @@ pub fn replay(db: &Connection, product: i64) -> ApiResult<History> {
                 id: row.get(0)?,
                 shop: row.get(1)?,
                 kind: row.get(2)?,
-                qty: row.get(3)?,
-                value: row.get(4)?,
+                ref_id: row.get(3)?,
+                qty: row.get(4)?,
+                value: row.get(5)?,
             })
         })?
         .collect::<Result<_, _>>()?;
@@ -197,7 +206,6 @@ pub fn replay(db: &Connection, product: i64) -> ApiResult<History> {
     for shop in shops.query_map([product], |row| row.get(0))? {
         history.shops.insert(shop?, Shop::default());
     }
-    let mut on_the_way = 0;
     let mut settled = false;
     for (index, step) in moves.iter().enumerate() {
         if !settled && step.id > last_void {
@@ -224,7 +232,9 @@ pub fn replay(db: &Connection, product: i64) -> ApiResult<History> {
                 }
                 "transfer" => {
                     shop.transferred -= cost;
-                    on_the_way = cost;
+                    let goods = history.on_the_way.entry(step.voucher()?).or_default();
+                    goods.0 -= step.qty;
+                    goods.1 += cost;
                 }
                 _ => {}
             }
@@ -232,8 +242,15 @@ pub fn replay(db: &Connection, product: i64) -> ApiResult<History> {
         }
         let value = match step.kind.as_str() {
             "transfer" => {
-                shop.transferred += on_the_way;
-                on_the_way
+                let goods = history.on_the_way.entry(step.voucher()?).or_default();
+                if goods.0 < step.qty {
+                    return Err(missing());
+                }
+                let cost = money::share(goods.1, step.qty, goods.0);
+                goods.0 -= step.qty;
+                goods.1 -= cost;
+                shop.transferred += cost;
+                cost
             }
             "return" => match given_back.pop_front().ok_or_else(missing)? {
                 Some(id) => {
@@ -306,6 +323,13 @@ pub fn correct(db: &Connection, source: Source, product: i64) -> ApiResult<()> {
             "UPDATE stock SET qty = ?3, value_cents = ?4 WHERE shop_id = ?1 AND product_id = ?2",
         )?
         .execute([shop, product, right.qty, right.value])?;
+    }
+    for (transfer, (_, cost)) in &history.on_the_way {
+        db.prepare_cached(
+            "UPDATE transfer_lines SET left_cents = ?3
+             WHERE transfer_id = ?1 AND product_id = ?2 AND left_cents <> ?3",
+        )?
+        .execute([*transfer, product, *cost])?;
     }
     // Goods returned from now on come back at their right cost.
     for (id, line) in &history.lines {

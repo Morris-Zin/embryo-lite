@@ -40,7 +40,7 @@ pub struct App {
 
 impl App {
     pub fn open(path: &Path) -> Result<Self, String> {
-        let db = db::Db::open(path).map_err(|error| error.to_string())?;
+        let db = db::Db::open(path)?;
         let decoy =
             auth::hash_password("no account has this").map_err(|error| error.code.to_owned())?;
         Ok(Self {
@@ -98,6 +98,8 @@ fn masters() -> Router<App> {
         .route("/stock-adjustments", post(admin::adjust_stock))
         .route("/transfers", get(transfers::list).post(transfers::create))
         .route("/transfers/{id}", get(transfers::show))
+        .route("/transfers/{id}/count", post(transfers::count))
+        .route("/transfers/{id}/settle", post(transfers::settle))
 }
 
 fn selling() -> Router<App> {

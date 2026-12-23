@@ -184,6 +184,15 @@ impl Shops {
             .unwrap()
     }
 
+    /// Sends goods and counts them all in at the other shop.
+    async fn moved(&self, from: &str, to: &str, shop: i64, product: i64, qty: i64) {
+        let lines = json!([{ "product_id": product, "qty": qty }]);
+        let send = json!({ "to_shop_id": shop, "lines": lines });
+        let sent = self.ok("POST", "/transfers", from, send).await["id"].clone();
+        let count = format!("/transfers/{sent}/count");
+        self.ok("POST", &count, to, json!({ "lines": lines })).await;
+    }
+
     async fn stock(&self, product: i64, shop: i64) -> i64 {
         let rows = self
             .ok(
@@ -1285,13 +1294,29 @@ async fn a_transfer_moves_stock_at_cost_and_both_shops_see_it() {
     )
     .await;
     let sent = t.ok("POST", "/transfers", &sender, send(t.retail, 3)).await["id"].clone();
+    let everywhere = format!("/products/{pen}/stock");
+    let shown = t.ok("GET", &everywhere, &t.owner, Value::Null).await;
     assert_eq!(
-        (
-            t.stock(pen, t.retail).await,
-            t.stock(pen, t.wholesale).await
-        ),
-        (3, 7)
+        (&shown[0]["qty"], &shown[0]["on_the_way_qty"]),
+        (&json!(0), &json!(3))
     );
+    assert_eq!(shown[1]["qty"], 7);
+    // The receiver must count for themselves, so nothing tells them what was sent.
+    let shown = t.ok("GET", &everywhere, &receiver, Value::Null).await;
+    assert_eq!(shown[0].get("on_the_way_qty"), None);
+    let shown = t
+        .ok("GET", &format!("/transfers/{sent}"), &receiver, Value::Null)
+        .await;
+    assert_eq!(shown["status"], "on_the_way");
+    assert_eq!(shown["lines"][0]["product_id"], pen);
+    assert_eq!(shown["lines"][0]["sent_qty"], Value::Null);
+    assert_adds_up(&t);
+
+    let count = json!({ "lines": [{ "product_id": pen, "qty": 3 }] });
+    let path = format!("/transfers/{sent}/count");
+    t.refused("POST", &path, &sender, count.clone(), "not_found")
+        .await;
+    t.ok("POST", &path, &receiver, count).await;
     assert_eq!(
         t.number("SELECT value_cents FROM stock WHERE qty = 3"),
         2_100
@@ -1309,7 +1334,8 @@ async fn a_transfer_moves_stock_at_cost_and_both_shops_see_it() {
         let shown = t
             .ok("GET", &format!("/transfers/{sent}"), token, Value::Null)
             .await;
-        assert_eq!(shown["lines"][0]["qty"], 3);
+        assert_eq!(shown["lines"][0]["sent_qty"], 3);
+        assert_eq!(shown["status"], "done");
     }
     t.sql("INSERT INTO shops (code, name) VALUES ('C', 'Shop C')");
     let outsider = t.staff("c", &[3], false).await;
@@ -1543,7 +1569,10 @@ async fn undoing_a_purchase_puts_every_shop_the_goods_reached_right() {
         "lines": [{ "product_id": pen, "qty": 10, "unit_price_cents": 1_000_000 }] });
     let purchase = t.ok("POST", "/purchases", &first, wrong).await["id"].clone();
     let send = json!({ "to_shop_id": t.wholesale, "lines": [{ "product_id": pen, "qty": 5 }] });
-    t.ok("POST", "/transfers", &first, send).await;
+    let sent = t.ok("POST", "/transfers", &first, send).await["id"].clone();
+    let all = json!({ "lines": [{ "product_id": pen, "qty": 5 }] });
+    t.ok("POST", &format!("/transfers/{sent}/count"), &second, all)
+        .await;
     let sale = json!({ "price_level": 1, "lines": [{ "product_id": pen, "qty": 4 }], "paid_cents": 60_000 });
     t.ok("POST", "/sales", &second, sale).await;
 
@@ -1601,15 +1630,12 @@ async fn a_wrong_cost_does_not_survive_in_goods_that_moved_or_came_back() {
         json!({ "supplier_id": supplier,
         "lines": [{ "product_id": pen, "qty": 20, "unit_price_cents": price }] })
     };
-    let send = |to: i64, qty: i64| json!({ "to_shop_id": to, "lines": [{ "product_id": pen, "qty": qty }] });
     t.opening(t.wholesale, pen, 10, 100).await;
     let wrong = t.ok("POST", "/purchases", &first, buy(900)).await["id"].clone();
-    t.ok("POST", "/transfers", &first, send(t.wholesale, 10))
-        .await;
+    t.moved(&first, &second, t.wholesale, pen, 10).await;
     let sale = json!({ "lines": [{ "product_id": pen, "qty": 5 }], "paid_cents": 75_000 });
     t.ok("POST", "/sales", &first, sale).await;
-    t.ok("POST", "/transfers", &second, send(t.retail, 20))
-        .await;
+    t.moved(&second, &first, t.retail, pen, 20).await;
     t.ok("POST", "/purchases", &first, buy(90)).await;
     let void = format!("/purchases/{wrong}/void");
     t.ok("POST", &void, &t.owner, json!({ "reason": "typo" }))
@@ -1622,6 +1648,109 @@ async fn a_wrong_cost_does_not_survive_in_goods_that_moved_or_came_back() {
         { "product_id": pen, "qty": 1, "unit_price_cents": 1 },
         { "product_id": pen, "qty": 3, "unit_price_cents": 1 }] });
     t.ok("POST", "/returns", &second, back).await;
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn a_short_delivery_stays_open_until_it_is_explained() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 1_000 })).await;
+    let ink = t.product("INK", json!({ "1": 1_000 })).await;
+    let cap = t.product("CAP", json!({ "1": 1_000 })).await;
+    for product in [pen, ink, cap] {
+        t.opening(t.wholesale, product, 20, 100).await;
+    }
+    let sender = t.staff("b", &[t.wholesale], false).await;
+    let receiver = t.staff("a", &[t.retail], false).await;
+    let send = json!({ "to_shop_id": t.retail, "lines": [
+        { "product_id": pen, "requested_qty": 10, "qty": 8 },
+        { "product_id": ink, "requested_qty": 5, "qty": 0 }] });
+    let sent = t.ok("POST", "/transfers", &sender, send).await["id"].clone();
+    // It is still listed when the receiving shop only sees today.
+    t.sql("UPDATE transfers SET business_date = '2020-01-01'");
+    let open = t
+        .ok("GET", "/transfers?open=true", &receiver, Value::Null)
+        .await;
+    assert_eq!(open[0]["status"], "on_the_way");
+
+    let count = format!("/transfers/{sent}/count");
+    let line = |product: i64, qty: i64| json!({ "product_id": product, "qty": qty });
+    let forgot = json!({ "lines": [line(cap, 2)] });
+    let detail = t
+        .refused("POST", &count, &receiver, forgot, "count_missing")
+        .await;
+    assert_eq!(detail["product_ids"], json!([pen]));
+    // One pen is missing, and two caps nobody wrote down came along.
+    let counted = json!({ "lines": [line(pen, 6), line(cap, 2)] });
+    let answer = t.ok("POST", &count, &receiver, counted).await;
+    assert_eq!(answer["lines"][0]["missing_qty"], 2);
+    assert_eq!(answer["lines"][2]["extra_qty"], 2);
+    assert_eq!(t.stock(pen, t.retail).await, 6);
+    assert_eq!(t.stock(cap, t.retail).await, 0);
+    assert_adds_up(&t);
+
+    // One turns up later. The first count stays on record.
+    let later = json!({ "lines": [line(pen, 7)], "note": "behind the shelf" });
+    t.ok("POST", &count, &receiver, later).await;
+    let fewer = json!({ "lines": [line(pen, 5)] });
+    t.refused("POST", &count, &receiver, fewer, "already_received")
+        .await;
+
+    let settle = format!("/transfers/{sent}/settle");
+    let decide = |product: i64, qty: i64, outcome: &str| {
+        json!({ "reason": "checked", "lines": [
+            { "product_id": product, "qty": qty, "outcome": outcome }] })
+    };
+    let lost = decide(pen, 1, "lost_by_sender");
+    t.refused("POST", &settle, &sender, lost.clone(), "forbidden")
+        .await;
+    let many = decide(pen, 2, "lost_by_sender");
+    t.refused("POST", &settle, &t.owner, many, "more_than_the_difference")
+        .await;
+    t.ok("POST", &settle, &t.owner, lost).await;
+    t.ok("POST", &settle, &t.owner, decide(cap, 1, "also_sent"))
+        .await;
+    t.ok("POST", &settle, &t.owner, decide(cap, 1, "miscounted"))
+        .await;
+    let open = t
+        .ok("GET", "/transfers?open=true", &t.owner, Value::Null)
+        .await;
+    assert_eq!(open, json!([]));
+    assert_eq!(t.stock(cap, t.retail).await, 1);
+    assert_eq!(t.stock(cap, t.wholesale).await, 19);
+    assert_eq!(t.stock(pen, t.wholesale).await, 12);
+    assert_eq!(profits(&t).await, [0, -100]);
+    let shown = t
+        .ok("GET", &format!("/transfers/{sent}"), &t.owner, Value::Null)
+        .await;
+    assert_eq!(shown["events"].as_array().unwrap().len(), 6);
+    assert_eq!(shown["events"][0]["qty"], 6);
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn undoing_a_purchase_also_corrects_goods_on_the_way() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 15_000 })).await;
+    let supplier = t.party("suppliers", "09222222").await;
+    t.opening(t.retail, pen, 10, 100).await;
+    let first = t.login("owner", "owner-password", Some(t.retail)).await;
+    let second = t.login("owner", "owner-password", Some(t.wholesale)).await;
+    let wrong = json!({ "supplier_id": supplier,
+        "lines": [{ "product_id": pen, "qty": 10, "unit_price_cents": 90_000 }] });
+    let purchase = t.ok("POST", "/purchases", &first, wrong).await["id"].clone();
+    let lines = json!([{ "product_id": pen, "qty": 4 }]);
+    let send = json!({ "to_shop_id": t.wholesale, "lines": lines });
+    let sent = t.ok("POST", "/transfers", &first, send).await["id"].clone();
+    let void = format!("/purchases/{purchase}/void");
+    t.ok("POST", &void, &t.owner, json!({ "reason": "typo" }))
+        .await;
+    assert_adds_up(&t);
+    let count = format!("/transfers/{sent}/count");
+    t.ok("POST", &count, &second, json!({ "lines": lines }))
+        .await;
+    assert_eq!(profits(&t).await, [0, 0]);
+    assert_eq!(t.number("SELECT SUM(value_cents) FROM stock"), 1_000);
     assert_adds_up(&t);
 }
 

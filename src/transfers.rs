@@ -1,3 +1,10 @@
+//! Goods moving between shops: sent, on the way, counted by the receiver, and settled.
+//!
+//! The receiver counts without being shown what was sent. Any difference stays open
+//! until a later count explains it or the owner decides what happened.
+
+use std::collections::{BTreeMap, BTreeSet};
+
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
@@ -9,8 +16,9 @@ use crate::App;
 use crate::auth::Session;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
-use crate::history::{Filter, object};
+use crate::history::object;
 use crate::money;
+use crate::parties::{optional, required};
 use crate::products::{self, Source};
 use crate::sales::{check_lines, checked_date};
 use crate::vouchers::{next_number, parse, post_once};
@@ -27,9 +35,10 @@ struct NewTransfer {
 struct NewTransferLine {
     product_id: i64,
     qty: i64,
+    /// What the other shop asked for. With it, `qty` can be 0 when none was available.
+    requested_qty: Option<i64>,
 }
 
-/// The sending shop posts the transfer, so nobody can take stock from another shop.
 pub async fn create(
     State(app): State<App>,
     session: Session,
@@ -51,6 +60,7 @@ pub async fn create(
 fn post_transfer(db: &Connection, session: &Session, input: &NewTransfer) -> ApiResult<Value> {
     let shop = session.shop()?;
     check_lines(&input.lines)?;
+    each_product_once(input.lines.iter().map(|line| line.product_id))?;
     if input.to_shop_id == shop {
         return Err(ApiError::invalid("same_shop"));
     }
@@ -68,27 +78,419 @@ fn post_transfer(db: &Connection, session: &Session, input: &NewTransfer) -> Api
         kind: "transfer",
         ref_id: Some(id),
     };
-    let to = Source {
-        shop: input.to_shop_id,
-        ..from
-    };
     for line in &input.lines {
-        let qty = money::check_qty(line.qty)?;
-        let cost = products::stock_out(db, from, line.product_id, qty)?;
-        products::stock_in(db, to, line.product_id, qty, cost)?;
+        if let Some(requested) = line.requested_qty {
+            money::check_qty(requested)?;
+        }
+        let nothing_sent = line.qty == 0 && line.requested_qty.is_some();
+        let cost = if nothing_sent {
+            0
+        } else {
+            products::stock_out(db, from, line.product_id, money::check_qty(line.qty)?)?
+        };
         db.prepare_cached(
-            "INSERT INTO transfer_lines (transfer_id, product_id, qty, cost_cents) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO transfer_lines (transfer_id, product_id, requested_qty, qty, left_qty, left_cents)
+             VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
         )?
-        .execute([id, line.product_id, qty, cost])?;
+        .execute(params![id, line.product_id, line.requested_qty, line.qty, cost])?;
     }
     Ok(json!({ "id": id, "number": number }))
 }
 
-const SELECT: &str = "SELECT t.id, t.number, t.business_date AS date, t.shop_id AS from_shop_id,
-        f.name AS from_shop, t.to_shop_id, d.name AS to_shop
-    FROM transfers t JOIN shops f ON f.id = t.shop_id JOIN shops d ON d.id = t.to_shop_id";
+/// One product on two lines could hide a difference, so it is refused.
+fn each_product_once(products: impl Iterator<Item = i64>) -> ApiResult<()> {
+    let mut seen = BTreeSet::new();
+    for product in products {
+        if !seen.insert(product) {
+            return Err(
+                ApiError::invalid("product_repeated").with(json!({ "product_id": product }))
+            );
+        }
+    }
+    Ok(())
+}
 
-/// Transfers sent or received by one shop.
+struct Transfer {
+    id: i64,
+    from: i64,
+    to: i64,
+    date: String,
+    open: bool,
+}
+
+/// True while goods are on the way or a difference is unexplained.
+const OPEN: &str = "EXISTS (SELECT 1 FROM transfer_lines l WHERE l.transfer_id = t.id
+    AND (l.left_qty > 0 OR l.counted_qty > l.received_qty + l.ignored_qty))";
+
+impl Transfer {
+    fn load(db: &Connection, id: i64) -> ApiResult<Self> {
+        let sql = format!(
+            "SELECT t.id, t.shop_id, t.to_shop_id, t.business_date, {OPEN} FROM transfers t WHERE t.id = ?1"
+        );
+        db.prepare_cached(&sql)?
+            .query_row([id], |row| {
+                Ok(Self {
+                    id: row.get(0)?,
+                    from: row.get(1)?,
+                    to: row.get(2)?,
+                    date: row.get(3)?,
+                    open: row.get(4)?,
+                })
+            })
+            .optional()?
+            .ok_or_else(ApiError::not_found)
+    }
+}
+
+struct Line {
+    id: i64,
+    left: i64,
+    left_cents: i64,
+    counted: Option<i64>,
+    received: i64,
+    ignored: i64,
+}
+
+impl Line {
+    fn find(db: &Connection, transfer: i64, product: i64) -> ApiResult<Option<Self>> {
+        Ok(db
+            .prepare_cached(
+                "SELECT id, left_qty, left_cents, counted_qty, received_qty, ignored_qty
+                 FROM transfer_lines WHERE transfer_id = ?1 AND product_id = ?2",
+            )?
+            .query_row([transfer, product], |row| {
+                Ok(Self {
+                    id: row.get(0)?,
+                    left: row.get(1)?,
+                    left_cents: row.get(2)?,
+                    counted: row.get(3)?,
+                    received: row.get(4)?,
+                    ignored: row.get(5)?,
+                })
+            })
+            .optional()?)
+    }
+
+    /// Counted goods that nobody can explain yet.
+    fn extra(&self) -> i64 {
+        (self.counted.unwrap_or(0) - self.received - self.ignored).max(0)
+    }
+
+    /// Takes goods off the road and into a shop, with their share of the cost.
+    fn arrive(&mut self, db: &Connection, to: Source, product: i64, qty: i64) -> ApiResult<()> {
+        if qty == 0 {
+            return Ok(());
+        }
+        let cost = money::share(self.left_cents, qty, self.left);
+        self.left -= qty;
+        self.left_cents -= cost;
+        products::stock_in(db, to, product, qty, cost)
+    }
+
+    fn save(&self, db: &Connection) -> ApiResult<()> {
+        db.prepare_cached(
+            "UPDATE transfer_lines SET left_qty = ?2, left_cents = ?3, counted_qty = ?4,
+                 received_qty = ?5, ignored_qty = ?6 WHERE id = ?1",
+        )?
+        .execute(params![
+            self.id,
+            self.left,
+            self.left_cents,
+            self.counted,
+            self.received,
+            self.ignored
+        ])?;
+        Ok(())
+    }
+}
+
+fn record(
+    db: &Connection,
+    session: &Session,
+    transfer: i64,
+    product: i64,
+    kind: &str,
+    qty: i64,
+    note: &str,
+) -> ApiResult<()> {
+    db.prepare_cached(
+        "INSERT INTO transfer_events (transfer_id, product_id, kind, qty, note, user_id, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?
+    .execute(params![
+        transfer,
+        product,
+        kind,
+        qty,
+        note,
+        session.user_id,
+        clock::now()
+    ])?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewCount {
+    lines: Vec<CountLine>,
+    #[serde(default)]
+    note: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CountLine {
+    product_id: i64,
+    qty: i64,
+}
+
+/// The receiving shop says what arrived. It can be sent again when goods turn up later.
+pub async fn count(
+    State(app): State<App>,
+    session: Session,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let input: NewCount = parse(&body)?;
+    let route = format!("transfer-count/{id}");
+    post_once(&app, session, &headers, &route, body, move |db, session| {
+        let transfer = Transfer::load(db, id)?;
+        if transfer.to != session.shop()? {
+            return Err(ApiError::not_found());
+        }
+        check_lines(&input.lines)?;
+        each_product_once(input.lines.iter().map(|line| line.product_id))?;
+        let note = optional(Some(&input.note), 500)?.unwrap_or_default();
+        let date = clock::text(clock::today());
+        let here = Source {
+            shop: transfer.to,
+            user: session.user_id,
+            date: &date,
+            kind: "transfer",
+            ref_id: Some(id),
+        };
+        for line in &input.lines {
+            post_count(db, session, here, line, &note)?;
+        }
+        let forgotten: Vec<i64> = db
+            .prepare_cached(
+                "SELECT product_id FROM transfer_lines
+                 WHERE transfer_id = ?1 AND counted_qty IS NULL AND left_qty > 0 ORDER BY id",
+            )?
+            .query_map([id], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        if !forgotten.is_empty() {
+            // Not counted is not the same as none arrived.
+            return Err(
+                ApiError::invalid("count_missing").with(json!({ "product_ids": forgotten }))
+            );
+        }
+        Ok(json!({ "id": id, "lines": lines(db, id, false)? }))
+    })
+    .await
+}
+
+fn post_count(
+    db: &Connection,
+    session: &Session,
+    here: Source,
+    input: &CountLine,
+    note: &str,
+) -> ApiResult<()> {
+    let transfer = here.ref_id.unwrap_or_default();
+    let product = input.product_id;
+    if input.qty != 0 {
+        money::check_qty(input.qty)?;
+    }
+    let mut line = match Line::find(db, transfer, product)? {
+        Some(line) => line,
+        None => {
+            // Goods that are not on the voucher at all.
+            db.prepare_cached(
+                "INSERT INTO transfer_lines (transfer_id, product_id, qty, left_qty, left_cents)
+                 VALUES (?1, ?2, 0, 0, 0)",
+            )?
+            .execute([transfer, product])?;
+            Line::find(db, transfer, product)?.ok_or_else(ApiError::not_found)?
+        }
+    };
+    if input.qty < line.received {
+        // They are in stock and may be sold. A stock count corrects that instead.
+        return Err(ApiError::conflict("already_received")
+            .with(json!({ "product_id": product, "received_qty": line.received })));
+    }
+    let arrived = (input.qty - line.received).min(line.left);
+    line.arrive(db, here, product, arrived)?;
+    line.received += arrived;
+    line.counted = Some(input.qty);
+    line.save(db)?;
+    record(db, session, transfer, product, "counted", input.qty, note)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Settlement {
+    reason: String,
+    lines: Vec<SettledLine>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SettledLine {
+    product_id: i64,
+    qty: i64,
+    outcome: Outcome,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Outcome {
+    /// Missing goods never left, or came back.
+    BackToSender,
+    /// Missing goods are gone. The named shop bears the loss.
+    LostBySender,
+    LostByReceiver,
+    /// Extra goods did come from the sender, who wrote too few.
+    AlsoSent,
+    /// Extra goods were not from this transfer. No stock changes.
+    Miscounted,
+}
+
+impl Outcome {
+    fn name(self) -> &'static str {
+        match self {
+            Self::BackToSender => "back_to_sender",
+            Self::LostBySender => "lost_by_sender",
+            Self::LostByReceiver => "lost_by_receiver",
+            Self::AlsoSent => "also_sent",
+            Self::Miscounted => "miscounted",
+        }
+    }
+}
+
+/// The owner decides what happened to goods that are missing or extra.
+pub async fn settle(
+    State(app): State<App>,
+    session: Session,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    session.require_owner()?;
+    let input: Settlement = parse(&body)?;
+    let reason = required(&input.reason, "reason_required")?;
+    let route = format!("transfer-settle/{id}");
+    post_once(&app, session, &headers, &route, body, move |db, session| {
+        let transfer = Transfer::load(db, id)?;
+        check_lines(&input.lines)?;
+        for line in &input.lines {
+            post_settlement(db, session, &transfer, line, &reason)?;
+        }
+        Ok(json!({ "id": id, "lines": lines(db, id, false)? }))
+    })
+    .await
+}
+
+fn post_settlement(
+    db: &Connection,
+    session: &Session,
+    transfer: &Transfer,
+    input: &SettledLine,
+    reason: &str,
+) -> ApiResult<()> {
+    let product = input.product_id;
+    let qty = money::check_qty(input.qty)?;
+    let mut line = Line::find(db, transfer.id, product)?.ok_or_else(ApiError::not_found)?;
+    let open = match input.outcome {
+        Outcome::AlsoSent | Outcome::Miscounted => line.extra(),
+        _ => line.left,
+    };
+    if qty > open {
+        return Err(ApiError::conflict("more_than_the_difference")
+            .with(json!({ "product_id": product, "open_qty": open })));
+    }
+    let date = clock::text(clock::today());
+    let moving = |shop| Source {
+        shop,
+        user: session.user_id,
+        date: &date,
+        kind: "transfer",
+        ref_id: Some(transfer.id),
+    };
+    let lost = |shop| Source {
+        kind: "count",
+        ref_id: None,
+        ..moving(shop)
+    };
+    match input.outcome {
+        Outcome::BackToSender => line.arrive(db, moving(transfer.from), product, qty)?,
+        Outcome::LostBySender | Outcome::LostByReceiver => {
+            let shop = match input.outcome {
+                Outcome::LostBySender => transfer.from,
+                _ => transfer.to,
+            };
+            line.arrive(db, moving(shop), product, qty)?;
+            products::stock_out(db, lost(shop), product, qty)?;
+        }
+        Outcome::AlsoSent => {
+            let cost = products::stock_out(db, moving(transfer.from), product, qty)?;
+            products::stock_in(db, moving(transfer.to), product, qty, cost)?;
+            line.received += qty;
+        }
+        Outcome::Miscounted => line.ignored += qty,
+    }
+    line.save(db)?;
+    let kind = input.outcome.name();
+    record(db, session, transfer.id, product, kind, qty, reason)
+}
+
+/// Lines with their open differences. `blind` hides everything a counter must not see.
+fn lines(db: &Connection, transfer: i64, blind: bool) -> ApiResult<Vec<Value>> {
+    let mut lines: Vec<Value> = db
+        .prepare_cached(
+            "SELECT l.product_id, p.code, p.name, p.sale_unit AS unit, l.requested_qty,
+                    l.qty AS sent_qty, l.counted_qty, l.left_qty AS missing_qty,
+                    MAX(0, COALESCE(l.counted_qty, 0) - l.received_qty - l.ignored_qty) AS extra_qty
+             FROM transfer_lines l JOIN products p ON p.id = l.product_id
+             WHERE l.transfer_id = ?1 ORDER BY l.id",
+        )?
+        .query_map([transfer], object)?
+        .collect::<Result<_, _>>()?;
+    if blind {
+        for line in &mut lines {
+            for field in ["requested_qty", "sent_qty", "missing_qty"] {
+                line[field] = Value::Null;
+            }
+        }
+    }
+    Ok(lines)
+}
+
+#[derive(Deserialize)]
+pub struct Filter {
+    shop_id: Option<i64>,
+    from: Option<String>,
+    to: Option<String>,
+    before_id: Option<i64>,
+    /// Only transfers that still need someone, however old.
+    #[serde(default)]
+    open: bool,
+}
+
+fn select() -> String {
+    format!(
+        "SELECT t.id, t.number, t.business_date AS date, t.shop_id AS from_shop_id,
+                f.name AS from_shop, t.to_shop_id, d.name AS to_shop,
+                CASE WHEN NOT {OPEN} THEN 'done'
+                     WHEN EXISTS (SELECT 1 FROM transfer_lines l WHERE l.transfer_id = t.id
+                                  AND l.left_qty > 0 AND l.counted_qty IS NULL) THEN 'on_the_way'
+                     ELSE 'different' END AS status
+         FROM transfers t JOIN shops f ON f.id = t.shop_id JOIN shops d ON d.id = t.to_shop_id"
+    )
+}
+
+/// Transfers sent or received by one shop. The owner can ask for the open ones of all shops.
 pub async fn list(
     State(app): State<App>,
     session: Session,
@@ -96,16 +498,31 @@ pub async fn list(
 ) -> ApiResult<Json<Value>> {
     app.db
         .read(move |db| {
-            let shop = session.readable_shop(filter.shop_id)?;
+            let everywhere = filter.open
+                && session.is_owner()
+                && filter.shop_id.is_none()
+                && session.shop().is_err();
+            let shop = match everywhere {
+                true => None,
+                false => Some(session.readable_shop(filter.shop_id)?),
+            };
             let today = clock::text(clock::today());
-            let from = checked_date(filter.from.as_deref(), today.clone())?
-                .max(session.earliest_visible(db, shop)?);
-            let to = checked_date(filter.to.as_deref(), today)?;
+            let mut from = checked_date(filter.from.as_deref(), today.clone())?;
+            let mut to = checked_date(filter.to.as_deref(), today)?;
+            let mut only_open = "";
+            if filter.open {
+                (from, to) = (String::new(), "9999-12-31".to_owned());
+                only_open = "AND t.id IN (SELECT transfer_id FROM transfer_lines
+                    WHERE left_qty > 0 OR counted_qty > received_qty + ignored_qty)";
+            } else if let Some(shop) = shop {
+                from = from.max(session.earliest_visible(db, shop)?);
+            }
             let rows: Vec<Value> = db
                 .prepare_cached(&format!(
-                    "{SELECT} WHERE (t.shop_id = ?1 OR t.to_shop_id = ?1)
-                       AND t.business_date BETWEEN ?2 AND ?3 AND t.id < ?4
-                     ORDER BY t.id DESC LIMIT 100"
+                    "{} WHERE (?1 IS NULL OR t.shop_id = ?1 OR t.to_shop_id = ?1)
+                       AND t.business_date BETWEEN ?2 AND ?3 AND t.id < ?4 {only_open}
+                     ORDER BY t.id DESC LIMIT 100",
+                    select()
                 ))?
                 .query_map(
                     params![shop, from, to, filter.before_id.unwrap_or(i64::MAX)],
@@ -124,29 +541,47 @@ pub async fn show(
 ) -> ApiResult<Json<Value>> {
     app.db
         .read(move |db| {
-            let mut transfer = db
-                .prepare_cached(&format!("{SELECT} WHERE t.id = ?1"))?
-                .query_row([id], object)
-                .optional()?
-                .ok_or_else(ApiError::not_found)?;
-            let mine = ["from_shop_id", "to_shop_id"]
+            let transfer = Transfer::load(db, id)?;
+            let mine = [transfer.from, transfer.to]
                 .into_iter()
-                .filter_map(|side| transfer[side].as_i64())
                 .find(|shop| session.readable_shop(Some(*shop)).is_ok())
                 .ok_or_else(ApiError::not_found)?;
-            if transfer["date"].as_str() < Some(session.earliest_visible(db, mine)?.as_str()) {
+            if !transfer.open && transfer.date < session.earliest_visible(db, mine)? {
                 return Err(ApiError::not_found());
             }
-            let lines: Vec<Value> = db
-                .prepare_cached(
-                    "SELECT l.product_id, p.code, p.name, p.sale_unit AS unit, l.qty
-                     FROM transfer_lines l JOIN products p ON p.id = l.product_id
-                     WHERE l.transfer_id = ?1 ORDER BY l.id",
-                )?
-                .query_map([id], object)?
-                .collect::<Result<_, _>>()?;
-            transfer["lines"] = json!(lines);
-            Ok(Json(transfer))
+            let mut shown = db
+                .prepare_cached(&format!("{} WHERE t.id = ?1", select()))?
+                .query_row([id], object)?;
+            let blind =
+                !session.is_owner() && mine == transfer.to && shown["status"] == "on_the_way";
+            shown["lines"] = json!(lines(db, id, blind)?);
+            if !blind {
+                shown["events"] = json!(events(db, id)?);
+            }
+            Ok(Json(shown))
         })
         .await
+}
+
+fn events(db: &Connection, transfer: i64) -> ApiResult<Vec<Value>> {
+    Ok(db
+        .prepare_cached(
+            "SELECT e.product_id, e.kind, e.qty, e.note, u.username, e.created_at
+             FROM transfer_events e JOIN users u ON u.id = e.user_id
+             WHERE e.transfer_id = ?1 ORDER BY e.id",
+        )?
+        .query_map([transfer], object)?
+        .collect::<Result<_, _>>()?)
+}
+
+/// Quantity of one product on its way to each shop.
+pub fn on_the_way(db: &Connection, product: i64) -> ApiResult<BTreeMap<i64, i64>> {
+    Ok(db
+        .prepare_cached(
+            "SELECT t.to_shop_id, SUM(l.left_qty) FROM transfer_lines l
+             JOIN transfers t ON t.id = l.transfer_id
+             WHERE l.product_id = ?1 AND l.left_qty > 0 GROUP BY t.to_shop_id",
+        )?
+        .query_map([product], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?)
 }

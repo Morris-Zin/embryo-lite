@@ -10,6 +10,7 @@ use crate::App;
 use crate::auth::Session;
 use crate::clock;
 use crate::costs;
+use crate::db;
 use crate::error::ApiResult;
 use crate::money;
 use crate::parties::{Kind, Party};
@@ -235,15 +236,26 @@ pub fn check(database: &Path) -> Result<Vec<String>, String> {
 }
 
 fn open_existing(path: &Path) -> Result<Connection, String> {
-    Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-        .map_err(|error| format!("{}: {error}", path.display()))
+    let connection = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    match db::version(&connection)? {
+        db::SCHEMA_VERSION => Ok(connection),
+        other => Err(format!(
+            "{} has version {other}, not {}. Starting the server upgrades it.",
+            path.display(),
+            db::SCHEMA_VERSION
+        )),
+    }
 }
 
 const CHECKS: &[(&str, &str)] = &[
     (
-        "corrections of transferred goods do not cancel out",
-        "SELECT COUNT(*) FROM (SELECT 1 FROM stock_moves WHERE kind = 'transfer_correction'
-             GROUP BY product_id, ref_id HAVING SUM(value_cents) <> 0)",
+        "the cost of transferred goods is not all accounted for",
+        "SELECT COUNT(*) FROM (SELECT product_id, SUM(v) AS total FROM (
+                 SELECT product_id, value_cents AS v FROM stock_moves
+                 WHERE kind IN ('transfer', 'transfer_correction')
+                 UNION ALL SELECT product_id, left_cents FROM transfer_lines)
+             GROUP BY product_id HAVING total <> 0)",
     ),
     (
         "stock does not match its movements",
@@ -319,12 +331,23 @@ const CHECKS: &[(&str, &str)] = &[
     ),
     (
         "transfers do not match stock movements",
-        "SELECT COUNT(*) FROM transfers v WHERE
-             (SELECT COALESCE(SUM(qty), 0), COALESCE(SUM(cost_cents), 0) FROM transfer_lines WHERE transfer_id = v.id) <>
-             (SELECT COALESCE(SUM(qty), 0), COALESCE(SUM(value_cents), 0) FROM stock_moves
-              WHERE kind = 'transfer' AND ref_id = v.id AND shop_id = v.to_shop_id)
-             OR (SELECT SUM(qty) <> 0 OR SUM(value_cents) <> 0 FROM stock_moves
-                 WHERE kind = 'transfer' AND ref_id = v.id)",
+        "SELECT COUNT(*) FROM transfer_lines l JOIN transfers t ON t.id = l.transfer_id
+         LEFT JOIN (SELECT ref_id, product_id, SUM(qty) AS moved,
+                           SUM(qty) FILTER (WHERE qty < 0) AS sent
+                    FROM stock_moves WHERE kind = 'transfer' GROUP BY ref_id, product_id) m
+             ON m.ref_id = l.transfer_id AND m.product_id = l.product_id
+         WHERE COALESCE(m.moved, 0) <> -l.left_qty
+            OR COALESCE(m.sent, 0) <> -l.qty - (SELECT COALESCE(SUM(qty), 0) FROM transfer_events
+                WHERE transfer_id = l.transfer_id AND product_id = l.product_id AND kind = 'also_sent')",
+    ),
+    (
+        "received quantities do not match stock movements",
+        "SELECT COUNT(*) FROM transfer_lines l JOIN transfers t ON t.id = l.transfer_id
+         WHERE l.received_qty <>
+             (SELECT COALESCE(SUM(qty), 0) FROM stock_moves WHERE kind = 'transfer' AND ref_id = t.id
+                  AND shop_id = t.to_shop_id AND product_id = l.product_id)
+             - (SELECT COALESCE(SUM(qty), 0) FROM transfer_events WHERE transfer_id = t.id
+                  AND product_id = l.product_id AND kind = 'lost_by_receiver')",
     ),
     (
         "stock movements without a voucher",

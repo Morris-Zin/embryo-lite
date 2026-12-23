@@ -1,0 +1,24 @@
+#!/bin/sh
+# Puts a backup in place of the live database. The live one is moved aside, never deleted.
+# The backup is prepared and checked first, so the server only stops for the swap.
+set -eu
+backup="${1:?give the backup file}"
+home=/var/lib/embryo
+new="$home/restore-$(date -u +%Y%m%dT%H%M%SZ)"
+as_embryo() { runuser -u embryo -- env EMBRYO_DB="$new/embryo.db" /usr/local/bin/embryo-lite "$1"; }
+
+install -d -o embryo -g embryo -m 700 "$new" "$new/before"
+install -o embryo -g embryo -m 600 "$backup" "$new/embryo.db"
+as_embryo upgrade
+as_embryo check
+
+systemctl stop embryo-lite.service
+# The log files belong to the old database. Left behind, they would damage the new one.
+for part in embryo.db embryo.db-wal embryo.db-shm; do
+    if [ -e "$home/$part" ]; then mv "$home/$part" "$new/before/"; fi
+done
+for part in embryo.db embryo.db-wal; do
+    if [ -e "$new/$part" ]; then mv "$new/$part" "$home/"; fi
+done
+systemctl start embryo-lite.service
+echo "restored $backup; the database it replaced is in $new/before"

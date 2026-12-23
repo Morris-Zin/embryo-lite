@@ -14,7 +14,8 @@ const USAGE: &str = "usage:
   embryo-lite import products|customers|suppliers <file.csv>
   embryo-lite import stock <shop code> <file.csv>
   embryo-lite backup <new file>
-  embryo-lite check";
+  embryo-lite check
+  embryo-lite upgrade";
 
 fn main() -> ExitCode {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -62,6 +63,8 @@ async fn run() -> Result<(), String> {
             println!("saved and checked {target}");
             Ok(())
         }
+        // Any start does this. On its own it prepares a restored backup.
+        ["upgrade"] => App::open(&path).map(drop),
         ["check"] => {
             let problems = ops::check(&path)?;
             if problems.is_empty() {

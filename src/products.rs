@@ -14,6 +14,7 @@ use crate::history::object;
 use crate::money;
 use crate::parties::{Search, optional, required};
 use crate::text;
+use crate::transfers;
 use crate::vouchers::{parse, require_all};
 
 /// Price level (1 to 5) to price in cents. Levels left out stay as they are.
@@ -374,12 +375,12 @@ fn list(db: &Connection, clause: &str, args: impl Params) -> ApiResult<Vec<Value
 /// Quantity of one product in every shop. No prices, values or sales.
 pub async fn stock_everywhere(
     State(app): State<App>,
-    _: Session,
+    session: Session,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     app.db
         .read(move |db| {
-            let rows: Vec<Value> = db
+            let mut rows: Vec<Value> = db
                 .prepare_cached(
                     "SELECT s.id, s.name, COALESCE(k.qty, 0) FROM shops s
                      LEFT JOIN stock k ON k.shop_id = s.id AND k.product_id = ?1 ORDER BY s.id",
@@ -392,6 +393,14 @@ pub async fn stock_everywhere(
                     }))
                 })?
                 .collect::<Result<_, _>>()?;
+            // Staff are not told, because the receiving shop must count for itself.
+            if session.is_owner() {
+                let coming = transfers::on_the_way(db, id)?;
+                for row in &mut rows {
+                    let shop = row["shop_id"].as_i64().unwrap_or_default();
+                    row["on_the_way_qty"] = json!(coming.get(&shop).copied().unwrap_or(0));
+                }
+            }
             Ok(Json(json!(rows)))
         })
         .await
