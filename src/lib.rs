@@ -1,6 +1,7 @@
 pub mod admin;
 mod agents;
 mod arrivals;
+mod assorted;
 mod auth;
 mod bank;
 mod broken;
@@ -391,6 +392,7 @@ fn orders_and_deliveries() -> Router<App> {
         .route("/orders/{id}/collected", post(orders::collected))
         .route("/orders/{id}/cancel", post(orders::cancel))
         .route("/order-work", get(orders::work))
+        .route("/assorted", get(assorted::suggest))
         .route(
             "/deliveries",
             get(orders::deliveries).post(orders::send_out),
