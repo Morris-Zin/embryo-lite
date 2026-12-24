@@ -98,9 +98,14 @@ impl App {
     }
 }
 
+/// What an app can rely on. Goes up by one with every change of a request or an answer that a newer
+/// app needs. An app only updates itself once the server in use offers what it needs. Apps that are
+/// older than the server must go on working, so what they send and read stays.
+pub const API: u32 = 1;
+
 pub fn router(app: App) -> Router {
     Router::new()
-        .route("/health", get(async || "ok"))
+        .route("/health", get(async || ([("api", API)], "ok")))
         .merge(accounts())
         .merge(masters())
         .merge(selling())

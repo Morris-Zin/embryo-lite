@@ -10,7 +10,7 @@ Requests and replies are JSON. Amounts are whole cents (`150000` is 1,500 kyat).
 
 | Route | Notes |
 |---|---|
-| `GET /health` | Answers `ok`. No sign-in needed |
+| `GET /health` | Answers `ok`. No sign-in needed. The header `api` says what an app can rely on: it goes up with every change that a newer app needs |
 | `POST /logout` | Answers 204 with no body |
 | `POST /switch-shop` | `{"shop_id"}`. Goes on in another shop the person may work in, without the password. Answers like `/login`. The old token stops working at once, so sign in again if the answer got lost. The owner can send `null` for no shop |
 | `GET /me` | Who is signed in, their shop and rights, and `today`, the business date |

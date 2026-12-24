@@ -5323,3 +5323,14 @@ async fn a_payment_that_moves_to_another_supplier_is_voided_there() {
     assert_eq!(t.number(due), 500);
     assert_adds_up(&t);
 }
+
+#[tokio::test]
+async fn an_app_can_ask_what_the_server_offers() {
+    let shops = Shops::open().await;
+    let request = Request::get("/health").body(Body::empty()).unwrap();
+    let reply = shops.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(reply.headers()["api"], embryo_lite::API.to_string());
+    let body = to_bytes(reply.into_body(), 100).await.unwrap();
+    assert_eq!(body, "ok");
+}
