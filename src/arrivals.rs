@@ -158,7 +158,8 @@ pub async fn arrivals(
                             CASE WHEN a.cancelled_reason IS NOT NULL THEN 'cancelled'
                                  WHEN a.transfer_id IS NOT NULL THEN
                                      CASE WHEN EXISTS (SELECT 1 FROM transfer_lines l
-                                              WHERE l.transfer_id = t.id AND l.counted_qty IS NULL)
+                                              WHERE l.transfer_id = t.id AND l.counted_qty IS NULL
+                                                AND l.left_qty > 0)
                                           THEN 'open' ELSE 'done' END
                                  WHEN a.purchase_id IS NULL THEN 'open'
                                  ELSE 'done' END AS status

@@ -314,6 +314,20 @@ async fn a_manager_reaches_only_the_people_of_their_shop() {
     assert_eq!(t.get(&days, &other).await.as_array().unwrap().len(), 1);
     assert_eq!(t.get(&days, &own).await.as_array().unwrap().len(), 1);
     t.post(&new_badge, &own, Value::Null).await;
+
+    // Whoever works elsewhere can be written down as here, but only their manager says absent.
+    let (june, _) = t.person("June", t.b).await;
+    let today = t.db.query("SELECT (CURRENT_DATE - 2)::TEXT", |row| {
+        row.get::<_, String>(0)
+    })[0]
+        .clone();
+    let absent = json!({ "person_id": june, "date": today, "shop_id": t.a, "came_at": null,
+                         "left_at": null, "reason": "Did not come" });
+    t.refused("PUT", "/attendance", &own, absent.clone(), "forbidden")
+        .await;
+    t.ok("PUT", "/attendance", &t.owner, absent).await;
+    let stored = "SELECT shop_id FROM attendance ORDER BY id DESC LIMIT 1";
+    assert_eq!(t.db.query(stored, |row| row.get::<_, i64>(0)), [t.b]);
 }
 
 #[tokio::test]
@@ -657,6 +671,9 @@ async fn goods_from_another_shop_are_open_until_they_are_counted() {
     let count = format!("/transfers/{sent}/count");
     t.post(&count, &t.till_b, json!({ "lines": lines })).await;
     assert_eq!(t.statuses("/arrivals", &t.till_b).await, ["done"]);
+    // Nobody counts a line of which nothing is on its way any more.
+    t.db.run("UPDATE transfer_lines SET counted_qty = NULL, left_qty = 0");
+    assert_eq!(t.statuses("/arrivals", &t.till_b).await, ["done"]);
 }
 
 #[tokio::test]
@@ -968,10 +985,13 @@ async fn undoing_a_payment_frees_the_lines_it_was_matched_with() {
     let void = format!("/receipts/{first}/void");
     t.post(&void, &t.owner, json!({ "reason": "Entered twice" }))
         .await;
-    // One payment and two lines are left, so nobody can tell which line it is.
-    assert_eq!(w.counts().await, [0, 1, 2]);
+    // Both came in, so the other one is still found.
+    assert_eq!(w.counts().await, [1, 0, 1]);
     let history = t.get("/bank-matches", &t.owner).await;
-    assert_eq!(history[0]["undone_reason"], "payment_undone");
+    let undone = history.as_array().unwrap().iter();
+    let undone: Vec<_> = undone.filter(|made| !made["undone_at"].is_null()).collect();
+    assert_eq!(undone.len(), 1);
+    assert_eq!(undone[0]["undone_reason"], "payment_undone");
     let voided = json!({ "receipt_ids": [first], "line_ids": [w.lines()[0]] });
     t.refused(
         "POST",
@@ -984,7 +1004,46 @@ async fn undoing_a_payment_frees_the_lines_it_was_matched_with() {
     // The payment that came in instead of the undone one is found again.
     w.paid(&t.till_a, 1).await;
     let find = "/bank-matches/find?from=2026-01-06&to=2026-01-06";
-    assert_eq!(t.post(find, &w.checker, Value::Null).await["found"], 2);
+    assert_eq!(t.post(find, &w.checker, Value::Null).await["found"], 1);
+    assert_eq!(w.counts().await, [2, 0, 0]);
+}
+
+#[tokio::test]
+async fn a_payment_entered_later_does_not_get_the_blame_alone() {
+    let w = Wallet::open().await;
+    let t = &w.t;
+    // At noon there is one payment and one line. The one that came in is entered only later.
+    let invented = w.paid(&t.till_a, 1).await;
+    let noon = w.statement(0, DAY / 2, &[(1, 10_000)]);
+    assert_eq!(w.add(noon).await, [1, 0, 1]);
+    w.paid(&t.till_b, 1).await;
+    let whole = w.statement(0, DAY - 1, &[(1, 10_000)]);
+    assert_eq!(w.add(whole.clone()).await, [0, 1, 0]);
+    assert_eq!(w.counts().await, [0, 2, 1]);
+    // Once the invented one is gone, the other is found.
+    let void = format!("/receipts/{invented}/void");
+    t.post(&void, &t.owner, json!({ "reason": "Never paid" }))
+        .await;
+    assert_eq!(w.add(whole).await, [0, 1, 1]);
+    assert_eq!(w.counts().await, [1, 0, 0]);
+}
+
+#[tokio::test]
+async fn what_was_taken_apart_leaves_its_equals_found() {
+    let w = Wallet::open().await;
+    let t = &w.t;
+    for _ in 0..3 {
+        w.paid(&t.till_a, 1).await;
+    }
+    let statement = w.statement(0, DAY - 1, &[(1, 10_000), (2, 10_000), (3, 10_000)]);
+    assert_eq!(w.add(statement).await, [3, 0, 3]);
+    let made = t.get("/bank-matches", &t.owner).await[0]["id"].clone();
+    let undo = format!("/bank-matches/{made}/undo");
+    t.post(&undo, &t.owner, json!({ "reason": "Another customer" }))
+        .await;
+    let find = "/bank-matches/find?from=2026-01-06&to=2026-01-06";
+    assert_eq!(t.post(find, &w.checker, Value::Null).await["found"], 0);
+    assert_eq!(w.counts().await, [2, 1, 1]);
 }
 
 #[tokio::test]

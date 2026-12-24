@@ -503,7 +503,7 @@ Compares receipts with bank statements. It never changes a voucher or a total. A
 | `POST /bank-statements` **key** | `account_id`, `from_at` and `to_at`, the first and last second it covers, and `lines` of money that came in: `at`, `amount_cents`, `sender`, `reference`. Answers how many are `new` and `known`, and how many payments it `found` |
 | `GET /bank-statements?before_id=` | The statements that were added, newest first |
 | `POST /bank-statements/{id}/undo` | Owner. `reason`. For a statement of the wrong account. Its lines no longer count and their matches are undone. If a newer one covers some of the same time, that one has to go first (`newer_statement_first`) |
-| `POST /bank-matches/find?from=&to=` | Looks again, for payments that were entered after the statement |
+| `POST /bank-matches/find?from=&to=` | Looks again, for payments that were entered after the statement. As long as a day is not `covered`, what was found by itself can change: if there are more payments of an amount than lines, all of them are shown as not found, because nobody can tell which one is wrong |
 | `GET /bank-days?method_id=&from=&to=` | For each day how much was `found`, was `explained` by the owner, is `not_in_bank` and is `only_in_bank`, and whether it is `covered`. The method cannot be cash or the box |
 | `GET /bank-day?method_id=&date=&shop_id=` | One day's `payments`, those not found first, and the lines `only_in_bank` |
 | `GET /receipts/{id}/likely-lines` | Free lines of about the same amount, at most three days away |
