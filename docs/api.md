@@ -48,7 +48,6 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `credit_needs_customer` | Money is due but no customer is named | |
 | `paid_more_than_due` | Also for payments to suppliers | `due_cents`, unless it is someone else's sale |
 | `returned_more_than_sold` | | `sale_line_id`, `returnable`, unless it is someone else's sale |
-| `customer_has_unpaid_sales` | A return without its sale, while money is owed | |
 | `cost_unknown` | A return without its sale, of goods that never had a cost | `product_id` |
 | `possible_duplicate` | The phone number is on file | The matching records |
 | `already_exists` | A code, barcode or name is taken | `product_id` and `name`, or `field` |
@@ -65,7 +64,6 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `code_linked_since` | A voided return to a supplier, or the purchase it names, is of a code that was linked since | `product_id` |
 | `goods_already_used` | A voided purchase's goods are gone, or their code was linked since | `product_id`, `on_hand`, `needed` |
 | `already_voided` | | |
-| `money_already_refunded` | A payment that is voided was already paid back in a return | |
 | `waiting_for_owner` | Staff counted the drawer wrong too often | |
 | `already_closed` | The day's cash is right or accepted | |
 | `day_changed` | The owner accepts a count that is no longer the newest, or the cash changed meanwhile | |
@@ -82,7 +80,7 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `goods_on_the_way` | A code to be linked is in an unfinished transfer | `product_id` |
 | `all_fields_required` | A change left fields out | `missing` |
 | `changed_since` | Someone else changed the record after it was read | `version` |
-| `stock_changed`, `due_changed`, `returned_changed`, `moved_since` | The stock, the debt or the goods are no longer as the person saw them, see [Saying what the person saw](#saying-what-the-person-saw) | What to send next |
+| `stock_changed`, `due_changed`, `returned_changed`, `refund_changed`, `moved_since` | The stock, the debt or the goods are no longer as the person saw them, see [Saying what the person saw](#saying-what-the-person-saw) | What to send next |
 | `already_entered` | The arrival belongs to another purchase | `purchase_id` |
 | `already_sold` | The order belongs to another sale | `sale_id` |
 
@@ -108,6 +106,8 @@ Two people can work on the same thing without knowing of each other. So whoever 
 | `POST /stock-checks`, on every line | `last_move` | `GET /products?counting=true` with `q` or `ids`. Ask when the product is first scanned, before it is counted | `moved_since`, with the `product_ids` to count again |
 | `POST /stock-adjustments` | `seen_qty` | `base_qty` of that shop where there is one, otherwise `qty` | `stock_changed`, with `seen_qty` |
 | `POST /sales/{id}/receipts`, `POST /purchases/{id}/payments` | `seen_due_cents` | `due_cents` | `due_changed`, with `seen_due_cents` |
+| `POST /returns`, which may leave it out | `seen_refund_cents` | The value of the goods minus `due_cents` in `GET /customers/{id}/due`, not below 0 | `refund_changed`, with `seen_refund_cents` |
+| `POST /customers/{id}/receipts` | `seen_due_cents` | the sum of `due_cents` in `GET /customers/{id}/unpaid` | `due_changed`, with `seen_due_cents` |
 | `POST /purchase-returns/{id}/receive` | `seen_open_cents` | `open_cents` | `due_changed`, with `seen_open_cents` |
 | `POST /returns`, on every line with a `sale_line_id` | `seen_returned_qty` | The line's `returned_qty` | `returned_changed`, with `sale_line_id` and `seen_returned_qty` |
 | `POST /purchase-returns`, on every line with a `purchase_line_id` | `seen_returned_stock_qty` | The line's `returned_stock_qty` | `returned_changed`, with `purchase_line_id` and `seen_returned_stock_qty` |
@@ -127,8 +127,9 @@ An arrival and its purchase must be of the same supplier, and an order and its s
 | `POST /sales` **key** | `customer_id`, `price_level`, `lines`, `discount_cents`, `paid_cents` or `payments`, `due_cents`, `remark`, `parked_id`, `order_id` |
 | `GET /sales` | List. See [Lists](#lists) |
 | `GET /sales/{id}` | One sale with its lines |
-| `POST /sales/{id}/receipts` **key** | `amount_cents`, `method_id` and `seen_due_cents`, for money paid later |
-| `GET /customers/{id}/unpaid` | What this customer still owes this shop |
+| `POST /sales/{id}/receipts` **key** | `amount_cents`, `method_id` and `seen_due_cents`, for money paid later for this sale |
+| `POST /customers/{id}/receipts` **key** | The same, for money that clears the customer's oldest sales |
+| `GET /customers/{id}/unpaid` | What this customer still owes this shop, in the order in which it is cleared |
 | `GET /receipts` | List |
 | `POST /receipts/{id}/void` **key** | `{"reason"}`. See [Undoing](#undoing-a-voucher) |
 
@@ -152,11 +153,13 @@ An arrival and its purchase must be of the same supplier, and an order and its s
 - Stock comes from the shop the person signed in to. See [Selling below zero](#selling-below-zero).
 - `remark` is free text of up to 500 characters, shown on the sale and in the list.
 - A sale cannot be voided. Correct it with a return.
-- In `GET /sales/{id}`, `due_cents` is what is owed now and `paid_cents` is the money kept after refunds. Each line has an `id`, which returns need, a `returned_qty`, and the product's `group` and `subgroup`. `payments` lists the money taken for it, with `date`, `method_id`, `method` and `amount_cents`. Refunds are not in it.
+- In `GET /sales/{id}`, `due_cents` is what is owed now: `total_cents` minus `paid_cents` minus `credited_cents`, which is what the customer's returns took off this sale. `returned_cents` is the value of its own goods that came back. Each line has an `id`, which returns need, a `returned_qty`, and the product's `group` and `subgroup`. `payments` lists the money taken for it, with `date`, `method_id`, `method` and `amount_cents`. People with `can_collect_debts` also get `receipt_cents`, the whole payment, which may have cleared other sales too, and `credits`, the returns that took something off this one, with `return_id`, `number`, `date` and `amount_cents`. Money that was given back is only on the return.
 - A line's `price_level` is `null` when the price was typed and is not the price of the chosen number, and for sales made before this was recorded.
 - Sales have `sold_by`, the username, or `null` when a return finds someone else's sale, and `customer_phone`, in the list too. Purchases have `supplier_phone`, and `group` and `subgroup` on each line.
 - A shop with `takes_all_payments` can take money for any shop's sales, and its `unpaid` lists them all with `shop_id` and `shop`. The money counts in the shop that took it.
 - `POST /sales/{id}/receipts` returns the receipt's `number` and what is still due.
+- `POST /customers/{id}/receipts` takes one payment for several sales. It clears the sale of the oldest day first, then the next, and the last one maybe only in part. It returns the receipt's `id` and `number`, `due_cents`, which is what is still due on all, and `sales` with `sale_id`, `number`, `date`, `amount_cents` and the sale's own `due_cents`. It is one receipt, so it is voided as a whole, and a bank statement shows it as one amount.
+- In `GET /receipts`, `sales` has the `sale_id`, `number` and `amount_cents` of every sale that a payment was for. `sale_id` and `sale_number` are `null` when the payment was made for the customer and not for one sale.
 
 ### Selling below zero
 
@@ -217,13 +220,15 @@ A parked voucher holds no stock and has no number. Send its id as `parked_id` wh
 
 ## Returns
 
-`POST /returns` returns `id`, `number`, `total_cents` and `refund_cents`.
+`POST /returns` returns `id`, `number`, `total_cents` and `refund_cents`, and `credits` for people with `can_collect_debts`.
 
 | Route | Body |
 |---|---|
 | `POST /returns` **key** | One of the two forms below |
 | `GET /returns`, `GET /returns/{id}` | |
 | `GET /sales/by-number/{number}` | Finds the sale printed on a customer's receipt |
+| `GET /customers/{id}/due` | What this customer owes, as one sum |
+| `GET /customers/{id}/products/{product}` | When this customer bought this product here, how many and on which sale |
 
 ```json
 { "sale_id": 90, "lines": [{ "sale_line_id": 301, "qty": 1, "seen_returned_qty": 0 },
@@ -236,10 +241,12 @@ A parked voucher holds no stock and has no number. Send its id as `parked_id` wh
 
 - Use the first form whenever the sale is known. It uses the original price and refuses more than was sold.
 - Returning `qty` pays back `floor(net * (returned + qty) / sold) - floor(net * returned / sold)`, where `net` is `amount_cents - voucher_discount_cents`.
-- A return first lowers what the customer still owes. `refund_cents` in the reply is the cash to hand back.
+- The value of a return comes off the customer's oldest unpaid sale first, then the next, whichever sale the goods are from. These are the sales in `GET /customers/{id}/unpaid`. `refund_cents` in the reply is what is left, to hand back. `credits` in `GET /returns/{id}` lists the sales, with `sale_id`, `number`, `date` and `amount_cents`, for people with `can_collect_debts`.
+- Before a return is saved, `GET /customers/{id}/due` gives the `due_cents` that it comes off first. Send what the person was told would be handed back as `seen_refund_cents`. If it is not that any more, the answer is `refund_changed` with the right `seen_refund_cents`, and nothing is saved. It can be left out, because the reply says how much to hand back before anybody does.
+- `GET /customers/{id}/products/{product}` helps to decide whether to accept goods without a voucher, and gives what the first form needs: `sale_id`, `number`, `date`, `sale_line_id`, `product_id`, `code`, `unit`, `qty`, `returned_qty`, `unit_price_cents`, `foc` and `refundable_cents`, newest first, up to 100 lines. Packs and single pieces are found by either code, if they share their stock now or did when they were sold. Without `can_take_old_returns` it shows the days in the shop's history.
 - `broken` works in both forms. See [Broken goods](#broken-goods).
 - `can_take_old_returns` is needed for a sale outside the shop's history, and for the second form.
-- The second form is refused while the customer owes money to the shop.
+- The second form works without `customer_id` too. Then all of it is handed back.
 
 ### Broken goods
 
@@ -479,7 +486,7 @@ The profit report has one row per shop in `shops`:
 
 The report of sale vouchers has `totals` for the whole period and `vouchers`, the newest 100 of them. For the next page, send the last one's `id` as `before_id`.
 
-- A voucher has `id`, `number`, `date`, `created_at`, `shop_id`, `shop`, `customer`, `entered_by`, `remark`, `subtotal_cents`, `discount_cents`, `total_cents`, `returned_cents`, `paid_cents`, `due_cents`, `cost_cents`, `gross_profit_cents` and `lines`.
+- A voucher has `id`, `number`, `date`, `created_at`, `shop_id`, `shop`, `customer`, `entered_by`, `remark`, `subtotal_cents`, `discount_cents`, `total_cents`, `returned_cents`, `paid_cents`, `credited_cents`, `due_cents`, `cost_cents`, `gross_profit_cents` and `lines`.
 - A line has `id`, `product_id`, `code`, `name`, `unit`, `qty`, `foc`, `price_level`, `unit_price_cents`, `discount_cents`, `amount_cents`, `voucher_discount_cents`, `cost_cents` and `gross_profit_cents`. `amount_cents` is before the voucher's discount, as in `GET /sales/{id}`. The gross profit is after both discounts.
 - `totals` has `vouchers`, `pieces`, `subtotal_cents`, `discount_cents`, `total_cents`, `paid_cents`, `due_cents`, `cost_cents` and `gross_profit_cents`. Packs count as the pieces in them.
 - Returns are not taken off a voucher's profit. `totals` has `returns_cents` and `returned_cost_cents` for goods that came back in the period, whenever they were sold. `gross_profit_after_returns_cents` is the gross profit of the profit report.
@@ -770,7 +777,7 @@ What it parked is in `GET /parked` of that person, with `prepared_by`, `why` and
 
 Sales, purchases and both kinds of return have `created_at`, in seconds since 1970, and returns the `sale_number`.
 
-`q` finds part of the voucher's number, the customer's or supplier's name or phone, or the remark. On sales, purchases and returns to suppliers it also finds the exact total in kyat, such as `41400`. Expenses are found by category and note, and receipts and supplier payments also by the number of the voucher they paid. Spaces and letter case make no difference. `/transfers` and `/cash-moves` have no `q`. With `unpaid=true`, `/sales`, `/purchases` and `/purchase-returns` show only vouchers that still have something owed.
+`q` finds part of the voucher's number, the customer's or supplier's name or phone, or the remark. On sales, purchases and returns to suppliers it also finds the exact total in kyat, such as `41400`. Expenses are found by category and note, and receipts and supplier payments also by the number of a voucher they paid. Spaces and letter case make no difference. `/transfers` and `/cash-moves` have no `q`. With `unpaid=true`, `/sales`, `/purchases` and `/purchase-returns` show only vouchers that still have something owed.
 
 ## CSV files
 

@@ -12,6 +12,7 @@ use crate::App;
 use crate::auth::Session;
 use crate::cash;
 use crate::clock;
+use crate::debts::Credit;
 use crate::error::{ApiError, ApiResult};
 use crate::guesses::Lookups;
 use crate::history::{Filter, object, start};
@@ -415,8 +416,17 @@ fn record_receipt(
     Ok(())
 }
 
+/// Keeps what the customer of a sale owes as it is. A sale never changes its customer.
+fn lock_buyer(db: &Connection, sale: i64) -> ApiResult<()> {
+    let sql = "SELECT customer_id FROM sales WHERE id = $1";
+    if let Some(Some(customer)) = db.query_opt(sql, [sale], |row| row.get(0))? {
+        lock::customer(db, customer)?;
+    }
+    Ok(())
+}
+
 /// Whose sales, returns and receipts this person is limited to.
-fn only_own(session: &Session) -> Option<i64> {
+pub fn only_own(session: &Session) -> Option<i64> {
     session.only_own(session.may(Right::SeeAllVouchers))
 }
 
@@ -431,6 +441,8 @@ struct Sale {
     total: i64,
     returned: i64,
     paid: i64,
+    /// What returns took off it.
+    credited: i64,
     discount: i64,
     remark: Option<String>,
     user_id: i64,
@@ -443,7 +455,7 @@ struct Sale {
 impl Sale {
     const SELECT: &str = "SELECT s.id, s.number, s.customer_id, c.name, s.business_date,
                                  s.total_cents, s.returned_cents, s.paid_cents, c.phone, u.username, s.discount_cents,
-                                 s.remark, s.user_id, s.shop_id, s.created_at, o.number
+                                 s.remark, s.user_id, s.shop_id, s.created_at, o.number, s.credited_cents
                           FROM sales s JOIN users u ON u.id = s.user_id LEFT JOIN customers c ON c.id = s.customer_id
                               LEFT JOIN offline_sales o ON o.sale_id = s.id";
 
@@ -465,11 +477,12 @@ impl Sale {
             shop_id: row.get(13)?,
             created_at: row.get(14)?,
             offline_number: row.get(15)?,
+            credited: row.get(16)?,
         })
     }
 
     fn due(&self) -> i64 {
-        self.total - self.returned - self.paid
+        self.total - self.paid - self.credited
     }
 
     /// Whether someone else made it, and the caller may not see such vouchers.
@@ -501,7 +514,8 @@ impl Sale {
             "sold_by": sold_by, "remark": self.remark, "date": self.date,
             "created_at": self.created_at, "subtotal_cents": self.total + self.discount,
             "discount_cents": self.discount, "total_cents": self.total,
-            "returned_cents": self.returned, "paid_cents": self.paid, "due_cents": self.due(),
+            "returned_cents": self.returned, "paid_cents": self.paid,
+            "credited_cents": self.credited, "due_cents": self.due(),
             "offline_number": self.offline_number,
         })
     }
@@ -612,7 +626,7 @@ pub async fn list(
             let asked = filter.condition(
                 &["s.number", "o.number", "c.search_text", "c.phone", "s.remark"],
                 Some("s.total_cents"),
-                Some("s.paid_cents < s.total_cents - s.returned_cents"),
+                Some("s.paid_cents + s.credited_cents < s.total_cents"),
             )?;
             let sql = format!(
                 "{} WHERE s.shop_id = $1 AND s.business_date >= $2
@@ -686,44 +700,6 @@ pub async fn recent_of_product(
         .await
 }
 
-/// What a customer still owes this shop: voucher, date and amount only, at any age.
-pub async fn unpaid(
-    State(app): State<App>,
-    session: Session,
-    Path(customer): Path<i64>,
-) -> ApiResult<Json<Value>> {
-    let lookups = app.lookups.clone();
-    app.db
-        .read(move |db| {
-            session.require(Right::CollectDebts)?;
-            let shop = session.shop()?;
-            let others: bool = db
-                .exists(
-                    "SELECT 1 FROM sales WHERE customer_id = $1 AND (user_id <> $3 OR shop_id <> $2 AND NOT $4)
-                       AND paid_cents < total_cents - returned_cents
-                       AND (shop_id = $2 OR (SELECT takes_all_payments FROM shops WHERE id = $2))", params![
-                    customer,
-                    shop,
-                    only_own(&session),
-                    session.is_owner()
-                ])?;
-            if others {
-                // Going through all customers would show everyone's credit sales.
-                lookups.count(session.user_id)?;
-            }
-            let rows: Vec<Value> = db
-                .query(
-                    "SELECT s.id, s.number, s.business_date AS date, s.shop_id, h.name AS shop,
-                            s.total_cents - s.returned_cents - s.paid_cents AS due_cents
-                     FROM sales s JOIN shops h ON h.id = s.shop_id
-                     WHERE s.customer_id = $1 AND s.paid_cents < s.total_cents - s.returned_cents
-                       AND (s.shop_id = $2 OR (SELECT takes_all_payments FROM shops WHERE id = $2))
-                     ORDER BY s.id", [customer, shop], object)?;
-            Ok(Json(json!(rows)))
-        })
-        .await
-}
-
 pub async fn show(
     State(app): State<App>,
     session: Session,
@@ -754,14 +730,32 @@ fn with_lines(db: &Connection, session: &Session, sale: &Sale) -> ApiResult<Valu
     }
     let mut result = sale.json(session);
     result["lines"] = json!(lines);
-    let payments: Vec<Value> = db.query(
-        "SELECT r.id, r.number, r.business_date AS date, r.method_id, m.name AS method, r.amount_cents
-         FROM receipts r JOIN payment_methods m ON m.id = r.method_id
-         WHERE r.sale_id = $1 AND NOT r.voided ORDER BY r.id",
+    let mut payments: Vec<Value> = db.query(
+        "SELECT r.id, r.number, r.business_date AS date, r.method_id, m.name AS method,
+                p.amount_cents, r.amount_cents AS receipt_cents
+         FROM receipt_parts p JOIN receipts r ON r.id = p.receipt_id
+         JOIN payment_methods m ON m.id = r.method_id
+         WHERE p.sale_id = $1 AND NOT r.voided ORDER BY r.id",
         [sale.id],
         object,
     )?;
+    if !session.may(Right::CollectDebts) {
+        // The rest of a payment may be for sales that they do not see.
+        for payment in payments.iter_mut().filter_map(Value::as_object_mut) {
+            payment.remove("receipt_cents");
+        }
+        result["payments"] = json!(payments);
+        return Ok(result);
+    }
     result["payments"] = json!(payments);
+    let credits: Vec<Value> = db.query(
+        "SELECT v.id AS return_id, v.number, v.business_date AS date, c.amount_cents
+         FROM sale_credits c JOIN sale_returns v ON v.id = c.return_id
+         WHERE c.sale_id = $1 ORDER BY v.id",
+        [sale.id],
+        object,
+    )?;
+    result["credits"] = json!(credits);
     Ok(result)
 }
 
@@ -787,6 +781,7 @@ pub async fn pay(
     let lookups = app.lookups.clone();
     post_once(&app, session, &headers, &route, body, move |db, session| {
         session.require(Right::CollectDebts)?;
+        lock_buyer(db, id)?;
         lock::keep_links(db)?;
         lock::row(db, "sales", id)?;
         let sale = Sale::payable(db, session, id)?;
@@ -830,12 +825,15 @@ enum NewReturn {
         lines: Vec<LinkedLine>,
         /// How money is given back. Left out: in cash.
         refund_method_id: Option<i64>,
+        /// What the screen said would be left to hand out.
+        seen_refund_cents: Option<i64>,
     },
-    /// Goods without a voucher. The customer and price must be given.
+    /// Goods without a voucher. The price must be given, and the customer if there is one.
     Unlinked {
-        customer_id: i64,
+        customer_id: Option<i64>,
         lines: Vec<UnlinkedLine>,
         refund_method_id: Option<i64>,
+        seen_refund_cents: Option<i64>,
     },
 }
 
@@ -861,6 +859,13 @@ struct UnlinkedLine {
     broken: bool,
 }
 
+/// How money goes back to the customer.
+struct Refund {
+    method: Option<i64>,
+    /// How much the person at the counter was told it would be.
+    seen: Option<i64>,
+}
+
 struct ReturnLine {
     sale_line: Option<i64>,
     product: i64,
@@ -881,7 +886,8 @@ pub async fn give_back(
 ) -> ApiResult<Json<Value>> {
     let input: NewReturn = parse(&body)?;
     let lookups = app.lookups.clone();
-    post_once(
+    let sees_debts = session.may(Right::CollectDebts);
+    let Json(mut answer) = post_once(
         &app,
         session,
         &headers,
@@ -892,15 +898,34 @@ pub async fn give_back(
                 sale_id,
                 lines,
                 refund_method_id,
-            } => post_linked_return(db, session, &lookups, *sale_id, lines, *refund_method_id),
+                seen_refund_cents,
+            } => {
+                let refund = Refund {
+                    method: *refund_method_id,
+                    seen: *seen_refund_cents,
+                };
+                post_linked_return(db, session, &lookups, *sale_id, lines, refund)
+            }
             NewReturn::Unlinked {
                 customer_id,
                 lines,
                 refund_method_id,
-            } => post_unlinked_return(db, session, *customer_id, lines, *refund_method_id),
+                seen_refund_cents,
+            } => {
+                let refund = Refund {
+                    method: *refund_method_id,
+                    seen: *seen_refund_cents,
+                };
+                post_unlinked_return(db, session, &lookups, *customer_id, lines, refund)
+            }
         },
     )
-    .await
+    .await?;
+    // The stored answer has them, and a colleague can ask for it again.
+    if let (false, Some(fields)) = (sees_debts, answer.as_object_mut()) {
+        fields.remove("credits");
+    }
+    Ok(Json(answer))
 }
 
 fn post_linked_return(
@@ -909,10 +934,11 @@ fn post_linked_return(
     lookups: &Lookups,
     sale_id: i64,
     lines: &[LinkedLine],
-    refund_method: Option<i64>,
+    refund: Refund,
 ) -> ApiResult<Value> {
     session.require(Right::TakeReturns)?;
     check_lines(lines)?;
+    lock_buyer(db, sale_id)?;
     lock::keep_links(db)?;
     lock::row(db, "sales", sale_id)?;
     let sale = Sale::returnable(db, session, sale_id)?;
@@ -993,39 +1019,28 @@ fn post_linked_return(
         });
     }
     let total = money::sum(returned.iter().map(|line| line.amount))?;
-    // The return first clears what the customer still owes. Only the rest is cash back.
-    let refund = (total - sale.due()).max(0);
-    save_return(
-        db,
-        session,
-        Some(&sale),
-        sale.customer_id,
-        &returned,
-        total,
-        (refund, refund_method),
-    )
+    db.execute(
+        "UPDATE sales SET returned_cents = returned_cents + $2 WHERE id = $1",
+        [sale_id, total],
+    )?;
+    let from = (Some(sale_id), sale.customer_id);
+    save_return(db, session, from, lookups, &returned, total, refund)
 }
 
 fn post_unlinked_return(
     db: &Connection,
     session: &Session,
-    customer: i64,
+    lookups: &Lookups,
+    customer: Option<i64>,
     lines: &[UnlinkedLine],
-    refund_method: Option<i64>,
+    refund: Refund,
 ) -> ApiResult<Value> {
     session.require(Right::TakeOldReturns)?;
     check_lines(lines)?;
-    lock::keep_links(db)?;
-    let shop = session.shop()?;
-    let owes: bool = db.exists(
-        "SELECT 1 FROM sales WHERE customer_id = $1 AND shop_id = $2
-               AND paid_cents < total_cents - returned_cents",
-        [customer, shop],
-    )?;
-    if owes {
-        // Cash back here would leave the debt standing. The sale's own return clears it first.
-        return Err(ApiError::conflict("customer_has_unpaid_sales"));
+    if let Some(customer) = customer {
+        lock::customer(db, customer)?;
     }
+    lock::keep_links(db)?;
     let mut returned = Vec::with_capacity(lines.len());
     for line in lines {
         let qty = money::check_qty(line.qty)?;
@@ -1055,11 +1070,11 @@ fn post_unlinked_return(
     save_return(
         db,
         session,
-        None,
-        Some(customer),
+        (None, customer),
+        lookups,
         &returned,
         total,
-        (total, refund_method),
+        refund,
     )
 }
 
@@ -1075,11 +1090,11 @@ static RETURN: LazyLock<String> = LazyLock::new(|| {
 fn save_return(
     db: &Connection,
     session: &Session,
-    sale: Option<&Sale>,
-    customer: Option<i64>,
+    (sale, customer): (Option<i64>, Option<i64>),
+    lookups: &Lookups,
     lines: &[ReturnLine],
     total: i64,
-    (refund, refund_method): (i64, Option<i64>),
+    refund: Refund,
 ) -> ApiResult<Value> {
     let shop = session.shop()?;
     let date = clock::text(clock::today());
@@ -1087,29 +1102,26 @@ fn save_return(
     let mut stock = Stock::lock(db, session.user_id, &date, &[shop], holders)?;
     let ids = db.new_ids("sale_return_lines", lines.len())?;
     let number = next_number(db, shop, "RT")?;
-    if let Some(sale) = sale {
-        lock::days(db, &[(sale.shop_id, &sale.date), (shop, &date)])?;
-        db.execute(
-            "UPDATE sales SET returned_cents = returned_cents + $2, paid_cents = paid_cents - $3
-             WHERE id = $1",
-            [sale.id, total, refund],
-        )?;
-    }
+    // The value first clears what the customer still owes. Only the rest is money back.
+    let credit = Credit::split(db, customer, shop, total)?;
+    credit.expect(db, session, lookups, customer, refund.seen)?;
+    credit.lock_days(db, (shop, &date))?;
     let id = db.insert(
         &RETURN,
         params![
             number,
             shop,
-            sale.map(|sale| sale.id),
+            sale,
             customer,
             session.user_id,
             date,
             total,
-            refund,
-            refund_method,
+            credit.refund,
+            refund.method,
             clock::now()
         ],
     )?;
+    credit.save(db, id)?;
     let mut costs = Vec::with_capacity(lines.len());
     for (line, line_id) in lines.iter().zip(ids) {
         let pieces = line.holder.pieces(line.qty)?;
@@ -1153,5 +1165,6 @@ fn save_return(
         "UPDATE sale_returns SET cost_cents = $2 WHERE id = $1",
         [id, money::sum(costs)?],
     )?;
-    Ok(json!({ "id": id, "number": number, "total_cents": total, "refund_cents": refund }))
+    Ok(json!({ "id": id, "number": number, "total_cents": total,
+               "refund_cents": credit.refund, "credits": credit.shown() }))
 }

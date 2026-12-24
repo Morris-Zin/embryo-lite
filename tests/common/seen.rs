@@ -41,7 +41,13 @@ pub fn look(db: &Database, method: &str, path: &str, body: &mut Value) {
             add(body, "seen_qty", held);
         }
         ("POST", ["sales", id, "receipts"]) => {
-            let sql = "SELECT total_cents - returned_cents - paid_cents FROM sales WHERE id =";
+            let sql = "SELECT total_cents - paid_cents - credited_cents FROM sales WHERE id =";
+            add(body, "seen_due_cents", number(format!("{sql} {id}")));
+        }
+        ("POST", ["customers", id, "receipts"]) => {
+            let sql = "SELECT COALESCE(SUM(total_cents - paid_cents - credited_cents), 0)::BIGINT
+                       FROM sales
+                       WHERE customer_id =";
             add(body, "seen_due_cents", number(format!("{sql} {id}")));
         }
         ("POST", ["purchases", id, "payments"]) => {

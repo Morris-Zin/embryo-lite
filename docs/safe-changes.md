@@ -24,7 +24,7 @@ Locks do not help here: both requests are right, one after the other, and togeth
 | counts goods | the newest movement when counting began |
 | finishes something that waits, such as a delivery or an order | which one, so that it is finished once |
 
-Make the field required. An optional one is forgotten by the next screen. Add the case to `tests/people.rs`.
+Make the field required. An optional one is forgotten by the next screen. The one exception is `seen_refund_cents` on a return, because its answer says how much to hand back before anybody does. Add the case to `tests/people.rs`.
 
 The program on the counter shows the new value and lets the person decide. It never sends again by itself.
 
