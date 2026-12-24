@@ -3685,3 +3685,38 @@ async fn the_sender_can_correct_a_transfer() {
         .await;
     assert_adds_up(&t);
 }
+
+#[tokio::test]
+async fn a_long_past_lists_the_newest_vouchers_of_one_shop_only() {
+    let t = Shops::open().await;
+    let owner = t.login("owner", "owner-password", Some(t.retail)).await;
+    // Every third expense is the other shop's. Long enough to be read from the newest back.
+    t.sql(&format!(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3300)
+         INSERT INTO expenses (id, number, shop_id, user_id, business_date, category, amount_cents)
+         SELECT i, 'X-' || i, CASE i % 3 WHEN 0 THEN {} ELSE {} END, 1,
+                date('2024-01-01', '+' || (i / 10) || ' days'), 'rent', 100 FROM n",
+        t.wholesale, t.retail
+    ));
+    for (path, newest) in [
+        ("/expenses?from=2000-01-01", 3299),
+        ("/expenses?from=2000-01-01&before_id=1000", 998),
+        // Too few days for that, so these come from the index.
+        ("/expenses?from=2024-11-01", 3299),
+        ("/expenses?from=2000-01-01&to=2024-01-31", 308),
+    ] {
+        let found = t.ok("GET", path, &owner, Value::Null).await;
+        let ids: Vec<i64> = found
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_i64().unwrap())
+            .collect();
+        let expected: Vec<i64> = (1..=newest)
+            .rev()
+            .filter(|id| id % 3 != 0)
+            .take(100)
+            .collect();
+        assert_eq!(ids, expected, "{path}");
+    }
+}

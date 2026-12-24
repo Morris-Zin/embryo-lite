@@ -11,7 +11,7 @@ use crate::clock;
 use crate::costs;
 use crate::error::{ApiError, ApiResult};
 use crate::guesses::Lookups;
-use crate::history::{Filter, object};
+use crate::history::{Filter, newest_first, object};
 use crate::links::Holder;
 use crate::money;
 use crate::parked;
@@ -479,8 +479,9 @@ pub async fn list(
             let from = checked_date(filter.from.as_deref(), today.clone())?
                 .max(session.earliest_visible(db, shop)?);
             let to = checked_date(filter.to.as_deref(), today)?;
+            let plus = newest_first(db, "sales", shop, &from, &to)?;
             let sql = format!(
-                "{} WHERE s.shop_id = ?1 AND s.business_date BETWEEN ?2 AND ?3 AND s.id < ?4
+                "{} WHERE {plus}s.shop_id = ?1 AND {plus}s.business_date BETWEEN ?2 AND ?3 AND s.id < ?4
                    AND (?5 IS NULL OR s.user_id = ?5)
                  ORDER BY s.id DESC LIMIT 100",
                 Sale::SELECT
