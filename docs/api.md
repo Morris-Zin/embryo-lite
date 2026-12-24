@@ -701,17 +701,29 @@ Dates always come from the server. Nobody can post or change a voucher for anoth
 
 ## AI assistants
 
-An assistant that speaks the Model Context Protocol connects at `POST /mcp`, with a key that opens nothing else. It asks for one person, and never sees more than that person may see at that moment. It can park a voucher, but not save, void or pay one, or change a price.
+An assistant that speaks the Model Context Protocol connects at `POST /mcp`, with a token that opens nothing else. It asks for one person, and never sees more than that person may see at that moment. It can park a voucher, but not save, void or pay one, or change a price.
 
 These routes are for the owner.
 
 | Route | Notes |
 |---|---|
-| `GET /agents`, `POST /agents` | `name`, `user_id` and `shop_id` say for whom it asks. `sees_vouchers`, `sees_money` and `prepares` are off when left out. The answer has the `token`, which is told only once. It ends after 90 days |
+| `GET /agents`, `POST /agents` | `name` and `user_id` say who may connect an assistant. That person then signs in. `sees_vouchers`, `sees_money` and `prepares` are off when left out. It ends after 90 days, or when the same person is allowed again. With `key`, the answer has a `token` for a program instead, which is told only once, and `shop_id` is its shop |
 | `POST /agents/{id}/end` | Its next question is refused |
 | `GET /agents/{id}/calls` | The last 100 things it asked for |
 
 Without `sees_money` it gets no costs, purchases, expenses or reports. Amounts are in whole kyat for assistants, and phone numbers and addresses are left out. After 60 questions in a minute it gets `too_many_calls`.
+
+### Signing in
+
+The person gives their assistant the address `https://shop.example.com/mcp`. The assistant's app opens `/authorize`, a page of this server, where they type their shop name and password. The app never sees the password. It works only when the server knows its own address, from `EMBRYO_URL`, and only for the apps listed in `src/connect.rs`.
+
+| Route | Notes |
+|---|---|
+| `GET /.well-known/oauth-protected-resource`, also with `/mcp` after it, and `GET /.well-known/oauth-authorization-server` | Tell the app where to sign in |
+| `GET /authorize`, `POST /authorize` | The page, and the way back to the app with a code that works once, for a minute |
+| `POST /token` | A form. Gives a token for an hour, and a refresh token that works once. An error has only `error`, as OAuth says |
+
+A new password, ending the permission, or switching the person off ends the assistant's tokens at once.
 
 What it parked is in `GET /parked` of that person, with `prepared_by`, `why` and `lines` in the `body`.
 

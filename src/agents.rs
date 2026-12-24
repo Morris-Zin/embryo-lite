@@ -20,6 +20,7 @@ use tower::ServiceExt;
 use crate::App;
 use crate::auth::{self, Agent, Session};
 use crate::clock;
+use crate::connect;
 use crate::db::params;
 use crate::error::{ApiError, ApiResult};
 use crate::text;
@@ -55,6 +56,9 @@ pub struct NewAgent {
     sees_money: bool,
     #[serde(default)]
     prepares: bool,
+    /// Gives a key for a program. Otherwise the person signs in, see `connect`.
+    #[serde(default)]
+    key: bool,
 }
 
 pub async fn create(
@@ -69,29 +73,45 @@ pub async fn create(
     }
     let token = auth::new_token()?;
     let hash = auth::token_hash(&token);
+    let key = input.key;
     let id = app
         .write_as(session, move |db, session| {
             session.require_owner()?;
             let now = clock::now();
-            Ok(db.insert(
-                "INSERT INTO agents (user_id, shop_id, name, token_hash, sees_vouchers, sees_money,
-                                     prepares, created_at, expires_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id",
+            // Allowing someone again replaces what they were allowed before.
+            if !input.key {
+                db.execute(
+                    "UPDATE agents SET ended_at = $2
+                     WHERE user_id = $1 AND ended_at IS NULL AND NOT has_key",
+                    params![input.user_id, now],
+                )?;
+            }
+            let id = db.insert(
+                "INSERT INTO agents (user_id, name, sees_vouchers, sees_money, prepares, has_key,
+                                     created_at, expires_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
                 params![
                     input.user_id,
-                    input.shop_id,
                     name,
-                    hash,
                     input.sees_vouchers,
                     input.sees_money,
                     input.prepares,
+                    input.key,
                     now,
                     now + LASTS
                 ],
-            )?)
+            )?;
+            if input.key {
+                db.execute(
+                    "INSERT INTO agent_tokens (token_hash, agent_id, shop_id, expires_at)
+                     VALUES ($1, $2, $3, $4)",
+                    params![hash, id, input.shop_id, now + LASTS],
+                )?;
+            }
+            Ok(id)
         })
         .await?;
-    Ok(Json(json!({ "id": id, "token": token })))
+    Ok(Json(json!({ "id": id, "token": key.then_some(token) })))
 }
 
 pub async fn list(State(app): State<App>, session: Session) -> ApiResult<Json<Value>> {
@@ -99,7 +119,7 @@ pub async fn list(State(app): State<App>, session: Session) -> ApiResult<Json<Va
     app.db
         .read(|db| {
             let rows: Vec<Value> = db.query(
-                "SELECT a.id, a.name, u.username, a.shop_id, a.sees_vouchers, a.sees_money,
+                "SELECT a.id, a.name, u.username, a.has_key, a.sees_vouchers, a.sees_money,
                         a.prepares, a.created_at, a.expires_at, a.ended_at,
                         (SELECT MAX(at) FROM agent_calls c WHERE c.agent_id = a.id)
                  FROM agents a JOIN users u ON u.id = a.user_id ORDER BY a.id DESC LIMIT 100",
@@ -107,7 +127,7 @@ pub async fn list(State(app): State<App>, session: Session) -> ApiResult<Json<Va
                 |row| {
                     Ok(json!({
                         "id": row.get::<i64>(0)?, "name": row.get::<String>(1)?,
-                        "username": row.get::<String>(2)?, "shop_id": row.get::<Option<i64>>(3)?,
+                        "username": row.get::<String>(2)?, "has_key": row.get::<bool>(3)?,
                         "sees_vouchers": row.get::<bool>(4)?, "sees_money": row.get::<bool>(5)?,
                         "prepares": row.get::<bool>(6)?, "created_at": row.get::<i64>(7)?,
                         "expires_at": row.get::<i64>(8)?, "ended_at": row.get::<Option<i64>>(9)?,
@@ -188,7 +208,7 @@ pub async fn answer(
         Err(error) if error.status == StatusCode::UNAUTHORIZED => {
             return (
                 StatusCode::UNAUTHORIZED,
-                [(header::WWW_AUTHENTICATE, "Bearer")],
+                [(header::WWW_AUTHENTICATE, connect::challenge(&app))],
                 Json(json!({ "error": error.code, "detail": null })),
             )
                 .into_response();
@@ -477,7 +497,7 @@ impl Desk {
     }
 }
 
-fn escaped(text: &str) -> String {
+pub fn escaped(text: &str) -> String {
     text.bytes().map(|byte| format!("%{byte:02X}")).collect()
 }
 

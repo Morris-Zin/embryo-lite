@@ -60,6 +60,31 @@ fn work_routes() -> Vec<Line> {
         ),
         // Opened only by an assistant's own key. See tests/agents.rs.
         ("POST", "/mcp", PassOnly, "", json!({})),
+        // Without an address of its own, the server has none of these.
+        ("GET", "/authorize", Everyone, "", null.clone()),
+        ("POST", "/authorize", Everyone, "", null.clone()),
+        ("POST", "/token", Everyone, "", null.clone()),
+        (
+            "GET",
+            "/.well-known/oauth-protected-resource",
+            Everyone,
+            "",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/.well-known/oauth-protected-resource/mcp",
+            Everyone,
+            "",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/.well-known/oauth-authorization-server",
+            Everyone,
+            "",
+            null.clone(),
+        ),
         (
             "GET",
             "/box",

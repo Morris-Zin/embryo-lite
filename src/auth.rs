@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::sync::LazyLock;
 
 use crate::db::{Connection, params};
@@ -193,12 +194,14 @@ impl Session {
     pub fn of_agent(db: &Connection, token_hash: String) -> ApiResult<(Self, Agent)> {
         static SELECT: LazyLock<String> = LazyLock::new(|| {
             format!(
-                "SELECT u.id, u.role, a.shop_id, a.id, a.name, a.sees_vouchers, a.sees_money,
+                "SELECT u.id, u.role, t.shop_id, a.id, a.name, a.sees_vouchers, a.sees_money,
                         a.prepares, {}
-                 FROM agents a JOIN users u ON u.id = a.user_id
-                 WHERE a.token_hash = $1 AND a.ended_at IS NULL AND a.expires_at > $2 AND u.active
+                 FROM agent_tokens t JOIN agents a ON a.id = t.agent_id
+                 JOIN users u ON u.id = a.user_id
+                 WHERE t.token_hash = $1 AND t.expires_at > $2 AND a.expires_at > $2
+                   AND a.ended_at IS NULL AND u.active
                    AND (u.role = 'owner' OR EXISTS (
-                       SELECT 1 FROM user_shops m WHERE m.user_id = u.id AND m.shop_id = a.shop_id))",
+                       SELECT 1 FROM user_shops m WHERE m.user_id = u.id AND m.shop_id = t.shop_id))",
                 *rights::COLUMNS
             )
         });
@@ -357,9 +360,9 @@ pub struct Login {
     shop_id: Option<i64>,
 }
 
-struct Account {
-    id: i64,
-    hash: String,
+pub struct Account {
+    pub id: i64,
+    pub hash: String,
     owner: bool,
 }
 
@@ -399,12 +402,14 @@ where
     .map_err(ApiError::internal)?
 }
 
-pub async fn login(
-    State(app): State<App>,
-    Client(client): Client,
-    Json(input): Json<Login>,
-) -> ApiResult<Json<Value>> {
-    let username = text::clean(&input.username).to_lowercase();
+/// Whose name and password these are. Slows down whoever guesses.
+pub async fn who_is(
+    app: &App,
+    client: IpAddr,
+    username: &str,
+    password: String,
+) -> ApiResult<Account> {
+    let username = text::clean(username).to_lowercase();
     let found = {
         let username = username.clone();
         app.db.read(move |db| account(db, &username)).await?
@@ -413,9 +418,9 @@ pub async fn login(
         || app.decoy_hash.to_string(),
         |account| account.hash.clone(),
     );
-    let (guesses, password) = (app.guesses.clone(), input.password);
+    let guesses = app.guesses.clone();
     let known = found.is_some();
-    password_job(&app, move || {
+    password_job(app, move || {
         guesses.check(client, &username, || {
             // Always does the slow work, so timing does not reveal which names exist.
             let matches = password_matches(&password, &stored);
@@ -423,8 +428,15 @@ pub async fn login(
         })
     })
     .await?;
-    let account = found.ok_or_else(ApiError::unauthorized)?;
+    found.ok_or_else(ApiError::unauthorized)
+}
 
+pub async fn login(
+    State(app): State<App>,
+    Client(client): Client,
+    Json(input): Json<Login>,
+) -> ApiResult<Json<Value>> {
+    let account = who_is(&app, client, &input.username, input.password).await?;
     let token = new_token()?;
     let hash = token_hash(&token);
     let requested = input.shop_id;
@@ -459,7 +471,7 @@ pub async fn login(
 }
 
 /// Staff can move between shops, so the shop belongs to the session, not the person.
-fn choose_shop(
+pub fn choose_shop(
     db: &Connection,
     account: &Account,
     requested: Option<i64>,

@@ -7,6 +7,7 @@ mod broken;
 mod cash;
 mod catalog;
 mod clock;
+mod connect;
 mod copies;
 mod costs;
 mod db;
@@ -62,6 +63,8 @@ pub struct App {
     lookups: Arc<guesses::Lookups>,
     /// Checked when a username does not exist, so both cases take equally long.
     decoy_hash: Arc<str>,
+    /// Where the internet finds this server. Without it, no assistant can sign in.
+    address: Option<Arc<str>>,
 }
 
 impl App {
@@ -84,6 +87,12 @@ impl App {
         self
     }
 
+    /// Says that the internet finds this server here, such as `https://shop.example.com`.
+    pub fn found_at(mut self, address: &str) -> Self {
+        self.address = Some(address.trim_end_matches('/').into());
+        self
+    }
+
     fn over(address: &str) -> Result<Self, String> {
         let decoy =
             auth::hash_password("no account has this").map_err(|error| error.code.to_owned())?;
@@ -95,6 +104,7 @@ impl App {
             guesses: Arc::default(),
             lookups: Arc::default(),
             decoy_hash: decoy.into(),
+            address: None,
         })
     }
 }
@@ -104,6 +114,20 @@ pub fn router(app: App) -> Router {
     // Tools ask the same routes as the apps do, so they meet the same rules.
     let assistants = Router::new()
         .route("/mcp", post(agents::answer))
+        .route("/authorize", get(connect::page).post(connect::allow))
+        .route("/token", post(connect::token))
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(connect::resource),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(connect::resource),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(connect::server),
+        )
         .layer(axum::Extension(shops.clone()))
         .layer(from_fn(serve::body_in_time))
         .layer(DefaultBodyLimit::max(64 * 1024))

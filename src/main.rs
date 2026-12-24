@@ -14,7 +14,8 @@ const USAGE: &str = "usage:
   embryo-lite check
 
 EMBRYO_DB is the address of the PostgreSQL database, such as
-  postgresql://embryo@localhost/embryo";
+  postgresql://embryo@localhost/embryo
+EMBRYO_URL is where the internet finds this server, for AI assistants that sign in";
 
 fn main() -> ExitCode {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -44,7 +45,14 @@ async fn run() -> Result<(), String> {
         .collect::<Vec<_>>()
         .as_slice()
     {
-        ["serve"] => start(App::open_existing(&address)?).await,
+        ["serve"] => {
+            let app = App::open_existing(&address)?;
+            start(match env::var("EMBRYO_URL") {
+                Ok(url) => app.found_at(&url),
+                Err(_) => app,
+            })
+            .await
+        }
         ["create-owner", username] => admin::create_owner(
             &App::open(&address)?.for_job(&address),
             username,

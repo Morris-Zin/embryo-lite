@@ -11,6 +11,9 @@ use crate::db;
 const CLASH: &str = "clash";
 const UNAVAILABLE: &str = "unavailable";
 
+/// The type of the one page that this server has.
+pub const PAGE: &str = "text/html; charset=utf-8";
+
 /// An error the client can act on. `code` is stable; the client translates it.
 #[derive(Debug)]
 pub struct ApiError {
@@ -142,7 +145,8 @@ pub async fn always_json(response: Response) -> Response {
     let ours = response
         .headers()
         .get(CONTENT_TYPE)
-        .is_some_and(|kind| kind == "application/json");
+        // The sign-in page for assistants is for people.
+        .is_some_and(|kind| kind == "application/json" || kind == PAGE);
     if ours || !(status.is_client_error() || status.is_server_error()) {
         return response;
     }

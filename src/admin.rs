@@ -405,6 +405,16 @@ fn store_password(db: &Connection, user: i64, hash: &str) -> ApiResult<()> {
         params![user, hash],
     )?;
     db.execute("DELETE FROM sessions WHERE user_id = $1", [user])?;
+    for table in ["agent_codes", "agent_tokens"] {
+        // A program's key was given by the owner and has nothing to do with the password.
+        db.execute(
+            &format!(
+                "DELETE FROM {table} WHERE agent_id IN
+                     (SELECT id FROM agents WHERE user_id = $1 AND NOT has_key)"
+            ),
+            [user],
+        )?;
+    }
     Ok(())
 }
 
