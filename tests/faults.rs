@@ -1,0 +1,156 @@
+//! The connection to the database breaks at every step of every kind of voucher, before the
+//! database hears of the step and after it did it. The till then sends the voucher again
+//! with the same key, as the API guide says. It has to be there once: not twice, not half.
+
+mod common;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use common::lab::{Answer, Ask, Copy, Plan, World, difference, until};
+use embryo_lite::ops;
+
+/// Changes without a key. Sent again after they worked, they are refused, and change nothing.
+const REFUSED_AGAIN: &[(&str, &str)] = &[
+    ("let someone leave", "already_answered"),
+    ("deliver owed goods", "not_open"),
+    ("undo a bank statement", "already_undone"),
+    ("undo a match", "already_undone"),
+    ("cancel an order", "not_open"),
+    ("accept a counted shelf", "not_open"),
+];
+
+/// Sends a voucher until somebody knows what became of it, as a till does.
+async fn insist(shops: &Copy, ask: &Ask) -> Answer {
+    for _ in 0..50 {
+        let answer = shops.send("voucher", ask).await;
+        if answer.status < 500 {
+            return answer;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("{}: no answer", ask.name);
+}
+
+/// Returns at how many steps the connection was cut.
+fn cut_everywhere(world: &World, ask: &Ask) -> usize {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let calm = world.copy();
+        let right = calm.send("voucher", ask).await;
+        assert!(right.worked(), "{}: {right:?}", ask.name);
+        let right = calm.content();
+        let mut cuts = 0;
+        for plan in [Plan::CutBefore, Plan::CutAfter] {
+            for step in 0.. {
+                let shops = world.copy();
+                shops.gate.set(plan(step));
+                let answer = insist(&shops, ask).await;
+                let place = format!("{}, {:?}", ask.name, plan(step));
+                if !shops.gate.was_reached() {
+                    break;
+                }
+                let refusal = REFUSED_AGAIN.iter().find(|(name, _)| *name == ask.name);
+                assert!(
+                    answer.worked() || refusal.is_some_and(|(_, why)| answer.body["error"] == *why),
+                    "{place}: {answer:?}"
+                );
+                let content = shops.content();
+                assert!(
+                    content == right,
+                    "{place}:\n{}",
+                    difference(&right, &content)
+                );
+                assert_eq!(
+                    ops::check(&shops.address).unwrap(),
+                    Vec::<String>::new(),
+                    "{place}"
+                );
+                cuts += 1;
+            }
+        }
+        cuts
+    })
+}
+
+#[tokio::test]
+#[ignore = "takes long: cargo test --test faults -- --ignored"]
+async fn a_broken_connection_never_loses_doubles_or_halves_a_voucher() {
+    let world = World::open().await;
+    let changes = Arc::new(world.changes());
+    world.close();
+    let (next, cuts) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    std::thread::scope(|scope| {
+        for _ in 0..common::lab::at_a_time() {
+            scope.spawn(|| {
+                while let Some(ask) = changes.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let made = cut_everywhere(&world, ask);
+                    assert!(made > 6, "{}: only {made} steps", ask.name);
+                    println!("{}: {made} cuts", ask.name);
+                    cuts.fetch_add(made, Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    println!("{} cuts in all", cuts.into_inner());
+}
+
+/// While a sale is saved but not yet on the disk, a crash can still lose it. So whoever looks
+/// is not shown it before it is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_is_shown_a_sale_that_a_crash_could_still_lose() {
+    let world = World::open().await;
+    let sale = world
+        .changes()
+        .into_iter()
+        .find(|ask| ask.name == "sell below zero")
+        .unwrap();
+    world.close();
+    let look = |path: &str| Ask {
+        name: "look",
+        who: 1,
+        method: "GET",
+        path: path.into(),
+        body: serde_json::Value::Null,
+    };
+    let looks = [
+        look("/sales"),
+        look("/products/1/stock"),
+        look("/reports/today"),
+        look("/cash-day"),
+    ];
+    let mut waited = 0;
+    for step in 0.. {
+        let shops = world.copy();
+        let mut before = Vec::new();
+        for look in &looks {
+            before.push(shops.send("", look).await.body);
+        }
+        let saved = shops.content();
+        shops.gate.set(Plan::StopBefore(step));
+        let selling = tokio::spawn(shops.send("held", &sale));
+        until("stopping the sale", || {
+            shops.gate.was_reached() || selling.is_finished()
+        })
+        .await;
+        if !shops.gate.was_reached() {
+            break;
+        }
+        let can_be_seen = shops.content() != saved;
+        for (look, before) in looks.iter().zip(before) {
+            let quick = Duration::from_millis(500);
+            match tokio::time::timeout(quick, shops.send("", look)).await {
+                Ok(answer) => assert_eq!(answer.body, before, "step {step}, {}", look.path),
+                Err(_) => waited += usize::from(can_be_seen),
+            }
+        }
+        shops.gate.release();
+        assert!(selling.await.unwrap().worked());
+    }
+    assert!(waited >= looks.len(), "only {waited} waited");
+}
