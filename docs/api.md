@@ -40,6 +40,7 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `total_changed` | A price changed while selling | `total_cents` |
 | `price_missing` | No price at that level | `product_id`, `price_level` |
 | `price_not_allowed` | The price is not on the list | `product_id` |
+| `discount_too_large` | A discount above the amount, or on free goods | `product_id`, if it is a line |
 | `product_off_sale` | | `product_id` |
 | `credit_needs_customer` | Money is due but no customer is named | |
 | `paid_more_than_due` | | `due_cents` |
@@ -54,6 +55,9 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `product_repeated` | One product on two transfer lines | `product_id` |
 | `goods_already_used` | A voided purchase's goods are gone | `product_id`, `on_hand`, `needed` |
 | `already_voided` | | |
+| `invalid_link`, `link_too_deep` | A code linked to itself, or to or from another packing code | |
+| `goods_on_the_way` | A code to be linked is in an unfinished transfer | `product_id` |
+| `price_follows_base` | A price set on a packing code | `product_id` |
 | `all_fields_required` | A change left fields out | `missing` |
 
 ## Posting vouchers safely
@@ -68,11 +72,11 @@ A refused request does not use up its key. A key that was used for different con
 
 ## Selling
 
-`POST /sales` returns `id`, `number`, `total_cents`, `paid_cents` and `due_cents`.
+`POST /sales` returns `id`, `number`, `subtotal_cents`, `discount_cents`, `total_cents`, `paid_cents` and `due_cents`.
 
 | Route | Body |
 |---|---|
-| `POST /sales` **key** | `customer_id`, `price_level`, `lines`, `paid_cents`, `due_cents` |
+| `POST /sales` **key** | `customer_id`, `price_level`, `lines`, `discount_cents`, `paid_cents`, `due_cents` |
 | `GET /sales` | List. See [Lists](#lists) |
 | `GET /sales/{id}` | One sale with its lines |
 | `POST /sales/{id}/receipts` **key** | `{"amount_cents"}`, for money paid later |
@@ -93,6 +97,8 @@ A refused request does not use up its key. A key that was used for different con
 - The price comes from `price_level` on the line, then on the sale, then the shop's default.
 - A line can carry `unit_price_cents` instead. It must be one of the product's listed prices, unless the person has `can_type_prices`.
 - `paid_cents` plus `due_cents` must equal the total the server calculates. If not, the reply is `total_changed` with the right total. This stops a price change from becoming a debt nobody noticed. Leave out `due_cents` for a fully paid sale.
+- `discount_cents` on a line comes off that line, and on the sale off the whole voucher. `"foc": true` gives a line away: its amount is 0 and it needs no price. Both need `can_discount`.
+- A line's `amount_cents` is after its own discount, so lines add up to `subtotal_cents`. The total is that minus the sale's `discount_cents`. `voucher_discount_cents` is the line's share of it, and `refundable_cents` is what is left to refund.
 - A sale with money due needs a customer.
 - Stock comes from the shop the person signed in to. A sale is refused if the shop holds too little.
 - A sale cannot be voided. Correct it with a return.
@@ -120,6 +126,7 @@ A refused request does not use up its key. A key that was used for different con
 ```
 
 - Use the first form whenever the sale is known. It uses the original price and refuses more than was sold.
+- Returning `qty` pays back `floor(net * (returned + qty) / sold) - floor(net * returned / sold)`, where `net` is `amount_cents - voucher_discount_cents`.
 - A return first lowers what the customer still owes. `refund_cents` in the reply is the cash to hand back.
 - `can_take_old_returns` is needed for a sale outside the shop's history, and for the second form.
 - The second form is refused while the customer owes money to the shop.
@@ -146,6 +153,18 @@ Do not sell a result with `"active": false`: it is off sale. Do not pick a resul
 
 `reason` is `opening` for stock held before this system, or `count` for a counting difference. Only `count` changes profit. Added stock needs `unit_cost_cents`. The one in `GET /products/{id}/stock` is a good suggestion: the shop's average cost rounded down, or the latest cost in any shop when it holds none, or `null` when nobody ever entered one. The reply is `{"on_hand"}`.
 
+### Linked codes
+
+`PUT /products/{id}/link` with `{"base_product_id": 7, "units": 12}` makes a code a packing code: one dozen is 12 of product 7. The body `null` takes the link away. Needs `can_change_prices`.
+
+- Stock is held in pieces only. Sales, returns, purchases, transfers and stock adjustments accept either code. `stock_here` and `qty` of a packing code are the full packs its pieces make.
+- A packing code costs as much as its pieces. Its `prices` follow the piece's and cannot be set. `replaced_prices` in the reply lists its own prices that this changed.
+- Stock the code still held becomes pieces at the same cost. Its earlier purchases can no longer be voided.
+- Products show `base` with `id`, `code`, `name`, `sale_unit`, `units` and `stock_here`, or `null`, and `packs` with the codes linked to them.
+- `GET /products/{id}/stock` of a packing code adds `loose_qty` and `base_qty`.
+- Transfers are kept in pieces. A dozen and five pieces become one line of 17.
+- Count stock on the piece code. A packing code hides loose pieces.
+
 ## Customers and suppliers
 
 | Route | Body |
@@ -161,7 +180,7 @@ Use `/parties/suppliers` for suppliers. Any staff member can add and change both
 | Route | Body |
 |---|---|
 | `POST /purchases/preview` | Shows costs beside current prices. Saves nothing |
-| `POST /purchases` **key** | `supplier_id`, `lines`, `freight_cents` |
+| `POST /purchases` **key** | `supplier_id`, `lines`, `discount_cents`, `freight_cents` |
 | `GET /purchases`, `GET /purchases/{id}` | |
 | `POST /purchases/{id}/void` **key** | Owner. `{"reason"}` |
 
@@ -179,7 +198,10 @@ Use `/parties/suppliers` for suppliers. Any staff member can add and change both
 - `qty` and `unit_price_cents` are per purchase unit, such as a box. Stock rises by `qty` times `units_per_purchase_unit`.
 - Transport is shared by stock quantity. To share it by hand, put `freight_cents` on every line. The lines must add up to the voucher's `freight_cents`.
 - `new_prices` changes only the levels it names. Leave it out to keep every price.
+- `discount_cents` and `foc` work as on sales, and need no right. They lower the cost. Paid and free goods of one product come in together at one cost.
+- For a packing code, `base_unit_cost_cents` is the cost of one piece, `base_prices` its prices now, and `base_new_prices` changes them.
 - Changing prices this way needs `can_change_prices`. Recording a purchase does not.
+- `goods_cents` is after both discounts.
 - Each line of the reply and the preview has `stock_qty`, `amount_cents`, `freight_cents`, `unit_freight_cents` and `landed_unit_cost_cents`. The two unit costs are rounded down for display.
 
 ### Undoing a wrong purchase
@@ -264,7 +286,7 @@ These are for the owner, except `GET /shops`.
 |---|---|
 | `GET /shops`, `POST /shops`, `PUT /shops/{id}` | `code`, `name`, `history_days`, `default_price_level`, `scan_asks_qty` |
 | `GET /staff`, `POST /staff` | `username`, `password`, `shop_ids`, and the rights below |
-| `PUT /staff` | `user_id`, `shop_ids`, `active`, and all three rights |
+| `PUT /staff` | `user_id`, `shop_ids`, `active`, and all the rights |
 
 `scan_asks_qty` tells the till what a scan does: `true` asks for the quantity, `false` adds one at once. New shops start with `true`. `PUT` needs every field.
 
@@ -275,8 +297,9 @@ These are for the owner, except `GET /shops`.
 | `can_change_prices` | Changing products and the price list |
 | `can_type_prices` | Selling at a price that is not listed |
 | `can_take_old_returns` | Returns without a voucher, or from an older sale |
+| `can_discount` | Discounts and free goods when selling |
 
-All three are off for new staff. The owner has all of them.
+The first three are off for new staff, and the last is on. The owner has all of them.
 
 ## Lists
 
@@ -288,6 +311,6 @@ The first row must hold these exact column names. Columns can be in any order. A
 
 | File | Needed | Optional |
 |---|---|---|
-| products | `code`, `name`, `sale_unit` | `barcode`, `brand`, `group`, `subgroup`, `purchase_unit`, `units_per_purchase_unit`, `price1` to `price5` |
+| products | `code`, `name`, `sale_unit` | `barcode`, `brand`, `group`, `subgroup`, `purchase_unit`, `units_per_purchase_unit`, `price1` to `price5`, or `pack_of` with `pack_units` |
 | customers, suppliers | `name`, `phone` | `address` |
 | stock | `code`, `qty`, `unit_cost` | |

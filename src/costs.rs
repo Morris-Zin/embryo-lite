@@ -20,6 +20,8 @@ struct Move {
     ref_id: Option<i64>,
     qty: i64,
     value: i64,
+    /// Bought free of charge, so it says nothing about what the goods cost.
+    free: bool,
 }
 
 /// A quantity and what it cost in total.
@@ -50,8 +52,9 @@ pub struct History {
     lines: HashMap<i64, SaleLine>,
     /// Goods on the way, by transfer.
     on_the_way: HashMap<i64, Cost>,
-    /// The latest goods that came in anywhere.
+    /// The latest goods that came in anywhere, free ones only if there are no others.
     last_in: Option<Cost>,
+    last_in_known: bool,
 }
 
 impl History {
@@ -125,6 +128,11 @@ impl Move {
     fn states_a_cost(&self) -> bool {
         self.qty > 0 && matches!(self.kind.as_str(), "purchase" | "opening" | "count")
     }
+
+    /// Whether goods that came in at `value` tell what the product costs.
+    fn tells_cost(&self, value: i64) -> bool {
+        value > 0 && !self.free
+    }
 }
 
 /// The best known cost for goods that only a voided purchase explains: the next cost
@@ -133,7 +141,8 @@ impl Move {
 /// Only movements before `last_void` count, so an answer never changes later on.
 fn best_known_cost(moves: &[Move], now: usize, last_void: i64) -> Option<Cost> {
     let shop = moves[now].shop;
-    let known = |step: &&Move| step.states_a_cost() && step.id < last_void;
+    let known =
+        |step: &&Move| step.states_a_cost() && step.tells_cost(step.value) && step.id < last_void;
     let later = || moves[now..].iter().filter(known);
     later()
         .find(|step| step.shop == shop)
@@ -154,26 +163,39 @@ pub fn latest(db: &Connection, product: i64) -> ApiResult<Option<Cost>> {
         return Ok(replay(db, product)?.last_in);
     }
     // Nothing was ever voided, so the books are right as they are.
-    Ok(db
-        .prepare_cached(
-            "SELECT qty, value_cents FROM stock_moves
-             WHERE product_id = ?1 AND qty > 0 ORDER BY id DESC LIMIT 1",
-        )?
-        .query_row([product], |row| Ok((row.get(0)?, row.get(1)?)))
-        .optional()?)
+    let newest = |condition: &str| -> ApiResult<Option<Cost>> {
+        let sql = format!(
+            "SELECT m.qty, m.value_cents FROM stock_moves m
+             WHERE m.product_id = ?1 AND m.qty > 0 {condition} ORDER BY m.id DESC LIMIT 1"
+        );
+        Ok(db
+            .prepare_cached(&sql)?
+            .query_row([product], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?)
+    };
+    let known = newest(&format!("AND m.value_cents > 0 AND NOT {FREE}"))?;
+    match known {
+        Some(known) => Ok(Some(known)),
+        None => newest(""),
+    }
 }
+
+/// True for a purchase that brought in only free goods of this product.
+const FREE: &str = "(m.kind = 'purchase' AND NOT EXISTS (SELECT 1 FROM purchase_lines l
+    WHERE l.purchase_id = m.ref_id AND COALESCE(l.stock_product_id, l.product_id) = m.product_id
+      AND l.amount_cents > 0))";
 
 /// Plays every movement of one product again, in every shop, without voided purchases.
 pub fn replay(db: &Connection, product: i64) -> ApiResult<History> {
     let moves: Vec<Move> = db
-        .prepare_cached(
-            "SELECT m.id, m.shop_id, m.kind, m.ref_id, m.qty, m.value_cents FROM stock_moves m
+        .prepare_cached(&format!(
+            "SELECT m.id, m.shop_id, m.kind, m.ref_id, m.qty, m.value_cents, {FREE} FROM stock_moves m
              LEFT JOIN purchases p ON m.kind = 'purchase' AND p.id = m.ref_id
              WHERE m.product_id = ?1 AND COALESCE(p.voided, 0) = 0
                AND m.qty <> 0
                AND m.kind NOT IN ('void')
-             ORDER BY m.id",
-        )?
+             ORDER BY m.id"
+        ))?
         .query_map([product], |row| {
             Ok(Move {
                 id: row.get(0)?,
@@ -182,6 +204,7 @@ pub fn replay(db: &Connection, product: i64) -> ApiResult<History> {
                 ref_id: row.get(3)?,
                 qty: row.get(4)?,
                 value: row.get(5)?,
+                free: row.get(6)?,
             })
         })?
         .collect::<Result<_, _>>()?;
@@ -189,19 +212,22 @@ pub fn replay(db: &Connection, product: i64) -> ApiResult<History> {
     // Voucher lines are saved in the same order as their movements.
     let mut sold: VecDeque<i64> = db
         .prepare_cached(
-            "SELECT id FROM sale_lines WHERE product_id = ?1 AND sale_id IN
+            "SELECT id FROM sale_lines WHERE COALESCE(stock_product_id, product_id) = ?1 AND sale_id IN
                  (SELECT ref_id FROM stock_moves WHERE product_id = ?1 AND kind = 'sale')
              ORDER BY id",
         )?
         .query_map([product], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
-    let mut given_back: VecDeque<Option<i64>> = db
+    // Goods sold before their code was linked have their sale in another history.
+    let mut given_back: VecDeque<(Option<i64>, bool)> = db
         .prepare_cached(
-            "SELECT sale_line_id FROM sale_return_lines WHERE product_id = ?1 AND return_id IN
+            "SELECT sale_line_id, EXISTS (SELECT 1 FROM sale_lines s WHERE s.id = sale_line_id
+                        AND COALESCE(s.stock_product_id, s.product_id) <> ?1)
+             FROM sale_return_lines WHERE COALESCE(stock_product_id, product_id) = ?1 AND return_id IN
                  (SELECT ref_id FROM stock_moves WHERE product_id = ?1 AND kind = 'return')
              ORDER BY id",
         )?
-        .query_map([product], |row| row.get(0))?
+        .query_map([product], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
     let missing = || ApiError::internal("a stock movement has no voucher line");
 
@@ -273,15 +299,16 @@ pub fn replay(db: &Connection, product: i64) -> ApiResult<History> {
                 cost
             }
             "return" => match given_back.pop_front().ok_or_else(missing)? {
-                Some(id) => {
+                (Some(_), true) => step.value,
+                (Some(id), false) => {
                     let line = history.lines.get_mut(&id).ok_or_else(missing)?;
                     let before = line.returned;
                     line.returned += step.qty;
                     money::share(line.cost, line.returned, line.qty)
                         - money::share(line.cost, before, line.qty)
                 }
-                None if shop.qty > 0 => scale((shop.qty, shop.value), step.qty)?,
-                None => {
+                (None, _) if shop.qty > 0 => scale((shop.qty, shop.value), step.qty)?,
+                (None, _) => {
                     let known = history
                         .last_in
                         .or_else(|| best_known_cost(&moves, index, last_void));
@@ -291,7 +318,11 @@ pub fn replay(db: &Connection, product: i64) -> ApiResult<History> {
             _ => step.value,
         };
         shop.put(step.qty, value, step.states_a_cost());
-        history.last_in = Some((step.qty, value));
+        let known = step.tells_cost(value);
+        if known || !history.last_in_known {
+            history.last_in = Some((step.qty, value));
+            history.last_in_known = known;
+        }
     }
     if !settled {
         history.settle()?;

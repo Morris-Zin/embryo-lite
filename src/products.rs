@@ -12,6 +12,7 @@ use crate::clock;
 use crate::costs;
 use crate::error::{ApiError, ApiResult};
 use crate::history::object;
+use crate::links::{self, Holder};
 use crate::money;
 use crate::parties::{Search, optional, required};
 use crate::text;
@@ -46,6 +47,10 @@ pub fn set_prices(
     product: i64,
     prices: &Prices,
 ) -> ApiResult<()> {
+    if prices.is_empty() {
+        return Ok(());
+    }
+    let is_pack = Holder::of(db, product)?.id != product;
     for (&level, &price) in prices {
         if !(1..=5).contains(&level) {
             return Err(ApiError::invalid("invalid_price_level"));
@@ -58,6 +63,11 @@ pub fn set_prices(
         if !session.can_change_prices {
             return Err(ApiError::missing_right("can_change_prices"));
         }
+        if is_pack {
+            return Err(
+                ApiError::conflict("price_follows_base").with(json!({ "product_id": product }))
+            );
+        }
         match price {
             Some(price) => db.execute(
                 "INSERT INTO prices (product_id, level, price_cents) VALUES (?1, ?2, ?3)
@@ -69,32 +79,49 @@ pub fn set_prices(
                 [product, level],
             )?,
         };
-        db.execute(
-            "INSERT INTO price_changes (product_id, level, old_cents, new_cents, user_id, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![product, level, old, price, session.user_id, clock::now()],
-        )?;
+        log_price(db, session, product, level, old, price)?;
     }
     Ok(())
 }
 
+pub fn log_price(
+    db: &Connection,
+    session: &Session,
+    product: i64,
+    level: i64,
+    old: Option<i64>,
+    new: Option<i64>,
+) -> ApiResult<()> {
+    db.execute(
+        "INSERT INTO price_changes (product_id, level, old_cents, new_cents, user_id, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![product, level, old, new, session.user_id, clock::now()],
+    )?;
+    Ok(())
+}
+
+/// Every price of a product. A packing code costs as much as the pieces in it.
+const PRICES: &str = "SELECT r.level, r.price_cents * p.base_units AS price
+    FROM products p JOIN prices r ON r.product_id = COALESCE(p.base_product_id, p.id)
+    WHERE p.id = ?1";
+
 pub fn price_at(db: &Connection, product: i64, level: i64) -> ApiResult<Option<i64>> {
     Ok(db
-        .prepare_cached("SELECT price_cents FROM prices WHERE product_id = ?1 AND level = ?2")?
-        .query_row([product, level], |row| row.get(0))
+        .prepare_cached(&format!("{PRICES} AND r.level = ?2"))?
+        .query_row([product, level], |row| row.get(1))
         .optional()?)
 }
 
-/// Whether `price` is one of the product's stored prices.
+/// Whether `price` is one of the product's prices.
 pub fn is_listed(db: &Connection, product: i64, price: i64) -> ApiResult<bool> {
     Ok(db
-        .prepare_cached("SELECT 1 FROM prices WHERE product_id = ?1 AND price_cents = ?2")?
+        .prepare_cached(&format!("{PRICES} AND price = ?2"))?
         .exists([product, price])?)
 }
 
 pub fn prices(db: &Connection, product: i64) -> ApiResult<BTreeMap<i64, i64>> {
     Ok(db
-        .prepare_cached("SELECT level, price_cents FROM prices WHERE product_id = ?1")?
+        .prepare_cached(PRICES)?
         .query_map([product], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?)
 }
@@ -335,15 +362,11 @@ pub async fn show(
         .await
 }
 
-/// Adds prices and the stock of the caller's shop.
+/// Adds prices, linked codes and the stock of the caller's shop.
 fn complete(db: &Connection, session: &Session, product: &mut Value) -> ApiResult<()> {
     let id = product["id"].as_i64().unwrap_or_default();
     product["prices"] = json!(prices(db, id)?);
-    product["stock_here"] = match session.shop() {
-        Ok(shop) => json!(on_hand(db, shop, id)?.0),
-        Err(_) => Value::Null,
-    };
-    Ok(())
+    links::show(db, session.shop().ok(), product)
 }
 
 fn list(db: &Connection, clause: &str, args: impl Params) -> ApiResult<Vec<Value>> {
@@ -381,36 +404,44 @@ pub async fn stock_everywhere(
 ) -> ApiResult<Json<Value>> {
     app.db
         .read(move |db| {
+            let holder = Holder::of(db, id).map_err(|_| ApiError::not_found())?;
+            let units = holder.units;
             let mut rows: Vec<Value> = db
                 .prepare_cached(
                     "SELECT s.id, s.name, COALESCE(k.qty, 0) FROM shops s
                      LEFT JOIN stock k ON k.shop_id = s.id AND k.product_id = ?1 ORDER BY s.id",
                 )?
-                .query_map([id], |row| {
-                    Ok(json!({
+                .query_map([holder.id], |row| {
+                    let held: i64 = row.get(2)?;
+                    let mut shown = json!({
                         "shop_id": row.get::<_, i64>(0)?,
                         "shop": row.get::<_, String>(1)?,
-                        "qty": row.get::<_, i64>(2)?,
-                    }))
+                        "qty": held / units,
+                    });
+                    if holder.id != id {
+                        shown["loose_qty"] = json!(held % units);
+                        shown["base_qty"] = json!(held);
+                    }
+                    Ok(shown)
                 })?
                 .collect::<Result<_, _>>()?;
             // Staff are not told, because the receiving shop must count for itself.
             if session.is_owner() {
-                let coming = transfers::on_the_way(db, id)?;
+                let coming = transfers::on_the_way(db, holder.id)?;
                 // A shop that holds none gets the latest cost known in any shop. Finding that
                 // can mean reading the product's whole history, so only when it is needed.
                 let elsewhere = match rows.iter().any(|row| row["qty"] == 0) {
-                    true => costs::latest(db, id)?
-                        .map(|known| costs::scale(known, 1))
+                    true => costs::latest(db, holder.id)?
+                        .map(|known| costs::scale(known, units))
                         .transpose()?,
                     false => None,
                 };
                 for row in &mut rows {
                     let shop = row["shop_id"].as_i64().unwrap_or_default();
-                    row["on_the_way_qty"] = json!(coming.get(&shop).copied().unwrap_or(0));
-                    row["unit_cost_cents"] = json!(match on_hand(db, shop, id)? {
+                    row["on_the_way_qty"] = json!(coming.get(&shop).copied().unwrap_or(0) / units);
+                    row["unit_cost_cents"] = json!(match on_hand(db, shop, holder.id)? {
                         (0, _) => elsewhere,
-                        held => Some(costs::scale(held, 1)?),
+                        held => Some(costs::scale(held, units)?),
                     });
                 }
             }

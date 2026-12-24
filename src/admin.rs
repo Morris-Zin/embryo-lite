@@ -14,6 +14,7 @@ use crate::auth::{Session, hash_password, password_job, password_matches};
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::guesses::Client;
+use crate::links::Holder;
 use crate::money;
 use crate::parties::required;
 use crate::products::{self, Source};
@@ -140,6 +141,8 @@ pub struct NewStaff {
     can_type_prices: bool,
     #[serde(default)]
     can_take_old_returns: bool,
+    /// Left out: allowed.
+    can_discount: Option<bool>,
 }
 
 pub async fn create_staff(
@@ -153,9 +156,10 @@ pub async fn create_staff(
     let hash = password_job(&app, move || hash_password(&password)).await?;
     app.write_as(session, move |db, _| {
             db.execute(
-                "INSERT INTO users (username, password_hash, role, can_change_prices, can_type_prices, can_take_old_returns)
-                 VALUES (?1, ?2, 'staff', ?3, ?4, ?5)",
-                params![username, hash, input.can_change_prices, input.can_type_prices, input.can_take_old_returns],
+                "INSERT INTO users (username, password_hash, role, can_change_prices, can_type_prices, can_take_old_returns, can_discount)
+                 VALUES (?1, ?2, 'staff', ?3, ?4, ?5, ?6)",
+                params![username, hash, input.can_change_prices, input.can_type_prices, input.can_take_old_returns,
+                    input.can_discount.unwrap_or(true)],
             )?;
             let id = db.last_insert_rowid();
             for shop in BTreeSet::from_iter(input.shop_ids) {
@@ -177,6 +181,7 @@ pub struct StaffUpdate {
     can_change_prices: bool,
     can_type_prices: bool,
     can_take_old_returns: bool,
+    can_discount: bool,
     active: bool,
 }
 
@@ -190,13 +195,14 @@ pub async fn update_staff(
     app.write_as(session, move |db, _| {
         let changed = db.execute(
             "UPDATE users SET can_change_prices = ?2, active = ?3, can_type_prices = ?4,
-                     can_take_old_returns = ?5 WHERE id = ?1 AND role = 'staff'",
+                     can_take_old_returns = ?5, can_discount = ?6 WHERE id = ?1 AND role = 'staff'",
             params![
                 input.user_id,
                 input.can_change_prices,
                 input.active,
                 input.can_type_prices,
-                input.can_take_old_returns
+                input.can_take_old_returns,
+                input.can_discount
             ],
         )?;
         if changed == 0 {
@@ -223,7 +229,7 @@ pub async fn list_staff(State(app): State<App>, session: Session) -> ApiResult<J
         .read(|db| {
             let mut staff: Vec<Value> = db
                 .prepare(
-                    "SELECT id, username, can_change_prices, can_type_prices, active, can_take_old_returns
+                    "SELECT id, username, can_change_prices, can_type_prices, active, can_take_old_returns, can_discount
                      FROM users WHERE role = 'staff' ORDER BY username",
                 )?
                 .query_map([], |row| {
@@ -234,6 +240,7 @@ pub async fn list_staff(State(app): State<App>, session: Session) -> ApiResult<J
                         "can_type_prices": row.get::<_, bool>(3)?,
                         "active": row.get::<_, bool>(4)?,
                         "can_take_old_returns": row.get::<_, bool>(5)?,
+                        "can_discount": row.get::<_, bool>(6)?,
                     }))
                 })?
                 .collect::<Result<_, _>>()?;
@@ -383,17 +390,19 @@ fn post_adjustment(db: &Connection, session: &Session, input: &Adjustment) -> Ap
         ref_id: None,
     };
     let qty = money::check_qty(input.qty_change.saturating_abs())?;
+    let holder = Holder::of(db, input.product_id)?;
+    let pieces = holder.pieces(qty)?;
     if input.qty_change > 0 {
         let unit = input
             .unit_cost_cents
             .ok_or_else(|| ApiError::invalid("unit_cost_required"))?;
         let value = money::times(money::check_cents(unit)?, qty)?;
-        products::stock_in(db, source, input.product_id, qty, value)?;
+        products::stock_in(db, source, holder.id, pieces, value)?;
     } else {
-        products::stock_out(db, source, input.product_id, qty)?;
+        products::stock_out(db, source, holder.id, pieces)?;
     }
-    let (held, _) = products::on_hand(db, input.shop_id, input.product_id)?;
-    Ok(json!({ "on_hand": held }))
+    let (held, _) = products::on_hand(db, input.shop_id, holder.id)?;
+    Ok(json!({ "on_hand": held / holder.units }))
 }
 
 /// Creates the one owner account. Refuses if an owner already exists.

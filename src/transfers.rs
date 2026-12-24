@@ -17,6 +17,7 @@ use crate::auth::Session;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::history::object;
+use crate::links::Holder;
 use crate::money;
 use crate::parties::{optional, required};
 use crate::products::{self, Source};
@@ -79,10 +80,7 @@ fn post_transfer(db: &Connection, session: &Session, input: &NewTransfer) -> Api
         kind: "transfer",
         ref_id: Some(id),
     };
-    for line in &input.lines {
-        if let Some(requested) = line.requested_qty {
-            money::check_qty(requested)?;
-        }
+    for line in &in_pieces(db, &input.lines)? {
         let nothing_sent = line.qty == 0 && line.requested_qty.is_some();
         let cost = if nothing_sent {
             0
@@ -96,6 +94,46 @@ fn post_transfer(db: &Connection, session: &Session, input: &NewTransfer) -> Api
         .execute(params![id, line.product_id, line.requested_qty, line.qty, cost])?;
     }
     Ok(json!({ "id": id, "number": number }))
+}
+
+/// A quantity that may also be 0.
+fn check_count(qty: i64) -> ApiResult<i64> {
+    match qty {
+        0 => Ok(0),
+        _ => money::check_qty(qty),
+    }
+}
+
+/// Goods travel in pieces, so a dozen and five pieces become one line of 17.
+fn in_pieces(db: &Connection, lines: &[NewTransferLine]) -> ApiResult<Vec<NewTransferLine>> {
+    let mut merged: Vec<NewTransferLine> = Vec::with_capacity(lines.len());
+    for line in lines {
+        let holder = Holder::of(db, line.product_id)?;
+        let requested_qty = line
+            .requested_qty
+            .map(|requested| holder.pieces(money::check_qty(requested)?))
+            .transpose()?;
+        let qty = match line.qty {
+            0 if requested_qty.is_some() => 0,
+            qty => holder.pieces(money::check_qty(qty)?)?,
+        };
+        match merged.iter_mut().find(|seen| seen.product_id == holder.id) {
+            Some(seen) => {
+                if seen.requested_qty.is_some() || requested_qty.is_some() {
+                    let asked =
+                        seen.requested_qty.unwrap_or(seen.qty) + requested_qty.unwrap_or(qty);
+                    seen.requested_qty = Some(money::check_qty(asked)?);
+                }
+                seen.qty = check_count(seen.qty + qty)?;
+            }
+            None => merged.push(NewTransferLine {
+                product_id: holder.id,
+                qty,
+                requested_qty,
+            }),
+        }
+    }
+    Ok(merged)
 }
 
 /// One product on two lines could hide a difference, so it is refused.
@@ -317,7 +355,19 @@ pub async fn count(
             kind: "transfer",
             ref_id: Some(id),
         };
+        let mut counted: Vec<CountLine> = Vec::with_capacity(input.lines.len());
         for line in &input.lines {
+            let holder = Holder::of(db, line.product_id)?;
+            let qty = check_count(check_count(line.qty)? * holder.units)?;
+            match counted.iter_mut().find(|seen| seen.product_id == holder.id) {
+                Some(seen) => seen.qty = check_count(seen.qty + qty)?,
+                None => counted.push(CountLine {
+                    product_id: holder.id,
+                    qty,
+                }),
+            }
+        }
+        for line in &counted {
             post_count(db, session, here, line, &note)?;
         }
         let forgotten: Vec<i64> = db
@@ -349,9 +399,6 @@ fn post_count(
 ) -> ApiResult<()> {
     let transfer = here.ref_id.unwrap_or_default();
     let product = input.product_id;
-    if input.qty != 0 {
-        money::check_qty(input.qty)?;
-    }
     let mut line = match Line::find(db, transfer, product)? {
         Some(line) => line,
         None => {
@@ -452,8 +499,9 @@ fn post_settlement(
     input: &SettledLine,
     reason: &str,
 ) -> ApiResult<()> {
-    let product = input.product_id;
-    let qty = money::check_qty(input.qty)?;
+    let holder = Holder::of(db, input.product_id)?;
+    let product = holder.id;
+    let qty = holder.pieces(money::check_qty(input.qty)?)?;
     let mut line = Line::find(db, transfer.id, product)?.ok_or_else(ApiError::not_found)?;
     let open = match input.outcome {
         Outcome::AlsoSent | Outcome::Found | Outcome::Miscounted => line.extra(),

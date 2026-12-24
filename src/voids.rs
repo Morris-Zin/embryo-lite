@@ -149,12 +149,24 @@ fn take_back_goods(db: &Connection, session: &Session, id: i64) -> ApiResult<()>
     };
     let lines: Vec<(i64, i64, i64)> = db
         .prepare_cached(
-            "SELECT product_id, SUM(stock_qty), SUM(amount_cents + freight_cents)
-             FROM purchase_lines WHERE purchase_id = ?1 GROUP BY product_id",
+            "SELECT COALESCE(stock_product_id, product_id) AS holder, SUM(stock_qty * units),
+                    SUM(amount_cents + freight_cents)
+             FROM purchase_lines WHERE purchase_id = ?1 GROUP BY holder",
         )?
         .query_map([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
         .collect::<Result<_, _>>()?;
     for (product, qty, value) in lines {
+        let became_pieces = db
+            .prepare_cached(
+                "SELECT 1 FROM stock_moves m JOIN products p ON p.id = m.product_id
+                 WHERE m.kind = 'purchase' AND m.ref_id = ?1 AND m.product_id = ?2
+                   AND m.id <= p.linked_after_move",
+            )?
+            .exists([id, product])?;
+        if became_pieces {
+            return Err(ApiError::conflict("goods_already_used")
+                .with(json!({ "product_id": product, "on_hand": 0, "needed": qty })));
+        }
         products::undo_stock_in(db, source, product, qty, value)?;
         costs::correct(db, source, product)?;
     }

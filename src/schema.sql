@@ -20,7 +20,9 @@ CREATE TABLE users (
     can_type_prices INTEGER NOT NULL DEFAULT 0,
     -- Take back goods without a voucher, or from a sale outside the shop's history.
     can_take_old_returns INTEGER NOT NULL DEFAULT 0,
-    active INTEGER NOT NULL DEFAULT 1
+    active INTEGER NOT NULL DEFAULT 1,
+    -- Give a discount or goods free of charge when selling.
+    can_discount INTEGER NOT NULL DEFAULT 1
 ) STRICT;
 
 CREATE TABLE user_shops (
@@ -67,8 +69,16 @@ CREATE TABLE products (
     units_per_purchase_unit INTEGER NOT NULL DEFAULT 1 CHECK (units_per_purchase_unit > 0),
     active INTEGER NOT NULL DEFAULT 1,
     -- Name, code and brand in one spelling, without spaces.
-    search_text TEXT NOT NULL
+    search_text TEXT NOT NULL,
+    -- For a packing code: the piece code that holds its stock and prices, and how many
+    -- pieces are in it.
+    base_product_id INTEGER REFERENCES products(id),
+    base_units INTEGER NOT NULL DEFAULT 1 CHECK (base_units BETWEEN 1 AND 10000),
+    -- The newest stock movement when this code was last linked. Purchases before it cannot be
+    -- voided any more, because their goods became pieces.
+    linked_after_move INTEGER NOT NULL DEFAULT 0
 ) STRICT;
+CREATE INDEX products_base ON products(base_product_id) WHERE base_product_id IS NOT NULL;
 
 CREATE TABLE prices (
     product_id INTEGER NOT NULL REFERENCES products(id),
@@ -129,6 +139,8 @@ CREATE TABLE sales (
     returned_cents INTEGER NOT NULL DEFAULT 0,
     -- Money received minus money refunded for this voucher.
     paid_cents INTEGER NOT NULL DEFAULT 0,
+    -- Discount on the whole voucher, already taken off the total.
+    discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (discount_cents >= 0),
     CHECK (paid_cents BETWEEN 0 AND total_cents - returned_cents)
 ) STRICT;
 CREATE INDEX sales_shop_date ON sales(shop_id, business_date);
@@ -148,6 +160,14 @@ CREATE TABLE sale_lines (
     returned_qty INTEGER NOT NULL DEFAULT 0,
     -- Empty when the price was typed and is not the price of the chosen number.
     price_level INTEGER CHECK (price_level BETWEEN 1 AND 5),
+    -- The line's own discount, and its share of the voucher's. Both are off amount_cents.
+    discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (discount_cents >= 0),
+    voucher_discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (voucher_discount_cents >= 0),
+    -- Free of charge. The price is kept for the voucher, and the amount is 0.
+    foc INTEGER NOT NULL DEFAULT 0 CHECK (foc IN (0, 1)),
+    -- For a packing code: the piece code whose stock moved, and how many pieces each had.
+    stock_product_id INTEGER REFERENCES products(id),
+    units INTEGER NOT NULL DEFAULT 1 CHECK (units > 0),
     CHECK (returned_qty BETWEEN 0 AND qty)
 ) STRICT;
 CREATE INDEX sale_lines_sale ON sale_lines(sale_id);
@@ -174,7 +194,10 @@ CREATE TABLE sale_return_lines (
     product_id INTEGER NOT NULL REFERENCES products(id),
     qty INTEGER NOT NULL CHECK (qty > 0),
     amount_cents INTEGER NOT NULL,
-    cost_cents INTEGER NOT NULL
+    cost_cents INTEGER NOT NULL,
+    -- As on sale lines.
+    stock_product_id INTEGER REFERENCES products(id),
+    units INTEGER NOT NULL DEFAULT 1 CHECK (units > 0)
 ) STRICT;
 
 CREATE INDEX sale_return_lines_return ON sale_return_lines(return_id);
@@ -202,7 +225,9 @@ CREATE TABLE purchases (
     business_date TEXT NOT NULL,
     goods_cents INTEGER NOT NULL,
     freight_cents INTEGER NOT NULL,
-    voided INTEGER NOT NULL DEFAULT 0
+    voided INTEGER NOT NULL DEFAULT 0,
+    -- Discount on the whole voucher, already taken off goods_cents.
+    discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (discount_cents >= 0)
 ) STRICT;
 CREATE INDEX purchases_shop_date ON purchases(shop_id, business_date);
 
@@ -214,7 +239,13 @@ CREATE TABLE purchase_lines (
     stock_qty INTEGER NOT NULL CHECK (stock_qty > 0),
     unit_price_cents INTEGER NOT NULL,
     amount_cents INTEGER NOT NULL,
-    freight_cents INTEGER NOT NULL
+    freight_cents INTEGER NOT NULL,
+    -- As on sale lines.
+    discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (discount_cents >= 0),
+    voucher_discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (voucher_discount_cents >= 0),
+    foc INTEGER NOT NULL DEFAULT 0 CHECK (foc IN (0, 1)),
+    stock_product_id INTEGER REFERENCES products(id),
+    units INTEGER NOT NULL DEFAULT 1 CHECK (units > 0)
 ) STRICT;
 CREATE INDEX purchase_lines_purchase ON purchase_lines(purchase_id);
 

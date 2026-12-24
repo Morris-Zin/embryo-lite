@@ -1,0 +1,20 @@
+-- Linked codes, discount and goods given free of charge.
+ALTER TABLE users ADD COLUMN can_discount INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE products ADD COLUMN base_product_id INTEGER REFERENCES products(id);
+ALTER TABLE products ADD COLUMN base_units INTEGER NOT NULL DEFAULT 1 CHECK (base_units BETWEEN 1 AND 10000);
+ALTER TABLE products ADD COLUMN linked_after_move INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX products_base ON products(base_product_id) WHERE base_product_id IS NOT NULL;
+ALTER TABLE sales ADD COLUMN discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (discount_cents >= 0);
+ALTER TABLE sale_lines ADD COLUMN discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (discount_cents >= 0);
+ALTER TABLE sale_lines ADD COLUMN voucher_discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (voucher_discount_cents >= 0);
+ALTER TABLE sale_lines ADD COLUMN foc INTEGER NOT NULL DEFAULT 0 CHECK (foc IN (0, 1));
+ALTER TABLE sale_lines ADD COLUMN stock_product_id INTEGER REFERENCES products(id);
+ALTER TABLE sale_lines ADD COLUMN units INTEGER NOT NULL DEFAULT 1 CHECK (units > 0);
+ALTER TABLE sale_return_lines ADD COLUMN stock_product_id INTEGER REFERENCES products(id);
+ALTER TABLE sale_return_lines ADD COLUMN units INTEGER NOT NULL DEFAULT 1 CHECK (units > 0);
+ALTER TABLE purchases ADD COLUMN discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (discount_cents >= 0);
+ALTER TABLE purchase_lines ADD COLUMN discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (discount_cents >= 0);
+ALTER TABLE purchase_lines ADD COLUMN voucher_discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (voucher_discount_cents >= 0);
+ALTER TABLE purchase_lines ADD COLUMN foc INTEGER NOT NULL DEFAULT 0 CHECK (foc IN (0, 1));
+ALTER TABLE purchase_lines ADD COLUMN stock_product_id INTEGER REFERENCES products(id);
+ALTER TABLE purchase_lines ADD COLUMN units INTEGER NOT NULL DEFAULT 1 CHECK (units > 0);

@@ -11,6 +11,7 @@ use crate::clock;
 use crate::costs;
 use crate::error::{ApiError, ApiResult};
 use crate::history::{Filter, object};
+use crate::links::Holder;
 use crate::money;
 use crate::products::{self, Source};
 use crate::text;
@@ -31,6 +32,9 @@ struct NewSale {
     /// the sale is refused instead of quietly creating a debt.
     #[serde(default)]
     due_cents: i64,
+    /// Taken off the whole voucher.
+    #[serde(default)]
+    discount_cents: i64,
 }
 
 #[derive(Deserialize)]
@@ -41,6 +45,49 @@ struct NewSaleLine {
     price_level: Option<i64>,
     /// A price typed by staff. The list price is stored beside it.
     unit_price_cents: Option<i64>,
+    /// Taken off the whole line.
+    #[serde(default)]
+    discount_cents: i64,
+    /// Free of charge.
+    #[serde(default)]
+    foc: bool,
+}
+
+/// What a line comes to after its own discount.
+pub fn line_amount(
+    product: i64,
+    qty: i64,
+    unit_price: i64,
+    discount: i64,
+    foc: bool,
+) -> ApiResult<i64> {
+    let amount = money::times(money::check_cents(unit_price)?, qty)?;
+    let discount = money::check_cents(discount)?;
+    if discount > if foc { 0 } else { amount } {
+        return Err(ApiError::invalid("discount_too_large").with(json!({ "product_id": product })));
+    }
+    Ok(if foc { 0 } else { amount - discount })
+}
+
+/// Each line's share of the voucher's discount, by line amount.
+pub fn share_discount(discount: i64, amounts: &[i64]) -> ApiResult<Vec<i64>> {
+    if money::check_cents(discount)? > money::sum(amounts.iter().copied())? {
+        return Err(ApiError::invalid("discount_too_large"));
+    }
+    Ok(money::allocate(discount, amounts))
+}
+
+struct Priced {
+    product: i64,
+    holder: Holder,
+    qty: i64,
+    list_price: Option<i64>,
+    unit_price: i64,
+    level: Option<i64>,
+    /// After the line's own discount.
+    amount: i64,
+    discount: i64,
+    foc: bool,
 }
 
 pub fn check_lines<T>(lines: &[T]) -> ApiResult<()> {
@@ -71,43 +118,63 @@ fn post_sale(db: &Connection, session: &Session, input: NewSale) -> ApiResult<Va
         .query_row([shop], |row| row.get(0))?;
 
     let mut priced = Vec::with_capacity(input.lines.len());
+    let mut discounted = input.discount_cents != 0;
     for line in &input.lines {
+        let product = line.product_id;
         let qty = money::check_qty(line.qty)?;
+        let holder = Holder::of(db, product)?;
         let active: bool = db
             .prepare_cached("SELECT active FROM products WHERE id = ?1")?
-            .query_row([line.product_id], |row| row.get(0))
-            .optional()?
-            .ok_or_else(|| ApiError::unknown_product(line.product_id))?;
+            .query_row([product], |row| row.get(0))?;
         if !active {
-            return Err(ApiError::invalid("product_off_sale")
-                .with(json!({ "product_id": line.product_id })));
+            return Err(
+                ApiError::invalid("product_off_sale").with(json!({ "product_id": product }))
+            );
         }
-        products::check_held(db, shop, line.product_id, qty)?;
+        let (held, _) = products::on_hand(db, shop, holder.id)?;
+        if held < holder.pieces(qty)? {
+            return Err(ApiError::conflict("not_enough_stock")
+                .with(json!({ "product_id": product, "on_hand": held / holder.units })));
+        }
         let level = line
             .price_level
             .or(input.price_level)
             .unwrap_or(default_level);
-        let list_price = products::price_at(db, line.product_id, level)?;
-        let unit_price = line.unit_price_cents.or(list_price).ok_or_else(|| {
-            ApiError::invalid("price_missing")
-                .with(json!({ "product_id": line.product_id, "price_level": level }))
-        })?;
-        if !session.can_type_prices && !products::is_listed(db, line.product_id, unit_price)? {
+        let list_price = products::price_at(db, product, level)?;
+        // Free goods need no price. One that is known is still shown on the voucher.
+        let free = line.foc.then_some(0);
+        let unit_price = line
+            .unit_price_cents
+            .or(list_price)
+            .or(free)
+            .ok_or_else(|| {
+                ApiError::invalid("price_missing")
+                    .with(json!({ "product_id": product, "price_level": level }))
+            })?;
+        if !line.foc && !session.can_type_prices && !products::is_listed(db, product, unit_price)? {
             return Err(ApiError::new(StatusCode::FORBIDDEN, "price_not_allowed")
-                .with(json!({ "product_id": line.product_id })));
+                .with(json!({ "product_id": product })));
         }
-        let amount = money::times(money::check_cents(unit_price)?, qty)?;
-        let sold_at = (list_price == Some(unit_price)).then_some(level);
-        priced.push((
-            line.product_id,
+        discounted |= line.foc || line.discount_cents != 0;
+        priced.push(Priced {
+            product,
+            holder,
             qty,
             list_price,
             unit_price,
-            amount,
-            sold_at,
-        ));
+            level: (list_price == Some(unit_price)).then_some(level),
+            amount: line_amount(product, qty, unit_price, line.discount_cents, line.foc)?,
+            discount: line.discount_cents,
+            foc: line.foc,
+        });
     }
-    let total = money::sum(priced.iter().map(|line| line.4))?;
+    if discounted && !session.can_discount {
+        return Err(ApiError::missing_right("can_discount"));
+    }
+    let amounts: Vec<i64> = priced.iter().map(|line| line.amount).collect();
+    let shares = share_discount(input.discount_cents, &amounts)?;
+    let subtotal = money::sum(amounts)?;
+    let total = subtotal - input.discount_cents;
     let paid = money::check_cents(input.paid_cents)?;
     let due = money::check_cents(input.due_cents)?;
     if paid + due != total {
@@ -121,8 +188,8 @@ fn post_sale(db: &Connection, session: &Session, input: NewSale) -> ApiResult<Va
     let number = next_number(db, shop, "S")?;
     db.execute(
         "INSERT INTO sales (number, shop_id, customer_id, user_id, business_date, created_at,
-                            total_cents, paid_cents)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                            total_cents, paid_cents, discount_cents)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             number,
             shop,
@@ -131,7 +198,8 @@ fn post_sale(db: &Connection, session: &Session, input: NewSale) -> ApiResult<Va
             date,
             clock::now(),
             total,
-            paid
+            paid,
+            input.discount_cents
         ],
     )?;
     let sale = db.last_insert_rowid();
@@ -142,22 +210,37 @@ fn post_sale(db: &Connection, session: &Session, input: NewSale) -> ApiResult<Va
         kind: "sale",
         ref_id: Some(sale),
     };
-    for (product, qty, list_price, unit_price, amount, sold_at) in priced {
-        let cost = products::stock_out(db, source, product, qty)?;
+    for (line, share) in priced.iter().zip(shares) {
+        let pieces = line.holder.pieces(line.qty)?;
+        let cost = products::stock_out(db, source, line.holder.id, pieces)?;
         db.prepare_cached(
             "INSERT INTO sale_lines (sale_id, product_id, qty, list_price_cents, unit_price_cents,
-                                     amount_cents, cost_cents, price_level)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                                     amount_cents, cost_cents, price_level, discount_cents,
+                                     voucher_discount_cents, foc, stock_product_id, units)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         )?
         .execute(params![
-            sale, product, qty, list_price, unit_price, amount, cost, sold_at
+            sale,
+            line.product,
+            line.qty,
+            line.list_price,
+            line.unit_price,
+            line.amount - share,
+            cost,
+            line.level,
+            line.discount,
+            share,
+            line.foc,
+            line.holder.stored(line.product),
+            line.holder.units
         ])?;
     }
     if paid > 0 {
         record_receipt(db, session, shop, sale, paid, &date)?;
     }
     Ok(json!({
-        "id": sale, "number": number, "total_cents": total,
+        "id": sale, "number": number, "subtotal_cents": subtotal,
+        "discount_cents": input.discount_cents, "total_cents": total,
         "paid_cents": paid, "due_cents": due,
     }))
 }
@@ -190,11 +273,12 @@ struct Sale {
     total: i64,
     returned: i64,
     paid: i64,
+    discount: i64,
 }
 
 impl Sale {
     const SELECT: &str = "SELECT s.id, s.number, s.customer_id, c.name, s.business_date,
-                                 s.total_cents, s.returned_cents, s.paid_cents, c.phone, u.username
+                                 s.total_cents, s.returned_cents, s.paid_cents, c.phone, u.username, s.discount_cents
                           FROM sales s JOIN users u ON u.id = s.user_id LEFT JOIN customers c ON c.id = s.customer_id";
 
     fn from_row(row: &Row) -> rusqlite::Result<Self> {
@@ -209,6 +293,7 @@ impl Sale {
             paid: row.get(7)?,
             customer_phone: row.get(8)?,
             sold_by: row.get(9)?,
+            discount: row.get(10)?,
         })
     }
 
@@ -220,7 +305,8 @@ impl Sale {
         json!({
             "id": self.id, "number": self.number, "customer_id": self.customer_id,
             "customer": self.customer, "customer_phone": self.customer_phone,
-            "sold_by": self.sold_by, "date": self.date, "total_cents": self.total,
+            "sold_by": self.sold_by, "date": self.date, "subtotal_cents": self.total + self.discount,
+            "discount_cents": self.discount, "total_cents": self.total,
             "returned_cents": self.returned, "paid_cents": self.paid, "due_cents": self.due(),
         })
     }
@@ -340,22 +426,34 @@ pub async fn recent_of_product(
             let shop = session.shop()?;
             let earliest = session.earliest_visible(db, shop)?;
             // Read one by one from the newest, so a busy product's old sales are not touched.
-            let mut moves = db.prepare_cached(
+            let holder = Holder::of(db, product)?;
+            let codes = match holder.id == product {
+                true => "m.product_id = ?1 AND ?5 = ?1",
+                // Older sales may be from before the codes were linked.
+                false => "m.product_id IN (?1, ?5)",
+            };
+            let mut moves = db.prepare_cached(&format!(
                 "SELECT m.ref_id FROM stock_moves m JOIN sales s ON s.id = m.ref_id
-                 WHERE m.product_id = ?1 AND m.kind = 'sale' AND m.shop_id = ?2
+                 WHERE {codes} AND m.kind = 'sale' AND m.shop_id = ?2
                    AND m.business_date >= ?3 AND (?4 IS NULL OR s.customer_id = ?4)
                  ORDER BY m.id DESC",
-            )?;
+            ))?;
             let mut lines = db.prepare_cached(
                 "SELECT s.id AS sale_id, s.number, s.business_date AS date, c.name AS customer,
-                        l.qty, l.unit_price_cents
+                        l.qty, l.unit_price_cents, l.foc
                  FROM sale_lines l JOIN sales s ON s.id = l.sale_id
                  LEFT JOIN customers c ON c.id = s.customer_id
                  WHERE l.sale_id = ?1 AND l.product_id = ?2 ORDER BY l.id DESC",
             )?;
             let mut rows: Vec<Value> = Vec::with_capacity(ROWS);
             let mut last = None;
-            let mut sales = moves.query(params![product, shop, earliest, buyer.customer_id])?;
+            let mut sales = moves.query(params![
+                product,
+                shop,
+                earliest,
+                buyer.customer_id,
+                holder.id
+            ])?;
             while rows.len() < ROWS
                 && let Some(row) = sales.next()?
             {
@@ -407,15 +505,24 @@ pub async fn show(
 }
 
 fn with_lines(db: &Connection, sale: &Sale) -> ApiResult<Value> {
-    let lines: Vec<Value> = db
+    let mut lines: Vec<Value> = db
         .prepare_cached(
             "SELECT l.id, l.product_id, p.code, p.name, p.product_group AS \"group\", p.subgroup,
-                    p.sale_unit AS unit, l.qty, l.price_level, l.unit_price_cents, l.amount_cents, l.returned_qty
+                    p.sale_unit AS unit, l.qty, l.price_level, l.unit_price_cents, l.foc,
+                    l.discount_cents, l.voucher_discount_cents, l.returned_qty,
+                    l.amount_cents + l.voucher_discount_cents AS amount_cents
              FROM sale_lines l JOIN products p ON p.id = l.product_id
              WHERE l.sale_id = ?1 ORDER BY l.id",
         )?
         .query_map([sale.id], object)?
         .collect::<Result<_, _>>()?;
+    for line in &mut lines {
+        let number = |field: &str| line[field].as_i64().unwrap_or_default();
+        let paid = number("amount_cents") - number("voucher_discount_cents");
+        // What is left of the line after every return so far.
+        let refundable = paid - money::share(paid, number("returned_qty"), number("qty"));
+        line["refundable_cents"] = json!(refundable);
+    }
     let mut result = sale.json();
     result["lines"] = json!(lines);
     Ok(result)
@@ -492,6 +599,8 @@ struct ReturnLine {
     sale_line: Option<i64>,
     product: i64,
     qty: i64,
+    /// Where the goods go, and how many pieces each one is.
+    holder: Holder,
     amount: i64,
     /// Known for goods from a sale. Otherwise worked out as the goods go in.
     cost: Option<i64>,
@@ -533,9 +642,10 @@ fn post_linked_return(
     let mut returned = Vec::with_capacity(lines.len());
     for line in lines {
         let qty = money::check_qty(line.qty)?;
-        let (product, sold, amount, cost, before): (i64, i64, i64, i64, i64) = db
+        let (product, sold, amount, cost, before, from): (i64, i64, i64, i64, i64, Holder) = db
             .prepare_cached(
-                "SELECT product_id, qty, amount_cents, COALESCE(right_cost_cents, cost_cents), returned_qty
+                "SELECT product_id, qty, amount_cents, COALESCE(right_cost_cents, cost_cents), returned_qty,
+                        COALESCE(stock_product_id, product_id), units
                  FROM sale_lines WHERE id = ?1 AND sale_id = ?2",
             )?
             .query_row([line.sale_line_id, sale_id], |row| {
@@ -545,10 +655,17 @@ fn post_linked_return(
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    Holder {
+                        id: row.get(5)?,
+                        units: row.get(6)?,
+                    },
                 ))
             })
             .optional()?
             .ok_or_else(ApiError::not_found)?;
+        // Goods go back to the stock they came from. If that code became a packing code
+        // since then, they go to its pieces.
+        let now = Holder::of(db, from.id)?;
         if qty > sold - before {
             return Err(ApiError::conflict("returned_more_than_sold")
                 .with(json!({ "sale_line_id": line.sale_line_id, "returnable": sold - before })));
@@ -562,6 +679,10 @@ fn post_linked_return(
             sale_line: Some(line.sale_line_id),
             product,
             qty,
+            holder: Holder {
+                id: now.id,
+                units: from.units * now.units,
+            },
             amount: part(amount),
             cost: Some(part(cost)),
         });
@@ -611,6 +732,7 @@ fn post_unlinked_return(
         if line.unit_price_cents <= 0 {
             return Err(ApiError::invalid("invalid_amount"));
         }
+        let holder = Holder::of(db, line.product_id)?;
         // There is no voucher to check against, so the highest list price is the limit.
         let highest = products::prices(db, line.product_id)?.into_values().max();
         if !session.can_type_prices && highest.is_none_or(|price| line.unit_price_cents > price) {
@@ -621,6 +743,7 @@ fn post_unlinked_return(
             sale_line: None,
             product: line.product_id,
             qty,
+            holder,
             amount: money::times(money::check_cents(line.unit_price_cents)?, qty)?,
             cost: None,
         });
@@ -677,17 +800,28 @@ fn save_return(
     };
     let mut costs = Vec::with_capacity(lines.len());
     for line in lines {
+        let pieces = line.holder.pieces(line.qty)?;
         let cost = match line.cost {
             Some(cost) => cost,
-            None => current_cost(db, shop, line.product, line.qty)?,
+            None => current_cost(db, shop, line.holder.id, pieces)?,
         };
         costs.push(cost);
-        products::stock_in(db, source, line.product, line.qty, cost)?;
+        products::stock_in(db, source, line.holder.id, pieces, cost)?;
         db.prepare_cached(
-            "INSERT INTO sale_return_lines (return_id, sale_line_id, product_id, qty, amount_cents, cost_cents)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO sale_return_lines (return_id, sale_line_id, product_id, qty, amount_cents,
+                                            cost_cents, stock_product_id, units)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?
-        .execute(params![id, line.sale_line, line.product, line.qty, line.amount, cost])?;
+        .execute(params![
+            id,
+            line.sale_line,
+            line.product,
+            line.qty,
+            line.amount,
+            cost,
+            line.holder.stored(line.product),
+            line.holder.units
+        ])?;
     }
     db.execute(
         "UPDATE sale_returns SET cost_cents = ?2 WHERE id = ?1",

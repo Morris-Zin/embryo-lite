@@ -31,6 +31,7 @@ pub struct Session {
     pub can_change_prices: bool,
     pub can_type_prices: bool,
     pub can_take_old_returns: bool,
+    pub can_discount: bool,
     shop_id: Option<i64>,
     token_hash: String,
 }
@@ -46,6 +47,7 @@ impl Session {
             can_change_prices: true,
             can_type_prices: true,
             can_take_old_returns: true,
+            can_discount: true,
             shop_id: None,
             token_hash: String::new(),
         })
@@ -93,7 +95,8 @@ impl Session {
 impl Session {
     fn load(db: &Connection, token_hash: String) -> ApiResult<Self> {
         db.prepare_cached(
-            "SELECT u.id, u.role, u.can_change_prices, u.can_type_prices, u.can_take_old_returns, s.shop_id
+            "SELECT u.id, u.role, u.can_change_prices, u.can_type_prices, u.can_take_old_returns, s.shop_id,
+                    u.can_discount
              FROM sessions s JOIN users u ON u.id = s.user_id
              WHERE s.token_hash = ?1 AND s.expires_at > ?2 AND u.active = 1
                AND (u.role = 'owner' OR EXISTS (
@@ -109,6 +112,7 @@ impl Session {
                 can_type_prices: owner || row.get(3)?,
                 can_take_old_returns: owner || row.get(4)?,
                 shop_id: row.get(5)?,
+                can_discount: owner || row.get(6)?,
                 token_hash: token_hash.clone(),
             })
         })
@@ -321,6 +325,7 @@ pub async fn me(State(app): State<App>, session: Session) -> ApiResult<Json<Valu
                 "can_change_prices": session.can_change_prices,
                 "can_type_prices": session.can_type_prices,
                 "can_take_old_returns": session.can_take_old_returns,
+                "can_discount": session.can_discount,
             })))
         })
         .await

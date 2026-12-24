@@ -1,7 +1,7 @@
 use axum::Json;
 use axum::extract::State;
 use axum::http::HeaderMap;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -9,9 +9,10 @@ use crate::App;
 use crate::auth::Session;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
+use crate::links::Holder;
 use crate::money;
 use crate::products::{self, Prices, Source};
-use crate::sales::check_lines;
+use crate::sales::{check_lines, line_amount, share_discount};
 use crate::vouchers::{next_number, parse, post_once};
 
 #[derive(Deserialize)]
@@ -22,6 +23,9 @@ struct NewPurchase {
     /// Transport for the whole voucher.
     #[serde(default)]
     freight_cents: i64,
+    /// Taken off the goods of the whole voucher.
+    #[serde(default)]
+    discount_cents: i64,
 }
 
 #[derive(Deserialize)]
@@ -30,40 +34,101 @@ struct NewPurchaseLine {
     product_id: i64,
     /// In purchase units, such as boxes.
     qty: i64,
-    unit_price_cents: i64,
+    /// Can be left out for free goods.
+    unit_price_cents: Option<i64>,
+    /// Taken off the whole line.
+    #[serde(default)]
+    discount_cents: i64,
+    /// Free of charge.
+    #[serde(default)]
+    foc: bool,
     /// Transport for this line. Give it on every line or on none.
     freight_cents: Option<i64>,
     /// Only the price levels that should change.
     #[serde(default)]
     new_prices: Prices,
+    /// The same for the piece, when this is a packing code.
+    #[serde(default)]
+    base_new_prices: Prices,
 }
 
 struct Costed {
     product: i64,
+    holder: Holder,
     qty: i64,
+    /// In the product's own sale unit.
     stock_qty: i64,
     unit_price: i64,
+    /// After the line's own discount.
     amount: i64,
+    discount: i64,
+    voucher_discount: i64,
+    foc: bool,
     freight: i64,
 }
 
 impl Costed {
-    fn landed(&self) -> i64 {
-        self.amount + self.freight
+    fn pieces(&self) -> i64 {
+        self.stock_qty * self.holder.units
     }
 
-    fn json(&self) -> Value {
-        json!({
-            "product_id": self.product,
-            "qty": self.qty,
-            "stock_qty": self.stock_qty,
-            "amount_cents": self.amount,
-            "freight_cents": self.freight,
-            // Rounded down for display. Stock keeps the exact line totals.
-            "unit_freight_cents": self.freight / self.stock_qty,
-            "landed_unit_cost_cents": self.landed() / self.stock_qty,
-        })
+    /// What the goods cost after both discounts.
+    fn net(&self) -> i64 {
+        self.amount - self.voucher_discount
     }
+}
+
+/// What a voucher adds to stock, once per product. Paid and free goods of one product
+/// come in together, so each piece costs the same.
+struct Arrival {
+    holder: i64,
+    pieces: i64,
+    landed: i64,
+}
+
+fn arrivals(lines: &[Costed]) -> ApiResult<Vec<Arrival>> {
+    let mut merged: Vec<Arrival> = Vec::with_capacity(lines.len());
+    for line in lines {
+        let (pieces, landed) = (line.pieces(), line.net() + line.freight);
+        match merged.iter_mut().find(|seen| seen.holder == line.holder.id) {
+            Some(seen) => {
+                seen.pieces = money::check_qty(seen.pieces + pieces)?;
+                seen.landed += landed;
+            }
+            None => merged.push(Arrival {
+                holder: line.holder.id,
+                pieces,
+                landed,
+            }),
+        }
+    }
+    Ok(merged)
+}
+
+/// Unit costs are rounded down for display. Stock keeps the exact totals.
+pub fn unit_cost(landed: i64, pieces: i64, units: i64) -> i64 {
+    (i128::from(landed) * i128::from(units) / i128::from(pieces)) as i64
+}
+
+fn shown(line: &Costed, arrivals: &[Arrival]) -> Value {
+    let arrival = arrivals
+        .iter()
+        .find(|arrival| arrival.holder == line.holder.id);
+    let cost = |units| arrival.map(|sum| unit_cost(sum.landed, sum.pieces, units));
+    let is_pack = line.holder.id != line.product;
+    json!({
+        "product_id": line.product,
+        "qty": line.qty,
+        "stock_qty": line.stock_qty,
+        "foc": line.foc,
+        "discount_cents": line.discount,
+        "voucher_discount_cents": line.voucher_discount,
+        "amount_cents": line.amount,
+        "freight_cents": line.freight,
+        "unit_freight_cents": line.freight / line.stock_qty,
+        "landed_unit_cost_cents": cost(line.holder.units),
+        "base_unit_cost_cents": if is_pack { cost(1) } else { None },
+    })
 }
 
 fn cost_lines(db: &Connection, input: &NewPurchase) -> ApiResult<Vec<Costed>> {
@@ -71,34 +136,48 @@ fn cost_lines(db: &Connection, input: &NewPurchase) -> ApiResult<Vec<Costed>> {
     money::check_cents(input.freight_cents)?;
     let mut lines = Vec::with_capacity(input.lines.len());
     for line in &input.lines {
+        let holder = Holder::of(db, line.product_id)?;
         let factor: i64 = db
             .prepare_cached("SELECT units_per_purchase_unit FROM products WHERE id = ?1")?
-            .query_row([line.product_id], |row| row.get(0))
-            .optional()?
-            .ok_or_else(|| ApiError::unknown_product(line.product_id))?;
+            .query_row([line.product_id], |row| row.get(0))?;
         let qty = money::check_qty(line.qty)?;
-        let stock_qty = qty
-            .checked_mul(factor)
-            .ok_or_else(|| ApiError::invalid("invalid_quantity"))
-            .and_then(money::check_qty)?;
+        let stock_qty = money::check_qty(qty.saturating_mul(factor))?;
+        holder.pieces(stock_qty)?;
+        let unit_price = line
+            .unit_price_cents
+            .or(line.foc.then_some(0))
+            .ok_or_else(|| ApiError::invalid("unit_price_required"))?;
         lines.push(Costed {
             product: line.product_id,
+            holder,
             qty,
             stock_qty,
-            unit_price: line.unit_price_cents,
-            amount: money::times(money::check_cents(line.unit_price_cents)?, qty)?,
+            unit_price,
+            amount: line_amount(
+                line.product_id,
+                qty,
+                unit_price,
+                line.discount_cents,
+                line.foc,
+            )?,
+            discount: line.discount_cents,
+            voucher_discount: 0,
+            foc: line.foc,
             freight: 0,
         });
     }
-    let shares = match manual_freight(&input.lines)? {
+    let amounts: Vec<i64> = lines.iter().map(|line| line.amount).collect();
+    let discounts = share_discount(input.discount_cents, &amounts)?;
+    let freights = match manual_freight(&input.lines)? {
         Some(shares) if money::sum(shares.iter().copied())? == input.freight_cents => shares,
         Some(_) => return Err(ApiError::invalid("freight_does_not_add_up")),
         None => {
-            let weights: Vec<i64> = lines.iter().map(|line| line.stock_qty).collect();
+            let weights: Vec<i64> = lines.iter().map(Costed::pieces).collect();
             money::allocate(input.freight_cents, &weights)
         }
     };
-    for (line, freight) in lines.iter_mut().zip(shares) {
+    for (line, (discount, freight)) in lines.iter_mut().zip(discounts.into_iter().zip(freights)) {
+        line.voucher_discount = discount;
         line.freight = freight;
     }
     Ok(lines)
@@ -127,13 +206,26 @@ pub async fn preview(
     let input: NewPurchase = parse(&body)?;
     app.db
         .read(move |db| {
-            let mut lines = Vec::new();
-            for line in cost_lines(db, &input)? {
-                let mut shown = line.json();
-                shown["current_prices"] = json!(products::prices(db, line.product)?);
-                lines.push(shown);
+            let lines = cost_lines(db, &input)?;
+            let arrivals = arrivals(&lines)?;
+            let subtotal = money::sum(lines.iter().map(|line| line.amount))?;
+            let mut rows = Vec::with_capacity(lines.len());
+            for line in &lines {
+                let mut row = shown(line, &arrivals);
+                row["current_prices"] = json!(products::prices(db, line.product)?);
+                row["base_prices"] = match line.holder.stored(line.product) {
+                    Some(base) => json!(products::prices(db, base)?),
+                    None => Value::Null,
+                };
+                rows.push(row);
             }
-            Ok(Json(json!({ "lines": lines })))
+            Ok(Json(json!({
+                "subtotal_cents": subtotal,
+                "discount_cents": input.discount_cents,
+                "goods_cents": subtotal - input.discount_cents,
+                "freight_cents": input.freight_cents,
+                "lines": rows,
+            })))
         })
         .await
 }
@@ -159,13 +251,17 @@ pub async fn create(
 fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> ApiResult<Value> {
     let shop = session.shop()?;
     let lines = cost_lines(db, input)?;
-    let goods = money::sum(lines.iter().map(|line| line.amount))?;
+    let arrivals = arrivals(&lines)?;
+    let subtotal = money::sum(lines.iter().map(|line| line.amount))?;
+    let goods = subtotal - input.discount_cents;
     let date = clock::text(clock::today());
     let number = next_number(db, shop, "P")?;
     db.execute(
-        "INSERT INTO purchases (number, shop_id, supplier_id, user_id, business_date, goods_cents, freight_cents)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![number, shop, input.supplier_id, session.user_id, date, goods, input.freight_cents],
+        "INSERT INTO purchases (number, shop_id, supplier_id, user_id, business_date, goods_cents, freight_cents,
+                                discount_cents)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![number, shop, input.supplier_id, session.user_id, date, goods, input.freight_cents,
+                input.discount_cents],
     )?;
     let id = db.last_insert_rowid();
     let source = Source {
@@ -175,26 +271,38 @@ fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> Api
         kind: "purchase",
         ref_id: Some(id),
     };
-    for (line, asked) in lines.iter().zip(&input.lines) {
+    for line in &lines {
         db.prepare_cached(
             "INSERT INTO purchase_lines (purchase_id, product_id, purchase_qty, stock_qty,
-                                         unit_price_cents, amount_cents, freight_cents)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                                         unit_price_cents, amount_cents, freight_cents, discount_cents,
+                                         voucher_discount_cents, foc, stock_product_id, units)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         )?
-        .execute([
+        .execute(params![
             id,
             line.product,
             line.qty,
             line.stock_qty,
             line.unit_price,
-            line.amount,
+            line.net(),
             line.freight,
+            line.discount,
+            line.voucher_discount,
+            line.foc,
+            line.holder.stored(line.product),
+            line.holder.units,
         ])?;
-        products::stock_in(db, source, line.product, line.stock_qty, line.landed())?;
+    }
+    for arrival in &arrivals {
+        products::stock_in(db, source, arrival.holder, arrival.pieces, arrival.landed)?;
+    }
+    for (line, asked) in lines.iter().zip(&input.lines) {
         products::set_prices(db, session, line.product, &asked.new_prices)?;
+        products::set_prices(db, session, line.holder.id, &asked.base_new_prices)?;
     }
     Ok(json!({
-        "id": id, "number": number, "goods_cents": goods, "freight_cents": input.freight_cents,
-        "lines": lines.iter().map(Costed::json).collect::<Vec<_>>(),
+        "id": id, "number": number, "subtotal_cents": subtotal,
+        "discount_cents": input.discount_cents, "goods_cents": goods, "freight_cents": input.freight_cents,
+        "lines": lines.iter().map(|line| shown(line, &arrivals)).collect::<Vec<_>>(),
     }))
 }

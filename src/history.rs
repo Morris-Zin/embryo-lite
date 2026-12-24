@@ -10,6 +10,7 @@ use crate::App;
 use crate::auth::Session;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
+use crate::purchases::unit_cost;
 use crate::sales::checked_date;
 
 #[derive(Deserialize)]
@@ -29,7 +30,8 @@ const RECEIPTS: &str = "SELECT v.id, v.number, v.business_date AS date, v.sale_i
     FROM receipts v JOIN sales s ON s.id = v.sale_id LEFT JOIN customers c ON c.id = s.customer_id";
 
 const PURCHASES: &str = "SELECT v.id, v.number, v.business_date AS date, v.supplier_id,
-        p.name AS supplier, p.phone AS supplier_phone, v.goods_cents, v.freight_cents, v.voided
+        p.name AS supplier, p.phone AS supplier_phone, v.goods_cents + v.discount_cents AS subtotal_cents,
+        v.discount_cents, v.goods_cents, v.freight_cents, v.voided
     FROM purchases v JOIN suppliers p ON p.id = v.supplier_id";
 
 const EXPENSES: &str = "SELECT v.id, v.number, v.business_date AS date, v.category, v.note,
@@ -44,7 +46,10 @@ pub fn object(row: &Row) -> rusqlite::Result<Value> {
         let value = match row.get_ref(index)? {
             ValueRef::Null => Value::Null,
             ValueRef::Integer(number)
-                if matches!(name, "voided" | "active" | "different" | "recounted") =>
+                if matches!(
+                    name,
+                    "voided" | "active" | "different" | "recounted" | "foc"
+                ) =>
             {
                 json!(number != 0)
             }
@@ -164,16 +169,35 @@ pub async fn show_purchase(
     app.db
         .read(move |db| {
             let mut voucher = visible(db, &session, "purchases", PURCHASES, id)?;
-            voucher["lines"] = lines(
+            // Paid and free goods of one product came in together, at one cost.
+            let mut rows = lines(
                 db,
-                "SELECT l.id, l.product_id, p.code, p.name, p.product_group AS \"group\", p.subgroup, p.purchase_unit, p.sale_unit,
-                        l.purchase_qty AS qty, l.stock_qty, l.unit_price_cents, l.amount_cents, l.freight_cents,
+                "SELECT l.id, l.product_id, p.code, p.name, p.product_group AS \"group\", p.subgroup,
+                        p.purchase_unit, p.sale_unit, l.purchase_qty AS qty, l.stock_qty,
+                        l.unit_price_cents, l.foc, l.discount_cents, l.voucher_discount_cents,
+                        l.amount_cents + l.voucher_discount_cents AS amount_cents, l.freight_cents,
                         l.freight_cents / l.stock_qty AS unit_freight_cents,
-                        (l.amount_cents + l.freight_cents) / l.stock_qty AS landed_unit_cost_cents
+                        l.units, l.stock_product_id,
+                        SUM(l.stock_qty * l.units) OVER same AS pieces,
+                        SUM(l.amount_cents + l.freight_cents) OVER same AS landed
                  FROM purchase_lines l JOIN products p ON p.id = l.product_id
-                 WHERE l.purchase_id = ?1 ORDER BY l.id",
+                 WHERE l.purchase_id = ?1
+                 WINDOW same AS (PARTITION BY COALESCE(l.stock_product_id, l.product_id))
+                 ORDER BY l.id",
                 id,
             )?;
+            for row in rows.as_array_mut().into_iter().flatten() {
+                let Some(fields) = row.as_object_mut() else {
+                    continue;
+                };
+                let mut take = |name: &str| fields.remove(name).and_then(|value| value.as_i64());
+                let is_pack = take("stock_product_id").is_some();
+                let (units, pieces, landed) = (take("units"), take("pieces"), take("landed"));
+                let cost = |units| Some(unit_cost(landed?, pieces?, units));
+                row["landed_unit_cost_cents"] = json!(units.and_then(cost));
+                row["base_unit_cost_cents"] = json!(if is_pack { cost(1) } else { None });
+            }
+            voucher["lines"] = rows;
             Ok(Json(voucher))
         })
         .await

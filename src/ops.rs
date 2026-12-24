@@ -12,6 +12,7 @@ use crate::clock;
 use crate::costs;
 use crate::db;
 use crate::error::ApiResult;
+use crate::links::{self, Holder};
 use crate::money;
 use crate::parties::{Kind, Party};
 use crate::products::{self, NewProduct, Source};
@@ -34,6 +35,9 @@ struct ProductRow {
     price3: Option<String>,
     price4: Option<String>,
     price5: Option<String>,
+    /// The piece code this packing code is made of, and how many pieces are in it.
+    pack_of: Option<String>,
+    pack_units: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -110,7 +114,17 @@ fn import_rows(
 ) -> Result<usize, String> {
     let owner = Session::owner(db).map_err(|_| "create the owner account first".to_owned())?;
     match kind {
-        "products" => each(bytes, |row: ProductRow| add_product(db, &owner, row)),
+        "products" => {
+            let mut links = Vec::new();
+            let count = each(bytes, |row: ProductRow| {
+                add_product(db, &owner, row, &mut links)
+            })?;
+            // The piece may come after its packing code in the file.
+            for link in links {
+                add_link(db, &owner, &link)?;
+            }
+            Ok(count)
+        }
         "customers" => each(bytes, |row: PartyRow| add_party(db, Kind::Customers, &row)),
         "suppliers" => each(bytes, |row: PartyRow| add_party(db, Kind::Suppliers, &row)),
         "stock" => {
@@ -147,7 +161,39 @@ fn each<T: serde::de::DeserializeOwned>(
     Ok(count)
 }
 
-fn add_product(db: &Connection, owner: &Session, row: ProductRow) -> Result<(), String> {
+struct PackRow {
+    code: String,
+    id: i64,
+    pack_of: String,
+    units: i64,
+}
+
+fn add_link(db: &Connection, owner: &Session, link: &PackRow) -> Result<(), String> {
+    let base: Option<i64> = db
+        .prepare_cached("SELECT id FROM products WHERE code = ?1")
+        .and_then(|mut found| {
+            found
+                .query_row([text::code(&link.pack_of)], |row| row.get(0))
+                .optional()
+        })
+        .map_err(|error| error.to_string())?;
+    let base = base.ok_or_else(|| {
+        format!(
+            "{}: there is no product with code {}",
+            link.code, link.pack_of
+        )
+    })?;
+    links::set(db, owner, link.id, base, link.units)
+        .map(drop)
+        .map_err(|error| format!("{}: {}", link.code, error.code))
+}
+
+fn add_product(
+    db: &Connection,
+    owner: &Session,
+    row: ProductRow,
+    links: &mut Vec<PackRow>,
+) -> Result<(), String> {
     let mut prices = BTreeMap::new();
     let columns = [row.price1, row.price2, row.price3, row.price4, row.price5];
     for (level, price) in (1..).zip(columns) {
@@ -155,6 +201,8 @@ fn add_product(db: &Connection, owner: &Session, row: ProductRow) -> Result<(), 
             prices.insert(level, Some(kyat(&price)?));
         }
     }
+    let has_prices = !prices.is_empty();
+    let pack_of = row.pack_of.filter(|code| !code.is_empty());
     let code = row.code.clone();
     let product = NewProduct {
         code: row.code,
@@ -169,9 +217,24 @@ fn add_product(db: &Connection, owner: &Session, row: ProductRow) -> Result<(), 
         prices,
         active: None,
     };
-    products::insert(db, owner, product)
-        .map(drop)
-        .map_err(|error| format!("{code}: {}", error.code))
+    let id =
+        products::insert(db, owner, product).map_err(|error| format!("{code}: {}", error.code))?;
+    match (pack_of, row.pack_units) {
+        (None, None) => {}
+        (Some(pack_of), Some(units)) if !has_prices => links.push(PackRow {
+            code,
+            id,
+            pack_of,
+            units,
+        }),
+        (Some(_), Some(_)) => {
+            return Err(format!(
+                "{code}: a packing code takes its prices from the piece"
+            ));
+        }
+        _ => return Err(format!("{code}: pack_of and pack_units belong together")),
+    }
+    Ok(())
 }
 
 fn add_party(db: &Connection, kind: Kind, row: &PartyRow) -> Result<(), String> {
@@ -189,6 +252,11 @@ fn add_stock(db: &Connection, owner: &Session, shop: i64, row: &StockRow) -> Res
             .query_row([text::code(&row.code)], |row| row.get(0))
             .optional()?;
         let product = product.ok_or_else(|| crate::ApiError::invalid("unknown_product"))?;
+        let holder = Holder::of(db, product)?;
+        if holder.id != product {
+            // Otherwise a box and its pieces could be entered twice.
+            return Err(crate::ApiError::invalid("enter_stock_in_pieces"));
+        }
         let (held, _) = products::on_hand(db, shop, product)?;
         if held > 0 {
             return Err(crate::ApiError::conflict("already_has_stock"));
@@ -285,8 +353,29 @@ const CHECKS: &[(&str, &str)] = &[
              (SELECT COALESCE(SUM(amount_cents), 0) FROM sale_lines WHERE sale_id = s.id)",
     ),
     (
-        "sale lines are not quantity times price",
-        "SELECT COUNT(*) FROM sale_lines WHERE amount_cents <> qty * unit_price_cents",
+        "sale lines are not quantity times price minus discount",
+        "SELECT COUNT(*) FROM sale_lines WHERE amount_cents <> CASE foc WHEN 1 THEN 0
+             ELSE qty * unit_price_cents - discount_cents - voucher_discount_cents END",
+    ),
+    (
+        "purchase lines are not quantity times price minus discount",
+        "SELECT COUNT(*) FROM purchase_lines WHERE amount_cents <> CASE foc WHEN 1 THEN 0
+             ELSE purchase_qty * unit_price_cents - discount_cents - voucher_discount_cents END",
+    ),
+    (
+        "voucher discounts do not match their lines",
+        "SELECT (SELECT COUNT(*) FROM sales v WHERE discount_cents <>
+                    (SELECT SUM(voucher_discount_cents) FROM sale_lines WHERE sale_id = v.id))
+              + (SELECT COUNT(*) FROM purchases v WHERE discount_cents <>
+                    (SELECT SUM(voucher_discount_cents) FROM purchase_lines WHERE purchase_id = v.id))",
+    ),
+    (
+        "a packing code holds stock of its own",
+        "SELECT COUNT(*) FROM products p WHERE base_product_id IS NOT NULL
+             AND (EXISTS (SELECT 1 FROM stock WHERE product_id = p.id AND qty > 0)
+                  OR EXISTS (SELECT 1 FROM prices WHERE product_id = p.id)
+                  OR EXISTS (SELECT 1 FROM products b WHERE b.id = p.base_product_id
+                             AND b.base_product_id IS NOT NULL))",
     ),
     (
         "money received on sales does not match receipts and refunds",
@@ -317,28 +406,28 @@ const CHECKS: &[(&str, &str)] = &[
     (
         "sales do not match stock movements",
         "SELECT COUNT(*) FROM sales v WHERE
-             (SELECT COALESCE(SUM(-qty), 0), COALESCE(SUM(-cost_cents), 0) FROM sale_lines WHERE sale_id = v.id) <>
+             (SELECT COALESCE(SUM(-qty * units), 0), COALESCE(SUM(-cost_cents), 0) FROM sale_lines WHERE sale_id = v.id) <>
              (SELECT COALESCE(SUM(qty), 0), COALESCE(SUM(value_cents), 0) FROM stock_moves
               WHERE kind = 'sale' AND ref_id = v.id)",
     ),
     (
         "returns do not match stock movements",
         "SELECT COUNT(*) FROM sale_returns v WHERE
-             (SELECT COALESCE(SUM(qty), 0), COALESCE(SUM(cost_cents), 0) FROM sale_return_lines WHERE return_id = v.id) <>
+             (SELECT COALESCE(SUM(qty * units), 0), COALESCE(SUM(cost_cents), 0) FROM sale_return_lines WHERE return_id = v.id) <>
              (SELECT COALESCE(SUM(qty), 0), COALESCE(SUM(value_cents), 0) FROM stock_moves
               WHERE kind = 'return' AND ref_id = v.id)",
     ),
     (
         "purchases do not match stock movements",
         "SELECT COUNT(*) FROM purchases v WHERE
-             (SELECT COALESCE(SUM(stock_qty), 0), COALESCE(SUM(amount_cents + freight_cents), 0) FROM purchase_lines WHERE purchase_id = v.id) <>
+             (SELECT COALESCE(SUM(stock_qty * units), 0), COALESCE(SUM(amount_cents + freight_cents), 0) FROM purchase_lines WHERE purchase_id = v.id) <>
              (SELECT COALESCE(SUM(qty), 0), COALESCE(SUM(value_cents), 0) FROM stock_moves
               WHERE kind = 'purchase' AND ref_id = v.id)",
     ),
     (
         "voided purchases do not match stock movements",
         "SELECT COUNT(*) FROM purchases v WHERE
-             (SELECT COALESCE(SUM(-stock_qty), 0) * v.voided, COALESCE(SUM(-amount_cents - freight_cents), 0) * v.voided
+             (SELECT COALESCE(SUM(-stock_qty * units), 0) * v.voided, COALESCE(SUM(-amount_cents - freight_cents), 0) * v.voided
               FROM purchase_lines WHERE purchase_id = v.id) <>
              (SELECT COALESCE(SUM(qty), 0), COALESCE(SUM(value_cents), 0) FROM stock_moves
               WHERE kind = 'void' AND ref_id = v.id)",
