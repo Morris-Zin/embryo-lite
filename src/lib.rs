@@ -13,14 +13,20 @@ mod error;
 mod guesses;
 mod history;
 mod layers;
+#[cfg(test)]
+mod layers_every_case;
 mod links;
 mod money;
+mod offline;
 pub mod ops;
 mod orders;
 mod parked;
 mod parties;
 mod people;
 mod products;
+#[cfg(kani)]
+mod proofs;
+mod purchase_returns;
 mod purchases;
 mod reports;
 mod rights;
@@ -192,6 +198,14 @@ fn selling() -> Router<App> {
         .route("/sales/by-number/{number}", get(sales::find_for_return))
         .route("/sales/{id}/receipts", post(sales::pay))
         .route("/customers/{id}/unpaid", get(sales::unpaid))
+        .route("/offline-pass", post(offline::pass))
+        .route("/offline-sales", get(offline::list).post(offline::record))
+        .route("/offline-sales/{id}/seen", post(offline::seen))
+        .route("/offline-missing", get(offline::missing))
+        .route(
+            "/offline-missing/{pass_id}/seen",
+            post(offline::missing_seen),
+        )
         .route("/receipts", get(history::receipts))
         .route("/receipts/{id}/void", post(voids::receipt))
         .route("/returns", get(history::returns).post(sales::give_back))
@@ -218,11 +232,23 @@ fn buying() -> Router<App> {
         .route("/purchases/{id}/void", post(voids::purchase))
         .route("/purchases/{id}/payments", post(suppliers::pay))
         .route("/suppliers/{id}/unpaid", get(suppliers::unpaid))
+        .route("/suppliers/{id}/open-returns", get(suppliers::open_returns))
         .route("/supplier-payments", get(history::supplier_payments))
         .route(
             "/supplier-payments/{id}/void",
             post(voids::supplier_payment),
         )
+        .route(
+            "/purchase-returns",
+            get(purchase_returns::list).post(purchase_returns::create),
+        )
+        .route("/purchase-returns/{id}", get(purchase_returns::show))
+        .route(
+            "/purchase-returns/{id}/receive",
+            post(purchase_returns::receive),
+        )
+        .route("/purchase-returns/{id}/void", post(voids::purchase_return))
+        .route("/supplier-refunds/{id}/void", post(voids::supplier_refund))
 }
 
 fn drawer() -> Router<App> {

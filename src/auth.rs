@@ -6,7 +6,7 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use axum::Json;
 use axum::extract::{FromRequestParts, State};
 use axum::http::request::Parts;
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -27,6 +27,17 @@ pub enum Role {
     Staff,
 }
 
+/// Lets one person's sales in one shop on one day be recorded later. See `offline`.
+pub struct Pass {
+    pub id: i64,
+    /// What the numbers on the slips begin with.
+    pub number: String,
+    pub date: String,
+    pub created_at: i64,
+    /// Whether the person may still sign in.
+    pub active: bool,
+}
+
 #[derive(Clone)]
 pub struct Session {
     pub user_id: i64,
@@ -37,6 +48,43 @@ pub struct Session {
 }
 
 impl Session {
+    /// Whoever signed in where this pass was given out, with the rights they have now, and even
+    /// if they left meanwhile. Only for sales that took place already.
+    pub fn of_pass(db: &Connection, token: &str) -> ApiResult<(Self, Pass)> {
+        static SELECT: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "SELECT u.id, u.role, p.shop_id, u.active, p.id, p.number, p.business_date,
+                        p.created_at, {}
+                 FROM offline_passes p JOIN users u ON u.id = p.user_id WHERE p.token_hash = $1",
+                *rights::COLUMNS
+            )
+        });
+        db.query_opt(&SELECT, [token_hash(token)], |row| {
+            let role: String = row.get(1)?;
+            let owner = role == "owner";
+            let session = Session {
+                user_id: row.get(0)?,
+                role: if owner { Role::Owner } else { Role::Staff },
+                rights: match owner {
+                    true => Rights::every(),
+                    false => Rights::from_row(row, 8)?,
+                },
+                shop_id: Some(row.get(2)?),
+                // It opens nothing else.
+                token_hash: String::new(),
+            };
+            let pass = Pass {
+                active: row.get(3)?,
+                id: row.get(4)?,
+                number: row.get(5)?,
+                date: row.get(6)?,
+                created_at: row.get(7)?,
+            };
+            Ok((session, pass))
+        })?
+        .ok_or_else(ApiError::unauthorized)
+    }
+
     /// The owner's rights, for jobs run on the server itself.
     pub fn owner(db: &Connection) -> ApiResult<Self> {
         Ok(Self {
@@ -166,8 +214,11 @@ impl FromRequestParts<App> for Session {
 }
 
 fn bearer(parts: &Parts) -> ApiResult<&str> {
-    parts
-        .headers
+    token_of(&parts.headers)
+}
+
+pub fn token_of(headers: &HeaderMap) -> ApiResult<&str> {
+    headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))

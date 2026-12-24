@@ -43,6 +43,11 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, code)
     }
 
+    /// Something changed before it could be locked. The voucher is tried again from the start.
+    pub fn changed_meanwhile() -> Self {
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, CLASH)
+    }
+
     pub fn not_found() -> Self {
         Self::new(StatusCode::NOT_FOUND, "not_found")
     }

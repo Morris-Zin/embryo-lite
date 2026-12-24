@@ -55,6 +55,7 @@ EMBRYO_TEST_DB='postgresql://embryo@localhost/postgres' cargo test
 - [Running it on a server](docs/deploy.md)
 - [A second server that takes over](docs/standby.md)
 - [Measured speed and memory](docs/performance.md)
+- [What is proven, tested and still open](docs/verification.md)
 
 ## Licence
 

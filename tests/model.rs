@@ -15,16 +15,17 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 /// 187 prices a replayed shortage at the booked cost, and counts higher again after miscounted units
-/// were taken back. 5010 sells at the shop's price where the customer's level has none.
-/// 8007 refuses to write off goods that the sender has already sold.
+/// were taken back. 8007 sells at the shop's price where the customer's level has none.
+/// 1234 refuses to write off goods that the sender has already sold.
 const SEEDS: [u64; 10] = [6, 13, 42, 187, 521, 1234, 2020, 5010, 8007, 987_654_321];
-const STEPS: usize = 400;
+const STEPS: usize = 500;
 const FULL_CHECK_EVERY: usize = 80;
 const SHOPS: usize = 3;
 /// Stock units in one purchase unit, per product.
 const UNITS: [i64; 5] = [1, 3, 1, 7, 1];
 const PRICES: [i64; 6] = [97, 101, 1_009, 7_919, 10_007, 99_991];
 const MISSING: i64 = 999_999;
+const SUPPLIERS: usize = 2;
 /// Prices of product 0, which is never linked, at levels 1 to 3 as a run starts. The others
 /// start without a list price. Level 2 is also one of the typed prices.
 const LIST_PRICES: Levels = [Some(503), Some(1_009), None];
@@ -59,9 +60,12 @@ enum Flow {
     Suppliers,
     Freight,
     Moved,
+    /// Money suppliers gave for returned goods.
+    Returned,
 }
 
-const FLOWS: [(Flow, &str); 6] = [
+const FLOWS: [(Flow, &str); 7] = [
+    (Flow::Returned, "received_from_suppliers_cents"),
     (Flow::Received, "received_cents"),
     (Flow::Refunded, "refunded_cents"),
     (Flow::Expenses, "expenses_cents"),
@@ -348,6 +352,11 @@ impl Shelf {
 struct Purchase {
     id: i64,
     shop: usize,
+    supplier: usize,
+    /// Each line as it can go back to the supplier.
+    lines: Vec<Bought>,
+    /// What returned goods took off it.
+    credited: i64,
     added: Vec<(usize, i64, i64)>,
     sent: Vec<Item>,
     voided: bool,
@@ -367,7 +376,7 @@ impl Purchase {
     }
 
     fn due(&self) -> i64 {
-        self.goods - self.paid()
+        self.goods - self.paid() - self.credited
     }
 
     fn void_payments(&mut self) {
@@ -381,6 +390,96 @@ struct Payment {
     amount: i64,
     method: usize,
     voided: bool,
+}
+
+/// One line of a purchase: its sale units, and what they cost after both discounts and without
+/// transport.
+#[derive(Clone)]
+struct Bought {
+    id: i64,
+    product: usize,
+    /// The code whose stock the goods joined, and the pieces in each unit then.
+    stock: usize,
+    per: i64,
+    units: i64,
+    net: i64,
+    /// `stock` has been linked since the purchase was entered, even if unlinked again.
+    linked: bool,
+}
+
+/// Goods that went back to a supplier.
+#[derive(Clone)]
+struct Back {
+    id: i64,
+    shop: usize,
+    supplier: usize,
+    /// Purchase index.
+    purchase: Option<usize>,
+    lines: Vec<BackLine>,
+    total: i64,
+    refunds: Vec<Payment>,
+    /// What was taken off each purchase, by purchase index.
+    credits: BTreeMap<usize, i64>,
+    voided: bool,
+    /// A code its goods left has become a packing code since, even if unlinked again.
+    frozen: bool,
+}
+
+impl Back {
+    fn received(&self) -> i64 {
+        let kept = self.refunds.iter().filter(|p| !p.voided);
+        kept.map(|p| p.amount).sum()
+    }
+
+    fn credited(&self) -> i64 {
+        self.credits.values().sum()
+    }
+
+    fn open(&self) -> i64 {
+        if self.voided {
+            0
+        } else {
+            self.total - self.received() - self.credited()
+        }
+    }
+}
+
+#[derive(Clone)]
+struct BackLine {
+    /// Line of the purchase the return names.
+    bought: Option<usize>,
+    /// The code whose stock the goods left, and how many of its pieces.
+    stock: usize,
+    pieces: i64,
+    /// In sale units of the code that was named.
+    units: i64,
+    amount: i64,
+    /// What the goods cost when they left, and what they should have cost without purchases
+    /// voided since.
+    cost: i64,
+    right: i64,
+}
+
+/// A return to a supplier as it is sent.
+#[derive(Clone, Debug)]
+struct Returning {
+    purchase: Option<usize>,
+    supplier: Option<usize>,
+    lines: Vec<BackSent>,
+    received: Option<i64>,
+    method: Method,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct BackSent {
+    /// Index of the purchase line, where the return names a purchase.
+    line: usize,
+    product: usize,
+    qty: i64,
+    sale_unit: bool,
+    price: Option<i64>,
+    /// Names its product although the return names a purchase.
+    bare: bool,
 }
 
 /// Broken goods taken back, and what still waits to be checked.
@@ -429,6 +528,7 @@ struct Totals {
     cost: i64,
     counts: i64,
     corrections: i64,
+    supplier_returns: i64,
 }
 
 /// One product on a transfer.
@@ -608,6 +708,10 @@ enum Kind {
     /// Broken goods of a sale found good: the sale line, and how much of it was returned or
     /// decided before.
     GoodOfSale((usize, usize), i64),
+    /// Back to a supplier: return index and line index.
+    SentBack((usize, usize)),
+    /// The same goods, come back because the return was voided.
+    CameBack((usize, usize)),
     /// Found good in another code than the sale took them from.
     GoodKept,
     /// Broken goods without a sale found good.
@@ -623,7 +727,10 @@ impl Move {
 
     /// Whether goods arrive somewhere.
     fn is_inflow(&self) -> bool {
-        !matches!(self.kind, Kind::Removed | Kind::Sold(_) | Kind::Sent(_))
+        !matches!(
+            self.kind,
+            Kind::Removed | Kind::Sold(_) | Kind::Sent(_) | Kind::SentBack(_)
+        )
     }
 }
 
@@ -654,6 +761,8 @@ struct Replay {
     /// Cost and quantity sold of each sale line.
     lines: BTreeMap<(usize, usize), (i64, i64)>,
     noted: BTreeSet<&'static str>,
+    /// What each line of a return to a supplier cost.
+    sent_back: BTreeMap<(usize, usize), i64>,
     /// Shops where this replay changed what goods found good are worth.
     good_recosted: BTreeSet<usize>,
 }
@@ -669,6 +778,16 @@ impl Replay {
                     step.booked
                 }
                 Kind::Removed => sum(&replay.take(moves, i)).1,
+                Kind::SentBack(line) => {
+                    let cost = sum(&replay.take(moves, i)).1;
+                    replay.sent_back.insert(line, cost);
+                    cost
+                }
+                Kind::CameBack(line) => {
+                    let value = replay.sent_back[&line];
+                    replay.put(shop, &[(qty, value)]);
+                    value
+                }
                 Kind::Sent(transfer) => {
                     let taken = replay.take(moves, i);
                     let cost = sum(&taken).1;
@@ -795,6 +914,13 @@ enum Op {
     /// Sale index, lines of (sale line index, quantity, whether broken), and the refund method.
     Return(usize, Vec<(usize, i64, bool)>, Method),
     Purchase(Buying),
+    SendBack(Returning),
+    /// Return index, money that comes later, and method.
+    Receive(usize, i64, Method),
+    /// Return index.
+    VoidBack(usize),
+    /// Return index and index of the money that came.
+    VoidRefund(usize, usize),
     /// A purchase that corrects another: its index, the reason, and the new purchase.
     Replace(usize, Option<&'static str>, Buying),
     /// The shop's switches: refuses to sell what it does not have, takes money for any shop's
@@ -844,6 +970,7 @@ enum Op {
 /// A purchase as it is sent: lines in purchase units, voucher discount, freight, money paid.
 #[derive(Clone, Debug)]
 struct Buying {
+    supplier: usize,
     items: Vec<Item>,
     voucher: Option<i64>,
     freight: i64,
@@ -859,6 +986,10 @@ impl Op {
             Op::Receipt(..) => "receipt",
             Op::Return(..) => "return",
             Op::Purchase(..) => "purchase",
+            Op::SendBack(..) => "supplier return",
+            Op::Receive(..) => "supplier money",
+            Op::VoidBack(_) => "void supplier return",
+            Op::VoidRefund(..) => "void supplier money",
             Op::Replace(..) => "replacement",
             Op::Switch(..) => "shop switch",
             Op::CustomerPrice(_) => "customer price",
@@ -908,6 +1039,7 @@ struct Model {
     stock: [[Shelf; UNITS.len()]; SHOPS],
     sales: Vec<Sale>,
     purchases: Vec<Purchase>,
+    backs: Vec<Back>,
     expenses: Vec<Expense>,
     transfers: Vec<Transfer>,
     totals: [Totals; SHOPS],
@@ -965,6 +1097,10 @@ impl Model {
             if !p.voided && p.freight > 0 {
                 all.push(at(p.shop, p.freight_method, Flow::Freight, -p.freight));
             }
+        }
+        for b in &self.backs {
+            let kept = b.refunds.iter().filter(|r| !r.voided);
+            all.extend(kept.map(|r| at(b.shop, r.method, Flow::Returned, r.amount)));
         }
         for m in self.cash_moves.iter().filter(|m| !m.voided) {
             all.extend(m.from.map(|shop| at(shop, CASH, Flow::Moved, -m.amount)));
@@ -1437,6 +1573,13 @@ impl Model {
                 }
             }
         }
+        for ((back, line), cost) in replay.sent_back {
+            let back = &mut self.backs[back];
+            if back.lines[line].right != cost && !back.voided {
+                self.noted.insert("void re-costing goods sent back");
+            }
+            back.lines[line].right = cost;
+        }
         for ((sale, line), (cost, _)) in replay.lines {
             let line = &mut self.sales[sale].lines[line];
             line.recosted |= line.cost != cost;
@@ -1829,6 +1972,12 @@ impl Model {
         }
         self.purchases[index].voided = true;
         self.purchases[index].void_payments();
+        self.purchases[index].credited = 0;
+        for back in &mut self.backs {
+            if back.credits.remove(&index).is_some() {
+                self.noted.insert("credit freed by voiding its purchase");
+            }
+        }
         for (product, removed) in self.brought(index) {
             self.recost(index, product, removed);
         }
@@ -1852,6 +2001,10 @@ impl Model {
             Some(p) if p.voided => broken.push("already_voided"),
             Some(p) if p.frozen => broken.push("goods_already_used"),
             Some(_) => old = Some(index),
+        }
+        let ours = self.purchases.get(index).is_some_and(|p| p.shop == shop);
+        if ours && self.has_returns(index) {
+            broken.push("purchase_has_returns");
         }
         let used = old.is_some_and(|i| !self.holds_all_of(i));
         let fields = match self.buy(shop, buying) {
@@ -1883,7 +2036,20 @@ impl Model {
             self.noted.insert("replacement of goods already used");
         }
         let before = self.purchases[index].paid();
-        let unpaid = self.purchases[index].due() > 0;
+        let unpaid = before < self.purchases[index].goods;
+        if !unpaid && buying.paid.is_none() {
+            self.noted.insert("replacement of a purchase paid in money");
+        }
+        if self.purchases[index].credited > 0 {
+            self.noted.insert("replacement of a credited purchase");
+            if buying.paid.is_none() && self.purchases[index].due() == 0 {
+                self.noted
+                    .insert("replacement of a purchase settled by credit");
+            }
+        }
+        if self.purchases[index].supplier != buying.supplier {
+            self.noted.insert("replacement by another supplier");
+        }
         let paid = buying
             .paid
             .unwrap_or(if unpaid { before.min(goods) } else { goods });
@@ -1926,8 +2092,12 @@ impl Model {
             self.noted.insert("added payment made like the newest");
         }
         self.purchases[new].payments = kept;
-        let fields = self.pay_for(new, paid, added, fields);
+        let mut fields = self.pay_for(new, paid, added, fields);
         self.void(index);
+        let (old, new_supplier) = (self.purchases[index].supplier, buying.supplier);
+        self.set_off(new_supplier, shop, Some(new));
+        self.set_off(old, shop, None);
+        fields["due_cents"] = self.purchases[new].due().into();
         Ok(fields)
     }
 
@@ -1981,9 +2151,16 @@ impl Model {
                 if paid > goods {
                     return Err(vec!["paid_more_than_due"]);
                 }
-                Ok(self.pay_for(index, paid, buying.method, fields))
+                let mut fields = self.pay_for(index, paid, buying.method, fields);
+                self.set_off(buying.supplier, shop, Some(index));
+                fields["due_cents"] = self.purchases[index].due().into();
+                Ok(fields)
             }
             Op::Link(code, to) => self.link(*code, *to),
+            Op::SendBack(sent) => self.send_back(shop, sent),
+            Op::Receive(index, amount, method) => self.receive(*index, *amount, *method),
+            Op::VoidBack(index) => self.void_back(*index),
+            Op::VoidRefund(back, refund) => self.void_refund(*back, *refund),
             Op::Replace(index, reason, buying) => self.replace(shop, *index, *reason, buying),
             Op::Switch(strict, takes_all, uses_prices) => {
                 self.strict[shop] = *strict;
@@ -2028,6 +2205,8 @@ impl Model {
                 }
                 payment.voided = true;
                 self.noted.insert("supplier payment voided");
+                let purchase = &self.purchases[*index];
+                self.set_off(purchase.supplier, purchase.shop, None);
                 Ok(json!({}))
             }
             Op::Check(entry, qty, outcome) => self.check(shop, *entry, *qty, *outcome),
@@ -2036,14 +2215,22 @@ impl Model {
                 if purchase.voided {
                     return Err(vec!["already_voided"]);
                 }
-                if !self.can_void(*index) {
-                    return Err(vec!["goods_already_used"]);
+                let mut wrong = Vec::new();
+                if self.has_returns(*index) {
+                    wrong.push("purchase_has_returns");
                 }
-                let id = purchase.id;
+                if !self.can_void(*index) {
+                    wrong.push("goods_already_used");
+                }
+                if !wrong.is_empty() {
+                    return Err(wrong);
+                }
+                let (id, supplier, at) = (purchase.id, purchase.supplier, purchase.shop);
                 if purchase.paid() > 0 {
                     self.noted.insert("purchase with payments voided");
                 }
                 self.void(*index);
+                self.set_off(supplier, at, None);
                 Ok(json!({ "id": id, "voided": true }))
             }
             Op::Expense(amount, method) => {
@@ -2603,9 +2790,21 @@ impl Model {
         if discount > 0 {
             self.noted.insert("voucher discount on a purchase");
         }
+        let lines = items.iter().enumerate().map(|(i, item)| Bought {
+            id: 0,
+            product: item.product,
+            stock: self.stock_of(item.product).0,
+            per: self.stock_of(item.product).1,
+            units: item.qty * UNITS[item.product],
+            net: amounts[i] - shares[i],
+            linked: false,
+        });
         self.purchases.push(Purchase {
             id: 0,
             shop,
+            supplier: buying.supplier,
+            lines: lines.collect(),
+            credited: 0,
             added: arrivals.iter().map(|a| (a.0, a.1, a.2)).collect(),
             sent: items.clone(),
             voided: false,
@@ -2668,6 +2867,12 @@ impl Model {
         }
         for purchase in &mut self.purchases {
             purchase.frozen |= purchase.added.iter().any(|a| a.0 == code);
+            for line in &mut purchase.lines {
+                line.linked |= line.stock == code;
+            }
+        }
+        for back in &mut self.backs {
+            back.frozen |= back.lines.iter().any(|l| l.stock == code);
         }
         Ok(json!({}))
     }
@@ -2684,6 +2889,466 @@ impl Model {
         }
     }
 
+    fn has_returns(&self, purchase: usize) -> bool {
+        let mut live = self.backs.iter().filter(|b| !b.voided);
+        live.any(|b| b.purchase == Some(purchase))
+    }
+
+    /// Sale units of one purchase line that went back, and what the supplier gave for them.
+    fn returned(&self, purchase: usize, line: usize) -> (i64, i64) {
+        let live = self.backs.iter().filter(|b| !b.voided);
+        let lines = live.filter(|b| b.purchase == Some(purchase));
+        let lines = lines.flat_map(|b| &b.lines);
+        let named = lines.filter(|l| l.bought == Some(line));
+        named.fold((0, 0), |all, l| (all.0 + l.units, all.1 + l.amount))
+    }
+
+    /// Takes what a supplier owes a shop off what the shop owes it: returns in order, purchases
+    /// in order, but `first` before the others.
+    fn set_off(&mut self, supplier: usize, shop: usize, first: Option<usize>) {
+        let order: Vec<usize> = first.into_iter().chain(0..self.purchases.len()).collect();
+        for b in 0..self.backs.len() {
+            let back = &self.backs[b];
+            if (back.supplier, back.shop) != (supplier, shop) {
+                continue;
+            }
+            for &p in &order {
+                let purchase = &mut self.purchases[p];
+                if purchase.voided || (purchase.supplier, purchase.shop) != (supplier, shop) {
+                    continue;
+                }
+                let amount = self.backs[b].open().min(purchase.due());
+                if amount <= 0 {
+                    continue;
+                }
+                purchase.credited += amount;
+                *self.backs[b].credits.entry(p).or_default() += amount;
+                let own = self.backs[b].purchase;
+                self.noted.insert(match own {
+                    Some(own) if own == p => "return taken off its own purchase",
+                    _ => "return taken off another purchase",
+                });
+                if self.backs[b].credits.len() > 1 {
+                    self.noted.insert("return taken off two purchases");
+                }
+            }
+        }
+        let mine = |s: usize, at: usize| (s, at) == (supplier, shop);
+        let mut due = self.purchases.iter();
+        let due = due.any(|p| !p.voided && mine(p.supplier, p.shop) && p.due() > 0);
+        let open = self.backs.iter();
+        let open = open
+            .filter(|b| mine(b.supplier, b.shop))
+            .any(|b| b.open() > 0);
+        assert!(!(due && open), "the model left both sides owing");
+    }
+
+    fn send_back(&mut self, shop: usize, sent: &Returning) -> Outcome {
+        let mut broken = Vec::new();
+        let mut purchase = None;
+        let supplier = match sent.purchase {
+            Some(index) => {
+                let found = self.purchases.get(index).filter(|p| p.shop == shop);
+                let Some(found) = found else {
+                    return Err(vec!["not_found"]);
+                };
+                if found.voided {
+                    return Err(vec!["already_voided"]);
+                }
+                if sent.supplier.is_some_and(|s| s != found.supplier) {
+                    broken.push("another_supplier");
+                }
+                purchase = Some(index);
+                found.supplier
+            }
+            None => sent.supplier.unwrap_or_else(|| {
+                broken.push("supplier_required");
+                0
+            }),
+        };
+        if sent.lines.iter().any(|l| l.qty <= 0) {
+            broken.push("invalid_quantity");
+        }
+        if !broken.is_empty() {
+            return Err(broken);
+        }
+        let back = self.backs.len();
+        self.backs.push(Back {
+            id: 0,
+            shop,
+            supplier,
+            purchase,
+            lines: Vec::new(),
+            total: 0,
+            refunds: Vec::new(),
+            credits: BTreeMap::new(),
+            voided: false,
+            frozen: false,
+        });
+        let mut asked = BTreeMap::<usize, i64>::new();
+        // Sale units and amounts of the purchase lines that took no goods, and what every line
+        // that lacks stock would have come to. Later lines are judged as if these had gone.
+        let mut unsent = BTreeMap::<usize, (i64, i64)>::new();
+        let mut unfilled = 0;
+        for (i, line) in sent.lines.iter().enumerate() {
+            // The other lines are still looked at, as any rule may be named.
+            if line.bare && purchase.is_some() {
+                broken.push("purchase_or_product");
+                continue;
+            }
+            let bought = purchase.map(|p| self.purchases[p].lines[line.line].clone());
+            let product = bought.as_ref().map_or(line.product, |b| b.product);
+            let each = if line.sale_unit { 1 } else { UNITS[product] };
+            let units = line.qty * each;
+            let typed = line.price.map(|price| price * line.qty);
+            // Its goods became pieces of a code that it no longer names.
+            let lost = bought
+                .as_ref()
+                .is_some_and(|b| b.linked && self.links[b.stock].is_none());
+            if lost {
+                broken.push("code_linked_since");
+            }
+            let amount = match (purchase, &bought) {
+                (Some(p), Some(bought)) => {
+                    let (mut before, mut given) = self.returned(p, line.line);
+                    let gone = unsent.get(&line.line).copied().unwrap_or_default();
+                    (before, given) = (before + gone.0, given + gone.1);
+                    // Lines of this return that came before count too, refused or not.
+                    let asked = asked.entry(line.line).or_default();
+                    *asked += units;
+                    let held_back = self.returned(p, line.line).0;
+                    let earlier = self.backs[back].lines.iter();
+                    let here: i64 = earlier
+                        .filter(|l| l.bought == Some(line.line))
+                        .map(|l| l.units)
+                        .sum();
+                    if held_back - here + *asked > bought.units {
+                        broken.push("more_than_bought");
+                        continue;
+                    }
+                    let share = |k: i64| bought.net * k / bought.units;
+                    let rest = bought.net - given;
+                    if typed.is_some_and(|amount| amount > rest) {
+                        broken.push("more_than_paid");
+                        continue;
+                    }
+                    let fair = share(before + units) - share(before);
+                    if typed.is_none() && fair > rest {
+                        self.noted.insert("return capped at what is left");
+                    }
+                    if typed.is_none() && bought.net == 0 {
+                        self.noted.insert("free goods sent back");
+                    }
+                    if before > 0 {
+                        self.noted.insert("line returned in parts");
+                    }
+                    typed.unwrap_or(fair.min(rest))
+                }
+                _ => typed.unwrap_or(0),
+            };
+            if lost {
+                let gone = unsent.entry(line.line).or_default();
+                *gone = (gone.0 + units, gone.1 + amount);
+                continue;
+            }
+            // A purchase line goes back out of the stock it joined. Where that code has become
+            // a packing code since, its goods are now in the base.
+            let (stock, per) = match &bought {
+                Some(b) => {
+                    let (now, each) = self.stock_of(b.stock);
+                    if (b.stock, b.per) != self.stock_of(product) {
+                        self.noted.insert("supplier return after its link changed");
+                    }
+                    if self.links[b.stock].is_some() {
+                        self.noted
+                            .insert("supplier return of goods whose code became a pack");
+                    }
+                    (now, b.per * each)
+                }
+                None => self.stock_of(product),
+            };
+            let pieces = units * per;
+            // Never below zero, whether or not the shop sells without stock.
+            if pieces > self.stock[shop][stock].total().0 {
+                broken.push("not_enough_stock");
+                unfilled += amount;
+                if purchase.is_some() {
+                    let gone = unsent.entry(line.line).or_default();
+                    *gone = (gone.0 + units, gone.1 + amount);
+                }
+                continue;
+            }
+            if self.links[product].is_some() {
+                self.noted.insert("pack sent back");
+            }
+            if purchase.is_some_and(|p| self.purchases[p].frozen) {
+                self.noted.insert("supplier return after a link");
+            }
+            let cost = sum(&self.take(shop, stock, pieces)).1;
+            self.record(shop, stock, pieces, Kind::SentBack((back, i)), cost);
+            self.noted.insert(match (purchase, line.sale_unit) {
+                (Some(_), false) => "purchase line sent back in purchase units",
+                (Some(_), true) => "purchase line sent back in sale units",
+                (None, false) => "goods sent back without their purchase",
+                (None, true) => "goods without their purchase sent back in sale units",
+            });
+            if purchase.is_some() && line.price.is_some() {
+                self.noted
+                    .insert("goods sent back at a typed price of a line");
+            }
+            self.backs[back].total += amount;
+            self.backs[back].lines.push(BackLine {
+                bought: purchase.map(|_| line.line),
+                stock,
+                pieces,
+                units,
+                amount,
+                cost,
+                right: cost,
+            });
+        }
+        let total = self.backs[back].total;
+        let received = sent.received.unwrap_or(0);
+        let priced = broken.iter().all(|&code| code == "not_enough_stock");
+        if priced && received > total + unfilled {
+            broken.push("received_more_than_due");
+        }
+        if !broken.is_empty() {
+            return Err(broken);
+        }
+        let cost: i64 = self.backs[back].lines.iter().map(|l| l.cost).sum();
+        self.totals[shop].supplier_returns += total - cost;
+        if received > 0 {
+            self.backs[back].refunds.push(Payment {
+                id: 0,
+                amount: received,
+                method: sent.method.unwrap_or(CASH),
+                voided: false,
+            });
+            self.noted.insert("money with a supplier return");
+        }
+        self.set_off(supplier, shop, purchase);
+        if self.backs[back].open() > 0 {
+            self.noted.insert("supplier left owing");
+        }
+        let made = &self.backs[back];
+        Ok(json!({ "total_cents": total, "received_cents": received,
+            "credited_cents": made.credited(), "open_cents": made.open() }))
+    }
+
+    fn receive(&mut self, index: usize, amount: i64, method: Method) -> Outcome {
+        let back = self.backs.get_mut(index).ok_or(vec!["not_found"])?;
+        let mut wrong = Vec::new();
+        if amount <= 0 {
+            wrong.push("invalid_amount");
+        }
+        if back.voided {
+            wrong.push("not_found");
+        } else if amount > back.open() {
+            wrong.push("received_more_than_due");
+        }
+        if !wrong.is_empty() {
+            return Err(wrong);
+        }
+        back.refunds.push(Payment {
+            id: 0,
+            amount,
+            method: method.unwrap_or(CASH),
+            voided: false,
+        });
+        self.noted.insert("supplier money received later");
+        Ok(json!({}))
+    }
+
+    fn void_refund(&mut self, index: usize, refund: usize) -> Outcome {
+        let back = self.backs.get_mut(index).ok_or(vec!["not_found"])?;
+        let refund = back.refunds.get_mut(refund).ok_or(vec!["not_found"])?;
+        if refund.voided {
+            return Err(vec!["already_voided"]);
+        }
+        refund.voided = true;
+        let (supplier, shop) = (back.supplier, back.shop);
+        self.set_off(supplier, shop, None);
+        Ok(json!({}))
+    }
+
+    fn void_back(&mut self, index: usize) -> Outcome {
+        let back = self.backs.get(index).ok_or(vec!["not_found"])?.clone();
+        if back.voided {
+            return Err(vec!["already_voided"]);
+        }
+        if back.frozen {
+            return Err(vec!["code_linked_since"]);
+        }
+        let shop = back.shop;
+        for (&p, &amount) in &back.credits {
+            self.purchases[p].credited -= amount;
+            self.noted.insert("void of a return that had credits");
+        }
+        if back.received() > 0 {
+            self.noted.insert("void of a return that had money");
+        }
+        {
+            let back = &mut self.backs[index];
+            back.voided = true;
+            back.credits.clear();
+            back.refunds.iter_mut().for_each(|r| r.voided = true);
+        }
+        let mut cost = 0;
+        for (i, line) in back.lines.iter().enumerate() {
+            if line.right != line.cost {
+                self.noted.insert("void of a return after a re-cost");
+            }
+            if self.put(shop, line.stock, &[(line.pieces, line.right)]) != 0 {
+                self.noted
+                    .insert("voided return covering below zero with a correction");
+            }
+            let came = Kind::CameBack((index, i));
+            self.record(shop, line.stock, line.pieces, came, line.right);
+            cost += line.right;
+        }
+        self.totals[shop].supplier_returns -= back.total - cost;
+        self.set_off(back.supplier, shop, None);
+        Ok(json!({}))
+    }
+
+    /// A return to a supplier: mostly of a purchase, mostly within what is left of its lines.
+    fn generate_send_back(&self, rng: &mut Rng, shop: usize) -> (usize, Op) {
+        let live: Vec<usize> = (0..self.purchases.len())
+            .filter(|&i| !self.purchases[i].voided)
+            .collect();
+        let mut shop = shop;
+        let mut purchase = None;
+        let mut lines = Vec::new();
+        let mut supplier = Some(rng.below(SUPPLIERS));
+        if !self.purchases.is_empty() && rng.chance(70) {
+            let index = if !live.is_empty() && rng.chance(95) {
+                live[rng.index(live.len())]
+            } else {
+                rng.index(self.purchases.len())
+            };
+            let found = &self.purchases[index];
+            purchase = Some(index);
+            shop = found.shop;
+            if rng.chance(3) {
+                shop = (shop + 1) % SHOPS;
+            }
+            supplier = match rng.below(100) {
+                0..3 => Some((found.supplier + 1) % SUPPLIERS),
+                3..50 => Some(found.supplier),
+                _ => None,
+            };
+            for _ in 0..1 + rng.below(2) {
+                let line = rng.below(found.lines.len());
+                let bought = &found.lines[line];
+                let (before, given) = self.returned(index, line);
+                let left = bought.units - before;
+                let sale_unit = rng.chance(50);
+                let each = if sale_unit { 1 } else { UNITS[bought.product] };
+                let most = left / each;
+                let qty = if rng.chance(6) || most == 0 {
+                    most + 1
+                } else {
+                    let part = 1 + rng.below(most as usize) as i64;
+                    rng.pick(&[most, part, 1])
+                };
+                let fair = (bought.net - given) / qty;
+                let price = rng
+                    .chance(35)
+                    .then(|| rng.pick(&[fair, fair, fair / 2, 0, fair + 1]));
+                lines.push(BackSent {
+                    line,
+                    product: bought.product,
+                    qty,
+                    sale_unit,
+                    price,
+                    bare: rng.chance(3),
+                });
+            }
+        } else {
+            if rng.chance(3) {
+                supplier = None;
+            }
+            // Mostly goods the shop holds, as no return goes below zero.
+            let held: Vec<usize> = (0..UNITS.len())
+                .filter(|&p| self.on_hand(shop, p) > 0)
+                .collect();
+            for _ in 0..1 + rng.below(2) {
+                let product = if !held.is_empty() && rng.chance(80) {
+                    rng.pick(&held)
+                } else {
+                    self.some_code(rng, None)
+                };
+                let sale_unit = rng.chance(50);
+                let qty = if rng.chance(2) {
+                    0
+                } else {
+                    rng.pick(&[1, 1, 3, 7])
+                };
+                lines.push(BackSent {
+                    line: 0,
+                    product,
+                    qty,
+                    sale_unit,
+                    price: Some(rng.pick(&PRICES)),
+                    bare: false,
+                });
+            }
+        }
+        let mut sent = Returning {
+            purchase,
+            supplier,
+            lines,
+            received: None,
+            method: some_method(rng),
+        };
+        if rng.chance(40) {
+            // What it comes to, to ask for all of it, part of it or too much.
+            let tried = self.clone().send_back(shop, &sent);
+            let total = tried.map_or(0, |v| v["total_cents"].as_i64().unwrap());
+            sent.received = Some(rng.pick(&[0, total / 3, total / 2, total, total + 1]));
+        }
+        (shop, Op::SendBack(sent))
+    }
+
+    /// Money for a return, and the two voids of the returns side.
+    fn generate_supplier(&self, rng: &mut Rng, shop: usize) -> Option<(usize, Op)> {
+        if rng.chance(8) {
+            return Some(self.generate_send_back(rng, shop));
+        }
+        if self.backs.is_empty() {
+            return None;
+        }
+        let some = |rng: &mut Rng, fits: &dyn Fn(&Back) -> bool| {
+            let found: Vec<usize> = (0..self.backs.len())
+                .filter(|&i| fits(&self.backs[i]))
+                .collect();
+            if !found.is_empty() && rng.chance(85) {
+                found[rng.index(found.len())]
+            } else {
+                rng.index(self.backs.len())
+            }
+        };
+        if rng.chance(4) {
+            let index = some(rng, &|b| b.open() > 0);
+            let open = self.backs[index].open();
+            let amount = rng.pick(&[open, open / 3 + 1, open / 7 + 1, open + 1, 0]);
+            let shop = self.backs[index].shop;
+            return Some((shop, Op::Receive(index, amount, some_method(rng))));
+        }
+        if rng.chance(3) {
+            let index = some(rng, &|b| !b.voided);
+            return Some((self.backs[index].shop, Op::VoidBack(index)));
+        }
+        if rng.chance(3) {
+            let index = some(rng, &|b| b.received() > 0);
+            let count = self.backs[index].refunds.len();
+            let refund = if count == 0 { 0 } else { rng.index(count) };
+            return Some((self.backs[index].shop, Op::VoidRefund(index, refund)));
+        }
+        None
+    }
+
     fn expenses_of(&self, shop: usize) -> i64 {
         let kept = self.expenses.iter().filter(|e| e.shop == shop && !e.voided);
         kept.map(|e| e.amount).sum()
@@ -2692,6 +3357,11 @@ impl Model {
     fn paid_to_suppliers(&self, shop: usize) -> i64 {
         let own = self.purchases.iter().filter(|p| p.shop == shop);
         own.map(Purchase::paid).sum()
+    }
+
+    fn received_from_suppliers(&self, shop: usize) -> i64 {
+        let own = self.backs.iter().filter(|b| b.shop == shop);
+        own.map(Back::received).sum()
     }
 
     /// Quantity `qty` of a base, sometimes written with one of its packs.
@@ -3017,7 +3687,7 @@ impl Model {
 
     /// Usually fully paid, sometimes in part or too much.
     fn generate_paid(rng: &mut Rng, goods: i64) -> Option<i64> {
-        rng.chance(45).then(|| {
+        rng.chance(65).then(|| {
             let goods = goods.max(0);
             let most = if rng.chance(15) { goods + 1 } else { goods };
             rng.pick(&[0, goods / 3, goods / 2, most])
@@ -3078,6 +3748,7 @@ impl Model {
         let voucher = Self::generate_voucher_discount(rng, subtotal);
         let paid = Self::generate_paid(rng, subtotal - voucher.unwrap_or(0));
         Buying {
+            supplier: usize::from(rng.chance(25)),
             items,
             voucher,
             freight,
@@ -3100,14 +3771,26 @@ impl Model {
         } else {
             rng.index(all)
         };
+        // Sometimes one that returned goods have paid off, left for the server to price.
+        let settled: Vec<usize> = open
+            .iter()
+            .copied()
+            .filter(|&i| self.purchases[i].credited > 0 && self.purchases[i].due() == 0)
+            .filter(|&i| !self.has_returns(i) && self.can_void(i))
+            .collect();
+        let by_credit = !settled.is_empty() && rng.chance(60);
+        let index = if by_credit { rng.pick(&settled) } else { index };
         let old = self.purchases.get(index);
         let mut shop = old.map_or(0, |p| p.shop);
         if rng.chance(5) {
             shop = (shop + 1) % SHOPS;
         }
         let mut buying = self.generate_purchase(rng);
-        if let Some(old) = old.filter(|_| rng.chance(65)) {
+        if let Some(old) = old.filter(|_| by_credit || rng.chance(65)) {
             buying.items = old.sent.clone();
+            if rng.chance(85) {
+                buying.supplier = old.supplier;
+            }
             buying.voucher = None;
             buying.freight = rng.pick(&[0, 100, 10_007]);
             let line = rng.below(buying.items.len());
@@ -3117,7 +3800,7 @@ impl Model {
                 item.qty = rng.pick(&[1, 3, 7, 11]);
             }
             buying.paid = None;
-            if rng.chance(25) {
+            if !by_credit && rng.chance(25) {
                 let paid = old.paid();
                 buying.paid = Some(rng.pick(&[0, paid / 2, paid, paid + 1]));
             }
@@ -3210,6 +3893,9 @@ impl Model {
             return found;
         }
         let product = rng.below(UNITS.len());
+        if let Some(found) = self.generate_supplier(rng, shop) {
+            return found;
+        }
         if rng.chance(5) {
             return (shop, self.generate_link(rng));
         }
@@ -3429,7 +4115,7 @@ struct Server {
     customer: i64,
     /// A second customer, who never buys on credit.
     cash_customer: i64,
-    supplier: i64,
+    suppliers: Vec<i64>,
     /// One staff session per shop.
     staff: Vec<String>,
     /// Ids of the payment methods, in the order of `METHODS`.
@@ -3510,7 +4196,7 @@ impl Server {
             products: Vec::new(),
             customer: 0,
             cash_customer: 0,
-            supplier: 0,
+            suppliers: Vec::new(),
             staff: Vec::new(),
             methods: Vec::new(),
             today: String::new(),
@@ -3555,7 +4241,10 @@ impl Server {
         let cash = server.made("/parties/customers", owner, party).await;
         server.cash_customer = cash["id"].as_i64().unwrap();
         server.customer = customer["id"].as_i64().unwrap();
-        server.supplier = supplier["id"].as_i64().unwrap();
+        server.suppliers.push(supplier["id"].as_i64().unwrap());
+        let party = json!({ "name": "Second", "phone": "09333333" });
+        let second = server.made("/parties/suppliers", owner, party).await;
+        server.suppliers.push(second["id"].as_i64().unwrap());
         let path = format!("/products/{}/prices", server.products[0]);
         let call = Call {
             method: "PUT",
@@ -3624,7 +4313,7 @@ impl Server {
         };
         let wrong = json!({ "reason": "wrong" });
         let purchase = |buying: &Buying| {
-            let mut body = json!({ "supplier_id": self.supplier,
+            let mut body = json!({ "supplier_id": self.suppliers[buying.supplier],
                 "freight_cents": buying.freight, "lines": items(&buying.items) });
             if let Some(voucher) = buying.voucher {
                 body["discount_cents"] = voucher.into();
@@ -3678,6 +4367,54 @@ impl Server {
                 ("/returns".into(), body)
             }
             Op::Purchase(buying) => ("/purchases".into(), purchase(buying)),
+            Op::SendBack(sent) => {
+                let found = sent.purchase.and_then(|p| model.purchases.get(p));
+                let line = |l: &BackSent| {
+                    let mut line = json!({ "qty": l.qty });
+                    if sent.purchase.is_some() && !l.bare {
+                        let bought = found.and_then(|p| p.lines.get(l.line));
+                        line["purchase_line_id"] = bought.map_or(MISSING, |b| b.id).into();
+                    } else {
+                        line["product_id"] = self.products[l.product].into();
+                    }
+                    if l.sale_unit {
+                        line["unit"] = "sale".into();
+                    }
+                    if let Some(price) = l.price {
+                        line["unit_price_cents"] = price.into();
+                    }
+                    line
+                };
+                let lines: Vec<Value> = sent.lines.iter().map(line).collect();
+                let mut body = json!({ "lines": lines });
+                if sent.purchase.is_some() {
+                    body["purchase_id"] = found.map_or(MISSING, |p| p.id).into();
+                }
+                if let Some(supplier) = sent.supplier {
+                    body["supplier_id"] = self.suppliers[supplier].into();
+                }
+                if let Some(received) = sent.received {
+                    body["received_cents"] = received.into();
+                }
+                named(&mut body, "method_id", &sent.method);
+                ("/purchase-returns".into(), body)
+            }
+            Op::Receive(index, amount, method) => {
+                let id = model.backs.get(*index).map_or(MISSING, |b| b.id);
+                let mut body = json!({ "amount_cents": amount });
+                named(&mut body, "method_id", method);
+                (format!("/purchase-returns/{id}/receive"), body)
+            }
+            Op::VoidBack(index) => {
+                let id = model.backs.get(*index).map_or(MISSING, |b| b.id);
+                (format!("/purchase-returns/{id}/void"), wrong)
+            }
+            Op::VoidRefund(back, refund) => {
+                let found = model.backs.get(*back);
+                let found = found.and_then(|b| b.refunds.get(*refund));
+                let id = found.map_or(MISSING, |r| r.id);
+                (format!("/supplier-refunds/{id}/void"), wrong)
+            }
             Op::Replace(index, reason, buying) => {
                 let mut body = purchase(buying);
                 body["replaces_id"] = model.purchases.get(*index).map_or(MISSING, |p| p.id).into();
@@ -3908,8 +4645,19 @@ impl Server {
             }
             Op::Receipt(sale, ..) => self.learn_receipts(model, *sale),
 
+            Op::SendBack(..) => {
+                model.backs.last_mut().unwrap().id = id.unwrap();
+                self.learn_refunds(model.backs.last_mut().unwrap()).await;
+            }
+            Op::Receive(index, ..) => self.learn_refunds(&mut model.backs[*index]).await,
             Op::Purchase(..) | Op::Replace(..) => {
-                model.purchases.last_mut().unwrap().id = id.unwrap();
+                let purchase = model.purchases.last_mut().unwrap();
+                purchase.id = id.unwrap();
+                let path = format!("/purchases/{}", purchase.id);
+                let shown = self.get(purchase.shop, &path).await;
+                for (i, line) in purchase.lines.iter_mut().enumerate() {
+                    line.id = shown["lines"][i]["id"].as_i64().unwrap();
+                }
                 self.learn_payments(model.purchases.last_mut().unwrap());
             }
             Op::Pay(index, ..) => self.learn_payments(&mut model.purchases[*index]),
@@ -4002,54 +4750,152 @@ impl Server {
         assert_eq!(found, expected, "supplier payments");
     }
 
-    /// What is owed for each purchase and to the supplier, and what waits to be checked.
-    async fn check_owed_and_broken(&self, model: &Model) {
-        for p in model.purchases.iter().filter(|p| !p.voided) {
-            let shown = self.get(p.shop, &format!("/purchases/{}", p.id)).await;
-            let expected = json!({ "goods_cents": p.goods, "paid_cents": p.paid(),
-                "due_cents": p.due() });
-            assert_subset(&expected, &shown);
+    /// The ids of the money that came for a return. Equal amounts are interchangeable.
+    async fn learn_refunds(&self, back: &mut Back) {
+        let path = format!("/purchase-returns/{}", back.id);
+        let shown = self.get(back.shop, &path).await;
+        let mut known: BTreeSet<i64> = back.refunds.iter().map(|r| r.id).collect();
+        for refund in back.refunds.iter_mut().filter(|r| r.id == 0) {
+            let rows = shown["refunds"].as_array().expect("refunds");
+            let found = rows.iter().find(|row| {
+                !known.contains(&row["id"].as_i64().unwrap())
+                    && row["amount_cents"] == refund.amount
+            });
+            let found = found.unwrap_or_else(|| panic!("money {}: {shown}", refund.amount));
+            refund.id = found["id"].as_i64().unwrap();
+            known.insert(refund.id);
         }
+    }
+
+    async fn check_back(&self, model: &Model, back: &Back) {
+        let path = format!("/purchase-returns/{}", back.id);
+        let shown = self.get(back.shop, &path).await;
+        let expected = json!({ "total_cents": back.total, "received_cents": back.received(),
+            "credited_cents": back.credited(), "open_cents": back.open(),
+            "voided": back.voided });
+        assert_subset(&expected, &shown);
+        let lines = shown["lines"].as_array().expect("lines");
+        assert_eq!(lines.len(), back.lines.len(), "{shown}");
+        for (found, line) in lines.iter().zip(&back.lines) {
+            let expected = json!({ "amount_cents": line.amount, "cost_cents": line.cost });
+            assert_subset(&expected, found);
+        }
+        let pairs = |rows: &Value, id: &str| {
+            let rows = rows.as_array().expect("rows").iter();
+            let number = |row: &Value, name: &str| {
+                let found = row[name].as_i64();
+                found.unwrap_or_else(|| panic!("{name} in {row}"))
+            };
+            let mut all: Vec<(i64, i64)> = rows
+                .map(|row| (number(row, id), number(row, "amount_cents")))
+                .collect();
+            all.sort_unstable();
+            all
+        };
+        let mut credits: Vec<(i64, i64)> = back
+            .credits
+            .iter()
+            .map(|(&p, &amount)| (model.purchases[p].id, amount))
+            .collect();
+        credits.sort_unstable();
+        assert_eq!(pairs(&shown["credits"], "purchase_id"), credits, "{shown}");
+        // Whether voided money stays listed is not said.
+        if !back.voided {
+            let rows = shown["refunds"].as_array().expect("refunds");
+            let kept = rows.iter().filter(|r| r["voided"] != json!(true));
+            let kept: Value = kept.cloned().collect::<Vec<_>>().into();
+            let mut money: Vec<(i64, i64)> = back
+                .refunds
+                .iter()
+                .filter(|r| !r.voided)
+                .map(|r| (r.id, r.amount))
+                .collect();
+            money.sort_unstable();
+            assert_eq!(pairs(&kept, "id"), money, "{shown}");
+        }
+    }
+
+    async fn check_purchase(&self, model: &Model, index: usize) {
+        let p = &model.purchases[index];
+        let shown = self.get(p.shop, &format!("/purchases/{}", p.id)).await;
+        let expected = json!({ "goods_cents": p.goods, "paid_cents": p.paid(),
+            "credited_cents": p.credited, "due_cents": p.due() });
+        assert_subset(&expected, &shown);
+        for (i, line) in p.lines.iter().enumerate() {
+            let (units, given) = model.returned(index, i);
+            let expected = json!({ "stock_qty": line.units, "returned_stock_qty": units,
+                "returnable_cents": line.net - given });
+            assert_subset(&expected, &shown["lines"][i]);
+        }
+    }
+
+    /// What each shop and supplier owe each other.
+    async fn check_supplier_debts(&self, model: &Model) {
         let debts = self.get(0, "/reports/supplier-debts").await;
         let rows = debts.as_array().unwrap();
-        let mut owing_shops = 0;
-        for s in 0..SHOPS {
-            let owing: Vec<&Purchase> = model
-                .purchases
-                .iter()
-                .filter(|p| p.shop == s && !p.voided && p.due() > 0)
+        let mut listed = 0;
+        for (s, supplier) in (0..SHOPS).flat_map(|s| (0..SUPPLIERS).map(move |x| (s, x))) {
+            let of = model.purchases.iter();
+            let owing: Vec<&Purchase> = of
+                .filter(|p| (p.shop, p.supplier) == (s, supplier) && !p.voided && p.due() > 0)
                 .collect();
-            let path = format!("/suppliers/{}/unpaid", self.supplier);
-            let unpaid = self.get(s, &path).await;
-            let mut found: Vec<(i64, i64)> = unpaid
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|row| {
-                    (
-                        row["id"].as_i64().unwrap(),
-                        row["due_cents"].as_i64().unwrap(),
-                    )
-                })
+            let due: i64 = owing.iter().map(|p| p.due()).sum();
+            let backs = model.backs.iter();
+            let mut open: Vec<(i64, i64)> = backs
+                .filter(|b| (b.shop, b.supplier) == (s, supplier) && b.open() > 0)
+                .map(|b| (b.id, b.open()))
                 .collect();
-            found.sort_unstable();
-            let mut expected: Vec<(i64, i64)> = owing.iter().map(|p| (p.id, p.due())).collect();
-            expected.sort_unstable();
-            // The list stops at 100.
-            if expected.len() <= 100 {
-                assert_eq!(found, expected, "unpaid purchases of shop {s}");
-            }
-            let row = rows.iter().find(|row| row["shop_id"] == self.shops[s]);
-            if owing.is_empty() {
+            open.sort_unstable();
+            let owed: i64 = open.iter().map(|b| b.1).sum();
+            let row = rows.iter().find(|row| {
+                row["shop_id"] == self.shops[s] && row["supplier_id"] == self.suppliers[supplier]
+            });
+            if due == 0 && owed == 0 {
                 assert!(row.is_none(), "{debts}");
             } else {
-                owing_shops += 1;
-                let due: i64 = owing.iter().map(|p| p.due()).sum();
-                let expected = json!({ "vouchers": owing.len(), "due_cents": due });
+                listed += 1;
+                let mut expected = json!({ "due_cents": due, "open_cents": owed });
+                if due > 0 {
+                    expected["vouchers"] = owing.len().into();
+                }
                 assert_subset(&expected, row.unwrap_or(&Value::Null));
             }
+            let id = self.suppliers[supplier];
+            let pairs = |rows: Value, name: &str| {
+                let rows = rows.as_array().unwrap().clone();
+                let mut all: Vec<(i64, i64)> = rows
+                    .iter()
+                    .map(|row| (row["id"].as_i64().unwrap(), row[name].as_i64().unwrap()))
+                    .collect();
+                all.sort_unstable();
+                all
+            };
+            let unpaid = self.get(s, &format!("/suppliers/{id}/unpaid")).await;
+            let mut expected: Vec<(i64, i64)> = owing.iter().map(|p| (p.id, p.due())).collect();
+            expected.sort_unstable();
+            // The lists stop at 100.
+            if expected.len() <= 100 {
+                assert_eq!(pairs(unpaid, "due_cents"), expected, "unpaid: shop {s}");
+            }
+            let found = self.get(s, &format!("/suppliers/{id}/open-returns")).await;
+            if open.len() <= 100 {
+                assert_eq!(pairs(found, "open_cents"), open, "open returns: shop {s}");
+            }
         }
-        assert_eq!(rows.len(), owing_shops, "{debts}");
+        assert_eq!(rows.len(), listed, "{debts}");
+    }
+
+    /// What is owed for each purchase and to the supplier, and what waits to be checked.
+    async fn check_owed_and_broken(&self, model: &Model) {
+        for (index, p) in model.purchases.iter().enumerate() {
+            if !p.voided {
+                self.check_purchase(model, index).await;
+            }
+        }
+        for back in &model.backs {
+            self.check_back(model, back).await;
+        }
+        self.check_supplier_debts(model).await;
 
         let mut waiting = Vec::new();
         let mut path = "/broken".to_owned();
@@ -4105,7 +4951,10 @@ impl Server {
                 "cost_of_goods_cents": t.cost, "gross_profit_cents": net - t.cost,
                 "expenses_cents": expenses, "stock_count_changes_cents": t.counts,
                 "cost_corrections_cents": t.corrections,
-                "net_profit_cents": net - t.cost - expenses + t.counts + t.corrections,
+                "supplier_returns_cents": t.supplier_returns,
+                "net_profit_cents":
+                    net - t.cost - expenses + t.counts + t.corrections + t.supplier_returns,
+                "received_from_suppliers_cents": model.received_from_suppliers(s),
                 "net_received_cents": t.received - t.refunded,
                 "paid_to_suppliers_cents": model.paid_to_suppliers(s) });
             assert_subset(&row, &profit["shops"][s]);
@@ -4237,7 +5086,8 @@ impl Server {
                 "received_cents": t.received, "refunded_cents": t.refunded,
                 "net_received_cents": t.received - t.refunded, "due_from_today_cents": due,
                 "expenses_cents": expenses,
-                "paid_to_suppliers_cents": model.paid_to_suppliers(s) });
+                "paid_to_suppliers_cents": model.paid_to_suppliers(s),
+                "received_from_suppliers_cents": model.received_from_suppliers(s) });
             assert_subset(&today, &self.get(s, "/reports/today").await);
         }
         for transfer in &model.transfers {
@@ -4268,7 +5118,8 @@ impl Server {
                     let these = of_method.clone().filter(|e| e.flow == flow);
                     let sum: i64 = these.map(|e| e.amount).sum();
                     total += sum;
-                    let out = !matches!(flow, Flow::Received | Flow::Moved);
+                    let came_in = matches!(flow, Flow::Received | Flow::Moved | Flow::Returned);
+                    let out = !came_in;
                     let expected = if out { -sum } else { sum };
                     let value = found.map_or(json!(0), |row| row[field].clone());
                     assert_eq!(value, expected, "shop {s} method {m} {field}: {shown}");
@@ -4397,6 +5248,7 @@ fn bought(product: usize, qty: i64, price: i64) -> Op {
         level: None,
     };
     Op::Purchase(Buying {
+        supplier: 0,
         items: vec![item],
         voucher: None,
         freight: 0,
@@ -4422,10 +5274,30 @@ fn paid_by_wallet(index: Option<usize>, paid: i64) -> Op {
     }
 }
 
+/// Four of product 2 with transport. New, the transport is paid from the bank. As a correction
+/// of the purchase at `index`, no method is named for it.
+fn freight_by_bank(index: Option<usize>) -> Op {
+    let Op::Purchase(mut buying) = bought(2, 4, 101) else {
+        unreachable!()
+    };
+    buying.freight = 100;
+    match index {
+        None => {
+            buying.freight_method = Some(2);
+            Op::Purchase(buying)
+        }
+        Some(index) => Op::Replace(index, Some("wrong"), buying),
+    }
+}
+
 /// A sale of product 2 on credit, at any price.
 fn sold(qty: i64) -> Op {
+    sold_of(2, qty)
+}
+
+fn sold_of(product: usize, qty: i64) -> Op {
     let item = Item {
-        product: 2,
+        product,
         qty,
         price: Some(200),
         discount: None,
@@ -4517,6 +5389,18 @@ async fn script(seen: &mut Seen) {
         // A correction that pays more and names no method.
         (0, paid_by_wallet(None, 100)),
         (0, paid_by_wallet(Some(4), 300)),
+        // Transport that keeps its method on a correction, and broken goods decided in part.
+        (0, freight_by_bank(None)),
+        (0, freight_by_bank(Some(6))),
+        (0, Op::Loose(vec![(2, 3, 101, true)], false, None)),
+        (0, Op::Check(0, 1, Outcomes::Damaged)),
+        // Three of a sale whose cost does not share out evenly, decided one at a time.
+        (0, bought(4, 1, 100)),
+        (0, bought(4, 2, 101)),
+        (0, sold_of(4, 3)),
+        (0, Op::Return(0, vec![(0, 3, true)], None)),
+        (0, Op::Check(1, 1, Outcomes::Good)),
+        (0, Op::Check(1, 1, Outcomes::Good)),
     ];
     let mut steps = VecDeque::from(steps);
     let trace_seed = u64::MAX;
@@ -4760,10 +5644,39 @@ async fn perform(
                     | Op::Correct(..)
                     | Op::Link(..)
                     | Op::Check(..)
+                    | Op::SendBack(..)
+                    | Op::VoidBack(_)
             );
             if rechecked && recheck {
                 server.check_stock(model);
                 server.check_books();
+            }
+            let back = match &op {
+                Op::SendBack(..) => model.backs.last(),
+                Op::Receive(index, ..) | Op::VoidBack(index) | Op::VoidRefund(index, _) => {
+                    model.backs.get(*index)
+                }
+                _ => None,
+            };
+            if let Some(back) = back {
+                server.check_back(model, back).await;
+                if let Some(purchase) = back.purchase.filter(|&p| !model.purchases[p].voided) {
+                    server.check_purchase(model, purchase).await;
+                }
+            }
+            if matches!(
+                op,
+                Op::SendBack(..)
+                    | Op::Receive(..)
+                    | Op::VoidBack(_)
+                    | Op::VoidRefund(..)
+                    | Op::Purchase(..)
+                    | Op::Replace(..)
+                    | Op::VoidPurchase(_)
+                    | Op::Pay(..)
+                    | Op::VoidPayment(..)
+            ) {
+                server.check_supplier_debts(model).await;
             }
             if matches!(op, Op::Link(..) | Op::Prices(..)) {
                 server.check_prices(model).await;
@@ -4798,6 +5711,14 @@ async fn perform(
             }
             if matches!(op, Op::Sale(..)) && code == "not_enough_stock" {
                 seen.insert(("short sale in a strict shop", false));
+            }
+            if matches!(op, Op::SendBack(..)) {
+                if code == "code_linked_since" {
+                    seen.insert(("supplier return refused after a link", false));
+                }
+                if code == "not_enough_stock" && !model.strict[shop] {
+                    seen.insert(("short supplier return where sales may be short", false));
+                }
             }
             if let Op::Settle(index, lines) = &op {
                 let transfer = &model.transfers[*index];
@@ -4902,6 +5823,10 @@ fn the_server_agrees_with_the_reference_model() {
         "drawer count",
         "accept",
         "void receipt",
+        "supplier return",
+        "supplier money",
+        "void supplier return",
+        "void supplier money",
     ];
     let refusals = [
         "reused key",
@@ -4944,6 +5869,14 @@ fn the_server_agrees_with_the_reference_model() {
         "sender_enters_it",
         "day_changed",
         "money_already_refunded",
+        "more_than_bought",
+        "more_than_paid",
+        "received_more_than_due",
+        "purchase_has_returns",
+        "another_supplier",
+        "supplier_required",
+        "purchase_or_product",
+        "code_linked_since",
     ];
     let situations = [
         "sale below zero with a known cost",
@@ -5069,12 +6002,44 @@ fn the_server_agrees_with_the_reference_model() {
         "cash amounts changed after a count",
         "replacement changing how payments were made",
         "added payment made like the newest",
+        "return taken off its own purchase",
+        "return taken off another purchase",
+        "return taken off two purchases",
+        "credit freed by voiding its purchase",
+        "replacement of a credited purchase",
+        "replacement by another supplier",
+        "return capped at what is left",
+        "free goods sent back",
+        "line returned in parts",
+        "pack sent back",
+        "supplier return after a link",
+        "purchase line sent back in purchase units",
+        "purchase line sent back in sale units",
+        "goods sent back without their purchase",
+        "goods without their purchase sent back in sale units",
+        "goods sent back at a typed price of a line",
+        "money with a supplier return",
+        "supplier left owing",
+        "supplier money received later",
+        "void of a return that had credits",
+        "void of a return that had money",
+        "void of a return after a re-cost",
+        "voided return covering below zero with a correction",
+        "void re-costing goods sent back",
+        "supplier return after its link changed",
+        "supplier return of goods whose code became a pack",
+        "replacement of a purchase settled by credit",
+    ];
+    let supplier_refusals = [
+        "supplier return refused after a link",
+        "short supplier return where sales may be short",
     ];
     let wanted = both
         .iter()
         .flat_map(|&name| [(name, true), (name, false)])
         .chain(refusals.map(|name| (name, false)))
         .chain(situations.map(|name| (name, true)))
+        .chain(supplier_refusals.map(|name| (name, false)))
         .chain([
             ("retry", true),
             ("shop switch", true),

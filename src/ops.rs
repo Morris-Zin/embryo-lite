@@ -295,6 +295,15 @@ const CHECKS: &[(&str, &str)] = &[
              GROUP BY shop_id, product_id HAVING SUM(q) <> 0 OR SUM(v) <> 0)",
     ),
     (
+        "sales made offline do not match who sold them, where and when",
+        "SELECT COUNT(*) FROM offline_sales o JOIN sales s ON s.id = o.sale_id
+             JOIN offline_passes p ON p.id = o.pass_id
+         WHERE (s.shop_id, s.user_id, s.business_date) <> (p.shop_id, p.user_id, p.business_date)
+             OR (s.created_at + 23400) / 86400 <> s.business_date - DATE '1970-01-01'
+             OR (o.open OR o.seen_at IS NOT NULL)
+                 <> EXISTS (SELECT 1 FROM offline_differences WHERE sale_id = o.sale_id)",
+    ),
+    (
         "sale totals or discounts do not match their lines",
         "SELECT COUNT(*) FROM sales s
              LEFT JOIN (SELECT sale_id, SUM(amount_cents) AS amount, SUM(voucher_discount_cents) AS discount
@@ -334,6 +343,65 @@ const CHECKS: &[(&str, &str)] = &[
         "money paid for purchases does not match the payments",
         "SELECT COUNT(*) FROM purchases p WHERE paid_cents <>
              (SELECT COALESCE(SUM(amount_cents), 0) FROM supplier_payments WHERE purchase_id = p.id AND NOT voided)",
+    ),
+    (
+        "what went back to suppliers does not match its lines, money or credits",
+        "SELECT COUNT(*) FROM purchase_returns v WHERE
+             total_cents <> (SELECT COALESCE(SUM(amount_cents), 0) FROM purchase_return_lines WHERE return_id = v.id)
+             OR received_cents <> (SELECT COALESCE(SUM(amount_cents), 0) FROM supplier_refunds
+                                   WHERE return_id = v.id AND NOT voided)
+             OR credited_cents <> (SELECT COALESCE(SUM(amount_cents), 0) FROM supplier_credits WHERE return_id = v.id)",
+    ),
+    (
+        "purchases do not match what returned goods took off them",
+        "SELECT COUNT(*) FROM purchases v WHERE credited_cents <>
+             (SELECT COALESCE(SUM(amount_cents), 0) FROM supplier_credits WHERE purchase_id = v.id)
+             OR (voided AND credited_cents <> 0)",
+    ),
+    (
+        "a credit is between different suppliers or shops",
+        "SELECT COUNT(*) FROM supplier_credits c JOIN purchases p ON p.id = c.purchase_id
+             JOIN purchase_returns r ON r.id = c.return_id
+         WHERE (p.supplier_id, p.shop_id) <> (r.supplier_id, r.shop_id)",
+    ),
+    (
+        "a shop and a supplier both owe each other",
+        "SELECT COUNT(*) FROM (
+             SELECT supplier_id, shop_id FROM purchases
+             WHERE NOT voided AND paid_cents + credited_cents < goods_cents
+             INTERSECT SELECT supplier_id, shop_id FROM purchase_returns
+             WHERE NOT voided AND received_cents + credited_cents < total_cents)",
+    ),
+    (
+        "purchase lines do not match what went back",
+        "SELECT COUNT(*) FROM (SELECT id, purchase_id, returned_stock_qty, returned_cents FROM purchase_lines
+                               WHERE returned_stock_qty <> 0 OR returned_cents <> 0) l
+             FULL JOIN (SELECT r.purchase_line_id, v.purchase_id, SUM(r.stock_qty) AS qty,
+                               SUM(r.amount_cents) AS amount
+                        FROM purchase_return_lines r JOIN purchase_returns v ON v.id = r.return_id
+                        WHERE NOT v.voided AND (r.purchase_line_id IS NOT NULL OR v.purchase_id IS NOT NULL)
+                        GROUP BY 1, 2) r ON r.purchase_line_id = l.id
+         WHERE (l.purchase_id, l.returned_stock_qty, l.returned_cents)
+             IS DISTINCT FROM (r.purchase_id, r.qty, r.amount)",
+    ),
+    (
+        "goods that went back to suppliers do not match stock movements",
+        "SELECT COUNT(*) FROM (
+                 SELECT l.id, l.return_id, COALESCE(l.stock_product_id, l.product_id) AS product_id,
+                        v.shop_id, v.business_date, v.voided_on, l.stock_qty * l.units AS qty, l.cost_cents
+                 FROM purchase_return_lines l JOIN purchase_returns v ON v.id = l.return_id) l
+             FULL JOIN (SELECT line_id, MIN(ref_id) AS ref_id, MIN(product_id) AS product_id,
+                               MIN(shop_id) AS shop_id,
+                               MIN(business_date) FILTER (WHERE qty < 0) AS went_on,
+                               MIN(business_date) FILTER (WHERE qty > 0) AS came_on,
+                               -SUM(qty) FILTER (WHERE qty < 0) AS went,
+                               SUM(qty) FILTER (WHERE qty > 0) AS came,
+                               -SUM(value_cents) FILTER (WHERE qty < 0) AS cost
+                        FROM stock_moves WHERE kind = 'purchase_return' GROUP BY line_id) m
+             ON m.line_id = l.id
+         WHERE (m.ref_id, m.product_id, m.shop_id, m.went_on, m.came_on, m.went, m.came, m.cost)
+             IS DISTINCT FROM (l.return_id, l.product_id, l.shop_id, l.business_date, l.voided_on,
+                               l.qty, CASE WHEN l.voided_on IS NOT NULL THEN l.qty END, l.cost_cents)",
     ),
     (
         "payments and bank lines are matched although their amounts differ",
@@ -464,6 +532,7 @@ const CHECKS: &[(&str, &str)] = &[
              WHEN 'purchase' THEN NOT EXISTS (SELECT 1 FROM purchases WHERE id = m.ref_id)
              WHEN 'void' THEN NOT EXISTS (SELECT 1 FROM purchases WHERE id = m.ref_id AND voided)
              WHEN 'transfer' THEN NOT EXISTS (SELECT 1 FROM transfers WHERE id = m.ref_id)
+             WHEN 'purchase_return' THEN NOT EXISTS (SELECT 1 FROM purchase_returns WHERE id = m.ref_id)
              ELSE false END",
     ),
     (
@@ -487,9 +556,16 @@ const CHECKS: &[(&str, &str)] = &[
                                -SUM(value_cents) FILTER (WHERE kind = 'sale') AS sold_cost,
                                SUM(value_cents) FILTER (WHERE kind = 'return') AS returned_cost,
                                SUM(value_cents) FILTER (WHERE kind = 'count') AS counts,
-                               SUM(value_cents) FILTER (WHERE kind = 'correction') AS corrections
-                        FROM stock_moves WHERE kind IN ('sale', 'return', 'count', 'correction')
+                               SUM(value_cents) FILTER (WHERE kind = 'correction') AS corrections,
+                               SUM(value_cents) FILTER (WHERE kind = 'purchase_return') AS sent_back
+                        FROM stock_moves
+                        WHERE kind IN ('sale', 'return', 'count', 'correction', 'purchase_return')
                         GROUP BY 1, 2) m USING (shop_id, business_date)
+             FULL JOIN (SELECT shop_id, business_date, SUM(given) AS given FROM (
+                            SELECT shop_id, business_date, total_cents AS given FROM purchase_returns
+                            UNION ALL SELECT shop_id, voided_on, -total_cents FROM purchase_returns
+                            WHERE voided) g
+                        GROUP BY 1, 2) b USING (shop_id, business_date)
          WHERE ROW(t.vouchers, t.sales_cents, t.due_cents, t.paid_cents, t.discounts_cents)
                  IS DISTINCT FROM ROW(COALESCE(s.vouchers, 0), COALESCE(s.sales, 0),
                      COALESCE(s.due, 0), COALESCE(s.paid, 0), COALESCE(s.discounts, 0))
@@ -497,10 +573,10 @@ const CHECKS: &[(&str, &str)] = &[
                  IS DISTINCT FROM ROW(COALESCE(r.returns, 0), COALESCE(r.refunds, 0),
                      COALESCE(p.receipts, 0), COALESCE(e.expenses, 0))
             OR ROW(t.sold_qty, t.sold_cost_cents, t.returned_cost_cents, t.counts_cents,
-                   t.corrections_cents)
+                   t.corrections_cents, t.supplier_returns_cents)
                  IS DISTINCT FROM ROW(COALESCE(m.sold, 0), COALESCE(m.sold_cost, 0),
                      COALESCE(m.returned_cost, 0), COALESCE(m.counts, 0),
-                     COALESCE(m.corrections, 0))",
+                     COALESCE(m.corrections, 0), COALESCE(m.sent_back, 0) + COALESCE(b.given, 0))",
     ),
 ];
 

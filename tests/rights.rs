@@ -24,8 +24,10 @@ enum For {
     /// Staff with any one of these rights, and the owner.
     AnyOf(&'static [&'static str]),
     Owner,
+    /// Nobody who is signed in. tests/offline.rs looks at the passes that open it.
+    PassOnly,
 }
-use For::{AnyOf, Everyone, Owner, SignedIn, Staff};
+use For::{AnyOf, Everyone, Owner, PassOnly, SignedIn, Staff};
 
 type Line = (&'static str, &'static str, For, &'static str, Value);
 
@@ -702,6 +704,37 @@ fn routes(world: &World) -> Vec<Line> {
             "/customers/1/unpaid",
             null.clone(),
         ),
+        (
+            "POST",
+            "/offline-pass",
+            Staff(&["can_sell"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/offline-sales",
+            PassOnly,
+            "",
+            json!({ "place": 1, "sold_at": 0, "paid_cents": 1_000, "lines": [{ "product_id": 1,
+                    "qty": 1, "price_level": 1, "unit_price_cents": 1_000 }] }),
+        ),
+        ("GET", "/offline-sales", Owner, "", null.clone()),
+        (
+            "POST",
+            "/offline-sales/{id}/seen",
+            Owner,
+            "/offline-sales/1/seen",
+            null.clone(),
+        ),
+        ("GET", "/offline-missing", Owner, "", null.clone()),
+        (
+            "POST",
+            "/offline-missing/{pass_id}/seen",
+            Owner,
+            "/offline-missing/1/seen",
+            json!({ "last": 1 }),
+        ),
         ("GET", "/receipts", SignedIn, "", null.clone()),
         (
             "POST",
@@ -828,6 +861,50 @@ fn routes(world: &World) -> Vec<Line> {
             null.clone(),
         ),
         ("GET", "/supplier-payments", SignedIn, "", null.clone()),
+        (
+            "GET",
+            "/suppliers/{id}/open-returns",
+            Staff(&["can_pay_suppliers"]),
+            "/suppliers/1/open-returns",
+            null.clone(),
+        ),
+        ("GET", "/purchase-returns", SignedIn, "", null.clone()),
+        (
+            "POST",
+            "/purchase-returns",
+            Staff(&["can_purchase"]),
+            "",
+            json!({ "supplier_id": 1,
+                    "lines": [{ "product_id": 1, "qty": 1, "unit_price_cents": 1 }] }),
+        ),
+        (
+            "GET",
+            "/purchase-returns/{id}",
+            SignedIn,
+            path(format!("/purchase-returns/{}", ids.purchase_return)),
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/purchase-returns/{id}/receive",
+            Staff(&["can_pay_suppliers"]),
+            path(format!("/purchase-returns/{}/receive", ids.open_return)),
+            json!({ "amount_cents": 1 }),
+        ),
+        (
+            "POST",
+            "/purchase-returns/{id}/void",
+            Staff(&["can_fix_recent_vouchers"]),
+            path(format!("/purchase-returns/{}/void", ids.purchase_return)),
+            reason.clone(),
+        ),
+        (
+            "POST",
+            "/supplier-refunds/{id}/void",
+            Staff(&["can_fix_recent_vouchers"]),
+            path(format!("/supplier-refunds/{}/void", ids.supplier_refund)),
+            reason.clone(),
+        ),
         (
             "POST",
             "/supplier-payments/{id}/void",
@@ -995,6 +1072,7 @@ fn is_refused(answer: &Answer) -> bool {
 #[tokio::test(flavor = "multi_thread")]
 async fn every_route_asks_for_its_rights_and_no_others() {
     let world = World::open().await;
+    world.db.run("UPDATE shops SET sells_offline = true");
     let mut table = routes(&world);
     table.extend(work_routes());
     table.extend(order_routes());
@@ -1088,7 +1166,17 @@ async fn every_route_asks_for_its_rights_and_no_others() {
             )
             .await;
         }
+        if matches!(who, PassOnly) {
+            for token in [owner, &trusted] {
+                let answer = send(&app, token, "no-pass", &ask).await;
+                if answer.status != 401 {
+                    wrong.push(format!("{method} {} without a pass: {answer:?}", ask.path));
+                }
+            }
+            continue;
+        }
         match who {
+            PassOnly => {}
             Owner => check(&trusted, "staff with every right", false, None).await,
             Staff(_) => {
                 check(
@@ -1160,14 +1248,17 @@ async fn every_route_asks_for_its_rights_and_no_others() {
 /// What differs between two groups of shops that are the same otherwise.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Secret {
-    /// What another shop sold for, spent, counted, paid and wrote down.
+    /// What another shop sold for, spent, counted, paid and wrote down, and when its people
+    /// came to work.
     OtherShop,
     /// What goods cost.
     Costs,
     /// What a colleague in the same shop sold for, spent and wrote down.
     Colleague,
-    /// What should be in the drawer.
+    /// What should be in the drawer, and how far off a count may be before anybody asks.
     Drawer,
+    /// What people are paid.
+    Pay,
 }
 
 /// Three shops of which the second one is where the curious person works.
@@ -1251,7 +1342,12 @@ impl Twin {
             let body = json!({ "counted_cents": 5 + other });
             setup.ok(&far, "POST", "/cash-counts", body).await;
         }
+        Self::a_day_of_work(&setup, [&owner, &far, &curious], other, when(Secret::Pay)).await;
         if secret == Secret::Drawer {
+            let mut shop = setup.ok(&owner, "GET", "/shops", Value::Null).await[1].clone();
+            shop.as_object_mut().unwrap().remove("id");
+            shop["cash_difference_cents"] = json!(100 + drawer);
+            setup.ok(&owner, "PUT", "/shops/2", shop).await;
             // Much less than there should be, in both groups.
             setup
                 .ok(
@@ -1263,6 +1359,31 @@ impl Twin {
                 .await;
         }
         Self { db, app, curious }
+    }
+
+    /// One person who usually works in each of two shops, and goods that came to the first.
+    async fn a_day_of_work(
+        setup: &Setup<'_>,
+        [owner, far, curious]: [&str; 3],
+        secret: i64,
+        pay: i64,
+    ) {
+        for (person, shop, token, secret) in [(1, 1, far, secret), (2, 2, curious, 0)] {
+            let body = json!({ "name": format!("Person {person}"), "shop_id": shop,
+                               "joined": "2020-01-01", "monthly_pay_cents": 1_000 + pay,
+                               "active": true });
+            setup.ok(owner, "POST", "/people", body).await;
+            // A Monday in 2026, from 09:00 in the shops.
+            let came = 1_767_580_200 + 60 * secret;
+            let day = json!({ "person_id": person, "date": "2026-01-05", "shop_id": shop,
+                              "came_at": came, "left_at": came + 3_600,
+                              "reason": format!("note {secret}") });
+            setup.ok(owner, "PUT", "/attendance", day).await;
+            let goods = json!({ "supplier_name": format!("note {secret}") });
+            setup.ok(token, "POST", "/arrivals", goods).await;
+            let owed = json!({ "customer_id": 1, "note": format!("note {secret}") });
+            setup.ok(token, "POST", "/owed-goods", owed).await;
+        }
     }
 
     /// One of everything. Quantities are never secret, because staff may see all stock.
@@ -1352,6 +1473,10 @@ fn questions() -> Vec<(&'static str, String, Value)> {
         "?kind=sale",
         "?kind=purchase",
         "?customer_id=1",
+        "?method_id=1&date=2026-01-05",
+        "?method_id=2",
+        "?date=2026-01-05&shop_id=1",
+        "?date=2026-01-05",
     ];
     let mut asked = Vec::new();
     for (method, route) in real_routes() {
@@ -1391,6 +1516,8 @@ fn attempts() -> Vec<(&'static str, String, Value)> {
         "cash-moves",
         "supplier-payments",
         "purchases",
+        "purchase-returns",
+        "supplier-refunds",
     ] {
         // The first ones belong to the other shop.
         post(format!("/{kind}/1/void"), reason.clone());
@@ -1416,6 +1543,18 @@ fn attempts() -> Vec<(&'static str, String, Value)> {
     post(
         "/sales".into(),
         json!({ "paid_cents": 90_000, "lines": line(1, 90, 1_000) }),
+    );
+    post(
+        "/purchase-returns".into(),
+        json!({ "purchase_id": 1, "lines": [{ "purchase_line_id": 1, "qty": 1 }] }),
+    );
+    post(
+        "/purchase-returns".into(),
+        json!({ "supplier_id": 1, "lines": line(1, 1, 9_000) }),
+    );
+    post(
+        "/purchase-returns/1/receive".into(),
+        json!({ "amount_cents": 999_999 }),
     );
     post(
         "/purchases/preview".into(),
@@ -1455,8 +1594,8 @@ async fn cannot_learn(secret: Secret, without: &[&str]) {
     // The secret is really there: the owner sees two different groups of shops.
     let content = |twin: &Twin| {
         twin.db.query(
-            "SELECT SUM(sales_cents + 7 * expenses_cents + 11 * sold_cost_cents)::BIGINT
-                       FROM day_totals",
+            "SELECT (SELECT SUM(sales_cents + 7 * expenses_cents + 11 * sold_cost_cents)
+                     FROM day_totals)::BIGINT + (SELECT SUM(monthly_pay_cents) FROM people)::BIGINT",
             |row| row.get::<_, i64>(0),
         )
     };
@@ -1476,9 +1615,9 @@ async fn nobody_learns_what_another_shop_earns_even_with_every_right() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn nobody_learns_what_goods_cost_without_the_right() {
-    // Profit is what is left after the cost, and today's report has what suppliers were paid,
-    // so the owner gives those rights knowingly.
-    let without = ["can_see_costs", "can_see_profit", "can_see_totals"];
+    // Profit is what is left after the cost, and who pays suppliers knows what they get, so
+    // the owner gives those rights knowingly.
+    let without = ["can_see_costs", "can_see_profit", "can_pay_suppliers"];
     cannot_learn(Secret::Costs, &without).await;
 }
 
@@ -1486,6 +1625,11 @@ async fn nobody_learns_what_goods_cost_without_the_right() {
 async fn nobody_learns_what_a_colleague_sold_without_the_right() {
     let without = ["can_see_all_vouchers", "can_see_totals", "can_see_profit"];
     cannot_learn(Secret::Colleague, &without).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_owner_learns_what_people_are_paid() {
+    cannot_learn(Secret::Pay, &[]).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
