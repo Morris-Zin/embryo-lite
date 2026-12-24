@@ -1511,3 +1511,297 @@ async fn an_order_names_only_a_voucher_that_its_reader_sees() {
     // Someone else can still change the note.
     t.ok("PUT", &path, &other, change("Blue pens", own)).await;
 }
+
+impl Shops {
+    async fn adjust(&self, shop: i64, product: i64, reason: &str, qty: i64) {
+        let change = json!({ "shop_id": shop, "product_id": product, "reason": reason,
+                             "qty_change": qty, "unit_cost_cents": 100 });
+        self.post("/stock-adjustments", &self.owner, change).await;
+    }
+
+    async fn in_stock(&self, shop: i64, product: i64) -> i64 {
+        let stock = self
+            .get(&format!("/products/{product}/stock"), &self.owner)
+            .await;
+        let rows = stock.as_array().unwrap().iter();
+        let mut here = rows.filter(|row| row["shop_id"] == shop);
+        here.next().unwrap()["qty"].as_i64().unwrap()
+    }
+
+    async fn counted(&self, till: &str, lines: &[(i64, i64)]) -> Value {
+        let lines: Vec<Value> = lines
+            .iter()
+            .map(|(product, qty)| json!({ "product_id": product, "qty": qty }))
+            .collect();
+        self.post("/stock-checks", till, json!({ "lines": lines }))
+            .await
+    }
+
+    /// Every line of the newest check in shop A.
+    async fn check_lines(&self) -> Vec<Value> {
+        let checks = self.get("/stock-checks", &self.till_a).await;
+        checks[0]["lines"].as_array().unwrap().clone()
+    }
+}
+
+#[tokio::test]
+async fn what_was_counted_corrects_the_stock_once_the_owner_agrees() {
+    let t = Shops::open().await;
+    let [pen, cup, bag] = [
+        t.product("PEN").await,
+        t.product("CUP").await,
+        t.product("BAG").await,
+    ];
+    let (_, badge) = t.person("May", t.b).await;
+    t.adjust(t.a, pen, "opening", 10).await;
+    t.adjust(t.a, cup, "opening", 10).await;
+    let check = json!({ "badges": [badge], "note": "Top shelf",
+        "lines": [{ "product_id": pen, "qty": 7 }, { "product_id": cup, "qty": 12 },
+                  { "product_id": bag, "qty": 0 }] });
+    let made = t.post("/stock-checks", &t.till_a, check).await;
+    assert_eq!(made["differs"], 2);
+    let open = "/stock-checks?open=true";
+    let checks = t.get(open, &t.owner).await;
+    assert_eq!(checks[0]["counted_by"], "May");
+    let lines = checks[0]["lines"].as_array().unwrap();
+    let seen: Vec<_> = (lines.iter())
+        .map(|line| (line["difference_qty"].as_i64(), line["status"].as_str()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (Some(-3), Some("open")),
+            (Some(2), Some("open")),
+            (Some(0), Some("same"))
+        ]
+    );
+    assert_eq!(t.get(open, &t.till_b).await, json!([]));
+    // Counting alone moves nothing.
+    assert_eq!(t.in_stock(t.a, pen).await, 10);
+
+    // A sale after the count does not matter: only the difference is corrected.
+    let sale = json!({ "lines": [{ "product_id": pen, "qty": 1 }], "paid_cents": 10_000 });
+    t.post("/sales", &t.till_a, sale).await;
+    let correct = |line: &Value| format!("/stock-check-lines/{}/correct", line["id"]);
+    let agreed = json!({ "came_since_qty": 0, "went_since_qty": 0, "note": "Three are lost" });
+    t.refused(
+        "POST",
+        &correct(&lines[0]),
+        &t.till_a,
+        agreed.clone(),
+        "forbidden",
+    )
+    .await;
+    let answer = t.post(&correct(&lines[0]), &t.owner, agreed.clone()).await;
+    assert_eq!(answer["on_hand"], 6);
+    t.refused(
+        "POST",
+        &correct(&lines[0]),
+        &t.owner,
+        agreed.clone(),
+        "not_open",
+    )
+    .await;
+    // The owner says what goods cost that were found.
+    let correct_cup = correct(&lines[1]);
+    let code = "unit_cost_required";
+    t.refused("POST", &correct_cup, &t.owner, agreed.clone(), code)
+        .await;
+    let mut priced = agreed.clone();
+    priced["unit_cost_cents"] = json!(100);
+    t.post(&correct_cup, &t.owner, priced).await;
+    assert_eq!(t.in_stock(t.a, cup).await, 12);
+    let newest = t.get("/stock-adjustments", &t.owner).await[0].clone();
+    assert_eq!(newest["unit_cost_cents"], 100);
+    assert_eq!(newest["note"], "Three are lost");
+    assert_eq!(t.get(open, &t.owner).await, json!([]));
+    assert_eq!(t.check_lines().await[0]["status"], "corrected");
+    assert_eq!(t.check_lines().await[0]["answered_by"], "owner");
+    // What the owner wrote is not for the shop.
+    assert_eq!(t.check_lines().await[0]["answer"], Value::Null);
+    let answered = t.get("/stock-checks", &t.owner).await[0]["lines"][0].clone();
+    assert_eq!(answered["answer"], "Three are lost");
+
+    t.counted(&t.till_a, &[(bag, 1)]).await;
+    let bag_line = t.check_lines().await[0].clone();
+    // An open one is shown whatever days are asked for.
+    let old = format!("{open}&to=2020-01-01");
+    assert_eq!(t.get(&old, &t.owner).await.as_array().unwrap().len(), 1);
+    let accept = format!("/stock-check-lines/{}/accept", bag_line["id"]);
+    let why = json!({ "note": "It is a customer's" });
+    t.refused("POST", &accept, &t.till_a, why.clone(), "forbidden")
+        .await;
+    t.post(&accept, &t.owner, why.clone()).await;
+    t.refused("POST", &accept, &t.owner, why.clone(), "not_open")
+        .await;
+    let none = "/stock-check-lines/999/accept";
+    t.refused("POST", none, &t.owner, why, "not_found").await;
+    assert_eq!(t.in_stock(t.a, bag).await, 0);
+}
+
+#[tokio::test]
+async fn a_difference_is_never_corrected_twice() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN").await;
+    t.adjust(t.a, pen, "opening", 10).await;
+    let correct = |line: &Value| format!("/stock-check-lines/{}/correct", line["id"]);
+    let agreed = json!({ "came_since_qty": 0, "went_since_qty": 0 });
+
+    // Counted again: only the newest count is open.
+    t.counted(&t.till_a, &[(pen, 7)]).await;
+    let first = t.check_lines().await[0].clone();
+    t.counted(&t.till_a, &[(pen, 8)]).await;
+    let second = t.check_lines().await[0].clone();
+    t.refused(
+        "POST",
+        &correct(&first),
+        &t.owner,
+        agreed.clone(),
+        "not_open",
+    )
+    .await;
+    // Counted until it fits, the difference still waits for the owner.
+    let made = t.counted(&t.till_a, &[(pen, 10)]).await;
+    assert_eq!(made["differs"], 1);
+    let third = t.check_lines().await[0].clone();
+    assert_eq!(third["difference_qty"], 0);
+    assert_eq!(third["earlier_difference_qty"], -3);
+    let code = "nothing_to_correct";
+    t.refused("POST", &correct(&third), &t.owner, agreed.clone(), code)
+        .await;
+    let accept = format!("/stock-check-lines/{}/accept", third["id"]);
+    t.post(
+        &accept,
+        &t.owner,
+        json!({ "note": "Counted wrong at first" }),
+    )
+    .await;
+    t.counted(&t.till_a, &[(pen, 8)]).await;
+    let last = t.check_lines().await[0].clone();
+    assert_eq!(last["earlier_difference_qty"], Value::Null);
+    // Corrected by hand meanwhile.
+    t.adjust(t.a, pen, "count", -2).await;
+    t.refused(
+        "POST",
+        &correct(&second),
+        &t.owner,
+        agreed.clone(),
+        "not_open",
+    )
+    .await;
+    t.refused(
+        "POST",
+        &correct(&last),
+        &t.owner,
+        agreed.clone(),
+        "not_open",
+    )
+    .await;
+    assert_eq!(t.in_stock(t.a, pen).await, 8);
+
+    // A purchase that is entered after its goods were counted explains the difference.
+    t.counted(&t.till_a, &[(pen, 13)]).await;
+    let supplier = t.party("suppliers", "Supplier").await;
+    let purchase = json!({ "supplier_id": supplier,
+        "lines": [{ "product_id": pen, "qty": 5, "unit_price_cents": 100 }] });
+    t.post("/purchases", &t.till_a, purchase).await;
+    let line = t.check_lines().await[0].clone();
+    assert_eq!(line["came_since_qty"], 5);
+    t.refused("POST", &correct(&line), &t.owner, agreed, "goods_moved")
+        .await;
+    let accept = format!("/stock-check-lines/{}/accept", line["id"]);
+    t.post(&accept, &t.owner, json!({ "note": "Entered later" }))
+        .await;
+    assert_eq!(t.in_stock(t.a, pen).await, 13);
+
+    // Both corrections at once make one.
+    t.counted(&t.till_a, &[(pen, 10)]).await;
+    let line = correct(&t.check_lines().await[0]);
+    let (one, two) = (new_key(), new_key());
+    let agreed = json!({ "came_since_qty": 0, "went_since_qty": 0 });
+    let (one, two) = tokio::join!(
+        t.send("POST", &line, &t.owner, &one, agreed.clone()),
+        t.send("POST", &line, &t.owner, &two, agreed),
+    );
+    assert_ne!(one.0.is_success(), two.0.is_success());
+    assert_eq!(t.in_stock(t.a, pen).await, 10);
+}
+
+#[tokio::test]
+async fn boxes_and_pieces_are_counted_as_one_stock() {
+    let t = Shops::open().await;
+    let piece = t.product("PEN").await;
+    let dozen = t.product("PEN12").await;
+    t.counted(&t.till_a, &[(dozen, 1), (piece, 1)]).await;
+    let link = json!({ "base_product_id": piece, "units": 12 });
+    t.ok("PUT", &format!("/products/{dozen}/link"), &t.owner, link)
+        .await;
+    // They were counted as two stocks, and now they are one.
+    let status = |line: &Value| line["status"] == "overtaken";
+    assert!(t.check_lines().await.iter().all(status));
+    t.adjust(t.a, piece, "opening", 30).await;
+    t.counted(&t.till_a, &[(dozen, 2), (piece, 5)]).await;
+    let lines = t.check_lines().await;
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["product_id"], piece);
+    assert_eq!(lines[0]["counted_qty"], 29);
+    assert_eq!(lines[0]["difference_qty"], -1);
+    for (wrong, code) in [
+        (json!({ "lines": [] }), "invalid_request"),
+        (
+            json!({ "lines": [{ "product_id": piece, "qty": -1 }] }),
+            "invalid_quantity",
+        ),
+        (
+            json!({ "lines": [{ "product_id": piece, "qty": 1 }], "badges": ["old"] }),
+            "unknown_badge",
+        ),
+    ] {
+        t.refused("POST", "/stock-checks", &t.till_a, wrong, code)
+            .await;
+    }
+}
+
+/// Goods can be on the shelf before the books know them. Once the books do, the difference
+/// that was found is explained, and the owner sees it.
+#[tokio::test]
+async fn returns_and_broken_goods_can_explain_a_difference() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN").await;
+    t.adjust(t.a, pen, "opening", 10).await;
+    let sale = json!({ "lines": [{ "product_id": pen, "qty": 5 }], "paid_cents": 50_000 });
+    let sale = id(&t.post("/sales", &t.till_a, sale).await);
+    let shown = t.get(&format!("/sales/{sale}"), &t.till_a).await;
+    let sold = shown["lines"][0]["id"].clone();
+    let back = |qty: i64, broken: bool| {
+        json!({ "sale_id": sale,
+                "lines": [{ "sale_line_id": sold, "qty": qty, "broken": broken }] })
+    };
+    // Three come back as broken and are put on the shelf all the same.
+    t.post("/returns", &t.till_a, back(3, true)).await;
+    t.counted(&t.till_a, &[(pen, 8)]).await;
+    let since = async || {
+        let line = t.check_lines().await[0].clone();
+        assert_eq!(line["difference_qty"], 3);
+        [
+            line["came_since_qty"].clone(),
+            line["went_since_qty"].clone(),
+        ]
+    };
+    assert_eq!(since().await, [0, 0]);
+    let waiting = t.get("/broken", &t.till_a).await[0]["id"].clone();
+    let good = json!({ "qty": 3, "outcome": "good", "note": "Nothing wrong" });
+    let checker = t.staff("checker", t.a, &["can_check_broken"]).await;
+    t.post(&format!("/broken/{waiting}/check"), &checker, good)
+        .await;
+    assert_eq!(since().await, [3, 0]);
+    // The rest of the sale never happened.
+    t.post("/returns", &t.till_a, back(2, false)).await;
+    assert_eq!(since().await, [5, 0]);
+    let line = t.check_lines().await[0]["id"].clone();
+    let old = json!({ "came_since_qty": 0, "went_since_qty": 0, "unit_cost_cents": 100 });
+    let correct = format!("/stock-check-lines/{line}/correct");
+    t.refused("POST", &correct, &t.owner, old, "goods_moved")
+        .await;
+    assert_eq!(t.in_stock(t.a, pen).await, 10);
+}

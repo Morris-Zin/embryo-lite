@@ -296,6 +296,41 @@ fn work_routes() -> Vec<Line> {
     ]
 }
 
+/// The routes of counting goods on the shelf.
+fn stock_check_routes() -> Vec<Line> {
+    let counted = json!({ "lines": [{ "product_id": 1, "qty": 1 }] });
+    vec![
+        (
+            "GET",
+            "/stock-checks",
+            Staff(&["can_check_stock"]),
+            "",
+            Value::Null,
+        ),
+        (
+            "POST",
+            "/stock-checks",
+            Staff(&["can_check_stock"]),
+            "",
+            counted,
+        ),
+        (
+            "POST",
+            "/stock-check-lines/{id}/correct",
+            Owner,
+            "/stock-check-lines/999/correct",
+            json!({ "came_since_qty": 0, "went_since_qty": 0 }),
+        ),
+        (
+            "POST",
+            "/stock-check-lines/{id}/accept",
+            Owner,
+            "/stock-check-lines/999/accept",
+            json!({ "note": "fine" }),
+        ),
+    ]
+}
+
 /// The routes of orders and deliveries.
 fn order_routes() -> Vec<Line> {
     let null = Value::Null;
@@ -963,6 +998,7 @@ async fn every_route_asks_for_its_rights_and_no_others() {
     let mut table = routes(&world);
     table.extend(work_routes());
     table.extend(order_routes());
+    table.extend(stock_check_routes());
     let listed: BTreeSet<(String, String)> = table
         .iter()
         .map(|(method, path, ..)| ((*method).to_owned(), (*path).to_owned()))
