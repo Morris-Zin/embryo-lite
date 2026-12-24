@@ -30,6 +30,10 @@ struct Move {
     value: i64,
     /// Bought free of charge, so it says nothing about what the goods cost.
     free: bool,
+    /// The decision that broken goods were fine, which put them into stock.
+    found_good: Option<i64>,
+    /// Goes straight into the next movement, past what is still on the way.
+    direct: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -104,7 +108,7 @@ struct History {
     changed: HashMap<i64, i64>,
     /// Goods on the way, by transfer.
     on_the_way: HashMap<i64, Cost>,
-    /// Goods that go straight into the next movement.
+    /// The cost of goods that go straight into the next movement.
     handed_over: Option<i64>,
     /// The latest goods that came in anywhere, free ones only if there are no others.
     last_in: Option<Cost>,
@@ -179,15 +183,13 @@ impl History {
     }
 
     /// Takes goods out and returns what they cost.
-    fn goods_out(&mut self, step: &Move, next: Option<&Move>) -> ApiResult<i64> {
+    fn goods_out(&mut self, step: &Move) -> ApiResult<i64> {
         let known = self.known_cost(step);
         let shop = self.shops.entry(step.shop).or_default();
         let cost = shop.held.take(-step.qty, || known)?;
         if step.kind == Kind::Transfer {
             shop.transferred -= cost;
-            // Extra goods the owner settled as also sent go straight from one shop
-            // to the other, past whatever is still on the way.
-            if next.is_some_and(|next| step.hands_over_to(next)) {
+            if step.direct {
                 self.handed_over = Some(cost);
             } else {
                 let goods = self.on_the_way.entry(step.voucher()?).or_default();
@@ -254,14 +256,6 @@ impl Move {
     fn voucher(&self) -> ApiResult<i64> {
         self.ref_id
             .ok_or_else(|| ApiError::internal("a transfer has no voucher"))
-    }
-
-    /// True when the next movement takes in exactly what this one sent.
-    fn hands_over_to(&self, next: &Self) -> bool {
-        next.kind == self.kind
-            && next.product == self.product
-            && next.ref_id == self.ref_id
-            && next.qty == -self.qty
     }
 }
 
@@ -346,7 +340,8 @@ const UNDONE: &str = "(m.kind = 'purchase' AND EXISTS (SELECT 1 FROM purchases p
 
 /// True for goods that came in at a cost someone entered.
 const TELLS_COST: &str = "(m.kind IN ('purchase', 'opening', 'count') AND m.qty > 0
-    AND m.value_cents > 0 AND NOT (m.kind = 'purchase' AND (
+    AND m.value_cents > 0 AND NOT EXISTS (SELECT 1 FROM broken_checks c WHERE c.move_id = m.id)
+    AND NOT (m.kind = 'purchase' AND (
         EXISTS (SELECT 1 FROM purchases p WHERE p.id = m.ref_id AND p.voided)
         OR NOT EXISTS (SELECT 1 FROM purchase_lines l WHERE l.purchase_id = m.ref_id
             AND COALESCE(l.stock_product_id, l.product_id) = m.product_id
@@ -404,22 +399,29 @@ fn play(
                            WHERE e.sale_line_id = s.id AND e.id < r.id),
                 COALESCE(s.right_cost_cents, s.cost_cents)
          FROM sale_return_lines r LEFT JOIN sale_lines s ON s.id = r.sale_line_id
-         WHERE {} ORDER BY r.id",
+         WHERE NOT r.broken AND {} ORDER BY r.id",
         scope.given_back
     ))?;
     let mut given_back = given_back.query_map(which, given_back_row)?;
     let mut moves = db.prepare_cached(&format!(
-        "SELECT m.id, m.product_id, m.shop_id, m.kind, m.ref_id, m.qty, m.value_cents, {FREE}
+        "SELECT m.id, m.product_id, m.shop_id, m.kind, m.ref_id, m.qty, m.value_cents, {FREE},
+                CASE m.kind WHEN 'count' THEN (SELECT c.id FROM broken_checks c WHERE c.move_id = m.id) END,
+                m.kind = 'transfer' AND EXISTS (SELECT 1 FROM direct_moves d WHERE d.move_id = m.id)
          FROM stock_moves m
          WHERE {} AND m.qty <> 0 AND m.kind <> 'void' AND NOT {UNDONE} ORDER BY m.id",
         scope.moves
     ))?;
-    let mut moves = moves.query_map(which, move_row)?.peekable();
+    let mut moves = moves.query_map(which, move_row)?;
 
-    while let Some(step) = moves.next().transpose()? {
+    while let Some(mut step) = moves.next().transpose()? {
         let history = histories.get_mut(&step.product).ok_or_else(missing)?;
         if step.qty > 0 {
             let line = match step.kind {
+                Kind::Entered if let Some(check) = step.found_good => {
+                    // Like a return, at what the sale cost by now.
+                    step.kind = Kind::Return;
+                    Some(found_good(db, check)?)
+                }
                 Kind::Return => given_back.next().transpose()?.filter(|line| {
                     Some(line.voucher) == step.ref_id && line.product == step.product
                 }),
@@ -428,9 +430,7 @@ fn play(
             history.goods_in(&step, line)?;
             continue;
         }
-        // An error there comes up when its turn comes.
-        let next = moves.peek().and_then(|next| next.as_ref().ok());
-        let cost = history.goods_out(&step, next)?;
+        let cost = history.goods_out(&step)?;
         if step.kind == Kind::Sale {
             let line = sold
                 .next()
@@ -443,6 +443,22 @@ fn play(
         }
     }
     Ok(())
+}
+
+fn found_good(db: &Connection, check: i64) -> ApiResult<GivenBack> {
+    Ok(db
+        .prepare_cached(
+            "SELECT r.return_id, COALESCE(r.stock_product_id, r.product_id), s.id,
+                    COALESCE(s.stock_product_id, s.product_id), s.qty * s.units,
+                    s.units * ((SELECT COALESCE(SUM(e.qty), 0) FROM sale_return_lines e
+                                WHERE e.sale_line_id = s.id AND e.id < r.id)
+                             + (SELECT COALESCE(SUM(b.qty), 0) FROM broken_checks b
+                                WHERE b.return_line_id = r.id AND b.id < c.id)),
+                    COALESCE(s.right_cost_cents, s.cost_cents)
+             FROM broken_checks c JOIN sale_return_lines r ON r.id = c.return_line_id
+             LEFT JOIN sale_lines s ON s.id = r.sale_line_id WHERE c.id = ?1",
+        )?
+        .query_row([check], given_back_row)?)
 }
 
 fn move_row(row: &Row) -> rusqlite::Result<Move> {
@@ -460,6 +476,8 @@ fn move_row(row: &Row) -> rusqlite::Result<Move> {
         qty: row.get(5)?,
         value: row.get(6)?,
         free: row.get(7)?,
+        found_good: row.get(8)?,
+        direct: row.get(9)?,
     })
 }
 

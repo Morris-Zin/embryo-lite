@@ -16,6 +16,7 @@ use crate::parties::{optional, required};
 use crate::products::{self, Prices, Source};
 use crate::rights::Right;
 use crate::sales::{check_lines, line_amount, share_discount};
+use crate::suppliers;
 use crate::voids;
 use crate::vouchers::{next_number, parse, post_once};
 
@@ -30,6 +31,8 @@ struct NewPurchase {
     /// Taken off the goods of the whole voucher.
     #[serde(default)]
     discount_cents: i64,
+    /// Paid to the supplier now. Without it, everything is.
+    paid_cents: Option<i64>,
     remark: Option<String>,
     /// The parked voucher that this one finishes.
     parked_id: Option<i64>,
@@ -263,21 +266,26 @@ pub async fn create(
     .await
 }
 
-/// Staff may correct what they entered themselves, on the same day. The owner always may.
+/// Staff may correct what they entered themselves, on the same day. The owner always may,
+/// and trusted staff may correct anyone's for a few days.
 fn check_correctable(db: &Connection, session: &Session, shop: i64, id: i64) -> ApiResult<()> {
-    session.require(Right::CorrectPurchases)?;
+    let trusted = session.may(Right::FixRecentVouchers);
+    if !trusted {
+        session.require(Right::CorrectPurchases)?;
+    }
     let (made_in, user, date): (i64, i64, String) = db
         .prepare_cached("SELECT shop_id, user_id, business_date FROM purchases WHERE id = ?1")?
         .query_row([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .optional()?
         .ok_or_else(ApiError::not_found)?;
-    if made_in != shop || !session.is_owner() && user != session.user_id {
+    if made_in != shop || !trusted && user != session.user_id {
         return Err(ApiError::not_found());
     }
-    if !session.is_owner() && date != clock::text(clock::today()) {
-        return Err(ApiError::conflict("too_late"));
+    match trusted {
+        true => voids::check_recent_purchase(db, session, id, &date),
+        false if date == clock::text(clock::today()) => Ok(()),
+        false => Err(ApiError::conflict("too_late")),
     }
-    Ok(())
 }
 
 fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> ApiResult<Value> {
@@ -342,9 +350,18 @@ fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> Api
         )?;
     }
     for (line, asked) in lines.iter().zip(&input.lines) {
-        products::set_prices(db, session, line.product, &asked.new_prices)?;
         products::set_prices(db, session, line.holder.id, &asked.base_new_prices)?;
+        if line.holder.id == line.product {
+            products::set_prices(db, session, line.product, &asked.new_prices)?;
+        }
     }
+    // Packing codes come last, because the prices they lack follow the pieces.
+    for (line, asked) in lines.iter().zip(&input.lines) {
+        if line.holder.id != line.product {
+            products::set_prices(db, session, line.product, &asked.new_prices)?;
+        }
+    }
+    let paid = suppliers::pay_new(db, session, id, goods, input.paid_cents, input.replaces_id)?;
     if let Some(replaced) = input.replaces_id {
         // The right goods are in first, so the wrong ones can go even if some were sold.
         let reason = required(
@@ -356,6 +373,7 @@ fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> Api
     Ok(json!({
         "id": id, "number": number, "subtotal_cents": subtotal,
         "discount_cents": input.discount_cents, "goods_cents": goods, "freight_cents": input.freight_cents,
+        "paid_cents": paid, "due_cents": goods - paid,
         "lines": lines.iter().map(|line| shown(line, &arrivals)).collect::<Vec<_>>(),
     }))
 }

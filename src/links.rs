@@ -1,7 +1,7 @@
 //! Linked codes: a packing code, such as a dozen, stands for a number of pieces.
 //!
-//! Stock is only ever held in pieces, under the piece code. A packing code has no stock
-//! and no prices of its own: both follow from the piece.
+//! Stock is only ever held in pieces, under the piece code, so a packing code has no stock
+//! of its own. It can have its own prices. Those it lacks follow from the piece.
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -69,21 +69,17 @@ pub async fn update(
     app.write_as(session, move |db, session| {
         session.require(Right::ChangePrices)?;
         let now = Holder::of(db, id).map_err(|_| ApiError::not_found())?;
-        let replaced = match link {
+        match link {
             Some(link) => set(db, session, id, link.base_product_id, link.units)?,
-            None if now.id != id => {
-                remove(db, id)?;
-                Value::Null
-            }
-            None => Value::Null,
-        };
-        Ok(Json(json!({ "id": id, "replaced_prices": replaced })))
+            None if now.id != id => remove(db, id)?,
+            None => {}
+        }
+        Ok(Json(json!({ "id": id })))
     })
     .await
 }
 
-/// Returns the packing code's own prices that differed from the piece's, if any.
-pub fn set(db: &Connection, session: &Session, id: i64, base: i64, units: i64) -> ApiResult<Value> {
+pub fn set(db: &Connection, session: &Session, id: i64, base: i64, units: i64) -> ApiResult<()> {
     if base == id {
         return Err(ApiError::invalid("invalid_link"));
     }
@@ -105,29 +101,14 @@ pub fn set(db: &Connection, session: &Session, id: i64, base: i64, units: i64) -
     if on_the_way {
         return Err(ApiError::conflict("goods_on_the_way").with(json!({ "product_id": id })));
     }
-    let own = if Holder::of(db, id)?.id == id {
-        products::prices(db, id)?
-    } else {
-        Default::default()
-    };
     turn_into_pieces(db, session, id, base, units)?;
-    db.execute("DELETE FROM prices WHERE product_id = ?1", [id])?;
     db.execute(
         "UPDATE products SET base_product_id = ?2, base_units = ?3,
              linked_after_move = (SELECT COALESCE(MAX(id), 0) FROM stock_moves)
          WHERE id = ?1",
         [id, base, units],
     )?;
-    let derived = products::prices(db, id)?;
-    let mut replaced = serde_json::Map::new();
-    for (level, old) in own {
-        let new = derived.get(&level).copied();
-        if new != Some(old) {
-            products::log_price(db, session, id, level, Some(old), new)?;
-            replaced.insert(level.to_string(), json!(old));
-        }
-    }
-    Ok(Value::Object(replaced))
+    Ok(())
 }
 
 /// Stock the packing code still holds becomes pieces at the same cost.
@@ -173,7 +154,8 @@ fn remove(db: &Connection, id: i64) -> ApiResult<()> {
     )?;
     for (level, price) in prices {
         db.execute(
-            "INSERT INTO prices (product_id, level, price_cents) VALUES (?1, ?2, ?3)",
+            "INSERT INTO prices (product_id, level, price_cents) VALUES (?1, ?2, ?3)
+             ON CONFLICT DO NOTHING",
             params![id, level, money::check_cents(price)?],
         )?;
     }
@@ -200,7 +182,13 @@ pub fn show(db: &Connection, shop: Option<i64>, product: &mut Value) -> ApiResul
         }))
     };
     product["base"] = Value::Null;
+    product["own_prices"] = Value::Null;
     if holder.id != id {
+        let own: Vec<i64> = db
+            .prepare_cached("SELECT level FROM prices WHERE product_id = ?1 ORDER BY level")?
+            .query_map([id], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        product["own_prices"] = json!(own);
         let mut base = db
             .prepare_cached("SELECT id, code, name, sale_unit, ?2 FROM products WHERE id = ?1")?
             .query_row([holder.id, holder.units], fields)?;

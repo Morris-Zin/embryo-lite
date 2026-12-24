@@ -33,6 +33,8 @@ pub struct NewShop {
     default_price_level: Option<i64>,
     scan_asks_qty: Option<bool>,
     sell_without_stock: Option<bool>,
+    takes_all_payments: Option<bool>,
+    uses_customer_prices: Option<bool>,
 }
 
 /// A shop's settings, checked and with nothing left open.
@@ -43,6 +45,8 @@ struct ShopSettings {
     level: i64,
     asks: bool,
     below_zero: bool,
+    all_payments: bool,
+    customer_prices: bool,
 }
 
 impl NewShop {
@@ -62,6 +66,8 @@ impl NewShop {
             level,
             asks: self.scan_asks_qty.unwrap_or(true),
             below_zero: self.sell_without_stock.unwrap_or(true),
+            all_payments: self.takes_all_payments.unwrap_or(false),
+            customer_prices: self.uses_customer_prices.unwrap_or(false),
         })
     }
 }
@@ -77,6 +83,8 @@ pub async fn update_shop(
         || input.default_price_level.is_none()
         || input.scan_asks_qty.is_none()
         || input.sell_without_stock.is_none()
+        || input.takes_all_payments.is_none()
+        || input.uses_customer_prices.is_none()
     {
         return Err(ApiError::invalid("all_fields_required"));
     }
@@ -94,7 +102,8 @@ pub async fn update_shop(
         }
         let changed = db.execute(
             "UPDATE shops SET code = ?2, name = ?3, history_days = ?4, default_price_level = ?5,
-                    scan_asks_qty = ?6, sell_without_stock = ?7
+                    scan_asks_qty = ?6, sell_without_stock = ?7, takes_all_payments = ?8,
+                    uses_customer_prices = ?9
                  WHERE id = ?1",
             params![
                 id,
@@ -103,7 +112,9 @@ pub async fn update_shop(
                 new.days,
                 new.level,
                 new.asks,
-                new.below_zero
+                new.below_zero,
+                new.all_payments,
+                new.customer_prices
             ],
         )?;
         if changed == 0 {
@@ -124,15 +135,17 @@ pub async fn create_shop(
     app.write_as(session, move |db, _| {
         db.execute(
             "INSERT INTO shops (code, name, history_days, default_price_level, scan_asks_qty,
-                                    sell_without_stock)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                                    sell_without_stock, takes_all_payments, uses_customer_prices)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 new.code,
                 new.name,
                 new.days,
                 new.level,
                 new.asks,
-                new.below_zero
+                new.below_zero,
+                new.all_payments,
+                new.customer_prices
             ],
         )?;
         Ok(Json(json!({ "id": db.last_insert_rowid() })))
@@ -145,7 +158,8 @@ pub async fn list_shops(State(app): State<App>, _: Session) -> ApiResult<Json<Va
         .read(|db| {
             let rows: Vec<Value> = db
                 .prepare_cached(
-                    "SELECT id, code, name, history_days, default_price_level, scan_asks_qty, sell_without_stock
+                    "SELECT id, code, name, history_days, default_price_level, scan_asks_qty, sell_without_stock,
+                            takes_all_payments, uses_customer_prices
                      FROM shops ORDER BY id",
                 )?
                 .query_map([], |row| {
@@ -157,6 +171,8 @@ pub async fn list_shops(State(app): State<App>, _: Session) -> ApiResult<Json<Va
                         "default_price_level": row.get::<_, i64>(4)?,
                         "scan_asks_qty": row.get::<_, bool>(5)?,
                         "sell_without_stock": row.get::<_, bool>(6)?,
+                        "takes_all_payments": row.get::<_, bool>(7)?,
+                        "uses_customer_prices": row.get::<_, bool>(8)?,
                     }))
                 })?
                 .collect::<Result<_, _>>()?;

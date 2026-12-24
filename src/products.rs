@@ -40,6 +40,8 @@ pub struct NewProduct {
     pub subgroup: Option<String>,
     pub sale_unit: String,
     pub purchase_unit: Option<String>,
+    /// Where the picture is. The server only keeps the address.
+    pub photo_url: Option<String>,
     pub units_per_purchase_unit: Option<i64>,
     #[serde(default)]
     pub prices: Prices,
@@ -56,7 +58,6 @@ pub fn set_prices(
     if prices.is_empty() {
         return Ok(());
     }
-    let is_pack = Holder::of(db, product)?.id != product;
     for (&level, &price) in prices {
         if !(1..=5).contains(&level) {
             return Err(ApiError::invalid("invalid_price_level"));
@@ -67,11 +68,6 @@ pub fn set_prices(
             continue;
         }
         session.require(Right::ChangePrices)?;
-        if is_pack {
-            return Err(
-                ApiError::conflict("price_follows_base").with(json!({ "product_id": product }))
-            );
-        }
         match price {
             Some(price) => db.execute(
                 "INSERT INTO prices (product_id, level, price_cents) VALUES (?1, ?2, ?3)
@@ -83,12 +79,16 @@ pub fn set_prices(
                 [product, level],
             )?,
         };
-        log_price(db, session, product, level, old, price)?;
+        // Without a price of its own, a packing code follows the piece again.
+        let new = price_at(db, product, level)?;
+        if new != old {
+            log_price(db, session, product, level, old, new)?;
+        }
     }
     Ok(())
 }
 
-pub fn log_price(
+fn log_price(
     db: &Connection,
     session: &Session,
     product: i64,
@@ -104,14 +104,19 @@ pub fn log_price(
     Ok(())
 }
 
-/// Every price of a product. A packing code costs as much as the pieces in it.
-const PRICES: &str = "SELECT r.level, r.price_cents * p.base_units AS price
-    FROM products p JOIN prices r ON r.product_id = COALESCE(p.base_product_id, p.id)
-    WHERE p.id = ?1";
+/// Every price of a product. Where a packing code has none of its own, it costs as much as
+/// the pieces in it.
+const PRICES: &str = "SELECT level, price FROM (
+    SELECT level, price_cents AS price FROM prices WHERE product_id = ?1
+    UNION ALL
+    SELECT r.level, r.price_cents * p.base_units
+    FROM products p JOIN prices r ON r.product_id = p.base_product_id
+    WHERE p.id = ?1 AND NOT EXISTS
+        (SELECT 1 FROM prices own WHERE own.product_id = p.id AND own.level = r.level))";
 
 pub fn price_at(db: &Connection, product: i64, level: i64) -> ApiResult<Option<i64>> {
     Ok(db
-        .prepare_cached(&format!("{PRICES} AND r.level = ?2"))?
+        .prepare_cached(&format!("{PRICES} WHERE level = ?2"))?
         .query_row([product, level], |row| row.get(1))
         .optional()?)
 }
@@ -119,7 +124,7 @@ pub fn price_at(db: &Connection, product: i64, level: i64) -> ApiResult<Option<i
 /// Whether `price` is one of the product's prices.
 pub fn is_listed(db: &Connection, product: i64, price: i64) -> ApiResult<bool> {
     Ok(db
-        .prepare_cached(&format!("{PRICES} AND price = ?2"))?
+        .prepare_cached(&format!("{PRICES} WHERE price = ?2"))?
         .exists([product, price])?)
 }
 
@@ -142,6 +147,7 @@ struct Details {
     purchase_unit: String,
     factor: i64,
     active: bool,
+    photo_url: Option<String>,
 }
 
 impl Details {
@@ -161,6 +167,13 @@ fn check(input: NewProduct) -> ApiResult<(Details, Prices)> {
     let purchase_unit = input.purchase_unit.unwrap_or_else(|| sale_unit.clone());
     let purchase_unit = required(&purchase_unit, "unit_required")?;
     let factor = money::check_qty(input.units_per_purchase_unit.unwrap_or(1))?;
+    let photo_url = optional(input.photo_url.as_deref(), 500)?;
+    if photo_url
+        .as_ref()
+        .is_some_and(|url| !url.starts_with("https://"))
+    {
+        return Err(ApiError::invalid("invalid_photo_url"));
+    }
     let details = Details {
         code,
         barcode: optional(input.barcode.as_deref(), 200)?
@@ -173,6 +186,7 @@ fn check(input: NewProduct) -> ApiResult<(Details, Prices)> {
         purchase_unit,
         factor,
         active: input.active.unwrap_or(true),
+        photo_url,
     };
     Ok((details, input.prices))
 }
@@ -203,8 +217,8 @@ pub fn insert(db: &Connection, user: &Session, input: NewProduct) -> ApiResult<i
     db.prepare_cached(
         "INSERT INTO products (code, barcode, name, brand, product_group, subgroup,
                                sale_unit, purchase_unit, units_per_purchase_unit, active,
-                               search_text)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                               search_text, photo_url)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
     )?
     .execute(params![
         new.code,
@@ -217,7 +231,8 @@ pub fn insert(db: &Connection, user: &Session, input: NewProduct) -> ApiResult<i
         new.purchase_unit,
         new.factor,
         new.active,
-        new.search_text()
+        new.search_text(),
+        new.photo_url
     ])?;
     let id = db.last_insert_rowid();
     set_prices(db, user, id, &prices)?;
@@ -256,6 +271,7 @@ pub async fn update(
             "purchase_unit",
             "units_per_purchase_unit",
             "active",
+            "photo_url",
         ],
     )?;
     let (new, prices) = check(parse(&body)?)?;
@@ -265,11 +281,12 @@ pub async fn update(
             let changed = db.execute(
                 "UPDATE products SET code = ?2, barcode = ?3, name = ?4, brand = ?5, product_group = ?6,
                      subgroup = ?7, sale_unit = ?8, purchase_unit = ?9, units_per_purchase_unit = ?10,
-                     active = ?11, search_text = ?12
+                     active = ?11, search_text = ?12, photo_url = ?13
                  WHERE id = ?1",
                 params![
                     id, new.code, new.barcode, new.name, new.brand, new.group, new.subgroup,
-                    new.sale_unit, new.purchase_unit, new.factor, new.active, new.search_text()
+                    new.sale_unit, new.purchase_unit, new.factor, new.active, new.search_text(),
+                    new.photo_url
                 ],
             )?;
             if changed == 0 {
@@ -419,7 +436,7 @@ fn complete(db: &Connection, session: &Session, product: &mut Value) -> ApiResul
 fn list(db: &Connection, clause: &str, args: impl Params) -> ApiResult<Vec<Value>> {
     let sql = format!(
         "SELECT id, code, barcode, name, brand, product_group, subgroup, sale_unit,
-                purchase_unit, units_per_purchase_unit, active
+                purchase_unit, units_per_purchase_unit, active, photo_url
          FROM products WHERE {clause} ORDER BY name, id LIMIT {SHOWN}"
     );
     let rows = db
@@ -437,6 +454,7 @@ fn list(db: &Connection, clause: &str, args: impl Params) -> ApiResult<Vec<Value
                 "purchase_unit": row.get::<_, String>(8)?,
                 "units_per_purchase_unit": row.get::<_, i64>(9)?,
                 "active": row.get::<_, bool>(10)?,
+                "photo_url": row.get::<_, Option<String>>(11)?,
             }))
         })?
         .collect::<Result<_, _>>()?;
@@ -493,14 +511,11 @@ fn shops_stock(db: &Connection, session: &Session, id: i64) -> ApiResult<Vec<Val
             row["unit_cost_cents"] = json!(cost);
         }
     }
-    // Staff are not told, because the receiving shop must count for itself.
-    if session.is_owner() {
-        let coming = transfers::on_the_way(db, holder.id)?;
-        for row in &mut rows {
-            let shop = row["shop_id"].as_i64().unwrap_or_default();
-            let pieces = coming.get(&shop).copied().unwrap_or(0);
-            row["on_the_way_qty"] = json!(pieces / units);
-        }
+    let coming = transfers::on_the_way(db, holder.id)?;
+    for row in &mut rows {
+        let shop = row["shop_id"].as_i64().unwrap_or_default();
+        let pieces = coming.get(&shop).copied().unwrap_or(0);
+        row["on_the_way_qty"] = json!(pieces / units);
     }
     Ok(rows)
 }

@@ -42,11 +42,17 @@ rights! {
     /// See vouchers that other people in the shop made.
     SeeAllVouchers "can_see_all_vouchers" false,
     SeeCosts "can_see_costs" false,
-    SeeOtherShopsStock "can_see_other_shops_stock" false,
+    SeeOtherShopsStock "can_see_other_shops_stock" true,
     /// Today's report.
     SeeTotals "can_see_totals" false,
     /// The profit and debts reports of their own shop.
     SeeProfit "can_see_profit" false,
+    /// Receive the broken goods of every shop and decide about them.
+    CheckBroken "can_check_broken" false,
+    /// See what their shop owes suppliers, and pay it.
+    PaySuppliers "can_pay_suppliers" false,
+    /// Replace or void anyone's vouchers in their shop from today and the three days before.
+    FixRecentVouchers "can_fix_recent_vouchers" false,
 }
 
 /// The rights as database columns, in a fixed order.
