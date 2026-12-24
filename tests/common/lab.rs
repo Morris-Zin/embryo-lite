@@ -83,6 +83,10 @@ pub struct Ids {
     pub purchase: i64,
     pub debt_purchase: i64,
     pub supplier_payment: i64,
+    pub purchase_line: i64,
+    pub purchase_return: i64,
+    pub supplier_refund: i64,
+    pub open_return: i64,
     pub sent: i64,
     pub different: i64,
     pub broken_line: i64,
@@ -179,6 +183,8 @@ impl World {
                 .ok(&owner, "POST", &format!("/parties/{kind}"), body)
                 .await;
         }
+        let other = json!({ "name": "Another", "phone": "0987654321" });
+        setup.ok(&owner, "POST", "/parties/suppliers", other).await;
         let bank = json!({ "name": "Bank", "active": true });
         setup.ok(&owner, "POST", "/payment-methods", bank).await;
         let clerk = json!({ "username": "clerk", "password": "long-password", "shop_ids": [2],
@@ -219,6 +225,18 @@ impl World {
             .await;
         let payments = setup.ok(b, "GET", "/supplier-payments", Value::Null).await;
         ids.supplier_payment = id(&payments[0]);
+        let bought = format!("/purchases/{}", ids.purchase);
+        let bought = setup.ok(b, "GET", &bought, Value::Null).await;
+        ids.purchase_line = id(&bought["lines"][1]);
+        // The first supplier is owed something, and the second one owes something.
+        for (supplier, kept) in [(1, &mut ids.purchase_return), (2, &mut ids.open_return)] {
+            let back = json!({ "supplier_id": supplier, "received_cents": 100,
+                "lines": [{ "product_id": PEN, "qty": 1, "unit_price_cents": 320 }] });
+            *kept = id(&setup.ok(b, "POST", "/purchase-returns", back).await);
+        }
+        let back = format!("/purchase-returns/{}", ids.purchase_return);
+        let back = setup.ok(b, "GET", &back, Value::Null).await;
+        ids.supplier_refund = id(&back["refunds"][0]);
 
         let sell = |paid: i64, due: i64| {
             json!({ "customer_id": 1, "paid_cents": paid, "due_cents": due,
@@ -381,6 +399,38 @@ impl World {
                 "void a supplier payment",
                 b,
                 format!("/supplier-payments/{}/void", ids.supplier_payment),
+                reason.clone(),
+            ),
+            post(
+                "return goods of a purchase",
+                b,
+                "/purchase-returns".into(),
+                json!({ "purchase_id": ids.purchase,
+                        "lines": [{ "purchase_line_id": ids.purchase_line, "qty": 2 }] }),
+            ),
+            post(
+                "return goods to a supplier",
+                b,
+                "/purchase-returns".into(),
+                json!({ "supplier_id": 1, "received_cents": 200, "lines": [
+                    { "product_id": PEN, "qty": 6, "unit_price_cents": 400 }] }),
+            ),
+            post(
+                "take money from a supplier",
+                b,
+                format!("/purchase-returns/{}/receive", ids.open_return),
+                json!({ "amount_cents": 220 }),
+            ),
+            post(
+                "void money from a supplier",
+                b,
+                format!("/supplier-refunds/{}/void", ids.supplier_refund),
+                reason.clone(),
+            ),
+            post(
+                "void a return to a supplier",
+                b,
+                format!("/purchase-returns/{}/void", ids.purchase_return),
                 reason.clone(),
             ),
             post(

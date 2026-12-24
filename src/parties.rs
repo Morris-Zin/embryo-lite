@@ -240,8 +240,8 @@ fn find_with_debts(
             "id, name, phone, address",
             "purchases",
             "supplier_id",
-            "goods_cents - paid_cents",
-            "NOT voided AND paid_cents < goods_cents",
+            "goods_cents - paid_cents - credited_cents",
+            "NOT voided AND paid_cents + credited_cents < goods_cents",
         ),
     };
     let table = kind.table();

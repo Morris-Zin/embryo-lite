@@ -46,6 +46,7 @@ impl Dice {
 struct Made {
     sales: Mutex<Vec<(usize, i64)>>,
     purchases: Mutex<Vec<(usize, i64)>>,
+    sent_back: Mutex<Vec<(usize, i64)>>,
     transfers: Mutex<Vec<(usize, i64)>>,
     broken: Mutex<Vec<i64>>,
     /// How often each kind of request worked, and how often it was refused.
@@ -125,7 +126,7 @@ impl Till {
 
     async fn step(&self, dice: &mut Dice) {
         let shop = dice.roll(self.tokens.len() as u64) as usize;
-        match dice.roll(24) {
+        match dice.roll(27) {
             0..=9 => self.sell(dice, shop).await,
             10..=12 => self.take_back(dice).await,
             13..=14 => self.buy(dice, shop, None).await,
@@ -143,6 +144,8 @@ impl Till {
                 }
             }
             17..=18 => self.send_goods(dice, shop).await,
+            23..=24 => self.send_back(dice, shop).await,
+            25 => self.supplier_money(dice).await,
             19..=20 => self.count(dice).await,
             21 => {
                 if let Some(line) = dice.pick(&self.made.broken) {
@@ -216,7 +219,9 @@ impl Till {
         let lines: Vec<Value> = (0..dice.number(3))
             .map(|_| json!({ "product_id": dice.number(PRODUCTS), "qty": dice.number(30), "unit_price_cents": dice.number(900) }))
             .collect();
-        let mut body = json!({ "supplier_id": 1, "lines": lines, "freight_cents": dice.roll(100) });
+        let paid = [json!(null), json!(0), json!(300)][dice.roll(3) as usize].clone();
+        let mut body = json!({ "supplier_id": 1, "lines": lines, "freight_cents": dice.roll(100),
+                               "paid_cents": paid });
         if let Some(replaced) = replaced {
             body["replaces_id"] = json!(replaced);
             body["reason"] = json!("typed wrong");
@@ -230,6 +235,66 @@ impl Till {
             let id = purchase["id"].as_i64().unwrap();
             self.made.purchases.lock().unwrap().push((shop, id));
         }
+    }
+
+    /// Goods go back to the supplier, from a purchase or from nobody knows which.
+    async fn send_back(&self, dice: &mut Dice, shop: usize) {
+        let from = match dice.roll(3) {
+            0 => None,
+            _ => dice.pick(&self.made.purchases),
+        };
+        let (shop, mut body) = match from {
+            Some((shop, purchase)) => {
+                let path = format!("/purchases/{purchase}");
+                let shown = self
+                    .send(&self.tokens[shop], "GET", &path, 0, &Value::Null)
+                    .await;
+                let lines = shown["lines"].as_array().unwrap();
+                let line = &lines[dice.roll(lines.len() as u64) as usize]["id"];
+                let line = json!({ "purchase_line_id": line, "qty": dice.number(6) });
+                (shop, json!({ "purchase_id": purchase, "lines": [line] }))
+            }
+            None => {
+                let line = json!({ "product_id": dice.number(PRODUCTS), "qty": dice.number(6),
+                                   "unit_price_cents": dice.number(900) });
+                (shop, json!({ "supplier_id": 1, "lines": [line] }))
+            }
+        };
+        body["received_cents"] = json!(dice.roll(2) * 50);
+        let back = self
+            .post(dice, "sent back", shop, "/purchase-returns", body)
+            .await;
+        if let Some(back) = back {
+            let id = back["id"].as_i64().unwrap();
+            self.made.sent_back.lock().unwrap().push((shop, id));
+        }
+    }
+
+    /// A supplier or a shop pays something, or a return to the supplier was wrong.
+    async fn supplier_money(&self, dice: &mut Dice) {
+        let what = dice.roll(3);
+        let made = match what {
+            0 => &self.made.purchases,
+            _ => &self.made.sent_back,
+        };
+        let Some((shop, id)) = dice.pick(made) else {
+            return;
+        };
+        let amount = json!({ "amount_cents": 40 });
+        let (what, path, body) = match what {
+            0 => ("supplier paid", format!("/purchases/{id}/payments"), amount),
+            1 => (
+                "supplier pays",
+                format!("/purchase-returns/{id}/receive"),
+                amount,
+            ),
+            _ => (
+                "sending back undone",
+                format!("/purchase-returns/{id}/void"),
+                json!({ "reason": "wrong" }),
+            ),
+        };
+        self.post(dice, what, shop, &path, body).await;
     }
 
     async fn send_goods(&self, dice: &mut Dice, shop: usize) {
@@ -382,6 +447,9 @@ async fn whatever_happens_at_once_the_books_add_up() {
         "purchase",
         "correction",
         "void",
+        "sent back",
+        "sending back undone",
+        "supplier paid",
         "transfer",
         "count",
         "sent more or less",

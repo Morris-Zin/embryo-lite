@@ -1,7 +1,7 @@
 //! What the shops owe their suppliers. Transport is not part of it: someone else is paid
 //! for that.
 
-use crate::db::{Connection, lock, params};
+use crate::db::{self, Connection, lock, params};
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
@@ -216,11 +216,12 @@ pub async fn pay(
     let route = format!("supplier-payment/{id}");
     post_once(&app, session, &headers, &route, body, move |db, session| {
         session.require(Right::PaySuppliers)?;
+        lock::suppliers(db, &[supplier_of(db, "purchases", id)?])?;
         lock::keep_links(db)?;
         lock::row(db, "purchases", id)?;
         let due: i64 = db
             .query_opt(
-                "SELECT goods_cents - paid_cents FROM purchases
+                "SELECT goods_cents - paid_cents - credited_cents FROM purchases
                  WHERE id = $1 AND shop_id = $2 AND NOT voided",
                 [id, session.shop()?],
                 |row| row.get(0),
@@ -255,9 +256,10 @@ pub async fn unpaid(
         .read(move |db| {
             let rows: Vec<Value> = db.query(
                 "SELECT id, number, business_date AS date, goods_cents, paid_cents,
-                            goods_cents - paid_cents AS due_cents
+                            credited_cents,
+                            goods_cents - paid_cents - credited_cents AS due_cents
                      FROM purchases WHERE supplier_id = $1 AND shop_id = $2
-                       AND NOT voided AND paid_cents < goods_cents ORDER BY id",
+                       AND NOT voided AND paid_cents + credited_cents < goods_cents ORDER BY id",
                 [supplier, shop],
                 object,
             )?;
@@ -266,7 +268,31 @@ pub async fn unpaid(
         .await
 }
 
-/// Which supplier is owed how much, by which shop, and since when.
+/// The returns to this supplier that it still has to give something for, in the caller's shop.
+pub async fn open_returns(
+    State(app): State<App>,
+    session: Session,
+    Path(supplier): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    session.require(Right::PaySuppliers)?;
+    let shop = session.shop()?;
+    app.db
+        .read(move |db| {
+            let rows: Vec<Value> = db.query(
+                "SELECT id, number, business_date AS date, total_cents, received_cents, credited_cents,
+                        total_cents - received_cents - credited_cents AS open_cents
+                 FROM purchase_returns WHERE supplier_id = $1 AND shop_id = $2 AND NOT voided
+                   AND received_cents + credited_cents < total_cents ORDER BY id",
+                [supplier, shop],
+                object,
+            )?;
+            Ok(Json(json!(rows)))
+        })
+        .await
+}
+
+/// Which supplier is owed how much, by which shop, and since when. Or the other way round: what
+/// a supplier still has to give for goods that went back.
 pub async fn debts(State(app): State<App>, session: Session) -> ApiResult<Json<Value>> {
     session.require(Right::PaySuppliers)?;
     let only = report_shop(&session, None)?;
@@ -274,20 +300,137 @@ pub async fn debts(State(app): State<App>, session: Session) -> ApiResult<Json<V
         .read(move |db| {
             let rows: Vec<Value> = db.query(
                 "SELECT v.supplier_id, p.name AS supplier, p.phone, v.shop_id, h.name AS shop,
-                            COUNT(*) AS vouchers, MIN(v.business_date) AS oldest,
-                            SUM(v.goods_cents - v.paid_cents) AS due_cents
-                     FROM purchases v JOIN suppliers p ON p.id = v.supplier_id
-                     JOIN shops h ON h.id = v.shop_id
-                     WHERE NOT v.voided AND v.paid_cents < v.goods_cents
-                       AND ($1::BIGINT IS NULL OR v.shop_id = $1)
-                     GROUP BY v.supplier_id, p.name, p.phone, v.shop_id, h.name
-                     ORDER BY due_cents DESC, v.supplier_id, v.shop_id",
+                        COUNT(*) FILTER (WHERE v.due > 0) AS vouchers, MIN(v.business_date) AS oldest,
+                        SUM(v.due)::BIGINT AS due_cents, SUM(v.open)::BIGINT AS open_cents
+                 FROM (SELECT supplier_id, shop_id, business_date,
+                              goods_cents - paid_cents - credited_cents AS due, 0 AS open
+                       FROM purchases
+                       WHERE NOT voided AND paid_cents + credited_cents < goods_cents
+                       UNION ALL
+                       SELECT supplier_id, shop_id, business_date, 0,
+                              total_cents - received_cents - credited_cents
+                       FROM purchase_returns
+                       WHERE NOT voided AND received_cents + credited_cents < total_cents) v
+                 JOIN suppliers p ON p.id = v.supplier_id JOIN shops h ON h.id = v.shop_id
+                 WHERE $1::BIGINT IS NULL OR v.shop_id = $1
+                 GROUP BY v.supplier_id, p.name, p.phone, v.shop_id, h.name
+                 ORDER BY due_cents DESC, open_cents DESC, v.supplier_id, v.shop_id",
                 [only],
                 object,
             )?;
             Ok(Json(json!(rows)))
         })
         .await
+}
+
+/// The supplier of a voucher that `table` holds. It never changes.
+pub fn supplier_of(db: &Connection, table: &str, id: i64) -> ApiResult<i64> {
+    db.query_opt(
+        &format!("SELECT supplier_id FROM {table} WHERE id = $1"),
+        [id],
+        |row| row.get(0),
+    )?
+    .ok_or_else(ApiError::not_found)
+}
+
+/// Sets what a supplier owes a shop against what the shop owes it, the oldest first. So never
+/// both owe each other. `first` is the purchase that gets cheaper before others do. The
+/// supplier must be locked.
+pub fn settle(db: &Connection, supplier: i64, shop: i64, first: Option<i64>) -> ApiResult<()> {
+    let left = |row: &db::Row| Ok((row.get::<i64>(0)?, row.get::<i64>(1)?));
+    let returns = db.query(
+        "SELECT id, total_cents - received_cents - credited_cents FROM purchase_returns
+         WHERE supplier_id = $1 AND shop_id = $2 AND NOT voided
+           AND received_cents + credited_cents < total_cents ORDER BY id",
+        [supplier, shop],
+        left,
+    )?;
+    if returns.is_empty() {
+        return Ok(());
+    }
+    let unpaid = db.query(
+        "SELECT id, goods_cents - paid_cents - credited_cents FROM purchases
+         WHERE supplier_id = $1 AND shop_id = $2 AND NOT voided
+           AND paid_cents + credited_cents < goods_cents
+         ORDER BY id IS DISTINCT FROM $3::BIGINT, id",
+        params![supplier, shop, first],
+        left,
+    )?;
+    for (from, to, amount) in pair(returns, unpaid) {
+        db.execute(
+            "INSERT INTO supplier_credits AS c (return_id, purchase_id, amount_cents)
+             VALUES ($1, $2, $3) ON CONFLICT (return_id, purchase_id)
+             DO UPDATE SET amount_cents = c.amount_cents + excluded.amount_cents",
+            [from, to, amount],
+        )?;
+        db.execute(
+            "UPDATE purchase_returns SET credited_cents = credited_cents + $2 WHERE id = $1",
+            [from, amount],
+        )?;
+        db.execute(
+            "UPDATE purchases SET credited_cents = credited_cents + $2 WHERE id = $1",
+            [to, amount],
+        )?;
+    }
+    Ok(())
+}
+
+/// Uses up amounts of one list with those of the other, in order.
+fn pair(from: Vec<(i64, i64)>, mut to: Vec<(i64, i64)>) -> Vec<(i64, i64, i64)> {
+    let mut pairs = Vec::new();
+    let mut next = 0;
+    for (id, mut left) in from {
+        while left > 0
+            && let Some((other, room)) = to.get_mut(next)
+        {
+            let amount = left.min(*room);
+            pairs.push((id, *other, amount));
+            left -= amount;
+            *room -= amount;
+            next += usize::from(*room == 0);
+        }
+    }
+    pairs
+}
+
+/// Takes back what `settle` did for one purchase, or for one return.
+pub fn unsettle(db: &Connection, side: Side, id: i64) -> ApiResult<()> {
+    let (own, other, table, other_table) = match side {
+        Side::Purchase => ("purchase_id", "return_id", "purchases", "purchase_returns"),
+        Side::Return => ("return_id", "purchase_id", "purchase_returns", "purchases"),
+    };
+    db.execute(
+        &format!(
+            "UPDATE {other_table} o SET credited_cents = o.credited_cents - c.amount_cents
+             FROM supplier_credits c WHERE c.{own} = $1 AND o.id = c.{other}"
+        ),
+        [id],
+    )?;
+    db.execute(
+        &format!("DELETE FROM supplier_credits WHERE {own} = $1"),
+        [id],
+    )?;
+    db.execute(
+        &format!("UPDATE {table} SET credited_cents = 0 WHERE id = $1"),
+        [id],
+    )?;
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub enum Side {
+    Purchase,
+    Return,
+}
+
+/// Money that suppliers gave one shop for returned goods between two dates, both included.
+pub fn refunded(db: &Connection, shop: i64, from: &str, to: &str) -> ApiResult<i64> {
+    Ok(db.query_one(
+        "SELECT COALESCE(SUM(amount_cents), 0) FROM supplier_refunds
+             WHERE shop_id = $1 AND NOT voided AND business_date BETWEEN $2 AND $3",
+        params![shop, from, to],
+        |row| row.get(0),
+    )?)
 }
 
 /// Money that went to suppliers from one shop between two dates, both included.

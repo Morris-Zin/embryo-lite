@@ -58,7 +58,7 @@ impl Filter {
 }
 
 /// One kind of voucher and how to list it.
-struct Kind {
+pub struct Kind {
     table: &'static str,
     /// Its vouchers are `v`.
     select: &'static str,
@@ -99,19 +99,35 @@ const RECEIPTS: Kind = Kind {
     shows_costs: false,
 };
 
-const PURCHASES: Kind = Kind {
+pub const PURCHASES: Kind = Kind {
     table: "purchases",
     select: "SELECT v.id, v.number, v.business_date AS date, v.created_at, v.supplier_id,
         p.name AS supplier, p.phone AS supplier_phone, v.goods_cents + v.discount_cents AS subtotal_cents,
         v.discount_cents, v.goods_cents, v.freight_cents,
-        m.name AS freight_method, v.paid_cents,
-        CASE WHEN v.voided THEN 0 ELSE v.goods_cents - v.paid_cents END AS due_cents,
+        m.name AS freight_method, v.paid_cents, v.credited_cents,
+        CASE WHEN v.voided THEN 0 ELSE v.goods_cents - v.paid_cents - v.credited_cents END AS due_cents,
         v.voided, v.remark, u.username AS entered_by
     FROM purchases v JOIN suppliers p ON p.id = v.supplier_id JOIN users u ON u.id = v.user_id
         JOIN payment_methods m ON m.id = v.freight_method_id",
     searched: &["v.number", "p.search_text", "p.phone", "v.remark"],
     total: Some("v.goods_cents"),
-    owed: Some("NOT v.voided AND v.paid_cents < v.goods_cents"),
+    owed: Some("NOT v.voided AND v.paid_cents + v.credited_cents < v.goods_cents"),
+    shows_costs: true,
+};
+
+/// Goods that went back to suppliers.
+pub const PURCHASE_RETURNS: Kind = Kind {
+    table: "purchase_returns",
+    select: "SELECT v.id, v.number, v.business_date AS date, v.created_at, v.supplier_id,
+        p.name AS supplier, p.phone AS supplier_phone, v.purchase_id, b.number AS purchase_number,
+        v.total_cents, v.received_cents, v.credited_cents,
+        CASE WHEN v.voided THEN 0 ELSE v.total_cents - v.received_cents - v.credited_cents END AS open_cents,
+        v.voided, v.remark, u.username AS entered_by
+    FROM purchase_returns v JOIN suppliers p ON p.id = v.supplier_id JOIN users u ON u.id = v.user_id
+        LEFT JOIN purchases b ON b.id = v.purchase_id",
+    searched: &["v.number", "b.number", "p.search_text", "p.phone", "v.remark"],
+    total: Some("v.total_cents"),
+    owed: Some("NOT v.voided AND v.received_cents + v.credited_cents < v.total_cents"),
     shows_costs: true,
 };
 
@@ -154,7 +170,7 @@ pub fn object(row: &Row) -> db::Result<Value> {
 }
 
 /// Whose vouchers this person is limited to. Other people's purchases also show costs.
-fn only_own(session: &Session, kind: &Kind) -> Option<i64> {
+pub fn only_own(session: &Session, kind: &Kind) -> Option<i64> {
     let everyones =
         session.may(Right::SeeAllVouchers) && (!kind.shows_costs || session.may(Right::SeeCosts));
     session.only_own(everyones)
@@ -183,7 +199,7 @@ pub fn start(
     })
 }
 
-async fn list(
+pub async fn list(
     app: App,
     session: Session,
     filter: Filter,
@@ -261,7 +277,7 @@ pub async fn expenses(
 }
 
 /// One voucher the caller may see, or "not found" for anything else.
-fn visible(db: &Connection, session: &Session, kind: &Kind, id: i64) -> ApiResult<Value> {
+pub fn visible(db: &Connection, session: &Session, kind: &Kind, id: i64) -> ApiResult<Value> {
     let shop: i64 = db
         .query_opt(
             &format!("SELECT shop_id FROM {} WHERE id = $1", kind.table),
@@ -288,7 +304,7 @@ fn visible(db: &Connection, session: &Session, kind: &Kind, id: i64) -> ApiResul
     .ok_or_else(ApiError::not_found)
 }
 
-fn lines(db: &Connection, sql: &str, id: i64) -> ApiResult<Value> {
+pub fn lines(db: &Connection, sql: &str, id: i64) -> ApiResult<Value> {
     let rows: Vec<Value> = db.query(sql, [id], object)?;
     Ok(json!(rows))
 }
@@ -309,7 +325,8 @@ pub async fn show_purchase(
                         l.unit_price_cents, l.foc, l.discount_cents, l.voucher_discount_cents,
                         l.amount_cents + l.voucher_discount_cents AS amount_cents, l.freight_cents,
                         l.freight_cents / l.stock_qty AS unit_freight_cents,
-                        l.units, l.stock_product_id,
+                        l.units, l.stock_product_id, l.returned_stock_qty,
+                        l.amount_cents - l.returned_cents AS returnable_cents,
                         SUM(l.stock_qty * l.units) OVER same AS pieces,
                         SUM(l.amount_cents + l.freight_cents) OVER same AS landed
                  FROM purchase_lines l JOIN products p ON p.id = l.product_id
@@ -336,6 +353,18 @@ pub async fn show_purchase(
                         v.amount_cents
                  FROM supplier_payments v JOIN payment_methods m ON m.id = v.method_id
                  WHERE v.purchase_id = $1 AND NOT v.voided ORDER BY v.id",
+                id,
+            )?;
+            // Its own goods that went back, and others that made it cheaper.
+            voucher["returns"] = lines(
+                db,
+                "SELECT v.id, v.number, v.business_date AS date,
+                        CASE WHEN v.purchase_id = $1 THEN v.total_cents ELSE 0 END AS total_cents,
+                        COALESCE(c.amount_cents, 0) AS credited_cents
+                 FROM purchase_returns v
+                 LEFT JOIN supplier_credits c ON c.return_id = v.id AND c.purchase_id = $1
+                 WHERE NOT v.voided AND (v.purchase_id = $1 OR v.id IN
+                     (SELECT return_id FROM supplier_credits WHERE purchase_id = $1)) ORDER BY v.id",
                 id,
             )?;
             Ok(Json(voucher))

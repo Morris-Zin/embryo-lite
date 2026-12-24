@@ -33,7 +33,7 @@ use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::unflushed::Unflushed;
 
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 /// Vouchers saved at the same time. More would only wait for the same disk.
 const WRITERS: usize = 8;
@@ -1088,6 +1088,13 @@ pub mod lock {
     pub fn row(db: &Connection, table: &str, id: i64) -> Result<()> {
         let sql = format!("SELECT 1 FROM {table} WHERE id = $1 FOR NO KEY UPDATE");
         db.exists(&sql, [id]).map(drop)
+    }
+
+    /// What a shop owes some suppliers, and what they owe it. Whoever changes any of it takes
+    /// this first, because goods that go back can make every unpaid purchase cheaper.
+    pub fn suppliers(db: &Connection, ids: &[i64]) -> Result<()> {
+        let sql = "SELECT 1 FROM suppliers WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE";
+        db.query(sql, params![ids], |_| Ok(())).map(drop)
     }
 
     /// One purchase at a time is undone for each of these products, because undoing writes down

@@ -650,6 +650,8 @@ fn by_method(db: &Connection, shop: i64, date: &str) -> ApiResult<Vec<Value>> {
                 COALESCE(-SUM(m.amount_cents) FILTER (WHERE m.kind = 'expense'), 0) AS expenses_cents,
                 COALESCE(-SUM(m.amount_cents) FILTER (WHERE m.kind = 'supplier'), 0)
                     AS paid_to_suppliers_cents,
+                COALESCE(SUM(m.amount_cents) FILTER (WHERE m.kind = 'supplier_refund'), 0)
+                    AS received_from_suppliers_cents,
                 COALESCE(-SUM(m.amount_cents) FILTER (WHERE m.kind = 'freight'), 0) AS freight_cents,
                 COALESCE(SUM(m.amount_cents) FILTER (WHERE m.kind = 'moved'), 0) AS moved_cents,
                 COALESCE(SUM(m.amount_cents), 0) AS total_cents

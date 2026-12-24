@@ -15,9 +15,10 @@ use crate::costs;
 use crate::error::{ApiError, ApiResult};
 use crate::history::{Filter, object};
 use crate::parties::required;
+use crate::purchase_returns;
 use crate::rights::Right;
 use crate::stock::{Source, Stock};
-use crate::suppliers;
+use crate::suppliers::{self, Side};
 use crate::vouchers::{parse, post_once};
 
 #[derive(Deserialize)]
@@ -33,6 +34,8 @@ enum Kind {
     Receipt,
     SupplierPayment,
     CashMove,
+    PurchaseReturn,
+    SupplierRefund,
 }
 
 impl Kind {
@@ -43,6 +46,8 @@ impl Kind {
             Self::Receipt => "receipt",
             Self::SupplierPayment => "supplier_payment",
             Self::CashMove => "cash_move",
+            Self::PurchaseReturn => "purchase_return",
+            Self::SupplierRefund => "supplier_refund",
         }
     }
 
@@ -53,7 +58,26 @@ impl Kind {
             Self::Receipt => "receipts",
             Self::SupplierPayment => "supplier_payments",
             Self::CashMove => "cash_moves",
+            Self::PurchaseReturn => "purchase_returns",
+            Self::SupplierRefund => "supplier_refunds",
         }
+    }
+
+    /// The supplier and shop that a voucher is about, if it changes what one owes the other.
+    fn between(self, db: &Connection, id: i64) -> ApiResult<Option<(i64, i64)>> {
+        let from = match self {
+            Self::Purchase => "purchases v WHERE v.id = $1",
+            Self::PurchaseReturn => "purchase_returns v WHERE v.id = $1",
+            Self::SupplierPayment => {
+                "purchases v JOIN supplier_payments p ON p.purchase_id = v.id WHERE p.id = $1"
+            }
+            Self::SupplierRefund => {
+                "purchase_returns v JOIN supplier_refunds r ON r.return_id = v.id WHERE r.id = $1"
+            }
+            Self::Expense | Self::Receipt | Self::CashMove => return Ok(None),
+        };
+        let sql = format!("SELECT v.supplier_id, v.shop_id FROM {from}");
+        Ok(db.query_opt(&sql, [id], |row| Ok((row.get(0)?, row.get(1)?)))?)
     }
 }
 
@@ -115,6 +139,26 @@ pub async fn cash_move(
     void(app.0, session, Kind::CashMove, id.0, &headers, body.0).await
 }
 
+pub async fn purchase_return(
+    app: State<App>,
+    session: Session,
+    id: Path<i64>,
+    headers: HeaderMap,
+    body: Json<Value>,
+) -> ApiResult<Json<Value>> {
+    void(app.0, session, Kind::PurchaseReturn, id.0, &headers, body.0).await
+}
+
+pub async fn supplier_refund(
+    app: State<App>,
+    session: Session,
+    id: Path<i64>,
+    headers: HeaderMap,
+    body: Json<Value>,
+) -> ApiResult<Json<Value>> {
+    void(app.0, session, Kind::SupplierRefund, id.0, &headers, body.0).await
+}
+
 /// Trusted staff can fix vouchers from today and the three days before.
 pub fn check_recent(session: &Session, date: &str) -> ApiResult<()> {
     match session.is_owner() || date >= clock::window_start(4).as_str() {
@@ -164,6 +208,8 @@ fn check_voidable(db: &Connection, session: &Session, kind: Kind, id: i64) -> Ap
     }
     match kind {
         Kind::Purchase => check_recent_purchase(db, session, id, &date),
+        // The money that came for it is undone too.
+        Kind::PurchaseReturn => check_recent(session, &purchase_returns::oldest_day(db, id, date)?),
         _ => check_recent(session, &date),
     }
 }
@@ -191,7 +237,11 @@ pub async fn list(
                            UNION ALL SELECT 'supplier_payment', id, number, business_date, shop_id,
                                   user_id, amount_cents FROM supplier_payments
                            UNION ALL SELECT 'cash_move', id, number, business_date, shop_id,
-                                  user_id, amount_cents FROM cash_moves) d
+                                  user_id, amount_cents FROM cash_moves
+                           UNION ALL SELECT 'purchase_return', id, number, business_date, shop_id,
+                                  user_id, total_cents FROM purchase_returns
+                           UNION ALL SELECT 'supplier_refund', id, number, business_date, shop_id,
+                                  user_id, amount_cents FROM supplier_refunds) d
                          ON d.kind = v.kind AND d.id = v.ref_id
                      JOIN users e ON e.id = d.user_id
                      WHERE v.id < $1 AND ($2::BIGINT IS NULL OR d.shop_id = $2)
@@ -217,6 +267,10 @@ async fn void(
     let reason = required(&input.reason, "reason_required")?;
     let route = format!("void/{}/{id}", kind.name());
     post_once(&app, session, headers, &route, body, move |db, session| {
+        let between = kind.between(db, id)?;
+        if let Some((supplier, _)) = between {
+            lock::suppliers(db, &[supplier])?;
+        }
         lock::row(db, kind.table(), id)?;
         check_voidable(db, session, kind, id)?;
         match kind {
@@ -226,7 +280,16 @@ async fn void(
                 lock::stock(db, undo.products())?;
                 undo.finish(db, session, &reason)?;
             }
+            Kind::PurchaseReturn => {
+                lock::keep_links(db)?;
+                let goods = purchase_returns::Undo::prepare(db, id)?;
+                mark_voided(db, session, kind, id, &reason)?;
+                goods.finish(db, session)?;
+            }
             _ => mark_voided(db, session, kind, id, &reason)?,
+        }
+        if let Some((supplier, shop)) = between {
+            suppliers::settle(db, supplier, shop, None)?;
         }
         Ok(json!({ "id": id, "voided": true }))
     })
@@ -243,13 +306,27 @@ fn mark_voided(
     if let Kind::Receipt = kind {
         lock_receipt(db, id)?;
     }
-    let changed = db.execute(
-        &format!(
-            "UPDATE {} SET voided = true WHERE id = $1 AND NOT voided",
-            kind.table()
-        ),
+    let voided = db.exists(
+        &format!("SELECT 1 FROM {} WHERE id = $1 AND voided", kind.table()),
         [id],
     )?;
+    if let (Kind::PurchaseReturn, false) = (kind, voided) {
+        purchase_returns::forget_money(db, id)?;
+    }
+    let day = clock::text(clock::today());
+    let changed = match kind {
+        Kind::PurchaseReturn => db.execute(
+            "UPDATE purchase_returns SET voided = true, voided_on = $2 WHERE id = $1 AND NOT voided",
+            params![id, day],
+        )?,
+        _ => db.execute(
+            &format!(
+                "UPDATE {} SET voided = true WHERE id = $1 AND NOT voided",
+                kind.table()
+            ),
+            [id],
+        )?,
+    };
     if changed == 0 {
         let known = db.exists(
             &format!("SELECT 1 FROM {} WHERE id = $1", kind.table()),
@@ -261,10 +338,14 @@ fn mark_voided(
         });
     }
     match kind {
-        Kind::Purchase => suppliers::forget_payments(db, id)?,
+        Kind::Purchase => {
+            suppliers::forget_payments(db, id)?;
+            suppliers::unsettle(db, Side::Purchase, id)?;
+        }
+        Kind::SupplierRefund => purchase_returns::owed_again(db, id)?,
         Kind::Receipt => owe_again(db, id)?,
         Kind::SupplierPayment => suppliers::owe_again(db, id)?,
-        Kind::Expense | Kind::CashMove => {}
+        Kind::Expense | Kind::CashMove | Kind::PurchaseReturn => {}
     }
     db.execute(
         "INSERT INTO voids (kind, ref_id, user_id, reason, created_at) VALUES ($1, $2, $3, $4, $5)",
@@ -339,6 +420,16 @@ impl PurchaseUndo {
             .ok_or_else(ApiError::not_found)?;
         if voided {
             return Err(ApiError::conflict("already_voided"));
+        }
+        let returns: Vec<String> = db.query(
+            "SELECT number FROM purchase_returns WHERE purchase_id = $1 AND NOT voided ORDER BY id",
+            [id],
+            |row| row.get(0),
+        )?;
+        if !returns.is_empty() {
+            return Err(
+                ApiError::conflict("purchase_has_returns").with(json!({ "returns": returns }))
+            );
         }
         let goods: Vec<(i64, i64, i64)> = db.query(
             "SELECT COALESCE(stock_product_id, product_id) AS holder, SUM(stock_qty * units),
