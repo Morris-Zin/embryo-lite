@@ -4,11 +4,17 @@
 //! in every shop the goods reached. Undoing it by guesswork leaves some shop with a
 //! profit it never made. Instead, the product's whole history is played again without
 //! any voided purchase, and only the difference to the books is posted.
+//!
+//! Stock can go below zero, when goods are sold that nobody entered yet. They leave at the
+//! latest known cost. When goods come in, the ones already sold take their real cost and the
+//! difference is posted that day. Posting and playing again both use `Held` for this.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::auth::Session;
+use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::money;
 use crate::products::{Source, record_move};
@@ -25,25 +31,66 @@ struct Move {
 }
 
 /// A quantity and what it cost in total.
-type Cost = (i64, i64);
+pub type Cost = (i64, i64);
+
+/// What a shop holds of one product. Below zero, `value` is what the goods it sold too many
+/// of were taken to cost, as a negative amount.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Held {
+    pub qty: i64,
+    pub value: i64,
+}
+
+impl Held {
+    /// Takes goods out at average cost, and those that are not there at the latest known
+    /// cost, or at 0 if there is none. Returns what they cost.
+    pub fn take(&mut self, qty: i64, known: impl FnOnce() -> Option<Cost>) -> ApiResult<i64> {
+        let there = self.qty.clamp(0, qty);
+        let mut cost = match there {
+            0 => 0,
+            _ => money::share(self.value, there, self.qty),
+        };
+        if there < qty
+            && let Some(known) = known()
+        {
+            cost += scale(known, qty - there)?;
+        }
+        self.qty -= qty;
+        self.value -= cost;
+        if self.value < -money::MAX_STOCK_CENTS {
+            return Err(ApiError::invalid("invalid_amount"));
+        }
+        Ok(cost)
+    }
+
+    /// Adds goods. Returns the change in value because goods sold before they came in were
+    /// taken to cost more, or less, than they did.
+    pub fn put(&mut self, qty: i64, value: i64) -> i64 {
+        let owed = (-self.qty).clamp(0, qty);
+        let difference = match owed {
+            0 => 0,
+            _ => money::share(-self.value, owed, -self.qty) - money::share(value, owed, qty),
+        };
+        self.qty += qty;
+        self.value += value + difference;
+        difference
+    }
+}
 
 /// What one shop would hold if the voided purchases had never been entered.
 #[derive(Default)]
 pub struct Shop {
-    qty: i64,
-    value: i64,
+    held: Held,
     /// Cost received from other shops minus cost sent to them.
     transferred: i64,
-    /// Units the shop could only have had from a voided purchase, not yet replaced.
-    borrowed: i64,
-    borrowed_at: Cost,
 }
 
 #[derive(Default)]
 struct SaleLine {
     qty: i64,
     cost: i64,
-    returned: i64,
+    /// The cost in the books.
+    booked: i64,
 }
 
 #[derive(Default)]
@@ -58,8 +105,17 @@ pub struct History {
 }
 
 impl History {
-    fn settle(&mut self) -> ApiResult<()> {
-        self.shops.values_mut().try_for_each(Shop::settle)
+    /// What goods that are not there are taken to cost.
+    ///
+    /// Before the last void nothing may have come in yet but the voided goods. The first cost
+    /// entered is then the best there is, or else the booked one. Movements after that void
+    /// do not count, so an answer never changes later on.
+    fn known_cost(&self, step: &Move, first: Option<Cost>, last_void: i64) -> Option<Cost> {
+        if self.last_in_known || step.id > last_void {
+            return self.last_in;
+        }
+        let booked = || (step.qty.abs(), step.value.abs());
+        first.or(self.last_in).or_else(|| Some(booked()))
     }
 }
 
@@ -70,47 +126,6 @@ pub fn scale((qty, value): Cost, part: i64) -> ApiResult<i64> {
         .ok()
         .filter(|cost| *cost <= money::MAX_STOCK_CENTS)
         .ok_or_else(|| ApiError::invalid("invalid_amount"))
-}
-
-impl Shop {
-    /// Goods whose cost was entered first replace whatever the shop had to borrow.
-    fn put(&mut self, qty: i64, value: i64, entered: bool) {
-        let repaid = if entered { self.borrowed.min(qty) } else { 0 };
-        self.borrowed -= repaid;
-        self.qty += qty - repaid;
-        self.value += value - money::share(value, repaid, qty);
-    }
-
-    /// Takes goods out at average cost. Goods that only a voided purchase explains are
-    /// borrowed at the best known cost, as if the right purchase had been there.
-    fn take(&mut self, qty: i64, known: impl FnOnce() -> Cost) -> ApiResult<i64> {
-        let missing = qty - self.qty;
-        if missing > 0 {
-            if self.borrowed == 0 {
-                self.borrowed_at = known();
-            }
-            self.value += scale(self.borrowed_at, missing)?;
-            self.qty += missing;
-            self.borrowed += missing;
-        }
-        let cost = money::share(self.value, qty, self.qty);
-        self.qty -= qty;
-        self.value -= cost;
-        Ok(cost)
-    }
-
-    /// Gives back what no purchase replaced, out of the goods the shop does hold.
-    fn settle(&mut self) -> ApiResult<()> {
-        if self.borrowed > self.qty {
-            return Err(ApiError::internal("a shortage is never covered"));
-        }
-        if self.borrowed > 0 {
-            self.value -= money::share(self.value, self.borrowed, self.qty);
-            self.qty -= self.borrowed;
-            self.borrowed = 0;
-        }
-        Ok(())
-    }
 }
 
 impl Move {
@@ -135,22 +150,6 @@ impl Move {
     }
 }
 
-/// The best known cost for goods that only a voided purchase explains: the next cost
-/// entered in this shop, then in any shop, then the latest one before.
-///
-/// Only movements before `last_void` count, so an answer never changes later on.
-fn best_known_cost(moves: &[Move], now: usize, last_void: i64) -> Option<Cost> {
-    let shop = moves[now].shop;
-    let known =
-        |step: &&Move| step.states_a_cost() && step.tells_cost(step.value) && step.id < last_void;
-    let later = || moves[now..].iter().filter(known);
-    later()
-        .find(|step| step.shop == shop)
-        .or_else(|| later().next())
-        .or_else(|| moves[..now].iter().rfind(known))
-        .map(|step| (step.qty, step.value))
-}
-
 fn last_void(db: &Connection, product: i64) -> ApiResult<Option<i64>> {
     Ok(db
         .prepare_cached("SELECT MAX(id) FROM stock_moves WHERE product_id = ?1 AND kind = 'void'")?
@@ -159,25 +158,66 @@ fn last_void(db: &Connection, product: i64) -> ApiResult<Option<i64>> {
 
 /// What the latest goods that came in anywhere cost, ignoring voided purchases.
 pub fn latest(db: &Connection, product: i64) -> ApiResult<Option<Cost>> {
-    if last_void(db, product)?.is_some() {
-        return Ok(replay(db, product)?.last_in);
-    }
-    // Nothing was ever voided, so the books are right as they are.
-    let newest = |condition: &str| -> ApiResult<Option<Cost>> {
-        let sql = format!(
-            "SELECT m.qty, m.value_cents FROM stock_moves m
-             WHERE m.product_id = ?1 AND m.qty > 0 {condition} ORDER BY m.id DESC LIMIT 1"
-        );
-        Ok(db
-            .prepare_cached(&sql)?
+    Ok(db
+        .prepare_cached("SELECT qty, value_cents FROM known_costs WHERE product_id = ?1")?
+        .query_row([product], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?)
+}
+
+/// Remembers what goods that came in cost. Free ones only count while nothing better is known.
+pub fn learn(db: &Connection, product: i64, (qty, value): Cost, certain: bool) -> ApiResult<()> {
+    db.prepare_cached(
+        "INSERT INTO known_costs (product_id, qty, value_cents, certain) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT DO UPDATE SET qty = excluded.qty, value_cents = excluded.value_cents,
+                                   certain = excluded.certain
+             WHERE excluded.certain OR NOT certain",
+    )?
+    .execute(params![product, qty, value, certain && value > 0])?;
+    Ok(())
+}
+
+/// Finds the latest cost in the books of a product without voided purchases.
+fn learn_from_books(db: &Connection, product: i64) -> ApiResult<()> {
+    for (certain, condition) in [
+        (true, format!("AND m.value_cents > 0 AND NOT {FREE}")),
+        (false, String::new()),
+    ] {
+        let newest: Option<Cost> = db
+            .prepare_cached(&format!(
+                "SELECT m.qty, m.value_cents FROM stock_moves m
+                 WHERE m.product_id = ?1 AND m.qty > 0 {condition} ORDER BY m.id DESC LIMIT 1"
+            ))?
             .query_row([product], |row| Ok((row.get(0)?, row.get(1)?)))
-            .optional()?)
-    };
-    let known = newest(&format!("AND m.value_cents > 0 AND NOT {FREE}"))?;
-    match known {
-        Some(known) => Ok(Some(known)),
-        None => newest(""),
+            .optional()?;
+        if let Some(newest) = newest {
+            return learn(db, product, newest, certain);
+        }
     }
+    Ok(())
+}
+
+/// Brings a database from before version 7 in line with today's rules.
+pub fn rebuild(db: &Connection) -> ApiResult<()> {
+    let products: Vec<i64> = db
+        .prepare("SELECT DISTINCT product_id FROM stock_moves")?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    let date = clock::text(clock::today());
+    for product in products {
+        if last_void(db, product)?.is_none() {
+            learn_from_books(db, product)?;
+            continue;
+        }
+        let source = Source {
+            shop: 0,
+            user: Session::owner(db)?.user_id,
+            date: &date,
+            kind: "correction",
+            ref_id: None,
+        };
+        correct(db, source, product)?;
+    }
+    Ok(())
 }
 
 /// True for a purchase that brought in only free goods of this product.
@@ -209,25 +249,38 @@ pub fn replay(db: &Connection, product: i64) -> ApiResult<History> {
         })?
         .collect::<Result<_, _>>()?;
     let last_void = last_void(db, product)?.unwrap_or(0);
+    let first = moves
+        .iter()
+        .take_while(|step| step.id < last_void)
+        .find(|step| step.states_a_cost() && step.tells_cost(step.value))
+        .map(|step| (step.qty, step.value));
     // Voucher lines are saved in the same order as their movements.
-    let mut sold: VecDeque<i64> = db
+    let mut sold: VecDeque<(i64, i64)> = db
         .prepare_cached(
-            "SELECT id FROM sale_lines WHERE COALESCE(stock_product_id, product_id) = ?1 AND sale_id IN
+            "SELECT id, COALESCE(right_cost_cents, cost_cents) FROM sale_lines WHERE COALESCE(stock_product_id, product_id) = ?1 AND sale_id IN
                  (SELECT ref_id FROM stock_moves WHERE product_id = ?1 AND kind = 'sale')
              ORDER BY id",
         )?
-        .query_map([product], |row| row.get(0))?
+        .query_map([product], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
     // Goods sold before their code was linked have their sale in another history.
-    let mut given_back: VecDeque<(Option<i64>, bool)> = db
+    let mut given_back: VecDeque<(Option<i64>, bool, i64)> = db
         .prepare_cached(
-            "SELECT sale_line_id, EXISTS (SELECT 1 FROM sale_lines s WHERE s.id = sale_line_id
-                        AND COALESCE(s.stock_product_id, s.product_id) <> ?1)
-             FROM sale_return_lines WHERE COALESCE(stock_product_id, product_id) = ?1 AND return_id IN
+            "SELECT r.sale_line_id, COALESCE(s.stock_product_id, s.product_id) IS NOT ?1,
+                    s.units * (SELECT COALESCE(SUM(e.qty), 0) FROM sale_return_lines e
+                               WHERE e.sale_line_id = r.sale_line_id AND e.id < r.id)
+             FROM sale_return_lines r LEFT JOIN sale_lines s ON s.id = r.sale_line_id
+             WHERE COALESCE(r.stock_product_id, r.product_id) = ?1 AND r.return_id IN
                  (SELECT ref_id FROM stock_moves WHERE product_id = ?1 AND kind = 'return')
-             ORDER BY id",
+             ORDER BY r.id",
         )?
-        .query_map([product], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .query_map([product], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get::<_, Option<i64>>(2)?.unwrap_or(0),
+            ))
+        })?
         .collect::<Result<_, _>>()?;
     let missing = || ApiError::internal("a stock movement has no voucher line");
 
@@ -237,30 +290,21 @@ pub fn replay(db: &Connection, product: i64) -> ApiResult<History> {
     for shop in shops.query_map([product], |row| row.get(0))? {
         history.shops.insert(shop?, Shop::default());
     }
-    let mut settled = false;
     let mut handed_over = None;
     for (index, step) in moves.iter().enumerate() {
-        if !settled && step.id > last_void {
-            history.settle()?;
-            settled = true;
-        }
+        let known = history.known_cost(step, first, last_void);
         let shop = history.shops.entry(step.shop).or_default();
         if step.qty < 0 {
-            let known = || {
-                // Without any entered cost, the booked one is all there is.
-                best_known_cost(&moves, index, last_void).unwrap_or((-step.qty, -step.value))
-            };
-            let cost = shop.take(-step.qty, known)?;
+            let cost = shop.held.take(-step.qty, || known)?;
             match step.kind.as_str() {
                 "sale" => {
+                    let (id, booked) = sold.pop_front().ok_or_else(missing)?;
                     let line = SaleLine {
                         qty: -step.qty,
                         cost,
-                        returned: 0,
+                        booked,
                     };
-                    history
-                        .lines
-                        .insert(sold.pop_front().ok_or_else(missing)?, line);
+                    history.lines.insert(id, line);
                 }
                 "transfer" => {
                     shop.transferred -= cost;
@@ -299,33 +343,25 @@ pub fn replay(db: &Connection, product: i64) -> ApiResult<History> {
                 cost
             }
             "return" => match given_back.pop_front().ok_or_else(missing)? {
-                (Some(_), true) => step.value,
-                (Some(id), false) => {
-                    let line = history.lines.get_mut(&id).ok_or_else(missing)?;
-                    let before = line.returned;
-                    line.returned += step.qty;
-                    money::share(line.cost, line.returned, line.qty)
+                (Some(_), true, _) => step.value,
+                (Some(id), false, before) => {
+                    let line = history.lines.get(&id).ok_or_else(missing)?;
+                    money::share(line.cost, before + step.qty, line.qty)
                         - money::share(line.cost, before, line.qty)
                 }
-                (None, _) if shop.qty > 0 => scale((shop.qty, shop.value), step.qty)?,
-                (None, _) => {
-                    let known = history
-                        .last_in
-                        .or_else(|| best_known_cost(&moves, index, last_void));
-                    known.map_or(Ok(step.value), |known| scale(known, step.qty))?
+                (None, ..) if shop.held.qty > 0 => {
+                    scale((shop.held.qty, shop.held.value), step.qty)?
                 }
+                (None, ..) => known.map_or(Ok(step.value), |known| scale(known, step.qty))?,
             },
             _ => step.value,
         };
-        shop.put(step.qty, value, step.states_a_cost());
+        shop.held.put(step.qty, value);
         let known = step.tells_cost(value);
         if known || !history.last_in_known {
             history.last_in = Some((step.qty, value));
             history.last_in_known = known;
         }
-    }
-    if !settled {
-        history.settle()?;
     }
     Ok(history)
 }
@@ -348,13 +384,13 @@ pub fn correct(db: &Connection, source: Source, product: i64) -> ApiResult<()> {
                     row.get::<_, Option<i64>>(2)?.unwrap_or(0),
                 ))
             })?;
-        if held != right.qty {
+        if held != right.held.qty {
             return Err(ApiError::internal("replayed stock does not match"));
         }
         let on_transfers = right.transferred - transferred;
         for (kind, value) in [
             ("transfer_correction", on_transfers),
-            ("correction", right.value - booked - on_transfers),
+            ("correction", right.held.value - booked - on_transfers),
         ] {
             if value != 0 {
                 record_move(
@@ -373,7 +409,7 @@ pub fn correct(db: &Connection, source: Source, product: i64) -> ApiResult<()> {
         db.prepare_cached(
             "UPDATE stock SET qty = ?3, value_cents = ?4 WHERE shop_id = ?1 AND product_id = ?2",
         )?
-        .execute([shop, product, right.qty, right.value])?;
+        .execute([shop, product, right.held.qty, right.held.value])?;
     }
     for (transfer, (_, cost)) in &history.on_the_way {
         db.prepare_cached(
@@ -381,6 +417,10 @@ pub fn correct(db: &Connection, source: Source, product: i64) -> ApiResult<()> {
              WHERE transfer_id = ?1 AND product_id = ?2 AND left_cents <> ?3",
         )?
         .execute([*transfer, product, *cost])?;
+    }
+    db.execute("DELETE FROM known_costs WHERE product_id = ?1", [product])?;
+    if let Some(last) = history.last_in {
+        learn(db, product, last, history.last_in_known)?;
     }
     // Goods returned from now on come back at their right cost.
     for (id, line) in &history.lines {
@@ -393,7 +433,7 @@ pub fn correct(db: &Connection, source: Source, product: i64) -> ApiResult<()> {
     Ok(())
 }
 
-/// How many shop and product pairs hold a different value than their history gives.
+/// How many values in the books differ from what the history gives.
 pub fn disagreements(db: &Connection) -> ApiResult<usize> {
     let products: Vec<i64> = db
         .prepare("SELECT DISTINCT product_id FROM stock_moves")?
@@ -411,9 +451,15 @@ pub fn disagreements(db: &Connection) -> ApiResult<usize> {
                     "SELECT 1 FROM stock WHERE shop_id = ?1 AND product_id = ?2
                        AND qty = ?3 AND value_cents = ?4",
                 )?
-                .exists([shop, product, right.qty, right.value])?;
+                .exists([shop, product, right.held.qty, right.held.value])?;
             wrong += usize::from(!same);
         }
+        wrong += usize::from(latest(db, product)? != history.last_in);
+        wrong += history
+            .lines
+            .values()
+            .filter(|line| line.cost != line.booked)
+            .count();
         let on_the_way: Vec<(i64, i64, i64)> = db
             .prepare_cached(
                 "SELECT transfer_id, left_qty, left_cents FROM transfer_lines

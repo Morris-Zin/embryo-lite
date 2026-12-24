@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use crate::App;
 use crate::auth::Session;
 use crate::error::{ApiError, ApiResult};
+use crate::rights::Right;
 use crate::text;
 use crate::vouchers::{parse, require_all};
 
@@ -22,6 +23,14 @@ impl Kind {
             "customers" => Ok(Self::Customers),
             "suppliers" => Ok(Self::Suppliers),
             _ => Err(ApiError::not_found()),
+        }
+    }
+
+    /// What it takes to add or change one.
+    fn right(self) -> Right {
+        match self {
+            Self::Customers => Right::AddCustomers,
+            Self::Suppliers => Right::Purchase,
         }
     }
 
@@ -166,11 +175,14 @@ fn find(
 
 pub async fn search(
     State(app): State<App>,
-    _: Session,
+    session: Session,
     Path(kind): Path<String>,
     Query(query): Query<Search>,
 ) -> ApiResult<Json<Value>> {
     let kind = Kind::parse(&kind)?;
+    if matches!(kind, Kind::Suppliers) {
+        session.require(kind.right())?;
+    }
     app.db
         .read(move |db| {
             let phone = normal_phone(&query.q);
@@ -200,7 +212,8 @@ pub async fn update(
     let input: NewParty = parse(&body)?;
     let kind = Kind::parse(&kind)?;
     let party = Party::check(&input.name, &input.phone, &input.address)?;
-    app.write_as(session, move |db, _| {
+    app.write_as(session, move |db, session| {
+        session.require(kind.right())?;
         if !input.allow_duplicate {
             party.check_new(db, kind, id)?;
         }
@@ -233,7 +246,8 @@ pub async fn create(
 ) -> ApiResult<Json<Value>> {
     let kind = Kind::parse(&kind)?;
     let party = Party::check(&input.name, &input.phone, &input.address)?;
-    app.write_as(session, move |db, _| {
+    app.write_as(session, move |db, session| {
+        session.require(kind.right())?;
         Ok(Json(
             json!({ "id": party.insert(db, kind, input.allow_duplicate)? }),
         ))

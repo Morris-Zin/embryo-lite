@@ -12,6 +12,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::history::object;
 use crate::money;
 use crate::parties::{optional, required};
+use crate::rights::Right;
 use crate::sales::checked_date;
 use crate::vouchers::{next_number, parse, post_once};
 
@@ -32,6 +33,7 @@ pub async fn add_expense(
 ) -> ApiResult<Json<Value>> {
     let input: NewExpense = parse(&body)?;
     post_once(&app, session, &headers, "expense", body, move |db, session| {
+        session.require(Right::EnterExpenses)?;
         let shop = session.shop()?;
         let category = required(&input.category, "category_required")?;
         let note = optional(Some(&input.note), 500)?.unwrap_or_default();
@@ -63,6 +65,14 @@ pub struct Period {
     shop_id: Option<i64>,
     from: Option<String>,
     to: Option<String>,
+}
+
+/// The owner sees every shop unless they name one. Others only see their own.
+fn report_shop(session: &Session, named: Option<i64>) -> ApiResult<Option<i64>> {
+    match session.is_owner() {
+        true => Ok(named),
+        false => session.readable_shop(named).map(Some),
+    }
 }
 
 const VALID_AMOUNT: &str = "CASE WHEN voided THEN 0 ELSE amount_cents END";
@@ -106,6 +116,7 @@ pub async fn today(
 ) -> ApiResult<Json<Value>> {
     app.db
         .read(move |db| {
+            session.require(Right::SeeTotals)?;
             let shop = session.readable_shop(choice.shop_id)?;
             let day = clock::text(clock::today());
             let sum = |table, column| total(db, table, column, shop, &day, &day);
@@ -130,13 +141,14 @@ pub async fn today(
         .await
 }
 
-/// Owner only. Freight is already inside the cost of goods, so it is not deducted again.
+/// For the owner, or for one shop's staff with the right. Freight is already inside the cost of goods, so it is not deducted again.
 pub async fn profit(
     State(app): State<App>,
     session: Session,
     Query(period): Query<Period>,
 ) -> ApiResult<Json<Value>> {
-    session.require_owner()?;
+    session.require(Right::SeeProfit)?;
+    let only = report_shop(&session, period.shop_id)?;
     app.db
         .read(move |db| {
             let today = clock::text(clock::today());
@@ -144,7 +156,7 @@ pub async fn profit(
             let to = checked_date(period.to.as_deref(), today)?;
             let shops: Vec<(i64, String)> = db
                 .prepare("SELECT id, name FROM shops WHERE ?1 IS NULL OR id = ?1 ORDER BY id")?
-                .query_map([period.shop_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .query_map([only], |row| Ok((row.get(0)?, row.get(1)?)))?
                 .collect::<Result<_, _>>()?;
             let mut rows = Vec::with_capacity(shops.len());
             for (shop, name) in shops {
@@ -175,21 +187,22 @@ pub async fn profit(
         .await
 }
 
-/// Owner only. Who owes how much, to which shop, and since when.
+/// Who owes how much, to which shop, and since when.
 pub async fn debts(State(app): State<App>, session: Session) -> ApiResult<Json<Value>> {
-    session.require_owner()?;
+    session.require(Right::SeeProfit)?;
+    let only = report_shop(&session, None)?;
     app.db
-        .read(|db| {
+        .read(move |db| {
             let rows: Vec<Value> = db
                 .prepare_cached(
                     "SELECT s.customer_id, c.name AS customer, c.phone, s.shop_id, h.name AS shop,
                             COUNT(*) AS vouchers, MIN(s.business_date) AS oldest,
                             SUM(s.total_cents - s.returned_cents - s.paid_cents) AS due_cents
                      FROM sales s JOIN customers c ON c.id = s.customer_id JOIN shops h ON h.id = s.shop_id
-                     WHERE s.paid_cents < s.total_cents - s.returned_cents
+                     WHERE s.paid_cents < s.total_cents - s.returned_cents AND (?1 IS NULL OR s.shop_id = ?1)
                      GROUP BY s.customer_id, s.shop_id ORDER BY due_cents DESC",
                 )?
-                .query_map([], object)?
+                .query_map([only], object)?
                 .collect::<Result<_, _>>()?;
             Ok(Json(json!(rows)))
         })

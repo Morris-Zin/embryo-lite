@@ -7,9 +7,10 @@ use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use tokio::sync::Semaphore;
 
 use crate::clock;
+use crate::costs;
 use crate::error::{ApiError, ApiResult};
 
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 /// The oldest version that can still be upgraded.
 const OLDEST_VERSION: i64 = 2;
 /// Each step takes the database one version further, starting at `OLDEST_VERSION`.
@@ -19,6 +20,7 @@ const UPGRADES: [&str; (SCHEMA_VERSION - OLDEST_VERSION) as usize] = [
     include_str!("upgrade_4.sql"),
     include_str!("upgrade_5.sql"),
     include_str!("upgrade_6.sql"),
+    include_str!("upgrade_7.sql"),
 ];
 const READERS: usize = 3;
 
@@ -194,6 +196,11 @@ fn migrate(connection: &mut Connection, path: &Path) -> Result<(), String> {
         }
         if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
             return Err(refused("rows point to missing records"));
+        }
+        if found < 7 {
+            // From here on the latest cost of each product is kept, and goods that only a
+            // voided purchase explains are costed like a sale below zero.
+            costs::rebuild(tx).map_err(|error| refused(error.code))?;
         }
         Ok(())
     });

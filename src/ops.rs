@@ -372,7 +372,7 @@ const CHECKS: &[(&str, &str)] = &[
     (
         "a packing code holds stock of its own",
         "SELECT COUNT(*) FROM products p WHERE base_product_id IS NOT NULL
-             AND (EXISTS (SELECT 1 FROM stock WHERE product_id = p.id AND qty > 0)
+             AND (EXISTS (SELECT 1 FROM stock WHERE product_id = p.id AND qty <> 0)
                   OR EXISTS (SELECT 1 FROM prices WHERE product_id = p.id)
                   OR EXISTS (SELECT 1 FROM products b WHERE b.id = p.base_product_id
                              AND b.base_product_id IS NOT NULL))",

@@ -9,10 +9,12 @@ mod history;
 mod links;
 mod money;
 pub mod ops;
+mod parked;
 mod parties;
 mod products;
 mod purchases;
 mod reports;
+mod rights;
 mod sales;
 mod text;
 mod transfers;
@@ -35,6 +37,7 @@ pub struct App {
     db: db::Db,
     password_turn: Arc<Semaphore>,
     guesses: Arc<guesses::Guesses>,
+    lookups: Arc<guesses::Lookups>,
     /// Checked when a username does not exist, so both cases take equally long.
     decoy_hash: Arc<str>,
 }
@@ -56,6 +59,7 @@ impl App {
             db,
             password_turn: Arc::new(Semaphore::new(1)),
             guesses: Arc::default(),
+            lookups: Arc::default(),
             decoy_hash: decoy.into(),
         })
     }
@@ -68,6 +72,7 @@ pub fn router(app: App) -> Router {
         .merge(masters())
         .merge(selling())
         .merge(buying())
+        .merge(set_aside())
         .merge(money_out_and_reports())
         .layer(DefaultBodyLimit::max(256 * 1024))
         .layer(map_response(error::always_json))
@@ -106,6 +111,7 @@ fn masters() -> Router<App> {
         .route("/products/{id}/link", put(links::update))
         .route("/products/{id}/recent-sales", get(sales::recent_of_product))
         .route("/products/{id}/stock", get(products::stock_everywhere))
+        .route("/stock-below-zero", get(products::below_zero))
         .route("/stock-adjustments", post(admin::adjust_stock))
         .route("/transfers", get(transfers::list).post(transfers::create))
         .route("/transfers/{id}", get(transfers::show))
@@ -124,6 +130,12 @@ fn selling() -> Router<App> {
         .route("/receipts/{id}/void", post(voids::receipt))
         .route("/returns", get(history::returns).post(sales::give_back))
         .route("/returns/{id}", get(history::show_return))
+}
+
+fn set_aside() -> Router<App> {
+    Router::new()
+        .route("/parked", get(parked::list).post(parked::create))
+        .route("/parked/{id}", put(parked::update).delete(parked::delete))
 }
 
 fn buying() -> Router<App> {

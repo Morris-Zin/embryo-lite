@@ -9,12 +9,13 @@ use serde_json::{Value, json};
 use crate::App;
 use crate::auth::Session;
 use crate::clock;
-use crate::costs;
+use crate::costs::{self, Held};
 use crate::error::{ApiError, ApiResult};
 use crate::history::object;
 use crate::links::{self, Holder};
 use crate::money;
 use crate::parties::{Search, optional, required};
+use crate::rights::Right;
 use crate::text;
 use crate::transfers;
 use crate::vouchers::{parse, require_all};
@@ -60,9 +61,7 @@ pub fn set_prices(
         if old == price {
             continue;
         }
-        if !session.can_change_prices {
-            return Err(ApiError::missing_right("can_change_prices"));
-        }
+        session.require(Right::ChangePrices)?;
         if is_pack {
             return Err(
                 ApiError::conflict("price_follows_base").with(json!({ "product_id": product }))
@@ -256,9 +255,7 @@ pub async fn update(
     )?;
     let (new, prices) = check(parse(&body)?)?;
     app.write_as(session, move |db, session| {
-            if !session.can_change_prices {
-                return Err(ApiError::missing_right("can_change_prices"));
-            }
+            session.require(Right::ChangePrices)?;
             check_scans(db, &new, id)?;
             let changed = db.execute(
                 "UPDATE products SET code = ?2, barcode = ?3, name = ?4, brand = ?5, product_group = ?6,
@@ -329,7 +326,7 @@ pub async fn search(
             let exact = !found.is_empty();
             if !exact {
                 // People who maintain products must be able to find the ones that are off sale.
-                let shown = if session.can_change_prices {
+                let shown = if session.may(Right::ChangePrices) {
                     ""
                 } else {
                     " AND active = 1"
@@ -396,7 +393,7 @@ fn list(db: &Connection, clause: &str, args: impl Params) -> ApiResult<Vec<Value
     Ok(rows)
 }
 
-/// Quantity of one product in every shop. Costs are for the owner only.
+/// Quantity of one product in every shop the caller may see.
 pub async fn stock_everywhere(
     State(app): State<App>,
     session: Session,
@@ -416,33 +413,39 @@ pub async fn stock_everywhere(
                     let mut shown = json!({
                         "shop_id": row.get::<_, i64>(0)?,
                         "shop": row.get::<_, String>(1)?,
-                        "qty": held / units,
+                        "qty": held.div_euclid(units),
                     });
                     if holder.id != id {
-                        shown["loose_qty"] = json!(held % units);
+                        shown["loose_qty"] = json!(held.rem_euclid(units));
                         shown["base_qty"] = json!(held);
                     }
                     Ok(shown)
                 })?
                 .collect::<Result<_, _>>()?;
+            if !session.may(Right::SeeOtherShopsStock) {
+                let own = session.shop()?;
+                rows.retain(|row| row["shop_id"] == own);
+            }
+            if session.may(Right::SeeCosts) {
+                // A shop that holds none gets the latest cost known in any shop.
+                let elsewhere = costs::latest(db, holder.id)?;
+                for row in &mut rows {
+                    let shop = row["shop_id"].as_i64().unwrap_or_default();
+                    let known = match on_hand(db, shop, holder.id)? {
+                        held if held.0 > 0 => Some(held),
+                        _ => elsewhere,
+                    };
+                    let cost = known.map(|known| costs::scale(known, units)).transpose()?;
+                    row["unit_cost_cents"] = json!(cost);
+                }
+            }
             // Staff are not told, because the receiving shop must count for itself.
             if session.is_owner() {
                 let coming = transfers::on_the_way(db, holder.id)?;
-                // A shop that holds none gets the latest cost known in any shop. Finding that
-                // can mean reading the product's whole history, so only when it is needed.
-                let elsewhere = match rows.iter().any(|row| row["qty"] == 0) {
-                    true => costs::latest(db, holder.id)?
-                        .map(|known| costs::scale(known, units))
-                        .transpose()?,
-                    false => None,
-                };
                 for row in &mut rows {
                     let shop = row["shop_id"].as_i64().unwrap_or_default();
-                    row["on_the_way_qty"] = json!(coming.get(&shop).copied().unwrap_or(0) / units);
-                    row["unit_cost_cents"] = json!(match on_hand(db, shop, holder.id)? {
-                        (0, _) => elsewhere,
-                        held => Some(costs::scale(held, units)?),
-                    });
+                    let pieces = coming.get(&shop).copied().unwrap_or(0);
+                    row["on_the_way_qty"] = json!(pieces / units);
                 }
             }
             Ok(Json(json!(rows)))
@@ -459,16 +462,6 @@ pub fn on_hand(db: &Connection, shop: i64, product: i64) -> ApiResult<(i64, i64)
         .query_row([shop, product], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()?
         .unwrap_or((0, 0)))
-}
-
-/// Refuses to go below zero. Returns what the shop holds.
-pub fn check_held(db: &Connection, shop: i64, product: i64, qty: i64) -> ApiResult<(i64, i64)> {
-    let (held, value) = on_hand(db, shop, product)?;
-    if held < qty {
-        return Err(ApiError::conflict("not_enough_stock")
-            .with(json!({ "product_id": product, "on_hand": held })));
-    }
-    Ok((held, value))
 }
 
 /// What a stock movement belongs to.
@@ -488,32 +481,96 @@ pub fn stock_in(
     qty: i64,
     value: i64,
 ) -> ApiResult<()> {
-    let (_, held_value) = on_hand(db, source.shop, product)?;
-    // Keeps every total far inside 64 bits.
-    if held_value + value > money::MAX_STOCK_CENTS {
-        return Err(ApiError::invalid("invalid_amount"));
-    }
-    db.prepare_cached(
-        "INSERT INTO stock (shop_id, product_id, qty, value_cents) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT DO UPDATE SET qty = qty + excluded.qty,
-                                   value_cents = value_cents + excluded.value_cents",
-    )?
-    .execute([source.shop, product, qty, value])?;
-    record_move(db, source, product, qty, value)
+    stock_in_at(db, source, product, qty, value, true)
 }
 
-/// Takes stock at moving average cost and returns that cost.
+/// `tells_cost` is false for goods that came free of charge.
+pub fn stock_in_at(
+    db: &Connection,
+    source: Source,
+    product: i64,
+    qty: i64,
+    value: i64,
+    tells_cost: bool,
+) -> ApiResult<()> {
+    let mut held = held(db, source.shop, product)?;
+    let difference = held.put(qty, value);
+    // Keeps every total far inside 64 bits.
+    if held.value > money::MAX_STOCK_CENTS {
+        return Err(ApiError::invalid("invalid_amount"));
+    }
+    save_held(db, source.shop, product, held)?;
+    record_move(db, source, product, qty, value)?;
+    if difference != 0 {
+        let source = Source {
+            kind: "correction",
+            ..source
+        };
+        record_move(db, source, product, 0, difference)?;
+    }
+    costs::learn(db, product, (qty, value), tells_cost)
+}
+
+/// Takes stock at moving average cost and returns that cost. Refuses to go below zero.
 /// The last unit out takes whatever value is left, so rounding never piles up.
 pub fn stock_out(db: &Connection, source: Source, product: i64, qty: i64) -> ApiResult<i64> {
-    let (held, value) = check_held(db, source.shop, product, qty)?;
-    let cost = money::share(value, qty, held);
-    db.prepare_cached(
-        "UPDATE stock SET qty = qty - ?3, value_cents = value_cents - ?4
-         WHERE shop_id = ?1 AND product_id = ?2",
-    )?
-    .execute([source.shop, product, qty, cost])?;
+    let held = held(db, source.shop, product)?;
+    if held.qty < qty {
+        return Err(ApiError::conflict("not_enough_stock")
+            .with(json!({ "product_id": product, "on_hand": held.qty })));
+    }
+    stock_out_below_zero(db, source, product, qty)
+}
+
+/// The same for goods that are on the shelf although the computer does not know them.
+pub fn stock_out_below_zero(
+    db: &Connection,
+    source: Source,
+    product: i64,
+    qty: i64,
+) -> ApiResult<i64> {
+    let mut held = held(db, source.shop, product)?;
+    let known = match held.qty < qty {
+        true => costs::latest(db, product)?,
+        false => None,
+    };
+    let cost = held.take(qty, || known)?;
+    save_held(db, source.shop, product, held)?;
     record_move(db, source, product, -qty, -cost)?;
     Ok(cost)
+}
+
+fn held(db: &Connection, shop: i64, product: i64) -> ApiResult<Held> {
+    let (qty, value) = on_hand(db, shop, product)?;
+    Ok(Held { qty, value })
+}
+
+fn save_held(db: &Connection, shop: i64, product: i64, held: Held) -> ApiResult<()> {
+    db.prepare_cached(
+        "INSERT INTO stock (shop_id, product_id, qty, value_cents) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT DO UPDATE SET qty = excluded.qty, value_cents = excluded.value_cents",
+    )?
+    .execute([shop, product, held.qty, held.value])?;
+    Ok(())
+}
+
+/// Owner only. What was sold although the computer knew of too little.
+pub async fn below_zero(State(app): State<App>, session: Session) -> ApiResult<Json<Value>> {
+    session.require_owner()?;
+    app.db
+        .read(|db| {
+            let rows: Vec<Value> = db
+                .prepare_cached(
+                    "SELECT k.shop_id, s.name AS shop, k.product_id, p.code, p.name, k.qty
+                     FROM stock k JOIN shops s ON s.id = k.shop_id
+                     JOIN products p ON p.id = k.product_id
+                     WHERE k.qty < 0 ORDER BY k.shop_id, p.name, p.id LIMIT 1000",
+                )?
+                .query_map([], object)?
+                .collect::<Result<_, _>>()?;
+            Ok(Json(json!(rows)))
+        })
+        .await
 }
 
 /// Takes out exactly what a purchase brought in, at the cost it was entered with.
@@ -526,7 +583,11 @@ pub fn undo_stock_in(
     value: i64,
 ) -> ApiResult<()> {
     let (held, _) = on_hand(db, source.shop, product)?;
-    if held < qty {
+    // Where sales may go below zero, the goods may never have been there at all.
+    let may_go_below: bool = db
+        .prepare_cached("SELECT sell_without_stock FROM shops WHERE id = ?1")?
+        .query_row([source.shop], |row| row.get(0))?;
+    if held < qty && !may_go_below {
         return Err(ApiError::conflict("goods_already_used")
             .with(json!({ "product_id": product, "on_hand": held, "needed": qty })));
     }

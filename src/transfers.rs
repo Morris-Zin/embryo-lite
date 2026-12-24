@@ -21,6 +21,7 @@ use crate::links::Holder;
 use crate::money;
 use crate::parties::{optional, required};
 use crate::products::{self, Source};
+use crate::rights::Right;
 use crate::sales::{check_lines, checked_date, current_cost};
 use crate::vouchers::{next_number, parse, post_once};
 
@@ -59,6 +60,7 @@ pub async fn create(
 }
 
 fn post_transfer(db: &Connection, session: &Session, input: &NewTransfer) -> ApiResult<Value> {
+    session.require(Right::Transfer)?;
     let shop = session.shop()?;
     check_lines(&input.lines)?;
     each_product_once(input.lines.iter().map(|line| line.product_id))?;
@@ -339,6 +341,7 @@ pub async fn count(
     let input: NewCount = parse(&body)?;
     let route = format!("transfer-count/{id}");
     post_once(&app, session, &headers, &route, body, move |db, session| {
+        session.require(Right::Transfer)?;
         let transfer = Transfer::load(db, id)?;
         if transfer.to != session.shop()? {
             return Err(ApiError::not_found());
@@ -612,6 +615,7 @@ pub async fn list(
 ) -> ApiResult<Json<Value>> {
     app.db
         .read(move |db| {
+            session.require(Right::Transfer)?;
             let everywhere = filter.open
                 && session.is_owner()
                 && filter.shop_id.is_none()
@@ -656,6 +660,7 @@ pub async fn show(
 ) -> ApiResult<Json<Value>> {
     app.db
         .read(move |db| {
+            session.require(Right::Transfer)?;
             let transfer = Transfer::load(db, id)?;
             let mine = [transfer.from, transfer.to]
                 .into_iter()
@@ -668,7 +673,15 @@ pub async fn show(
             let hide = transfer.hides_quantities(&session, mine);
             shown["lines"] = json!(lines(db, id, hide)?);
             if !hide {
-                shown["events"] = json!(events(db, id)?);
+                let mut events = events(db, id)?;
+                if !session.is_owner() {
+                    // Staff see what was counted and decided, not who did it or why.
+                    for event in &mut events {
+                        event["username"] = Value::Null;
+                        event["note"] = Value::Null;
+                    }
+                }
+                shown["events"] = json!(events);
             }
             Ok(Json(shown))
         })

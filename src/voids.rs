@@ -90,26 +90,42 @@ async fn void(
     let reason = required(&input.reason, "reason_required")?;
     let route = format!("void/{}/{id}", kind.name());
     post_once(&app, session, headers, &route, body, move |db, session| {
-        let voided: bool = db
-            .query_row(&format!("SELECT voided FROM {} WHERE id = ?1", kind.table()), [id], |row| row.get(0))
-            .optional()?
-            .ok_or_else(ApiError::not_found)?;
-        if voided {
-            return Err(ApiError::conflict("already_voided"));
-        }
-        db.execute(&format!("UPDATE {} SET voided = 1 WHERE id = ?1", kind.table()), [id])?;
-        match kind {
-            Kind::Purchase => take_back_goods(db, session, id)?,
-            Kind::Receipt => owe_again(db, id)?,
-            Kind::Expense => {}
-        }
-        db.execute(
-            "INSERT INTO voids (kind, ref_id, user_id, reason, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![kind.name(), id, session.user_id, reason, clock::now()],
-        )?;
+        undo(db, session, kind, id, &reason)?;
         Ok(json!({ "id": id, "voided": true }))
     })
     .await
+}
+
+pub fn undo_purchase(db: &Connection, session: &Session, id: i64, reason: &str) -> ApiResult<()> {
+    undo(db, session, Kind::Purchase, id, reason)
+}
+
+fn undo(db: &Connection, session: &Session, kind: Kind, id: i64, reason: &str) -> ApiResult<()> {
+    let voided: bool = db
+        .query_row(
+            &format!("SELECT voided FROM {} WHERE id = ?1", kind.table()),
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .ok_or_else(ApiError::not_found)?;
+    if voided {
+        return Err(ApiError::conflict("already_voided"));
+    }
+    db.execute(
+        &format!("UPDATE {} SET voided = 1 WHERE id = ?1", kind.table()),
+        [id],
+    )?;
+    match kind {
+        Kind::Purchase => take_back_goods(db, session, id)?,
+        Kind::Receipt => owe_again(db, id)?,
+        Kind::Expense => {}
+    }
+    db.execute(
+        "INSERT INTO voids (kind, ref_id, user_id, reason, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![kind.name(), id, session.user_id, reason, clock::now()],
+    )?;
+    Ok(())
 }
 
 /// Puts the money back on the customer's account.

@@ -11,6 +11,7 @@ use crate::auth::Session;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::purchases::unit_cost;
+use crate::rights::Right;
 use crate::sales::checked_date;
 
 #[derive(Deserialize)]
@@ -31,8 +32,8 @@ const RECEIPTS: &str = "SELECT v.id, v.number, v.business_date AS date, v.sale_i
 
 const PURCHASES: &str = "SELECT v.id, v.number, v.business_date AS date, v.supplier_id,
         p.name AS supplier, p.phone AS supplier_phone, v.goods_cents + v.discount_cents AS subtotal_cents,
-        v.discount_cents, v.goods_cents, v.freight_cents, v.voided
-    FROM purchases v JOIN suppliers p ON p.id = v.supplier_id";
+        v.discount_cents, v.goods_cents, v.freight_cents, v.voided, v.remark, u.username AS entered_by
+    FROM purchases v JOIN suppliers p ON p.id = v.supplier_id JOIN users u ON u.id = v.user_id";
 
 const EXPENSES: &str = "SELECT v.id, v.number, v.business_date AS date, v.category, v.note,
         v.amount_cents, v.voided
@@ -68,6 +69,13 @@ pub fn object(row: &Row) -> rusqlite::Result<Value> {
     Ok(Value::Object(fields))
 }
 
+/// Whose vouchers this person is limited to. Other people's purchases also show costs.
+fn only_own(session: &Session, select: &str) -> Option<i64> {
+    let everyones =
+        session.may(Right::SeeAllVouchers) && (select != PURCHASES || session.may(Right::SeeCosts));
+    session.only_own(everyones)
+}
+
 async fn list(
     app: App,
     session: Session,
@@ -83,12 +91,19 @@ async fn list(
             let to = checked_date(filter.to.as_deref(), today)?;
             let sql = format!(
                 "{select} WHERE v.shop_id = ?1 AND v.business_date BETWEEN ?2 AND ?3 AND v.id < ?4
+                   AND (?5 IS NULL OR v.user_id = ?5)
                  ORDER BY v.id DESC LIMIT 100"
             );
             let rows: Vec<Value> = db
                 .prepare_cached(&sql)?
                 .query_map(
-                    params![shop, from, to, filter.before_id.unwrap_or(i64::MAX)],
+                    params![
+                        shop,
+                        from,
+                        to,
+                        filter.before_id.unwrap_or(i64::MAX),
+                        only_own(&session, select)
+                    ],
                     object,
                 )?
                 .collect::<Result<_, _>>()?;
@@ -146,9 +161,17 @@ fn visible(
         .readable_shop(Some(shop))
         .map_err(|_| ApiError::not_found())?;
     db.prepare_cached(&format!(
-        "{select} WHERE v.id = ?1 AND v.business_date >= ?2"
+        "{select} WHERE v.id = ?1 AND v.business_date >= ?2
+           AND (?3 IS NULL OR v.user_id = ?3)"
     ))?
-    .query_row(params![id, session.earliest_visible(db, shop)?], object)
+    .query_row(
+        params![
+            id,
+            session.earliest_visible(db, shop)?,
+            only_own(session, select)
+        ],
+        object,
+    )
     .optional()?
     .ok_or_else(ApiError::not_found)
 }

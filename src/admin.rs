@@ -1,12 +1,14 @@
 //! Owner-only setup: shops, staff and stock corrections.
 
 use std::collections::BTreeSet;
+use std::iter;
 
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::App;
@@ -18,8 +20,9 @@ use crate::links::Holder;
 use crate::money;
 use crate::parties::required;
 use crate::products::{self, Source};
+use crate::rights::{self, Rights};
 use crate::text;
-use crate::vouchers::{parse, post_once};
+use crate::vouchers::{parse, post_once, require_all};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,11 +32,21 @@ pub struct NewShop {
     history_days: Option<i64>,
     default_price_level: Option<i64>,
     scan_asks_qty: Option<bool>,
+    sell_without_stock: Option<bool>,
+}
+
+/// A shop's settings, checked and with nothing left open.
+struct ShopSettings {
+    code: String,
+    name: String,
+    days: i64,
+    level: i64,
+    asks: bool,
+    below_zero: bool,
 }
 
 impl NewShop {
-    /// Code, name, history days, default price level and scan setting, all checked.
-    fn checked(self) -> ApiResult<(String, String, i64, i64, bool)> {
+    fn checked(self) -> ApiResult<ShopSettings> {
         let days = self.history_days.unwrap_or(1);
         let level = self.default_price_level.unwrap_or(1);
         if !(1..=366).contains(&days) {
@@ -42,9 +55,14 @@ impl NewShop {
         if !(1..=5).contains(&level) {
             return Err(ApiError::invalid("invalid_price_level"));
         }
-        let code = text::code(&required(&self.code, "code_required")?).to_uppercase();
-        let name = required(&self.name, "name_required")?;
-        Ok((code, name, days, level, self.scan_asks_qty.unwrap_or(true)))
+        Ok(ShopSettings {
+            code: text::code(&required(&self.code, "code_required")?).to_uppercase(),
+            name: required(&self.name, "name_required")?,
+            days,
+            level,
+            asks: self.scan_asks_qty.unwrap_or(true),
+            below_zero: self.sell_without_stock.unwrap_or(true),
+        })
     }
 }
 
@@ -58,16 +76,17 @@ pub async fn update_shop(
     if input.history_days.is_none()
         || input.default_price_level.is_none()
         || input.scan_asks_qty.is_none()
+        || input.sell_without_stock.is_none()
     {
         return Err(ApiError::invalid("all_fields_required"));
     }
-    let (code, name, days, level, asks) = input.checked()?;
+    let new = input.checked()?;
     app.write_as(session, move |db, _| {
         // Old voucher numbers carry the code, so giving it away would repeat them.
         let in_use: bool = db.query_row(
             "SELECT EXISTS (SELECT 1 FROM counters c JOIN shops s ON s.id = c.shop_id
                                 WHERE s.id = ?1 AND s.code <> ?2)",
-            params![id, code],
+            params![id, new.code],
             |row| row.get(0),
         )?;
         if in_use {
@@ -75,9 +94,17 @@ pub async fn update_shop(
         }
         let changed = db.execute(
             "UPDATE shops SET code = ?2, name = ?3, history_days = ?4, default_price_level = ?5,
-                    scan_asks_qty = ?6
+                    scan_asks_qty = ?6, sell_without_stock = ?7
                  WHERE id = ?1",
-            params![id, code, name, days, level, asks],
+            params![
+                id,
+                new.code,
+                new.name,
+                new.days,
+                new.level,
+                new.asks,
+                new.below_zero
+            ],
         )?;
         if changed == 0 {
             return Err(ApiError::not_found());
@@ -93,12 +120,20 @@ pub async fn create_shop(
     Json(input): Json<NewShop>,
 ) -> ApiResult<Json<Value>> {
     session.require_owner()?;
-    let (code, name, days, level, asks) = input.checked()?;
+    let new = input.checked()?;
     app.write_as(session, move |db, _| {
         db.execute(
-            "INSERT INTO shops (code, name, history_days, default_price_level, scan_asks_qty)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![code, name, days, level, asks],
+            "INSERT INTO shops (code, name, history_days, default_price_level, scan_asks_qty,
+                                    sell_without_stock)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                new.code,
+                new.name,
+                new.days,
+                new.level,
+                new.asks,
+                new.below_zero
+            ],
         )?;
         Ok(Json(json!({ "id": db.last_insert_rowid() })))
     })
@@ -110,7 +145,7 @@ pub async fn list_shops(State(app): State<App>, _: Session) -> ApiResult<Json<Va
         .read(|db| {
             let rows: Vec<Value> = db
                 .prepare_cached(
-                    "SELECT id, code, name, history_days, default_price_level, scan_asks_qty
+                    "SELECT id, code, name, history_days, default_price_level, scan_asks_qty, sell_without_stock
                      FROM shops ORDER BY id",
                 )?
                 .query_map([], |row| {
@@ -121,6 +156,7 @@ pub async fn list_shops(State(app): State<App>, _: Session) -> ApiResult<Json<Va
                         "history_days": row.get::<_, i64>(3)?,
                         "default_price_level": row.get::<_, i64>(4)?,
                         "scan_asks_qty": row.get::<_, bool>(5)?,
+                        "sell_without_stock": row.get::<_, bool>(6)?,
                     }))
                 })?
                 .collect::<Result<_, _>>()?;
@@ -131,57 +167,65 @@ pub async fn list_shops(State(app): State<App>, _: Session) -> ApiResult<Json<Va
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct NewStaff {
+struct NewStaff {
     username: String,
     password: String,
     shop_ids: Vec<i64>,
-    #[serde(default)]
-    can_change_prices: bool,
-    #[serde(default)]
-    can_type_prices: bool,
-    #[serde(default)]
-    can_take_old_returns: bool,
-    /// Left out: allowed.
-    can_discount: Option<bool>,
+}
+
+/// Splits a request into its rights and the rest.
+fn with_rights<T: DeserializeOwned>(mut body: Value) -> ApiResult<(T, Rights)> {
+    let fields = body
+        .as_object_mut()
+        .ok_or_else(|| ApiError::invalid("invalid_request"))?;
+    let rights = Rights::take_from(fields)?;
+    Ok((parse(&body)?, rights))
+}
+
+fn save_rights(db: &Connection, user: i64, rights: &Rights) -> ApiResult<()> {
+    let columns: Vec<String> = rights::names()
+        .enumerate()
+        .map(|(index, name)| format!("{name} = ?{}", index + 2))
+        .collect();
+    let sql = format!("UPDATE users SET {} WHERE id = ?1", columns.join(", "));
+    let values = rights.values().iter().map(|allowed| i64::from(*allowed));
+    db.execute(&sql, params_from_iter(iter::once(user).chain(values)))?;
+    Ok(())
 }
 
 pub async fn create_staff(
     State(app): State<App>,
     session: Session,
-    Json(input): Json<NewStaff>,
+    Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     session.require_owner()?;
+    let (input, rights): (NewStaff, _) = with_rights(body)?;
     let username = required(&input.username, "username_required")?.to_lowercase();
     let password = input.password;
     let hash = password_job(&app, move || hash_password(&password)).await?;
     app.write_as(session, move |db, _| {
+        db.execute(
+            "INSERT INTO users (username, password_hash, role) VALUES (?1, ?2, 'staff')",
+            [username, hash],
+        )?;
+        let id = db.last_insert_rowid();
+        save_rights(db, id, &rights)?;
+        for shop in BTreeSet::from_iter(input.shop_ids) {
             db.execute(
-                "INSERT INTO users (username, password_hash, role, can_change_prices, can_type_prices, can_take_old_returns, can_discount)
-                 VALUES (?1, ?2, 'staff', ?3, ?4, ?5, ?6)",
-                params![username, hash, input.can_change_prices, input.can_type_prices, input.can_take_old_returns,
-                    input.can_discount.unwrap_or(true)],
+                "INSERT INTO user_shops (user_id, shop_id) VALUES (?1, ?2)",
+                [id, shop],
             )?;
-            let id = db.last_insert_rowid();
-            for shop in BTreeSet::from_iter(input.shop_ids) {
-                db.execute(
-                    "INSERT INTO user_shops (user_id, shop_id) VALUES (?1, ?2)",
-                    [id, shop],
-                )?;
-            }
-            Ok(Json(json!({ "id": id })))
-        })
-        .await
+        }
+        Ok(Json(json!({ "id": id })))
+    })
+    .await
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct StaffUpdate {
+struct StaffUpdate {
     user_id: i64,
     shop_ids: Vec<i64>,
-    can_change_prices: bool,
-    can_type_prices: bool,
-    can_take_old_returns: bool,
-    can_discount: bool,
     active: bool,
 }
 
@@ -189,25 +233,21 @@ pub struct StaffUpdate {
 pub async fn update_staff(
     State(app): State<App>,
     session: Session,
-    Json(input): Json<StaffUpdate>,
+    Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     session.require_owner()?;
+    // A right that is missing here must not quietly fall back to its default.
+    require_all(&body, &rights::names().collect::<Vec<_>>())?;
+    let (input, rights): (StaffUpdate, _) = with_rights(body)?;
     app.write_as(session, move |db, _| {
         let changed = db.execute(
-            "UPDATE users SET can_change_prices = ?2, active = ?3, can_type_prices = ?4,
-                     can_take_old_returns = ?5, can_discount = ?6 WHERE id = ?1 AND role = 'staff'",
-            params![
-                input.user_id,
-                input.can_change_prices,
-                input.active,
-                input.can_type_prices,
-                input.can_take_old_returns,
-                input.can_discount
-            ],
+            "UPDATE users SET active = ?2 WHERE id = ?1 AND role = 'staff'",
+            params![input.user_id, input.active],
         )?;
         if changed == 0 {
             return Err(ApiError::not_found());
         }
+        save_rights(db, input.user_id, &rights)?;
         if !input.active {
             db.execute("DELETE FROM sessions WHERE user_id = ?1", [input.user_id])?;
         }
@@ -228,20 +268,18 @@ pub async fn list_staff(State(app): State<App>, session: Session) -> ApiResult<J
     app.db
         .read(|db| {
             let mut staff: Vec<Value> = db
-                .prepare(
-                    "SELECT id, username, can_change_prices, can_type_prices, active, can_take_old_returns, can_discount
-                     FROM users WHERE role = 'staff' ORDER BY username",
-                )?
+                .prepare_cached(&format!(
+                    "SELECT id, username, active, {} FROM users WHERE role = 'staff' ORDER BY username",
+                    *rights::COLUMNS
+                ))?
                 .query_map([], |row| {
-                    Ok(json!({
+                    let mut person = json!({
                         "id": row.get::<_, i64>(0)?,
                         "username": row.get::<_, String>(1)?,
-                        "can_change_prices": row.get::<_, bool>(2)?,
-                        "can_type_prices": row.get::<_, bool>(3)?,
-                        "active": row.get::<_, bool>(4)?,
-                        "can_take_old_returns": row.get::<_, bool>(5)?,
-                        "can_discount": row.get::<_, bool>(6)?,
-                    }))
+                        "active": row.get::<_, bool>(2)?,
+                    });
+                    Rights::from_row(row, 3)?.show(&mut person);
+                    Ok(person)
                 })?
                 .collect::<Result<_, _>>()?;
             for person in &mut staff {
@@ -402,7 +440,7 @@ fn post_adjustment(db: &Connection, session: &Session, input: &Adjustment) -> Ap
         products::stock_out(db, source, holder.id, pieces)?;
     }
     let (held, _) = products::on_hand(db, input.shop_id, holder.id)?;
-    Ok(json!({ "on_hand": held / holder.units }))
+    Ok(json!({ "on_hand": held.div_euclid(holder.units) }))
 }
 
 /// Creates the one owner account. Refuses if an owner already exists.

@@ -6,7 +6,9 @@ CREATE TABLE shops (
     history_days INTEGER NOT NULL DEFAULT 1 CHECK (history_days BETWEEN 1 AND 366),
     default_price_level INTEGER NOT NULL DEFAULT 1 CHECK (default_price_level BETWEEN 1 AND 5),
     -- 1 asks for the quantity after a scan. 0 adds one to the voucher at once.
-    scan_asks_qty INTEGER NOT NULL DEFAULT 1 CHECK (scan_asks_qty IN (0, 1))
+    scan_asks_qty INTEGER NOT NULL DEFAULT 1 CHECK (scan_asks_qty IN (0, 1)),
+    -- 1 lets a sale take stock below zero. 0 refuses it, so that staff look at the shelf.
+    sell_without_stock INTEGER NOT NULL DEFAULT 1 CHECK (sell_without_stock IN (0, 1))
 ) STRICT;
 
 CREATE TABLE users (
@@ -22,7 +24,21 @@ CREATE TABLE users (
     can_take_old_returns INTEGER NOT NULL DEFAULT 0,
     active INTEGER NOT NULL DEFAULT 1,
     -- Give a discount or goods free of charge when selling.
-    can_discount INTEGER NOT NULL DEFAULT 1
+    can_discount INTEGER NOT NULL DEFAULT 1,
+    -- The rest are explained in rights.rs.
+    can_sell INTEGER NOT NULL DEFAULT 1,
+    can_purchase INTEGER NOT NULL DEFAULT 1,
+    can_correct_purchases INTEGER NOT NULL DEFAULT 1,
+    can_take_returns INTEGER NOT NULL DEFAULT 1,
+    can_transfer INTEGER NOT NULL DEFAULT 1,
+    can_enter_expenses INTEGER NOT NULL DEFAULT 1,
+    can_collect_debts INTEGER NOT NULL DEFAULT 1,
+    can_add_customers INTEGER NOT NULL DEFAULT 1,
+    can_see_all_vouchers INTEGER NOT NULL DEFAULT 0,
+    can_see_costs INTEGER NOT NULL DEFAULT 0,
+    can_see_other_shops_stock INTEGER NOT NULL DEFAULT 0,
+    can_see_totals INTEGER NOT NULL DEFAULT 0,
+    can_see_profit INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
 CREATE TABLE user_shops (
@@ -100,15 +116,27 @@ CREATE TABLE price_changes (
 
 CREATE INDEX price_changes_product ON price_changes(product_id, id);
 
+-- Below zero when more was sold than the computer knew of. The value is then what those
+-- goods were taken to cost, and is settled when goods come in.
 CREATE TABLE stock (
     shop_id INTEGER NOT NULL REFERENCES shops(id),
     product_id INTEGER NOT NULL REFERENCES products(id),
-    qty INTEGER NOT NULL CHECK (qty >= 0),
-    value_cents INTEGER NOT NULL CHECK (value_cents >= 0),
+    qty INTEGER NOT NULL,
+    value_cents INTEGER NOT NULL,
     PRIMARY KEY (shop_id, product_id),
-    CHECK (qty > 0 OR value_cents = 0)
+    CHECK (CASE WHEN qty > 0 THEN value_cents >= 0 WHEN qty = 0 THEN value_cents = 0 ELSE value_cents <= 0 END)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX stock_product ON stock(product_id);
+CREATE INDEX stock_below_zero ON stock(shop_id) WHERE qty < 0;
+
+-- What the newest goods that came in anywhere cost, kept for sales below zero.
+CREATE TABLE known_costs (
+    product_id INTEGER PRIMARY KEY REFERENCES products(id),
+    qty INTEGER NOT NULL CHECK (qty > 0),
+    value_cents INTEGER NOT NULL CHECK (value_cents >= 0),
+    -- 0 when they were free or worth nothing, and nothing better is known.
+    certain INTEGER NOT NULL CHECK (certain IN (0, 1))
+) STRICT;
 
 CREATE TABLE stock_moves (
     id INTEGER PRIMARY KEY,
@@ -141,6 +169,7 @@ CREATE TABLE sales (
     paid_cents INTEGER NOT NULL DEFAULT 0,
     -- Discount on the whole voucher, already taken off the total.
     discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (discount_cents >= 0),
+    remark TEXT,
     CHECK (paid_cents BETWEEN 0 AND total_cents - returned_cents)
 ) STRICT;
 CREATE INDEX sales_shop_date ON sales(shop_id, business_date);
@@ -227,7 +256,8 @@ CREATE TABLE purchases (
     freight_cents INTEGER NOT NULL,
     voided INTEGER NOT NULL DEFAULT 0,
     -- Discount on the whole voucher, already taken off goods_cents.
-    discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (discount_cents >= 0)
+    discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (discount_cents >= 0),
+    remark TEXT
 ) STRICT;
 CREATE INDEX purchases_shop_date ON purchases(shop_id, business_date);
 
@@ -342,3 +372,14 @@ CREATE TABLE requests (
     response TEXT NOT NULL,
     created_at INTEGER NOT NULL
 ) STRICT, WITHOUT ROWID;
+
+-- Unfinished vouchers that someone set aside.
+CREATE TABLE parked (
+    id INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('sale', 'purchase')),
+    shop_id INTEGER NOT NULL REFERENCES shops(id),
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    created_at INTEGER NOT NULL,
+    body TEXT NOT NULL
+) STRICT;
+CREATE INDEX parked_owner ON parked(user_id, shop_id, kind);

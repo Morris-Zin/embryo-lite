@@ -1,3 +1,5 @@
+use std::sync::LazyLock;
+
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
 use axum::Json;
@@ -13,6 +15,7 @@ use crate::App;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::guesses::Client;
+use crate::rights::{self, Right, Rights};
 use crate::text;
 
 const SESSION_SECONDS: i64 = 16 * 60 * 60;
@@ -24,14 +27,11 @@ pub enum Role {
     Staff,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Session {
     pub user_id: i64,
     pub role: Role,
-    pub can_change_prices: bool,
-    pub can_type_prices: bool,
-    pub can_take_old_returns: bool,
-    pub can_discount: bool,
+    rights: Rights,
     shop_id: Option<i64>,
     token_hash: String,
 }
@@ -44,10 +44,7 @@ impl Session {
                 row.get(0)
             })?,
             role: Role::Owner,
-            can_change_prices: true,
-            can_type_prices: true,
-            can_take_old_returns: true,
-            can_discount: true,
+            rights: Rights::every(),
             shop_id: None,
             token_hash: String::new(),
         })
@@ -63,6 +60,22 @@ impl Session {
         } else {
             Err(ApiError::forbidden())
         }
+    }
+
+    pub fn may(&self, right: Right) -> bool {
+        self.rights.has(right)
+    }
+
+    pub fn require(&self, right: Right) -> ApiResult<()> {
+        match self.may(right) {
+            true => Ok(()),
+            false => Err(ApiError::missing_right(right.name())),
+        }
+    }
+
+    /// Whose vouchers this person may see: everyone's, or only their own.
+    pub fn only_own(&self, everyones: bool) -> Option<i64> {
+        (!everyones).then_some(self.user_id)
     }
 
     /// The shop this session posts vouchers for.
@@ -94,30 +107,33 @@ impl Session {
 
 impl Session {
     fn load(db: &Connection, token_hash: String) -> ApiResult<Self> {
-        db.prepare_cached(
-            "SELECT u.id, u.role, u.can_change_prices, u.can_type_prices, u.can_take_old_returns, s.shop_id,
-                    u.can_discount
-             FROM sessions s JOIN users u ON u.id = s.user_id
-             WHERE s.token_hash = ?1 AND s.expires_at > ?2 AND u.active = 1
-               AND (u.role = 'owner' OR EXISTS (
-                   SELECT 1 FROM user_shops a WHERE a.user_id = u.id AND a.shop_id = s.shop_id))",
-        )?
-        .query_row(params![token_hash, clock::now()], |row| {
-            let role: String = row.get(1)?;
-            let owner = role == "owner";
-            Ok(Session {
-                user_id: row.get(0)?,
-                role: if owner { Role::Owner } else { Role::Staff },
-                can_change_prices: owner || row.get(2)?,
-                can_type_prices: owner || row.get(3)?,
-                can_take_old_returns: owner || row.get(4)?,
-                shop_id: row.get(5)?,
-                can_discount: owner || row.get(6)?,
-                token_hash: token_hash.clone(),
+        static SELECT: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "SELECT u.id, u.role, s.shop_id, {}
+                 FROM sessions s JOIN users u ON u.id = s.user_id
+                 WHERE s.token_hash = ?1 AND s.expires_at > ?2 AND u.active = 1
+                   AND (u.role = 'owner' OR EXISTS (
+                       SELECT 1 FROM user_shops a WHERE a.user_id = u.id AND a.shop_id = s.shop_id))",
+                *rights::COLUMNS
+            )
+        });
+        db.prepare_cached(&SELECT)?
+            .query_row(params![token_hash, clock::now()], |row| {
+                let role: String = row.get(1)?;
+                let owner = role == "owner";
+                Ok(Session {
+                    user_id: row.get(0)?,
+                    role: if owner { Role::Owner } else { Role::Staff },
+                    rights: match owner {
+                        true => Rights::every(),
+                        false => Rights::from_row(row, 3)?,
+                    },
+                    shop_id: row.get(2)?,
+                    token_hash: token_hash.clone(),
+                })
             })
-        })
-        .optional()?
-        .ok_or_else(ApiError::unauthorized)
+            .optional()?
+            .ok_or_else(ApiError::unauthorized)
     }
 }
 
@@ -317,16 +333,15 @@ pub async fn me(State(app): State<App>, session: Session) -> ApiResult<Json<Valu
                 [session.user_id],
                 |row| row.get(0),
             )?;
-            Ok(Json(json!({
+            let mut me = json!({
                 "user_id": session.user_id,
                 "username": username,
                 "owner": session.is_owner(),
                 "shop_id": session.shop_id,
-                "can_change_prices": session.can_change_prices,
-                "can_type_prices": session.can_type_prices,
-                "can_take_old_returns": session.can_take_old_returns,
-                "can_discount": session.can_discount,
-            })))
+                "today": clock::text(clock::today()),
+            });
+            session.rights.show(&mut me);
+            Ok(Json(me))
         })
         .await
 }

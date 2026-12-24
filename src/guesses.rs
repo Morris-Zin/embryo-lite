@@ -123,6 +123,48 @@ impl Guesses {
     }
 }
 
+/// How often each person looked up a sale that someone else made.
+#[derive(Default)]
+pub struct Lookups {
+    recent: Mutex<HashMap<i64, Failures>>,
+}
+
+impl Lookups {
+    const PER_HOUR: u32 = 30;
+
+    /// Counts one lookup, or refuses it when there were too many.
+    pub fn count(&self, user: i64) -> ApiResult<()> {
+        self.add(user, 1)
+    }
+
+    /// Refuses when there were too many lookups, without counting one.
+    pub fn check(&self, user: i64) -> ApiResult<()> {
+        self.add(user, 0)
+    }
+
+    fn add(&self, user: i64, lookups: u32) -> ApiResult<()> {
+        let now = clock::now();
+        let mut recent = self.recent.lock().map_err(ApiError::internal)?;
+        let entry = recent
+            .entry(user)
+            .or_insert(Failures { count: 0, until: 0 });
+        if entry.until <= now {
+            *entry = Failures {
+                count: 0,
+                until: now + 60 * 60,
+            };
+        }
+        if entry.count >= Self::PER_HOUR {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_lookups",
+            ));
+        }
+        entry.count += lookups;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

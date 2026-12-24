@@ -1,7 +1,7 @@
 use axum::Json;
 use axum::extract::State;
 use axum::http::HeaderMap;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -11,8 +11,12 @@ use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::links::Holder;
 use crate::money;
+use crate::parked;
+use crate::parties::{optional, required};
 use crate::products::{self, Prices, Source};
+use crate::rights::Right;
 use crate::sales::{check_lines, line_amount, share_discount};
+use crate::voids;
 use crate::vouchers::{next_number, parse, post_once};
 
 #[derive(Deserialize)]
@@ -26,6 +30,12 @@ struct NewPurchase {
     /// Taken off the goods of the whole voucher.
     #[serde(default)]
     discount_cents: i64,
+    remark: Option<String>,
+    /// The parked voucher that this one finishes.
+    parked_id: Option<i64>,
+    /// A wrong purchase that this one takes the place of, and why.
+    replaces_id: Option<i64>,
+    reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -84,6 +94,8 @@ struct Arrival {
     holder: i64,
     pieces: i64,
     landed: i64,
+    /// Nothing was paid for any of it.
+    free: bool,
 }
 
 fn arrivals(lines: &[Costed]) -> ApiResult<Vec<Arrival>> {
@@ -94,11 +106,13 @@ fn arrivals(lines: &[Costed]) -> ApiResult<Vec<Arrival>> {
             Some(seen) => {
                 seen.pieces = money::check_qty(seen.pieces + pieces)?;
                 seen.landed += landed;
+                seen.free &= line.net() == 0;
             }
             None => merged.push(Arrival {
                 holder: line.holder.id,
                 pieces,
                 landed,
+                free: line.net() == 0,
             }),
         }
     }
@@ -200,9 +214,10 @@ fn manual_freight(lines: &[NewPurchaseLine]) -> ApiResult<Option<Vec<i64>>> {
 /// Shows the freight split and landed costs beside current prices. Saves nothing.
 pub async fn preview(
     State(app): State<App>,
-    _: Session,
+    session: Session,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
+    session.require(Right::Purchase)?;
     let input: NewPurchase = parse(&body)?;
     app.db
         .read(move |db| {
@@ -248,8 +263,31 @@ pub async fn create(
     .await
 }
 
+/// Staff may correct what they entered themselves, on the same day. The owner always may.
+fn check_correctable(db: &Connection, session: &Session, shop: i64, id: i64) -> ApiResult<()> {
+    session.require(Right::CorrectPurchases)?;
+    let (made_in, user, date): (i64, i64, String) = db
+        .prepare_cached("SELECT shop_id, user_id, business_date FROM purchases WHERE id = ?1")?
+        .query_row([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .optional()?
+        .ok_or_else(ApiError::not_found)?;
+    if made_in != shop || !session.is_owner() && user != session.user_id {
+        return Err(ApiError::not_found());
+    }
+    if !session.is_owner() && date != clock::text(clock::today()) {
+        return Err(ApiError::conflict("too_late"));
+    }
+    Ok(())
+}
+
 fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> ApiResult<Value> {
+    session.require(Right::Purchase)?;
     let shop = session.shop()?;
+    if let Some(replaced) = input.replaces_id {
+        check_correctable(db, session, shop, replaced)?;
+    }
+    parked::finish(db, session, parked::Kind::Purchase, input.parked_id)?;
+    let remark = optional(input.remark.as_deref(), 500)?;
     let lines = cost_lines(db, input)?;
     let arrivals = arrivals(&lines)?;
     let subtotal = money::sum(lines.iter().map(|line| line.amount))?;
@@ -258,10 +296,10 @@ fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> Api
     let number = next_number(db, shop, "P")?;
     db.execute(
         "INSERT INTO purchases (number, shop_id, supplier_id, user_id, business_date, goods_cents, freight_cents,
-                                discount_cents)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                                discount_cents, remark)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![number, shop, input.supplier_id, session.user_id, date, goods, input.freight_cents,
-                input.discount_cents],
+                input.discount_cents, remark],
     )?;
     let id = db.last_insert_rowid();
     let source = Source {
@@ -294,11 +332,26 @@ fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> Api
         ])?;
     }
     for arrival in &arrivals {
-        products::stock_in(db, source, arrival.holder, arrival.pieces, arrival.landed)?;
+        products::stock_in_at(
+            db,
+            source,
+            arrival.holder,
+            arrival.pieces,
+            arrival.landed,
+            !arrival.free,
+        )?;
     }
     for (line, asked) in lines.iter().zip(&input.lines) {
         products::set_prices(db, session, line.product, &asked.new_prices)?;
         products::set_prices(db, session, line.holder.id, &asked.base_new_prices)?;
+    }
+    if let Some(replaced) = input.replaces_id {
+        // The right goods are in first, so the wrong ones can go even if some were sold.
+        let reason = required(
+            input.reason.as_deref().unwrap_or_default(),
+            "reason_required",
+        )?;
+        voids::undo_purchase(db, session, replaced, &reason)?;
     }
     Ok(json!({
         "id": id, "number": number, "subtotal_cents": subtotal,

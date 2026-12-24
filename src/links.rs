@@ -15,6 +15,7 @@ use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::money;
 use crate::products::{self, Source};
+use crate::rights::Right;
 
 const MAX_UNITS: i64 = 10_000;
 
@@ -66,9 +67,7 @@ pub async fn update(
     Json(link): Json<Option<Link>>,
 ) -> ApiResult<Json<Value>> {
     app.write_as(session, move |db, session| {
-        if !session.can_change_prices {
-            return Err(ApiError::missing_right("can_change_prices"));
-        }
+        session.require(Right::ChangePrices)?;
         let now = Holder::of(db, id).map_err(|_| ApiError::not_found())?;
         let replaced = match link {
             Some(link) => set(db, session, id, link.base_product_id, link.units)?,
@@ -140,7 +139,7 @@ fn turn_into_pieces(
     units: i64,
 ) -> ApiResult<()> {
     let held: Vec<(i64, i64)> = db
-        .prepare_cached("SELECT shop_id, qty FROM stock WHERE product_id = ?1 AND qty > 0")?
+        .prepare_cached("SELECT shop_id, qty FROM stock WHERE product_id = ?1 AND qty <> 0")?
         .query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
     let date = clock::text(clock::today());
@@ -152,9 +151,15 @@ fn turn_into_pieces(
             kind: "opening",
             ref_id: None,
         };
-        let pieces = Holder { id: base, units }.pieces(qty)?;
-        let cost = products::stock_out(db, source, id, qty)?;
-        products::stock_in(db, source, base, pieces, cost)?;
+        let pieces = Holder { id: base, units }.pieces(qty.abs())?;
+        if qty > 0 {
+            let cost = products::stock_out(db, source, id, qty)?;
+            products::stock_in(db, source, base, pieces, cost)?;
+        } else {
+            // Packs that were sold without being there now come out of the pieces.
+            let cost = products::stock_out_below_zero(db, source, base, pieces)?;
+            products::stock_in(db, source, id, -qty, cost)?;
+        }
     }
     Ok(())
 }
@@ -184,7 +189,7 @@ pub fn show(db: &Connection, shop: Option<i64>, product: &mut Value) -> ApiResul
         .transpose()?
         .map(|held| held.0);
     // Only full packs. The loose pieces are sold under their own code.
-    product["stock_here"] = json!(held.map(|pieces| pieces / holder.units));
+    product["stock_here"] = json!(held.map(|pieces| pieces.div_euclid(holder.units)));
     let fields = |row: &rusqlite::Row| {
         Ok(json!({
             "id": row.get::<_, i64>(0)?,
