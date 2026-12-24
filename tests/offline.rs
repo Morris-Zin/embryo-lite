@@ -490,11 +490,23 @@ async fn the_owner_hears_of_late_missing_and_repacked_sales() {
     let missing = t.get(owner, "/offline-missing").await;
     assert_eq!(gaps(&missing), [(3, 3), (6, 6)]);
     let path = format!("/offline-missing/{}/seen", missing[0]["pass_id"]);
-    t.ok(owner, "POST", &path, Value::Null).await;
-    assert_eq!(t.get(owner, "/offline-missing").await, json!([]));
-    t.record(&pass, pens(i64::MAX, 1)).await;
+    // Slip 10 arrives while the owner is reading, so 8 and 9 were not on the screen.
+    t.record(&pass, pens(10, 1)).await;
+    t.ok(owner, "POST", &path, json!({ "last": 6 })).await;
     let missing = t.get(owner, "/offline-missing").await;
-    assert_eq!(gaps(&missing), [(8, i64::MAX - 1)]);
+    assert_eq!(gaps(&missing), [(8, 9)]);
+    t.ok(owner, "POST", &path, json!({ "last": i64::MAX }))
+        .await;
+    t.ok(owner, "POST", &path, json!({ "last": 3 })).await;
+    assert_eq!(t.get(owner, "/offline-missing").await, json!([]));
+    t.record(&pass, pens(12, 1)).await;
+    let missing = t.get(owner, "/offline-missing").await;
+    assert_eq!(gaps(&missing), [(11, 11)]);
+    // One number far away would hide every gap before it.
+    for far in [i64::MAX, 1_013] {
+        t.refused(&pass.token, pens(far, 1), 422, "invalid_request")
+            .await;
+    }
 
     // Written into an earlier day, whoever says so and whatever the time is said to be.
     let old = t.pass(CLERK).await;

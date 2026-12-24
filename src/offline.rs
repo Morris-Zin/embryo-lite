@@ -25,6 +25,8 @@ use crate::vouchers::{Sent, parse};
 
 /// How far a computer's clock may be off before the owner hears of it.
 const CLOCK_OFF: u64 = 10 * 60;
+/// Nobody makes so many sales in one day without any of them arriving.
+const MOST_MISSING: i64 = 1_000;
 
 pub async fn pass(State(app): State<App>, session: Session) -> ApiResult<Json<Value>> {
     session.require(Right::Sell)?;
@@ -177,6 +179,14 @@ impl Slip<'_> {
                  WHERE id = $1 AND user_id = $2 AND shop_id = $3 AND kind = 'sale'",
                 params![parked, session.user_id, session.shop()?],
             )?;
+        }
+        let last: i64 = db.query_one(
+            "SELECT COALESCE(MAX(place), 0) FROM offline_sales WHERE pass_id = $1",
+            [self.pass.id],
+            |row| row.get(0),
+        )?;
+        if self.sale.place - last > MOST_MISSING {
+            return Err(ApiError::invalid("invalid_request"));
         }
         let when = When {
             at: self.sold_at,
@@ -493,20 +503,29 @@ pub async fn missing(State(app): State<App>, session: Session) -> ApiResult<Json
         .await
 }
 
-/// The owner knows of the slips of this pass that never came.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Shown {
+    /// The end of the last gap on the owner's screen.
+    last: i64,
+}
+
+/// The owner knows of the slips of this pass that never came, up to the last one shown.
 pub async fn missing_seen(
     State(app): State<App>,
     session: Session,
     Path(id): Path<i64>,
+    Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     session.require_owner()?;
+    let shown: Shown = parse(&body)?;
     app.write_as(session, move |db, session| {
         session.require_owner()?;
         let changed = db.execute(
-            "UPDATE offline_passes SET missing_seen =
-                 COALESCE((SELECT MAX(place) FROM offline_sales WHERE pass_id = $1), 0)
+            "UPDATE offline_passes SET missing_seen = GREATEST(missing_seen, LEAST($2,
+                 (SELECT COALESCE(MAX(place), 0) FROM offline_sales WHERE pass_id = $1)))
              WHERE id = $1",
-            [id],
+            params![id, shown.last],
         )?;
         match changed {
             0 => Err(ApiError::not_found()),

@@ -733,7 +733,7 @@ fn routes(world: &World) -> Vec<Line> {
             "/offline-missing/{pass_id}/seen",
             Owner,
             "/offline-missing/1/seen",
-            null.clone(),
+            json!({ "last": 1 }),
         ),
         ("GET", "/receipts", SignedIn, "", null.clone()),
         (
