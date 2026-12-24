@@ -502,3 +502,49 @@ async fn a_backup_has_every_photo_once_and_brings_it_back() {
     fs::write(file.unwrap().path(), jpeg(9, 9, 9)).unwrap();
     assert_eq!(restore().unwrap(), (0, 1));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn faces_are_for_the_door_and_photos_taken_there_for_the_manager() {
+    let shops = Shops::open().await;
+    let setup = shops.setup();
+    let person = json!({ "name": "Someone", "shop_id": 1, "joined": "2020-01-01" });
+    setup.ok(&shops.owner, "POST", "/people", person).await;
+    let card = json!({ "card": "the card of person 1" });
+    setup.ok(&shops.owner, "PUT", "/people/1/badge", card).await;
+    let shown = json!({ "badge": "the card of person 1" });
+    let face = shops
+        .photo(&shops.owner, "/photos?for=person&of=1", 1)
+        .await;
+    let looked = setup.ok(&shops.clerk, "POST", "/attendance/look", shown);
+    assert_eq!(looked.await["person"]["photo"], face);
+    let face = format!("/photos/{face}/small");
+    assert_eq!(shops.status(&shops.clerk, "GET", &face).await, 200);
+
+    // It was scanned while the server was away, and the photo comes after it.
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    let late = json!({ "action": "come", "badge": "the card of person 1", "at": now - 60,
+                       "clock_sure": true });
+    let late = id(&setup
+        .ok(&shops.clerk, "POST", "/attendance/late", late)
+        .await);
+    let of = format!("/photos?for=late_scan&of={late}");
+    let door = shops.photo(&shops.clerk, &of, 2).await;
+    let (status, _) = shops.send(&shops.neighbour, &of, jpeg(3, 800, 600)).await;
+    assert_ne!(status, 200);
+    let list = "/attendance/late";
+    let waiting = setup.ok(&shops.owner, "GET", list, Value::Null).await;
+    assert_eq!(waiting[0]["photo"], door);
+    let answer = format!("/attendance/late/{late}/answer");
+    let yes = json!({ "allow": true });
+    setup.ok(&shops.owner, "POST", &answer, yes).await;
+    let days = setup.ok(&shops.owner, "GET", "/people/1/attendance", Value::Null);
+    let days = days.await;
+    let event = &days[0]["events"][0];
+    assert_eq!(
+        (&event["kind"], &event["photo"]),
+        (&json!("late_came"), &json!(door))
+    );
+    let door = format!("/photos/{door}");
+    assert_eq!(shops.status(&shops.owner, "GET", &door).await, 200);
+    assert_eq!(shops.status(&shops.colleague, "GET", &door).await, 404);
+}

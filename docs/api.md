@@ -286,7 +286,8 @@ Every request needs the usual sign-in, also for the picture itself: a number alo
 | `product` | Everyone sees it. Adding needs `can_change_prices`. The first one becomes the product's `photo_url`, as `photos/{id}`. A `photo_url` can also be an `https://` address somewhere else |
 | `sale`, `receipt`, `return`, `purchase`, `purchase_return`, `supplier_payment`, `expense`, `cash_move` | Whoever sees the voucher |
 | `transfer`, `arrival`, `owed`, `order`, `delivery`, `stock_check` | Whoever has the right for that work, in that shop |
-| `attendance` | An event of a day's record. `can_manage_people` sees it. Whoever scanned the badge can add it, until the next day |
+| `attendance` | An event of a day's record, by the `event_id` of the scan. `can_manage_people` sees it. Whoever scanned the badge can add it, until the next day |
+| `late_scan` | The same for a badge that was scanned while the server was away. Once a manager agrees, its photos belong to that day |
 | `person` | A face. `can_record_attendance` or `can_manage_people` sees it in every shop. Adding needs `can_manage_people` |
 
 Sending the same photo again gives the same `id`, so it needs no `Idempotency-Key`. A request may take 60 seconds. 503 `busy` means that many photos are arriving at once: send it again.
@@ -590,20 +591,27 @@ People are everyone who works in the shops. Most have no account. They move betw
 
 | Route | Notes |
 |---|---|
-| `GET /people` | Needs `can_manage_people`. Everyone in every shop. Only the owner gets `monthly_pay_cents` |
+| `GET /people` | Needs `can_manage_people`. Everyone in every shop, each with the newest `photo` of their face. Only the owner gets `monthly_pay_cents` |
 | `POST /people` **key**, `PUT /people/{id}` | Owner. `name`, `shop_id`, `joined`, `monthly_pay_cents`, `active`. `PUT` needs all of them and `version` |
 | `POST /people/{id}/badge` | Needs `can_manage_people`. A new `badge`, to be printed as a QR code. It is told only once, and the old one stops working. Managers can do this for people who usually work in their shop |
+| `PUT /people/{id}/badge` | Needs `can_manage_people`. `card` is what the code on a card says that they already carry, 16 to 200 characters. It becomes their badge, and the one before stops working. `card_in_use` when it is somebody else's |
 | `GET /shops/{id}/hours`, `PUT /shops/{id}/hours` | `start` and `end`, such as `08:00`, or both `null`. Reading them needs `can_manage_people`. Only the owner changes them |
+| `POST /attendance/look` | Needs `can_record_attendance`. Whose `badge` this is, to show the name before anything is written down: `person` with `name` and `photo`, their `status` today as in the list below, `shop`, `came_at`, `left_at`, `asked_at`, `has_to_ask` when leaving here now needs a manager, and `now`, the server's time. Who has `can_manage_people` can send `person_id` instead |
 | `POST /attendance/scan` **key** | Needs `can_record_attendance`. `action` is `come` or `leave`, with the scanned `badge`. Who has `can_manage_people` can send `person_id` instead |
+| `POST /attendance/late` **key** | Needs `can_record_attendance`. A badge that was scanned while the server was away: `action`, `badge`, the time `at`, and `clock_sure` if the computer's clock was compared with the server's and did not move since. Up to 7 days old, or `invalid_time`. It counts once a manager agrees |
+| `GET /attendance/today` | Needs `can_record_attendance`. The same as `GET /attendance` for today in the caller's shop, without the photos that were taken at the door |
 | `GET /attendance/waiting` | Needs `can_manage_people`, as all routes below. Who asked to leave. The owner sees every shop |
 | `POST /attendance/{id}/answer` | `allow`, `note` |
-| `GET /attendance?date=&shop_id=` | One day in one shop: who came there, and who usually works there and has no record. `status` is `here`, `asked`, `left`, `absent` or `none` |
-| `GET /people/{id}/attendance?from=&to=` | Every day of one person, each with its `events`. For someone who usually works elsewhere, a manager sees only the days in their own shop |
+| `GET /attendance?date=&shop_id=` | One day in one shop: who came there, and who usually works there and has no record. `status` is `here`, `asked`, `left`, `absent` or `none`. `photo` is their face, `came_photo` and `left_photo` were taken at the door, and `start` and `end` are the shop's working hours |
+| `GET /attendance/late` | Late scans that nobody has answered, the oldest first, each with `photo`. The owner sees every shop |
+| `POST /attendance/late/{id}/answer` | `allow`. Agreeing writes the scan into its day, and allows that it was early when they left. `already_here`, `not_here` or `already_left` when it does not fit that day |
+| `GET /attendance/days?from=&to=&shop_id=` | Everyone who usually works in the shop, each with their `days`, for a month on one page. `open` lists the days on which anybody came to that shop |
+| `GET /people/{id}/attendance?from=&to=` | Every day of one person, each with its `events` and the `photo` of each. For someone who usually works elsewhere, a manager sees only the days in their own shop |
 | `POST /attendance/absences` **key** | `absences`, each with `person_id` and `dates`. A day that has a record keeps it |
 | `PUT /attendance` | Corrects a day: `person_id`, `date`, `shop_id`, `came_at`, `left_at`, `reason`. `left_at` can be until 06:00 of the next day. Both times `null` means absent |
 | `GET /attendance/summary?from=&to=&shop_id=` | For each person `present`, `absent`, `never_left` and `minutes` worked. Starts with this month |
 
-Times are in seconds since 1970, dates are the shops' days. Everyone has one record a day, in the shop where they came in. The answer to a scan has the `person`, the time `at`, and a `status`:
+Times are in seconds since 1970, dates are the shops' days. Everyone has one record a day, in the shop where they came in. The answer to a scan has the `person`, the time `at`, the `event_id` to which a photo can be added, or `null` when nothing was written down, and a `status`:
 
 | `status` | Meaning |
 |---|---|

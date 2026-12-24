@@ -67,6 +67,7 @@ pub enum Kind {
     Delivery,
     StockCheck,
     Attendance,
+    LateScan,
     Person,
 }
 
@@ -209,6 +210,17 @@ const RULES: &[Rule] = &[
         )
     },
     Rule {
+        // The day it arrived here.
+        day: "(to_timestamp(v.created_at) AT TIME ZONE 'Asia/Yangon')::DATE",
+        title: "(SELECT p.name FROM people p WHERE p.id = v.person_id)",
+        ..work(
+            Kind::LateScan,
+            "late_scan",
+            "late_scans",
+            &[Right::ManagePeople],
+        )
+    },
+    Rule {
         kind: Kind::Person,
         name: "person",
         table: "people",
@@ -314,7 +326,7 @@ impl Kind {
             Self::Person => session.require(Right::ManagePeople)?,
             // Whoever scans may not see the list of who came when, but the camera belongs to
             // the scan.
-            Self::Attendance if !session.may(Right::ManagePeople) => {
+            Self::Attendance | Self::LateScan if !session.may(Right::ManagePeople) => {
                 session.require(Right::RecordAttendance)?;
                 let (thing, _, maker) = self.load(db, id)?;
                 let now = thing.day.as_deref() >= Some(&*clock::window_start(2));
@@ -610,12 +622,17 @@ pub fn is_address(text: &str) -> bool {
 
 /// A corrected voucher shows the same paper as the one it replaces.
 pub fn replaced(db: &Connection, kind: Kind, old: i64, new: i64) -> ApiResult<()> {
+    passed_on(db, (kind, old), (kind, new))
+}
+
+/// What came out of something else shows its photos too.
+pub fn passed_on(db: &Connection, from: (Kind, i64), to: (Kind, i64)) -> ApiResult<()> {
     db.execute(
         "INSERT INTO photo_links (photo_id, kind, of_id, shop_id, business_date, added_at, added_by)
-         SELECT photo_id, kind, $3, shop_id, business_date, added_at, added_by FROM photo_links
+         SELECT photo_id, $4, $3, shop_id, business_date, added_at, added_by FROM photo_links
          WHERE kind = $1 AND of_id = $2 AND removed_at IS NULL ORDER BY id
          ON CONFLICT DO NOTHING",
-        params![kind.rule().name, old, new],
+        params![from.0.rule().name, from.1, to.1, to.0.rule().name],
     )?;
     Ok(())
 }

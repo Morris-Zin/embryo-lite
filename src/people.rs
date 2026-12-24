@@ -4,7 +4,7 @@
 //! People move between shops from day to day. Their own shop is only where they usually are.
 //! A day has one record per person, in the shop where they came in.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -30,6 +30,12 @@ use crate::vouchers::{Edit, Replaced, parse, post_once, require_all};
 const MOST_DAYS: i64 = 366;
 /// Until this minute of the day, whoever leaves still ends the day before.
 const NIGHT_ENDS: i64 = 6 * 60;
+/// The newest photo of the person `p`.
+const FACE: &str = "(SELECT l.photo_id FROM photo_links l
+    WHERE l.kind = 'person' AND l.of_id = p.id AND l.removed_at IS NULL
+    ORDER BY l.id DESC LIMIT 1)";
+/// The characters of a card that somebody already carries. A shorter one could be guessed.
+const CARD: std::ops::RangeInclusive<usize> = 16..=200;
 /// Absences that can be written down at once.
 const MOST_ABSENCES: usize = 10_000;
 
@@ -49,14 +55,14 @@ pub async fn list(State(app): State<App>, session: Session) -> ApiResult<Json<Va
     session.require(Right::ManagePeople)?;
     app.db
         .read(move |db| {
-            let mut people: Vec<Value> = db.query(
+            let sql = format!(
                 "SELECT p.id, p.name, p.shop_id, s.name AS shop, p.joined, p.monthly_pay_cents,
-                        p.badge_hash IS NOT NULL AS has_badge, p.active, p.version
+                        p.badge_hash IS NOT NULL AS has_badge, p.active, p.version,
+                        {FACE} AS photo
                  FROM people p JOIN shops s ON s.id = p.shop_id
-                 ORDER BY p.active DESC, p.shop_id, p.name, p.id",
-                (),
-                object,
-            )?;
+                 ORDER BY p.active DESC, p.shop_id, p.name, p.id"
+            );
+            let mut people: Vec<Value> = db.query(&sql, (), object)?;
             if !session.is_owner() {
                 for person in &mut people {
                     person
@@ -170,8 +176,52 @@ pub async fn new_badge(
     Ok(Json(json!({ "badge": badge })))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Card {
+    /// What its code says.
+    card: String,
+}
+
+/// Lets a card that somebody already carries be their badge, so that no new one is printed.
+/// The badge before it stops working.
+pub async fn use_card(
+    State(app): State<App>,
+    session: Session,
+    Path(id): Path<i64>,
+    Json(input): Json<Card>,
+) -> ApiResult<Json<Value>> {
+    session.require(Right::ManagePeople)?;
+    let card = input.card.trim();
+    if !CARD.contains(&card.chars().count()) {
+        return Err(ApiError::invalid("invalid_card"));
+    }
+    let hash = auth::token_hash(card);
+    app.write_as(session, move |db, session| {
+        session.require(Right::ManagePeople)?;
+        let taken: Option<i64> = db.query_opt(
+            "SELECT id FROM people WHERE badge_hash = $1 AND id <> $2",
+            params![hash, id],
+            |row| row.get(0),
+        )?;
+        if taken.is_some() {
+            return Err(ApiError::conflict("card_in_use"));
+        }
+        let changed = db.execute(
+            "UPDATE people SET badge_hash = $2
+             WHERE id = $1 AND active AND ($3::BIGINT IS NULL OR shop_id = $3)",
+            params![id, hash, only_shop(session)?],
+        )?;
+        if changed == 0 {
+            return Err(ApiError::not_found());
+        }
+        Ok(Json(json!({ "id": id })))
+    })
+    .await
+}
+
 /// The shop a manager is limited to. The owner is not.
-fn only_shop(session: &Session) -> ApiResult<Option<i64>> {
+pub fn only_shop(session: &Session) -> ApiResult<Option<i64>> {
     match session.is_owner() {
         true => Ok(None),
         false => session.shop().map(Some),
@@ -268,7 +318,7 @@ fn minute_of_day(at: i64) -> ApiResult<i64> {
     Ok(i64::from(at.hour()) * 60 + i64::from(at.minute()))
 }
 
-fn day_of(at: i64) -> ApiResult<String> {
+pub fn day_of(at: i64) -> ApiResult<String> {
     OffsetDateTime::from_unix_timestamp(at)
         .map(|at| clock::text(at.to_offset(offset!(+6:30)).date()))
         .map_err(|_| ApiError::invalid("invalid_time"))
@@ -276,7 +326,7 @@ fn day_of(at: i64) -> ApiResult<String> {
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Action {
+pub enum Action {
     Come,
     Leave,
 }
@@ -292,16 +342,16 @@ struct Scan {
 }
 
 /// One person's day.
-struct Record {
-    id: i64,
-    shop: i64,
-    came: Option<i64>,
-    left: Option<i64>,
-    asked: Option<i64>,
+pub struct Record {
+    pub id: i64,
+    pub shop: i64,
+    pub came: Option<i64>,
+    pub left: Option<i64>,
+    pub asked: Option<i64>,
 }
 
 /// Keeps the day as it is until this is saved, so that a manager's answer cannot come between.
-fn record(db: &Connection, person: i64, date: &str) -> ApiResult<Option<Record>> {
+pub fn record(db: &Connection, person: i64, date: &str) -> ApiResult<Option<Record>> {
     Ok(db.query_opt(
         "SELECT id, shop_id, came_at, left_at, asked_at FROM attendance
          WHERE person_id = $1 AND business_date = $2 FOR NO KEY UPDATE",
@@ -323,7 +373,7 @@ fn yesterday() -> String {
 }
 
 /// Writes down what happened, so that a day's record can always be explained.
-fn tell(
+pub fn tell(
     db: &Connection,
     session: &Session,
     record: i64,
@@ -331,13 +381,12 @@ fn tell(
     at: Option<i64>,
     shop: i64,
     note: &str,
-) -> ApiResult<()> {
-    db.execute(
+) -> ApiResult<i64> {
+    Ok(db.insert(
         "INSERT INTO attendance_events (attendance_id, kind, at, shop_id, note, user_id, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
         params![record, kind, at, shop, note, session.user_id, clock::now()],
-    )?;
-    Ok(())
+    )?)
 }
 
 /// Who a badge belongs to, or whom a manager names without one. The person stays locked, so
@@ -368,6 +417,83 @@ pub fn scanned(
     known.ok_or_else(|| ApiError::invalid("unknown_badge"))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Shown {
+    badge: Option<String>,
+    person_id: Option<i64>,
+}
+
+/// Whose badge this is and what they can do now, before anything is written down.
+pub async fn look(
+    State(app): State<App>,
+    session: Session,
+    Json(input): Json<Shown>,
+) -> ApiResult<Json<Value>> {
+    session.require(Right::RecordAttendance)?;
+    let badge = match (&input.badge, input.person_id) {
+        (Some(badge), None) => Some(auth::token_hash(badge)),
+        (None, Some(_)) => {
+            session.require(Right::ManagePeople)?;
+            None
+        }
+        _ => return Err(ApiError::invalid("invalid_request")),
+    };
+    app.db
+        .read(move |db| {
+            let here = session.shop()?;
+            let sql = format!(
+                "SELECT p.id, p.name, {FACE} FROM people p
+                 WHERE p.active AND (p.badge_hash = $1 OR p.id = $2)"
+            );
+            let (person, name, photo): (i64, String, Option<i64>) = db
+                .query_opt(&sql, params![badge, input.person_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?
+                .ok_or_else(|| ApiError::invalid("unknown_badge"))?;
+            let now = clock::now();
+            let minute = minute_of_day(now)?;
+            let day = |date: &str| {
+                db.query_opt(
+                    "SELECT s.name, a.came_at, a.left_at, a.asked_at
+                     FROM attendance a JOIN shops s ON s.id = a.shop_id
+                     WHERE a.person_id = $1 AND a.business_date = $2",
+                    params![person, date],
+                    |row| {
+                        let day: (String, Option<i64>, Option<i64>, Option<i64>) =
+                            (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?);
+                        Ok(day)
+                    },
+                )
+            };
+            // Work that went on after midnight can still be ended.
+            let mut found = day(&clock::text(clock::today()))?;
+            if found.is_none() && minute < NIGHT_ENDS {
+                found = day(&yesterday())?
+                    .filter(|(_, came, left, _)| came.is_some() && left.is_none());
+            }
+            let (shop, came, left, asked) = match found {
+                Some((shop, came, left, asked)) => (Some(shop), came, left, asked),
+                None => (None, None, None, None),
+            };
+            let status = match (&shop, came, left, asked) {
+                (None, ..) => "none",
+                (_, None, ..) => "absent",
+                (_, _, Some(_), _) => "left",
+                (.., Some(_)) => "asked",
+                _ => "here",
+            };
+            let hours = working_hours(db, here)?;
+            Ok(Json(json!({
+                "person": { "id": person, "name": name, "photo": photo },
+                "status": status, "shop": shop, "came_at": came, "left_at": left,
+                "asked_at": asked, "now": now,
+                "has_to_ask": hours.is_some_and(|(start, end)| (start..end).contains(&minute)),
+            })))
+        })
+        .await
+}
+
 /// Somebody comes to work or leaves. Whoever leaves during the shop's working hours asks
 /// first, and has left at the time they asked once a manager agrees.
 pub async fn scan(
@@ -392,7 +518,7 @@ pub async fn scan(
             let now = clock::now();
             let date = clock::text(clock::today());
             let today = record(db, person, &date)?;
-            let status = match input.action {
+            let (status, event) = match input.action {
                 Action::Come => come(db, session, (person, shop), &date, now, today)?,
                 Action::Leave => {
                     let day = match today {
@@ -404,7 +530,10 @@ pub async fn scan(
                     leave(db, session, shop, now, day)?
                 }
             };
-            Ok(json!({ "status": status, "person": { "id": person, "name": name }, "at": now }))
+            Ok(
+                json!({ "status": status, "person": { "id": person, "name": name }, "at": now,
+                       "event_id": event }),
+            )
         },
     )
     .await
@@ -417,13 +546,13 @@ fn come(
     date: &str,
     now: i64,
     today: Option<Record>,
-) -> ApiResult<&'static str> {
+) -> ApiResult<(&'static str, Option<i64>)> {
     if let Some(today) = &today {
         if today.left.is_some() {
             return Err(ApiError::conflict("already_left"));
         }
         if today.came.is_some() {
-            return Ok("already_here");
+            return Ok(("already_here", None));
         }
     }
     // Someone who was written down as absent and comes after all is not absent.
@@ -435,8 +564,8 @@ fn come(
          RETURNING id",
         params![person, date, shop, now],
     )?;
-    tell(db, session, id, "came", Some(now), shop, "")?;
-    Ok("came")
+    let event = tell(db, session, id, "came", Some(now), shop, "")?;
+    Ok(("came", Some(event)))
 }
 
 fn leave(
@@ -445,7 +574,7 @@ fn leave(
     shop: i64,
     now: i64,
     today: Option<Record>,
-) -> ApiResult<&'static str> {
+) -> ApiResult<(&'static str, Option<i64>)> {
     let Some(today) = today.filter(|today| today.came.is_some()) else {
         return Err(ApiError::conflict("not_here"));
     };
@@ -456,7 +585,7 @@ fn leave(
     let working =
         working_hours(db, shop)?.is_some_and(|(start, end)| (start..end).contains(&minute));
     if working && today.asked.is_some() {
-        return Ok("asked");
+        return Ok(("asked", None));
     }
     // Whoever asked and then stayed until the end needs no answer any more.
     let (left, asked, status) = match working {
@@ -467,8 +596,8 @@ fn leave(
         "UPDATE attendance SET left_at = $2, asked_at = $3 WHERE id = $1",
         params![today.id, left, asked],
     )?;
-    tell(db, session, today.id, status, Some(now), shop, "")?;
-    Ok(status)
+    let event = tell(db, session, today.id, status, Some(now), shop, "")?;
+    Ok((status, Some(event)))
 }
 
 /// Those who asked to leave early and wait for an answer.
@@ -724,8 +853,7 @@ impl When {
     }
 }
 
-/// Who was where on one day: everyone with a record in this shop, and everyone who usually
-/// works here and has no record anywhere.
+/// Who was where on one day, with the photos that were taken at the door.
 pub async fn day(
     State(app): State<App>,
     session: Session,
@@ -736,23 +864,114 @@ pub async fn day(
         .read(move |db| {
             let shop = session.readable_shop(when.shop_id)?;
             let date = checked_date(when.date.as_deref(), clock::text(clock::today()))?;
-            let rows: Vec<Value> = db.query(
-                "SELECT p.id AS person_id, p.name, p.shop_id AS usual_shop_id, a.id, a.shop_id,
-                        CASE WHEN a.id IS NULL THEN 'none' WHEN a.came_at IS NULL THEN 'absent'
-                             WHEN a.left_at IS NOT NULL THEN 'left'
-                             WHEN a.asked_at IS NOT NULL THEN 'asked' ELSE 'here' END AS status,
-                        a.came_at, a.left_at, a.asked_at
-                 FROM people p
-                 LEFT JOIN attendance a ON a.person_id = p.id AND a.business_date = $2
-                 WHERE a.shop_id = $1
-                    OR (a.id IS NULL AND p.shop_id = $1 AND p.active AND p.joined <= $2)
-                 ORDER BY a.came_at NULLS LAST, p.name, p.id",
-                params![shop, date],
+            Ok(Json(who_was_where(db, shop, date)?))
+        })
+        .await
+}
+
+/// Who is where today, for the screen at the door that everyone looks at. Photos that were
+/// taken there are not for everyone.
+pub async fn today(State(app): State<App>, session: Session) -> ApiResult<Json<Value>> {
+    session.require(Right::RecordAttendance)?;
+    app.db
+        .read(move |db| {
+            let mut day = who_was_where(db, session.shop()?, clock::text(clock::today()))?;
+            let people = day["people"].as_array_mut().into_iter().flatten();
+            for person in people.filter_map(Value::as_object_mut) {
+                person.remove("came_photo");
+                person.remove("left_photo");
+            }
+            Ok(Json(day))
+        })
+        .await
+}
+
+/// Everyone with a record in this shop, and everyone who usually works here and has no record
+/// anywhere.
+fn who_was_where(db: &Connection, shop: i64, date: String) -> ApiResult<Value> {
+    let sql = format!(
+        "SELECT p.id AS person_id, p.name, p.shop_id AS usual_shop_id, a.id, a.shop_id,
+                CASE WHEN a.id IS NULL THEN 'none' WHEN a.came_at IS NULL THEN 'absent'
+                     WHEN a.left_at IS NOT NULL THEN 'left'
+                     WHEN a.asked_at IS NOT NULL THEN 'asked' ELSE 'here' END AS status,
+                a.came_at, a.left_at, a.asked_at, {FACE} AS photo,
+                {} AS came_photo, {} AS left_photo
+         FROM people p
+         LEFT JOIN attendance a ON a.person_id = p.id AND a.business_date = $2
+         WHERE a.shop_id = $1
+            OR (a.id IS NULL AND p.shop_id = $1 AND p.active AND p.joined <= $2)
+         ORDER BY a.came_at NULLS LAST, p.name, p.id",
+        at_the_door("'came', 'late_came'"),
+        at_the_door("'left', 'asked', 'late_left'")
+    );
+    let people: Vec<Value> = db.query(&sql, params![shop, date], object)?;
+    let (start, end) = working_hours(db, shop)?.unzip();
+    Ok(json!({
+        "date": date, "shop_id": shop, "people": people,
+        "start": start.map(clock_time), "end": end.map(clock_time),
+    }))
+}
+
+/// The newest photo that was taken when `a` came or left.
+fn at_the_door(kinds: &str) -> String {
+    format!(
+        "(SELECT l.photo_id FROM attendance_events e
+             JOIN photo_links l ON l.kind = 'attendance' AND l.of_id = e.id
+             WHERE e.attendance_id = a.id AND e.kind IN ({kinds}) AND l.removed_at IS NULL
+             ORDER BY e.id DESC, l.id DESC LIMIT 1)"
+    )
+}
+
+/// Every day of everyone who usually works in a shop, for a month on one page. `open` tells on
+/// which days anybody came to that shop, because nobody is absent when it is closed.
+pub async fn days(
+    State(app): State<App>,
+    session: Session,
+    Query(when): Query<When>,
+) -> ApiResult<Json<Value>> {
+    session.require(Right::ManagePeople)?;
+    let (from, to) = when.range()?;
+    app.db
+        .read(move |db| {
+            let shop = session.readable_shop(when.shop_id)?;
+            let mut people: Vec<Value> = db.query(
+                "SELECT p.id AS person_id, p.name, p.joined, p.active FROM people p
+                 WHERE p.shop_id = $1 AND (p.active OR EXISTS (SELECT 1 FROM attendance a
+                     WHERE a.person_id = p.id AND a.business_date BETWEEN $2 AND $3))
+                 ORDER BY p.name, p.id",
+                params![shop, from, to],
                 object,
             )?;
-            Ok(Json(
-                json!({ "date": date, "shop_id": shop, "people": rows }),
-            ))
+            let days: Vec<Value> = db.query(
+                "SELECT a.person_id, a.business_date AS date, a.shop_id, a.came_at, a.left_at,
+                        a.asked_at
+                 FROM attendance a JOIN people p ON p.id = a.person_id
+                 WHERE p.shop_id = $1 AND a.business_date BETWEEN $2 AND $3
+                 ORDER BY a.person_id, a.business_date",
+                params![shop, from, to],
+                object,
+            )?;
+            let mut of: HashMap<i64, Vec<Value>> = HashMap::new();
+            for mut day in days {
+                let person = day.as_object_mut().and_then(|day| day.remove("person_id"));
+                if let Some(person) = person.and_then(|person| person.as_i64()) {
+                    of.entry(person).or_default().push(day);
+                }
+            }
+            for person in &mut people {
+                let days = person["person_id"].as_i64().and_then(|id| of.remove(&id));
+                person["days"] = json!(days.unwrap_or_default());
+            }
+            let open: Vec<String> = db.query(
+                "SELECT DISTINCT business_date FROM attendance
+                 WHERE shop_id = $1 AND business_date BETWEEN $2 AND $3 AND came_at IS NOT NULL
+                 ORDER BY business_date",
+                params![shop, from, to],
+                |row| row.get(0),
+            )?;
+            Ok(Json(json!({
+                "from": from, "to": to, "shop_id": shop, "people": people, "open": open,
+            })))
         })
         .await
 }
@@ -782,7 +1001,10 @@ pub async fn of_person(
             )?;
             let mut events: Vec<Value> = db.query(
                 "SELECT e.attendance_id, e.kind, e.at, s.name AS shop, e.note,
-                        u.username AS entered_by, e.created_at
+                        u.username AS entered_by, e.created_at,
+                        (SELECT l.photo_id FROM photo_links l WHERE l.kind = 'attendance'
+                             AND l.of_id = e.id AND l.removed_at IS NULL
+                             ORDER BY l.id DESC LIMIT 1) AS photo
                  FROM attendance_events e JOIN attendance a ON a.id = e.attendance_id
                  JOIN shops s ON s.id = e.shop_id JOIN users u ON u.id = e.user_id
                  WHERE a.person_id = $1 AND a.business_date BETWEEN $2 AND $3
