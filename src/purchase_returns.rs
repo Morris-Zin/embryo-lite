@@ -122,8 +122,8 @@ impl Bought {
         let (before, after) = (self.returned_qty, self.returned_qty + qty);
         let worth = self.amount - self.returned;
         let amount = asked.unwrap_or_else(|| {
-            let paid = money::share(self.amount, after, self.qty)
-                - money::share(self.amount, before, self.qty);
+            let paid = money::share_kyat(self.amount, after, self.qty)
+                - money::share_kyat(self.amount, before, self.qty);
             paid.min(worth)
         });
         if amount > worth {

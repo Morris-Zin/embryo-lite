@@ -43,6 +43,32 @@ pub fn share(total: i64, part: i64, whole: i64) -> i64 {
     (i128::from(total) * i128::from(part) / i128::from(whole)) as i64
 }
 
+const KYAT: i64 = 100;
+
+/// Like `share`, but in whole kyat if `total` is, because nobody can hand out less.
+/// The last pieces get what was left over.
+pub fn share_kyat(total: i64, part: i64, whole: i64) -> i64 {
+    if total % KYAT != 0 {
+        return share(total, part, whole);
+    }
+    share(total / KYAT, part, whole) * KYAT
+}
+
+/// Like `allocate`, but in whole kyat if `total` and all `weights` are.
+/// No part is larger than its weight as long as `total` is not larger than all of them.
+pub fn allocate_kyat(total: i64, weights: &[i64]) -> Vec<i64> {
+    if weights
+        .iter()
+        .chain([&total])
+        .any(|cents| cents % KYAT != 0)
+    {
+        return allocate(total, weights);
+    }
+    let weights: Vec<i64> = weights.iter().map(|cents| cents / KYAT).collect();
+    let parts = allocate(total / KYAT, &weights);
+    parts.into_iter().map(|kyat| kyat * KYAT).collect()
+}
+
 /// Splits `total` in proportion to `weights`. The parts always add up to `total`.
 /// Leftover cents go to the largest remainders, then to the earliest line.
 pub fn allocate(total: i64, weights: &[i64]) -> Vec<i64> {
@@ -83,6 +109,28 @@ mod tests {
                 assert!(parts.iter().all(|part| *part >= 0));
             }
         }
+    }
+
+    #[test]
+    fn a_discount_in_kyat_is_shared_in_kyat() {
+        assert_eq!(
+            allocate_kyat(50_000, &[30_000, 70_000, 5_000]),
+            [14_300, 33_300, 2_400]
+        );
+        assert_eq!(allocate_kyat(50, &[100, 100]), [25, 25]);
+        for total in 0..=20 {
+            let weights = [100, 0, 700, 1_200];
+            let parts = allocate_kyat(total * 100, &weights);
+            assert_eq!(parts.iter().sum::<i64>(), total * 100);
+            assert!(parts.iter().zip(weights).all(|(part, most)| *part <= most));
+        }
+    }
+
+    #[test]
+    fn money_is_handed_out_in_kyat_and_the_last_piece_gets_the_rest() {
+        let after = |total| [0, 1, 2, 3].map(|pieces| share_kyat(total, pieces, 3));
+        assert_eq!(after(100_000), [0, 33_300, 66_600, 100_000]);
+        assert_eq!(after(100_001), [0, 33_333, 66_667, 100_001]);
     }
 
     #[test]

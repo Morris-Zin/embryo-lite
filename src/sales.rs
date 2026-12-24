@@ -97,11 +97,12 @@ pub fn line_amount(
 }
 
 /// Each line's share of the voucher's discount, by line amount.
+/// In whole kyat where the voucher is, so that returned goods give whole kyat back.
 pub fn share_discount(discount: i64, amounts: &[i64]) -> ApiResult<Vec<i64>> {
     if money::check_cents(discount)? > money::sum(amounts.iter().copied())? {
         return Err(ApiError::invalid("discount_too_large"));
     }
-    Ok(money::allocate(discount, amounts))
+    Ok(money::allocate_kyat(discount, amounts))
 }
 
 struct Priced {
@@ -724,23 +725,18 @@ pub async fn show(
 }
 
 fn with_lines(db: &Connection, session: &Session, sale: &Sale) -> ApiResult<Value> {
-    let mut lines: Vec<Value> = db.query(
+    let lines: Vec<Value> = db.query(
         "SELECT l.id, l.product_id, p.code, p.name, p.product_group AS \"group\", p.subgroup,
                     p.sale_unit AS unit, l.qty, l.price_level, l.unit_price_cents, l.foc,
                     l.discount_cents, l.voucher_discount_cents, l.returned_qty,
-                    l.amount_cents + l.voucher_discount_cents AS amount_cents
+                    l.amount_cents + l.voucher_discount_cents AS amount_cents,
+                    l.amount_cents - (SELECT COALESCE(SUM(b.amount_cents), 0)::BIGINT
+                        FROM sale_return_lines b WHERE b.sale_line_id = l.id) AS refundable_cents
              FROM sale_lines l JOIN products p ON p.id = l.product_id
              WHERE l.sale_id = $1 ORDER BY l.id",
         [sale.id],
         object,
     )?;
-    for line in &mut lines {
-        let number = |field: &str| line[field].as_i64().unwrap_or_default();
-        let paid = number("amount_cents") - number("voucher_discount_cents");
-        // What is left of the line after every return so far.
-        let refundable = paid - money::share(paid, number("returned_qty"), number("qty"));
-        line["refundable_cents"] = json!(refundable);
-    }
     let mut result = sale.json(session);
     result["lines"] = json!(lines);
     let mut payments: Vec<Value> = db.query(
@@ -974,12 +970,23 @@ fn post_linked_return(
     let mut returned: Vec<ReturnLine> = Vec::with_capacity(lines.len());
     for line in lines {
         let qty = money::check_qty(line.qty)?;
-        let (product, sold, amount, cost, before, from): (i64, i64, i64, i64, i64, Holder) = db
+        let (product, sold, amount, cost, before, given, from): (
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            Holder,
+        ) = db
             .query_opt(
                 "SELECT product_id, qty, amount_cents,
                         COALESCE((SELECT cost_cents FROM right_costs WHERE sale_line_id = id),
                                  cost_cents),
-                        returned_qty, COALESCE(stock_product_id, product_id), units
+                        returned_qty,
+                        (SELECT COALESCE(SUM(amount_cents), 0)::BIGINT FROM sale_return_lines
+                         WHERE sale_line_id = sale_lines.id),
+                        COALESCE(stock_product_id, product_id), units
                  FROM sale_lines WHERE id = $1 AND sale_id = $2",
                 [line.sale_line_id, sale_id],
                 |row| {
@@ -989,9 +996,10 @@ fn post_linked_return(
                         row.get(2)?,
                         row.get(3)?,
                         row.get(4)?,
+                        row.get(5)?,
                         Holder {
-                            id: row.get(5)?,
-                            units: row.get(6)?,
+                            id: row.get(6)?,
+                            units: row.get(7)?,
                         },
                     ))
                 },
@@ -1019,9 +1027,11 @@ fn post_linked_return(
             "UPDATE sale_lines SET returned_qty = returned_qty + $2 WHERE id = $1",
             [line.sale_line_id, qty],
         )?;
-        // Differences of running totals, so several part returns add up to the full line.
-        let part =
-            |total| money::share(total, before + qty, sold) - money::share(total, before, sold);
+        let here = returned
+            .iter()
+            .filter(|it| it.sale_line == Some(line.sale_line_id));
+        let given = given + here.map(|it| it.amount).sum::<i64>();
+        let after = before + qty;
         returned.push(ReturnLine {
             sale_line: Some(line.sale_line_id),
             product,
@@ -1030,8 +1040,10 @@ fn post_linked_return(
                 id: now.id,
                 units: from.units * now.units,
             },
-            amount: part(amount),
-            cost: Some(part(cost)),
+            // What all pieces so far are worth, less what was given for them, so that part
+            // returns add up to the full line.
+            amount: (money::share_kyat(amount, after, sold) - given).max(0),
+            cost: Some(money::share(cost, after, sold) - money::share(cost, before, sold)),
             broken: line.broken,
         });
     }

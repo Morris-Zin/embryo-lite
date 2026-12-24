@@ -441,6 +441,17 @@ pub fn refunded(db: &Connection, shop: i64, from: &str, to: &str) -> ApiResult<i
     )?)
 }
 
+/// Money that one shop paid for transport between two dates, both included.
+pub fn freight_paid(db: &Connection, shop: i64, from: &str, to: &str) -> ApiResult<i64> {
+    Ok(db.query_one(
+        "SELECT COALESCE(SUM(freight_cents), 0)::BIGINT FROM purchases
+             WHERE shop_id = $1 AND NOT voided AND freight_cents > 0
+               AND freight_date BETWEEN $2 AND $3",
+        params![shop, from, to],
+        |row| row.get(0),
+    )?)
+}
+
 /// Money that went to suppliers from one shop between two dates, both included.
 pub fn paid(db: &Connection, shop: i64, from: &str, to: &str) -> ApiResult<i64> {
     Ok(db.query_one(

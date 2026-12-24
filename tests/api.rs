@@ -4812,6 +4812,11 @@ async fn a_corrected_purchase_keeps_the_day_its_transport_was_paid() {
     );
     assert_eq!(days.len(), 1, "{days:?}");
     assert_eq!(days[0].1, 5_400);
+    let today = t.ok("GET", &t.today(), &owner, Value::Null).await;
+    assert_eq!(today["freight_paid_cents"], 0);
+    let all = "/reports/profit?from=2000-01-01";
+    let profit = t.ok("GET", all, &owner, Value::Null).await;
+    assert_eq!(profit["shops"][0]["freight_paid_cents"], 400);
 }
 
 #[tokio::test]
@@ -5280,7 +5285,9 @@ async fn staff_do_not_learn_what_the_drawer_may_miss_or_what_goods_cost() {
     }
     let paid = async || {
         let report = t.ok("GET", &t.today(), &staff, Value::Null).await;
-        report.get("paid_to_suppliers_cents").cloned()
+        let paid = report.get("paid_to_suppliers_cents").cloned();
+        assert_eq!(report.get("freight_paid_cents").cloned(), paid);
+        paid
     };
     t.trust("a", t.retail, &["see_totals"]).await;
     assert_eq!(paid().await, None);
@@ -5288,6 +5295,106 @@ async fn staff_do_not_learn_what_the_drawer_may_miss_or_what_goods_cost() {
         t.trust("a", t.retail, &["see_totals", right]).await;
         assert_eq!(paid().await, Some(json!(0)), "{right}");
     }
+}
+
+#[tokio::test]
+async fn parts_of_a_voucher_come_back_in_whole_kyat_and_the_rest_with_the_last() {
+    let t = Shops::open().await;
+    let owner = t.login("owner", "owner-password", Some(t.retail)).await;
+    let pen = t.product("PEN", json!({ "1": 25_000 })).await;
+    let cap = t.product("CAP", json!({ "1": 70_000 })).await;
+    let supplier = t.party("suppliers", "09222222").await;
+    let goods = json!({ "supplier_id": supplier, "discount_cents": 50_000, "lines": [
+        { "product_id": pen, "qty": 7, "unit_price_cents": 20_000 },
+        { "product_id": cap, "qty": 7, "unit_price_cents": 50_000 }] });
+    let bought = bought(&t, &owner, goods).await;
+
+    let sale = json!({ "discount_cents": 50_000, "paid_cents": 335_000, "lines": [
+        { "product_id": pen, "qty": 7 }, { "product_id": cap, "qty": 3 }] });
+    let sold = t.ok("POST", "/sales", &owner, sale).await["id"].clone();
+    let path = format!("/sales/{sold}");
+    let mut handed_out = 0;
+    for (line, pieces) in [(0, 7), (1, 3)] {
+        for returned in 0..pieces {
+            let shown = t.ok("GET", &path, &owner, Value::Null).await["lines"][line].clone();
+            let left = shown["refundable_cents"].as_i64().unwrap();
+            let back = json!({ "sale_id": sold, "lines": [
+                { "sale_line_id": shown["id"], "qty": 1, "seen_returned_qty": returned }] });
+            let answer = t.ok("POST", "/returns", &owner, back).await;
+            let refund = answer["refund_cents"].as_i64().unwrap();
+            assert_eq!((refund % 100, left % 100), (0, 0));
+            assert!(returned + 1 < pieces || refund == left);
+            handed_out += refund;
+        }
+    }
+    assert_eq!(handed_out, 335_000);
+
+    let mut given = 0;
+    for line in bought["lines"].as_array().unwrap() {
+        for _ in 0..7 {
+            let back = json!({ "supplier_id": supplier, "purchase_id": bought["id"],
+                "lines": [{ "purchase_line_id": line["id"], "qty": 1 }] });
+            let answer = t.ok("POST", "/purchase-returns", &owner, back).await;
+            let amount = answer["total_cents"].as_i64().unwrap();
+            assert_eq!(amount % 100, 0);
+            given += amount;
+        }
+    }
+    assert_eq!(given, 440_000);
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn a_return_from_before_whole_kyat_is_not_paid_twice() {
+    let t = Shops::open().await;
+    let owner = t.login("owner", "owner-password", Some(t.retail)).await;
+    let pen = t.product("PEN", json!({ "1": 50_000 })).await;
+    let sale = json!({ "discount_cents": 50_000, "paid_cents": 100_000,
+                       "lines": [{ "product_id": pen, "qty": 3 }] });
+    let sold = t.ok("POST", "/sales", &owner, sale).await["id"].clone();
+    let path = format!("/sales/{sold}");
+    let line = t.ok("GET", &path, &owner, Value::Null).await["lines"][0]["id"].clone();
+    let back = |qty: i64, seen: i64| {
+        json!({ "sale_id": sold, "lines": [
+            { "sale_line_id": line, "qty": qty, "seen_returned_qty": seen }] })
+    };
+    t.ok("POST", "/returns", &owner, back(1, 0)).await;
+    t.sql(
+        "UPDATE sale_return_lines SET amount_cents = 33333;
+         UPDATE sale_returns SET total_cents = 33333, refund_cents = 33333;
+         UPDATE sales SET returned_cents = 33333",
+    );
+    let shown = t.ok("GET", &path, &owner, Value::Null).await;
+    assert_eq!(shown["lines"][0]["refundable_cents"], 66_667);
+    let answer = t.ok("POST", "/returns", &owner, back(2, 1)).await;
+    assert_eq!(answer["refund_cents"], 66_667);
+}
+
+#[tokio::test]
+async fn reports_show_transport_paid_until_the_purchase_is_undone() {
+    let t = Shops::open().await;
+    let owner = t.login("owner", "owner-password", Some(t.retail)).await;
+    let pen = t.product("PEN", json!({ "1": 25_000 })).await;
+    let supplier = t.party("suppliers", "09222222").await;
+    let goods = json!({ "supplier_id": supplier, "freight_cents": 3_000, "lines": [
+        { "product_id": pen, "qty": 2, "unit_price_cents": 20_000 }] });
+    let bought = bought(&t, &owner, goods).await;
+    let paid = async || {
+        let today = t.ok("GET", &t.today(), &owner, Value::Null).await;
+        let profit = t.ok("GET", "/reports/profit", &owner, Value::Null).await;
+        let of = |shop: i64| {
+            let shops = profit["shops"].as_array().unwrap();
+            let row = shops.iter().find(|row| row["shop_id"] == shop).unwrap();
+            row["freight_paid_cents"].clone()
+        };
+        assert_eq!(today["freight_paid_cents"], of(t.retail));
+        [of(t.retail), of(t.wholesale)]
+    };
+    assert_eq!(paid().await, [3_000, 0]);
+    let void = format!("/purchases/{}/void", bought["id"]);
+    t.ok("POST", &void, &owner, json!({ "reason": "typo" }))
+        .await;
+    assert_eq!(paid().await, [0, 0]);
 }
 
 /// Buys `qty` pieces, sold and stocked one by one, and returns the purchase as it is shown.
