@@ -32,6 +32,7 @@ mod vouchers;
 use std::sync::Arc;
 
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::middleware::{from_fn, map_response};
 use axum::routing::{get, post, put};
 use tokio::sync::Semaphore;
@@ -93,14 +94,19 @@ pub fn router(app: App) -> Router {
         .merge(set_aside())
         .merge(money_out_and_reports())
         .merge(drawer())
-        .layer(from_fn(serve::whole_request))
+        .layer(from_fn(serve::body_in_time))
+        .layer(DefaultBodyLimit::max(serve::MAX_BODY))
         .layer(map_response(error::always_json))
         .with_state(app)
 }
 
 fn accounts() -> Router<App> {
     Router::new()
-        .route("/login", post(auth::login))
+        // Open to strangers, so it takes no more than a name and a password.
+        .route(
+            "/login",
+            post(auth::login).layer(DefaultBodyLimit::max(4 * 1024)),
+        )
         .route("/logout", post(auth::logout))
         .route("/me", get(auth::me))
         .route("/password", put(admin::set_password))

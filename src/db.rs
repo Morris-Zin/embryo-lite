@@ -729,6 +729,9 @@ impl Connection {
         self.batch_later("BEGIN");
         let undo = Undo(self);
         let done = work(self)?;
+        // Nobody can see this voucher yet, and it may still wait for a lock. If it already
+        // counted as seen, everyone who only looks would wait for that lock too.
+        self.settle()?;
         if self.failed.get() {
             return Err(ApiError::internal("a statement failed and was ignored"));
         }
