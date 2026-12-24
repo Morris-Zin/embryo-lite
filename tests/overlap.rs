@@ -20,6 +20,8 @@ const QUIET: Duration = Duration::from_millis(300);
 struct Outcome {
     /// The books, and what the people at the tills were told.
     content: String,
+    /// Nothing showed that the second one waited for the first, and it did not end either.
+    unclear: bool,
 }
 
 fn without_times(value: &mut Value) {
@@ -27,7 +29,7 @@ fn without_times(value: &mut Value) {
         Value::Object(fields) => {
             for (name, value) in fields {
                 match name.as_str() {
-                    "created_at" | "accepted_at" => *value = json!(!value.is_null()),
+                    "created_at" | "accepted_at" | "at" => *value = json!(!value.is_null()),
                     _ => without_times(value),
                 }
             }
@@ -54,11 +56,17 @@ fn told(ask: &Ask, answer: &Answer) -> String {
 }
 
 fn outcome(shops: &Copy, both: [(&Ask, &Answer); 2]) -> Outcome {
+    for (ask, answer) in both {
+        assert!(answer.status < 500, "{}: {answer:?}", ask.name);
+    }
     let mut content = shops.content();
     let mut answers = both.map(|(ask, answer)| told(ask, answer));
     answers.sort();
     content.extend(answers);
-    Outcome { content }
+    Outcome {
+        content,
+        unclear: false,
+    }
 }
 
 /// One after the other.
@@ -85,8 +93,10 @@ async fn at_once(world: &World, held: &Ask, other: &Ask, step: u64) -> Option<Ou
     // It ends, or it waits for the one that is stopped. The server itself can make it wait
     // too, for a voucher that is saved but not on the disk yet. Nothing shows that.
     let began = Instant::now();
+    let mut unclear = false;
     until("running the second voucher", || {
-        two.is_finished() || shops.someone_waits() || began.elapsed() > QUIET
+        unclear = began.elapsed() > QUIET;
+        two.is_finished() || shops.someone_waits() || unclear
     })
     .await;
     shops.gate.release();
@@ -94,7 +104,8 @@ async fn at_once(world: &World, held: &Ask, other: &Ask, step: u64) -> Option<Ou
     let one = tokio::time::timeout(limit, one).await.expect("stuck");
     let two = tokio::time::timeout(limit, two).await.expect("stuck");
     let (one, two) = (one.unwrap(), two.unwrap());
-    let both = outcome(&shops, [(held, &one), (other, &two)]);
+    let mut both = outcome(&shops, [(held, &one), (other, &two)]);
+    both.unclear = unclear;
     assert_eq!(
         ops::check(&shops.address).unwrap(),
         Vec::<String>::new(),
@@ -105,14 +116,25 @@ async fn at_once(world: &World, held: &Ask, other: &Ask, step: u64) -> Option<Ou
     Some(both)
 }
 
-/// Returns how many overlaps were tried, and describes the first wrong one.
-async fn compare(world: &World, held: &Ask, other: &Ask) -> (usize, Option<String>) {
+#[derive(Default)]
+struct Tried {
+    overlaps: usize,
+    unclear: usize,
+    /// Describes the first wrong one.
+    wrong: Option<String>,
+}
+
+async fn compare(world: &World, held: &Ask, other: &Ask) -> Tried {
+    let mut tried = Tried::default();
     let before = in_turn(world, [("held", held), ("other", other)]).await;
     let after = in_turn(world, [("other", other), ("held", held)]).await;
     for step in 0.. {
         let Some(both) = at_once(world, held, other, step).await else {
-            return (step as usize, None);
+            assert!(tried.overlaps > 6, "{}: too few steps", held.name);
+            return tried;
         };
+        tried.overlaps += 1;
+        tried.unclear += usize::from(both.unclear);
         if both.content != before.content && both.content != after.content {
             let mut text = format!(
                 "\"{}\" stopped at step {step} for \"{}\"\n",
@@ -122,7 +144,8 @@ async fn compare(world: &World, held: &Ask, other: &Ask) -> (usize, Option<Strin
                 let differs = difference(&serial.content, &both.content);
                 writeln!(text, "compared with {order}:\n{differs}").unwrap();
             }
-            return (step as usize + 1, Some(text));
+            tried.wrong = Some(text);
+            return tried;
         }
     }
     unreachable!()
@@ -150,8 +173,8 @@ async fn vouchers_at_the_same_moment_end_as_if_they_came_in_turn() {
         .filter(|(number, _)| number % all == this)
         .map(|(_, pair)| pair)
         .collect();
-    let (next, tried) = (AtomicUsize::new(0), AtomicUsize::new(0));
-    let wrong = Mutex::new(Vec::new());
+    let next = AtomicUsize::new(0);
+    let all_tried = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for _ in 0..std::thread::available_parallelism().map_or(4, |cores| cores.get()) {
             scope.spawn(|| {
@@ -161,17 +184,23 @@ async fn vouchers_at_the_same_moment_end_as_if_they_came_in_turn() {
                     .build()
                     .unwrap();
                 while let Some((held, other)) = pairs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let (count, found) = runtime.block_on(compare(&world, held, other));
-                    tried.fetch_add(count, Ordering::Relaxed);
-                    if let Some(found) = found {
-                        wrong.lock().unwrap().push(found);
-                    }
+                    let tried = runtime.block_on(compare(&world, held, other));
+                    all_tried.lock().unwrap().push(tried);
                 }
             });
         }
     });
-    println!("{} pairs, {} overlaps", pairs.len(), tried.into_inner());
-    let wrong = wrong.into_inner().unwrap();
+    let all_tried = all_tried.into_inner().unwrap();
+    let overlaps: usize = all_tried.iter().map(|tried| tried.overlaps).sum();
+    let unclear: usize = all_tried.iter().map(|tried| tried.unclear).sum();
+    println!(
+        "{} pairs, {overlaps} overlaps, {unclear} unclear",
+        pairs.len()
+    );
+    let wrong: Vec<String> = all_tried
+        .into_iter()
+        .filter_map(|tried| tried.wrong)
+        .collect();
     assert!(
         wrong.is_empty(),
         "{} wrong pairs\n{}",

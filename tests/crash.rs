@@ -152,6 +152,7 @@ fn confirmed_sales_survive_a_killed_server() {
     let next = AtomicU64::new(0);
     let mut confirmed = BTreeSet::new();
     let mut unanswered: Vec<String> = Vec::new();
+    let mut first_time = 0;
     for round in 0..ROUNDS {
         let server = Server::start(&db.address);
         let address = server.address.clone();
@@ -182,6 +183,7 @@ fn confirmed_sales_survive_a_killed_server() {
             tills.into_iter().map(|till| till.join().unwrap()).unzip()
         });
         for number in answers.into_iter().flatten() {
+            first_time += 1;
             assert!(
                 confirmed.insert(number),
                 "one number was given to two sales"
@@ -202,7 +204,7 @@ fn confirmed_sales_survive_a_killed_server() {
         .into_iter()
         .collect();
     assert!(
-        confirmed.len() > ROUNDS * TILLS,
+        first_time > ROUNDS * TILLS,
         "too few sales to prove anything"
     );
     assert_eq!(stored, confirmed);
@@ -301,7 +303,11 @@ fn confirmed_and_seen_sales_survive_a_killed_database() {
     };
     let next = AtomicU64::new(0);
     let mut confirmed = BTreeSet::new();
-    let mut seen = BTreeSet::new();
+    let (mut first_time, mut seen) = (0, 0);
+    let stored = || -> BTreeSet<String> {
+        let rows = db.connect().unwrap().query("SELECT number FROM sales", &[]);
+        rows.unwrap().iter().map(|row| row.get(0)).collect()
+    };
     for round in 0..ROUNDS {
         let over = AtomicBool::new(false);
         let (told, mut lost, looked) = thread::scope(|scope| {
@@ -325,7 +331,8 @@ fn confirmed_and_seen_sales_survive_a_killed_database() {
                 while !over.load(Ordering::Relaxed) {
                     let list = ask(address, "GET", "/sales", &token, "", &Value::Null);
                     if let Some((_, Value::Array(rows))) = list {
-                        looked.extend(rows.iter().map(|row| row["number"].to_string()));
+                        let numbers = rows.iter().filter_map(|row| row["number"].as_str());
+                        looked.extend(numbers.map(str::to_owned));
                     }
                 }
                 looked
@@ -342,15 +349,23 @@ fn confirmed_and_seen_sales_survive_a_killed_database() {
             }
             (told, lost, looker.join().unwrap())
         });
+        first_time += told.len();
         for number in told {
             assert!(
                 confirmed.insert(number),
                 "one number was given to two sales"
             );
         }
-        seen.extend(looked);
         assert!(!lost.is_empty(), "the database was not killed in a rush");
         db.start();
+        // Before anything is sent again: the number of a lost sale would go to another one.
+        let kept = stored();
+        let gone: Vec<_> = confirmed
+            .union(&looked)
+            .filter(|it| !kept.contains(*it))
+            .collect();
+        assert!(gone.is_empty(), "lost: {gone:?}");
+        seen += looked.len();
         let asked = Instant::now();
         while let Some(key) = lost.pop() {
             match sell(&key) {
@@ -365,20 +380,7 @@ fn confirmed_and_seen_sales_survive_a_killed_database() {
         assert_eq!(ops::check(&db.address).unwrap(), Vec::<String>::new());
     }
     server.kill();
-    let stored: BTreeSet<String> = db
-        .connect()
-        .unwrap()
-        .query("SELECT number FROM sales", &[])
-        .unwrap()
-        .iter()
-        .map(|row| row.get(0))
-        .collect();
-    assert!(confirmed.len() > 50 * ROUNDS, "too few sales");
-    assert!(seen.len() > 5 * ROUNDS, "too few sales were seen");
-    assert_eq!(stored, confirmed);
-    let stored: BTreeSet<String> = stored
-        .iter()
-        .map(|number| json!(number).to_string())
-        .collect();
-    assert_eq!(seen.difference(&stored).count(), 0);
+    assert!(first_time > 50 * ROUNDS, "too few sales");
+    assert!(seen > 5 * ROUNDS, "too few sales were seen");
+    assert_eq!(stored(), confirmed);
 }

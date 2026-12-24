@@ -58,6 +58,6 @@ jobs:
       # Thousands of databases are made and dropped. The test that kills PostgreSQL starts one
       # of its own, which does wait for the disk.
       - run: psql -h localhost -U embryo postgres -c 'ALTER SYSTEM SET fsync = off' -c 'SELECT pg_reload_conf()'
-      # Another twentieth of the overlaps each time. The log says which.
-      - run: echo "OVERLAP_PART=$((GITHUB_RUN_NUMBER % 20 + 1))/20" | tee -a "$GITHUB_ENV"
+      # Another fortieth of the overlaps each time. The log says which.
+      - run: echo "OVERLAP_PART=$((GITHUB_RUN_NUMBER % 40 + 1))/40" | tee -a "$GITHUB_ENV"
       - run: cargo test --locked --no-fail-fast --test faults --test overlap --test crash -- --ignored

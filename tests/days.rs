@@ -182,6 +182,7 @@ fn next(dice: &mut Dice, shops: &Shops) -> Ask {
         0..=5 => {
             let paid = dice.below(2) * qty * price;
             let body = json!({ "customer_id": 1, "paid_cents": paid,
+                "due_cents": qty * price - paid,
                 "lines": [{ "product_id": product, "qty": qty, "unit_price_cents": price }] });
             ("sell", who, "/sales".to_owned(), body)
         }
@@ -256,11 +257,11 @@ fn next(dice: &mut Dice, shops: &Shops) -> Ask {
     }
 }
 
-async fn compare(seed: u64) -> usize {
+async fn compare(seed: u64) -> Vec<&'static str> {
     let (calm, nights) = (Shops::open().await, Shops::open().await);
     let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let mut told = Vec::new();
-    let mut worked = 0;
+    let mut worked = Vec::new();
     for step in 0..STEPS {
         if dice.below(4) == 0 {
             nights.a_night_passes();
@@ -284,11 +285,11 @@ async fn compare(seed: u64) -> usize {
             "{}",
             place()
         );
-        worked += usize::from(one.worked());
+        worked.extend(one.worked().then_some(ask.name));
         let (one, other) = (calm.sums(), nights.sums());
         assert!(one == other, "{}\n{}", difference(&one, &other), place());
-        // Only the newest day may be new or different.
-        let today = nights.text("SELECT MAX(business_date) FROM day_totals");
+        // Only the day it is in the shops may be new or different.
+        let today = nights.text("SELECT (now() AT TIME ZONE 'Asia/Yangon')::DATE");
         let today = today.trim_matches(['(', ')', '\n']);
         let after = nights.settled();
         for line in difference(&before, &after).lines() {
@@ -313,7 +314,7 @@ async fn compare(seed: u64) -> usize {
 fn a_night_between_two_vouchers_changes_no_cost_and_no_old_day() {
     let seeds = std::env::var("DAYS_SEEDS").map_or(8, |seeds| seeds.parse().unwrap());
     let next = std::sync::atomic::AtomicU64::new(1);
-    let worked = std::sync::atomic::AtomicUsize::new(0);
+    let worked = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| {
@@ -327,13 +328,15 @@ fn a_night_between_two_vouchers_changes_no_cost_and_no_old_day() {
                     if seed > seeds {
                         break;
                     }
-                    let count = runtime.block_on(compare(seed));
-                    worked.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+                    let done = runtime.block_on(compare(seed));
+                    worked.lock().unwrap().extend(done);
                 }
             });
         }
     });
-    let worked = worked.into_inner();
-    println!("{worked} vouchers");
-    assert!(worked as u64 > seeds * STEPS as u64 / 3, "only {worked}");
+    let worked = worked.into_inner().unwrap();
+    println!("{} vouchers", worked.len());
+    assert!(worked.len() as u64 > seeds * STEPS as u64 / 3);
+    let kinds: std::collections::BTreeSet<&str> = worked.into_iter().collect();
+    assert_eq!(kinds.len(), 11, "only {kinds:?}");
 }

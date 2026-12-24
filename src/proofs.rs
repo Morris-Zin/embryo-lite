@@ -37,7 +37,7 @@ fn worked<T>(result: ApiResult<T>) -> Option<T> {
 
 #[kani::proof]
 fn sharing_never_overflows() {
-    let (total, whole) = (any_up_to(MAX_STOCK_CENTS), any_from_one_to(MAX_QTY));
+    let (total, whole) = (any_up_to(MAX_STOCK_CENTS), any_from_one_to(i64::MAX));
     let _ = money::share(total, any_up_to(whole), whole);
 }
 
