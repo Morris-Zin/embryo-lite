@@ -296,6 +296,113 @@ fn work_routes() -> Vec<Line> {
     ]
 }
 
+/// The routes of orders and deliveries.
+fn order_routes() -> Vec<Line> {
+    let null = Value::Null;
+    let reason = json!({ "reason": "typed wrong" });
+    let who = json!({ "status": "ordered", "badge": "unknown" });
+    vec![
+        (
+            "GET",
+            "/orders",
+            Staff(&["can_handle_orders"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/orders",
+            Staff(&["can_handle_orders"]),
+            "",
+            json!({ "destination": "Market", "note": "Pens" }),
+        ),
+        (
+            "GET",
+            "/orders/{id}",
+            Staff(&["can_handle_orders"]),
+            "/orders/1",
+            null.clone(),
+        ),
+        (
+            "PUT",
+            "/orders/{id}",
+            Staff(&["can_handle_orders"]),
+            "/orders/1",
+            json!({ "destination": "Market", "note": "Pens", "photo": null, "urgent": true, "sale_id": null }),
+        ),
+        (
+            "POST",
+            "/orders/{id}/start",
+            Staff(&["can_handle_orders"]),
+            "/orders/1/start",
+            who.clone(),
+        ),
+        (
+            "POST",
+            "/orders/{id}/finish",
+            Staff(&["can_handle_orders"]),
+            "/orders/1/finish",
+            who,
+        ),
+        (
+            "POST",
+            "/orders/{id}/back",
+            Staff(&["can_handle_orders"]),
+            "/orders/1/back",
+            json!({ "status": "ordered", "reason": "missing" }),
+        ),
+        (
+            "POST",
+            "/orders/{id}/collected",
+            Staff(&["can_handle_orders"]),
+            "/orders/1/collected",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/orders/{id}/cancel",
+            Staff(&["can_handle_orders"]),
+            "/orders/1/cancel",
+            reason.clone(),
+        ),
+        (
+            "GET",
+            "/order-work",
+            Staff(&["can_manage_people"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/deliveries",
+            Staff(&["can_handle_orders"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/deliveries",
+            Staff(&["can_handle_orders"]),
+            "",
+            json!({ "order_ids": [1], "badge": "unknown" }),
+        ),
+        (
+            "POST",
+            "/deliveries/{id}/deliver",
+            Staff(&["can_handle_orders"]),
+            "/deliveries/1/deliver",
+            json!({}),
+        ),
+        (
+            "POST",
+            "/deliveries/{id}/cancel",
+            Staff(&["can_handle_orders"]),
+            "/deliveries/1/cancel",
+            reason,
+        ),
+    ]
+}
+
 /// Every route, who may use it, and a request that is right in the shops of `World`.
 fn routes(world: &World) -> Vec<Line> {
     let ids = &world.ids;
@@ -855,6 +962,7 @@ async fn every_route_asks_for_its_rights_and_no_others() {
     let world = World::open().await;
     let mut table = routes(&world);
     table.extend(work_routes());
+    table.extend(order_routes());
     let listed: BTreeSet<(String, String)> = table
         .iter()
         .map(|(method, path, ..)| ((*method).to_owned(), (*path).to_owned()))
