@@ -350,7 +350,7 @@ The owner can also settle missing goods before anyone has counted. Lists show a 
 | `GET /expenses` | |
 | `GET /expenses/categories` | Needs `can_enter_expenses`. The names used before, the most used first |
 | `POST /expenses/{id}/void` **key** | `{"reason"}` |
-| `GET /reports/today` | Needs `can_see_totals`. Sales, returns, money received and money due for one shop |
+| `GET /reports/today` | Needs `can_see_totals`. Sales, returns, money received and money due for one shop. `paid_to_suppliers_cents` is left out without `can_see_costs` or `can_pay_suppliers` |
 | `GET /reports/profit?from=&to=&shop_id=` | Needs `can_see_profit`. Profit per shop. Staff only get their own |
 | `GET /reports/sales-profit?from=&to=&shop_id=&before_id=` | What each sale voucher earned. Needs `can_see_profit`, `can_see_all_vouchers` and `can_see_costs`. Staff only get their own shop, within its `history_days` |
 | `GET /reports/supplier-debts` | Needs `can_pay_suppliers`. What each shop owes each supplier. Staff only get their own shop |
@@ -523,7 +523,7 @@ These are for the owner, except `GET /shops`.
 
 | Route | Body |
 |---|---|
-| `GET /shops`, `POST /shops`, `PUT /shops/{id}` | `code`, `name`, `history_days`, `default_price_level`, `scan_asks_qty`, `sell_without_stock`, `takes_all_payments`, `uses_customer_prices`, `cash_difference_cents`, `opening_cash_cents` |
+| `GET /shops`, `POST /shops`, `PUT /shops/{id}` | `code`, `name`, `history_days`, `default_price_level`, `scan_asks_qty`, `sell_without_stock`, `takes_all_payments`, `uses_customer_prices`, `cash_difference_cents`, `opening_cash_cents`. Only the owner gets the last two |
 | `GET /staff`, `POST /staff` | `username`, `password`, `shop_ids`, and the rights below |
 | `PUT /staff` | `user_id`, `shop_ids`, `active`, and all the rights |
 
