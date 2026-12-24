@@ -1,4 +1,4 @@
-use time::macros::{format_description, offset};
+use time::macros::{format_description, offset, time};
 use time::{Date, Duration, OffsetDateTime};
 
 pub fn now() -> i64 {
@@ -8,6 +8,13 @@ pub fn now() -> i64 {
 /// The shops' business day. Myanmar is UTC+06:30 all year.
 pub fn today() -> Date {
     OffsetDateTime::now_utc().to_offset(offset!(+6:30)).date()
+}
+
+/// The last second of a shops' business day.
+pub fn day_end(date: Date) -> i64 {
+    date.with_time(time!(23:59:59))
+        .assume_offset(offset!(+6:30))
+        .unix_timestamp()
 }
 
 pub fn text(date: Date) -> String {

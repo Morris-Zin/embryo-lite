@@ -295,6 +295,15 @@ const CHECKS: &[(&str, &str)] = &[
              GROUP BY shop_id, product_id HAVING SUM(q) <> 0 OR SUM(v) <> 0)",
     ),
     (
+        "sales made offline do not match who sold them, where and when",
+        "SELECT COUNT(*) FROM offline_sales o JOIN sales s ON s.id = o.sale_id
+             JOIN offline_passes p ON p.id = o.pass_id
+         WHERE (s.shop_id, s.user_id, s.business_date) <> (p.shop_id, p.user_id, p.business_date)
+             OR (s.created_at + 23400) / 86400 <> s.business_date - DATE '1970-01-01'
+             OR (o.open OR o.seen_at IS NOT NULL)
+                 <> EXISTS (SELECT 1 FROM offline_differences WHERE sale_id = o.sale_id)",
+    ),
+    (
         "sale totals or discounts do not match their lines",
         "SELECT COUNT(*) FROM sales s
              LEFT JOIN (SELECT sale_id, SUM(amount_cents) AS amount, SUM(voucher_discount_cents) AS discount

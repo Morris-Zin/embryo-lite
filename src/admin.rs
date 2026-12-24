@@ -41,6 +41,8 @@ pub struct NewShop {
     /// Left out: stays as it is, or 0 for a new shop.
     cash_difference_cents: Option<i64>,
     opening_cash_cents: Option<i64>,
+    /// Left out: stays as it is, or false for a new shop.
+    sells_offline: Option<bool>,
 }
 
 /// A shop's settings, checked and with nothing left open.
@@ -55,6 +57,7 @@ struct ShopSettings {
     customer_prices: bool,
     cash_difference: Option<i64>,
     opening_cash: Option<i64>,
+    sells_offline: Option<bool>,
 }
 
 impl NewShop {
@@ -80,6 +83,7 @@ impl NewShop {
                 .cash_difference_cents
                 .map(money::check_cents)
                 .transpose()?,
+            sells_offline: self.sells_offline,
             opening_cash: self
                 .opening_cash_cents
                 .map(money::check_cents)
@@ -123,7 +127,8 @@ pub async fn update_shop(
                     scan_asks_qty = $6, sell_without_stock = $7, takes_all_payments = $8,
                     uses_customer_prices = $9,
                     cash_difference_cents = COALESCE($10, cash_difference_cents),
-                    opening_cash_cents = COALESCE($11, opening_cash_cents)
+                    opening_cash_cents = COALESCE($11, opening_cash_cents),
+                    sells_offline = COALESCE($12, sells_offline)
                  WHERE id = $1",
             params![
                 id,
@@ -136,7 +141,8 @@ pub async fn update_shop(
                 new.all_payments,
                 new.customer_prices,
                 new.cash_difference,
-                new.opening_cash
+                new.opening_cash,
+                new.sells_offline
             ],
         )?;
         if changed == 0 {
@@ -158,8 +164,9 @@ pub async fn create_shop(
         let id = db.insert(
             "INSERT INTO shops (code, name, history_days, default_price_level, scan_asks_qty,
                                     sell_without_stock, takes_all_payments, uses_customer_prices,
-                                    cash_difference_cents, opening_cash_cents)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, COALESCE($9, 0), COALESCE($10, 0)) RETURNING id",
+                                    cash_difference_cents, opening_cash_cents, sells_offline)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, COALESCE($9, 0), COALESCE($10, 0),
+                         COALESCE($11, false)) RETURNING id",
             params![
                 new.code,
                 new.name,
@@ -170,7 +177,8 @@ pub async fn create_shop(
                 new.all_payments,
                 new.customer_prices,
                 new.cash_difference,
-                new.opening_cash
+                new.opening_cash,
+                new.sells_offline
             ],
         )?;
         Ok(Json(json!({ "id": id })))
@@ -185,7 +193,7 @@ pub async fn list_shops(State(app): State<App>, session: Session) -> ApiResult<J
                 .query(
                     "SELECT id, code, name, history_days, default_price_level, scan_asks_qty, sell_without_stock,
                             takes_all_payments, uses_customer_prices, cash_difference_cents,
-                            opening_cash_cents
+                            opening_cash_cents, sells_offline
                      FROM shops ORDER BY id", (), |row| {
                     Ok(json!({
                         "id": row.get::<i64>(0)?,
@@ -199,6 +207,7 @@ pub async fn list_shops(State(app): State<App>, session: Session) -> ApiResult<J
                         "uses_customer_prices": row.get::<bool>(8)?,
                         "cash_difference_cents": row.get::<i64>(9)?,
                         "opening_cash_cents": row.get::<i64>(10)?,
+                        "sells_offline": row.get::<bool>(11)?,
                     }))
                 })?;
             // Whoever knows what the drawer may be off by knows how much can go missing unseen.

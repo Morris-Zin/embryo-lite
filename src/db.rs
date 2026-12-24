@@ -33,7 +33,7 @@ use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::unflushed::Unflushed;
 
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 8;
 
 /// Vouchers saved at the same time. More would only wait for the same disk.
 const WRITERS: usize = 8;

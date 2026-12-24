@@ -56,44 +56,67 @@ pub async fn post_once<F>(
 where
     F: Fn(&Connection, &Session) -> ApiResult<Value> + Send + 'static,
 {
-    let key = headers
-        .get("idempotency-key")
-        .and_then(|value| value.to_str().ok())
-        .filter(|value| (8..=100).contains(&value.len()))
-        .ok_or_else(|| ApiError::invalid("idempotency_key_required"))?
-        .to_owned();
-    let fingerprint = hex::encode(Sha256::digest(format!(
-        "{route}\n{:?}\n{body}",
-        session.shop().ok()
-    )));
+    let sent = Sent::new(headers, route, session.shop().ok(), &body)?;
     app.write_as(session, move |db, session| {
+        sent.once(db, || work(db, session)).map(axum::Json)
+    })
+    .await
+}
+
+/// A voucher as it was sent, to recognise it when it is sent again.
+pub struct Sent {
+    pub key: String,
+    fingerprint: String,
+}
+
+impl Sent {
+    pub fn new(
+        headers: &HeaderMap,
+        route: &str,
+        shop: Option<i64>,
+        body: &Value,
+    ) -> ApiResult<Self> {
+        let key = headers
+            .get("idempotency-key")
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| (8..=100).contains(&value.len()))
+            .ok_or_else(|| ApiError::invalid("idempotency_key_required"))?
+            .to_owned();
+        let text = format!("{route}\n{shop:?}\n{body}");
+        let fingerprint = hex::encode(Sha256::digest(text));
+        Ok(Self { key, fingerprint })
+    }
+
+    /// Does the work the first time, and gives the same answer every other time.
+    pub fn once(
+        &self,
+        db: &Connection,
+        work: impl FnOnce() -> ApiResult<Value>,
+    ) -> ApiResult<Value> {
         // Added first, so that the same voucher sent twice at once waits here for the other.
         let first = db.execute(
             "INSERT INTO requests (key, fingerprint, response, created_at) VALUES ($1, $2, '', $3)
              ON CONFLICT DO NOTHING",
-            params![key, fingerprint, clock::now()],
+            params![self.key, self.fingerprint, clock::now()],
         )?;
         if first == 0 {
             let (seen, response): (String, String) = db.query_one(
                 "SELECT fingerprint, response FROM requests WHERE key = $1",
-                [&key],
+                [&self.key],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            if seen != fingerprint {
+            if seen != self.fingerprint {
                 return Err(ApiError::conflict("idempotency_key_reused"));
             }
-            return serde_json::from_str(&response)
-                .map(axum::Json)
-                .map_err(ApiError::internal);
+            return serde_json::from_str(&response).map_err(ApiError::internal);
         }
-        let response = work(db, session)?;
+        let response = work()?;
         db.later(
             "UPDATE requests SET response = $2 WHERE key = $1",
-            params![key, response.to_string()],
+            params![self.key, response.to_string()],
         )?;
-        Ok(axum::Json(response))
-    })
-    .await
+        Ok(response)
+    }
 }
 
 /// A change that replaces a whole record must name every field, so a forgotten one

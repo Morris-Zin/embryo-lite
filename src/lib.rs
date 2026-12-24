@@ -15,6 +15,7 @@ mod history;
 mod layers;
 mod links;
 mod money;
+mod offline;
 pub mod ops;
 mod orders;
 mod parked;
@@ -174,6 +175,9 @@ fn selling() -> Router<App> {
         .route("/sales/by-number/{number}", get(sales::find_for_return))
         .route("/sales/{id}/receipts", post(sales::pay))
         .route("/customers/{id}/unpaid", get(sales::unpaid))
+        .route("/offline-pass", post(offline::pass))
+        .route("/offline-sales", get(offline::list).post(offline::record))
+        .route("/offline-sales/{id}/seen", post(offline::seen))
         .route("/receipts", get(history::receipts))
         .route("/receipts/{id}/void", post(voids::receipt))
         .route("/returns", get(history::returns).post(sales::give_back))

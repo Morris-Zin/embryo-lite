@@ -65,6 +65,8 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `too_late` | The voucher is too old for this person to replace or void | |
 | `more_than_waiting` | Deciding about more broken goods than are left | `left_qty` |
 | `reason_required` | A void or a replacement without a reason | |
+| `offline_sales_off` | The shop does not sell while the server cannot be reached | |
+| `offline_number_used` | Another sale has this number on its slip | |
 | `parked_gone` | The parked voucher was already saved or deleted | |
 | `too_many_parked` | 100 vouchers are parked already | |
 | `too_many_lookups` | Within an hour, 30 looks at sales of other people or other shops: by number, by a customer's unpaid sales, or by a refused return or payment | |
@@ -132,6 +134,36 @@ While a shop's `sell_without_stock` is `true`, staff can sell goods that are on 
 Goods sold below zero are taken to cost the same as the newest goods that came in, in any shop, or nothing if none ever did. When goods come in, they first cover what was sold early. If they cost more or less, the difference is booked that day in that shop as `cost_corrections_cents`. The profit of such a sale is therefore only final once its goods are entered.
 
 `GET /stock-below-zero` shows the owner what still has to be entered or counted. It lists every shop, up to 1,000 rows.
+
+### Selling while the server cannot be reached
+
+The owner allows this for each shop with `sells_offline`, which is off at first. It is for sales in cash, paid in full, by people who signed in that day with the server.
+
+| Route | Body |
+|---|---|
+| `POST /offline-pass` | Needs `can_sell`, and a session in a shop. Ask for it after signing in and after changing shops. Returns `token`, `number`, `date` and `now`. In a shop that does not allow it: `offline_sales_off` |
+| `POST /offline-sales` **key** | With the pass's `token` instead of the session's: `place`, `sold_at`, `customer_id`, `lines`, `discount_cents`, `paid_cents`, `remark`, `parked_id`. Returns `id`, `number`, `offline_number` and `total_cents` |
+| `GET /offline-sales?shop_id=&open=true` | Owner. What came in this way, with `differences`. Up to 100, newest first. For more, send the last `sale_id` as `before_id` |
+| `POST /offline-sales/{id}/seen` | Owner. Takes the sale with this `sale_id` off the open ones |
+
+A pass records the sales of one person on one day in one shop. It opens nothing else, works however late they arrive, and needs nobody to be signed in. So the computer sends them itself as soon as the server answers, oldest first.
+
+- The slip shows the pass's `number`, a dash and `place`, which counts the sales of the pass from 1: `A-T57-3`. The usual `number` comes with the reply. Searching sales finds both, and a sale's `offline_number` keeps the first.
+- Write the sale and its key to the disk before printing the slip, and delete it only after a reply with status 200.
+- When `POST /sales` gave no answer, the same sale can be made offline with the same key. It is then saved once, whichever of the two arrived, and the reply says under which number.
+- Every line names its `price_level` and the `unit_price_cents` the customer paid. `paid_cents` is the whole total.
+- `sold_at` is the time by the computer's clock, in seconds since 1970. `now` in the pass tells how far that clock is off. The sale counts for the pass's `date`, whatever `sold_at` says. A time before the pass was given out, after that day or after now is moved to the nearest one that can be true. `told_at` keeps what was sent.
+- The goods are gone and the money is in the drawer, so none of what follows is refused. It goes into `differences` for the owner. Only a request that makes no sense is refused, such as an amount that does not add up. Keep such a sale and show it.
+
+| `kind` | Meaning |
+|---|---|
+| `price` | The list has another price now. The sale keeps `paid_cents`; `price_cents` is the new one, or `null` |
+| `off_sale` | The product was taken off sale |
+| `below_zero` | The shop holds `on_hand` after it, although it does not sell below zero |
+| `shelf_counted` | These goods were counted or corrected after the sale and before it arrived, so the count did not know of it |
+| `drawer_counted` | The day's drawer was counted before it arrived. The day opens again |
+| `not_allowed` | The person may no longer sell, give discounts or sign in |
+| `clock` | The computer's clock was more than ten minutes away from any time that can be true |
 
 ### Parking an unfinished voucher
 
@@ -578,11 +610,11 @@ These are for the owner, except `GET /shops`.
 
 | Route | Body |
 |---|---|
-| `GET /shops`, `POST /shops`, `PUT /shops/{id}` | `code`, `name`, `history_days`, `default_price_level`, `scan_asks_qty`, `sell_without_stock`, `takes_all_payments`, `uses_customer_prices`, `cash_difference_cents`, `opening_cash_cents`. Only the owner gets the last two |
+| `GET /shops`, `POST /shops`, `PUT /shops/{id}` | `code`, `name`, `history_days`, `default_price_level`, `scan_asks_qty`, `sell_without_stock`, `takes_all_payments`, `uses_customer_prices`, `cash_difference_cents`, `opening_cash_cents`, `sells_offline`. Only the owner gets the two amounts |
 | `GET /staff`, `POST /staff` | `username`, `password`, `shop_ids`, and the rights below |
 | `PUT /staff` | `user_id`, `shop_ids`, `active`, and all the rights |
 
-`scan_asks_qty` tells the till what a scan does: `true` asks for the quantity, `false` adds one at once. New shops start with `true`, and so does `sell_without_stock`. `takes_all_payments` and `uses_customer_prices` start with `false`. `PUT` needs every field up to `takes_all_payments`. The two amounts are explained in [Counting the drawer](#counting-the-drawer) and start with `0`. Left out of a `PUT`, they stay as they are.
+`scan_asks_qty` tells the till what a scan does: `true` asks for the quantity, `false` adds one at once. New shops start with `true`, and so does `sell_without_stock`. `takes_all_payments` and `uses_customer_prices` start with `false`. `PUT` needs every field up to `takes_all_payments`. The two amounts are explained in [Counting the drawer](#counting-the-drawer) and start with `0`. `sells_offline` starts with `false`, see [Selling while the server cannot be reached](#selling-while-the-server-cannot-be-reached). Left out of a `PUT`, these three stay as they are.
 
 `history_days` is how many business days of vouchers staff can see. `1` means today only, and `4` means today and the three days before. A shop's `code` starts its voucher numbers and cannot change after the first one.
 
@@ -619,7 +651,7 @@ These are for the owner, except `GET /shops`.
 
 A route whose right is missing answers `forbidden` with the right's name. The owner has all of them, and only the owner sees accounts. Rights left out for a new account take the values above.
 
-Dates always come from the server. Nobody can post or change a voucher for another day.
+Dates always come from the server. Nobody can post or change a voucher for another day. The one exception is a sale from a day on which the server could not be reached, and its day comes from the pass the server gave out.
 
 ## Lists
 
