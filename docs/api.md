@@ -335,13 +335,13 @@ A product has the fields above plus `id`, `prices` such as `{"1": 50000}`, and `
 
 Search looks in the name, code and brand. Spaces, letter case, and Burmese or Latin digits make no difference. Only people with `can_change_prices` find products that are off sale by name.
 
-`GET /products?q=` also finds goods from a part of a name, a misspelling, the first letters of English words, or the letters that a code begins with. A word that few products have counts most. A number at the beginning is the grade of a school book, and books of another grade come far behind. With a group, a brand or `after_id`, every word must be in the name, code or brand as it was typed.
+`GET /products?q=` also finds goods from a part of a name, a misspelling, the first letters of English words, or the letters that a code begins with. A word that few products have counts most. The first 12 words and 200 letters count. A number at the beginning is the grade of a school book, and books of another grade come far behind. With a group, a brand or `after_id`, every word must be in the name, code or brand as it was typed.
 
 | Route | Body |
 |---|---|
-| `POST /products/likely` | For the lines of an order. `texts`, at most 100, and `most`, how many products to give for each, at most 10. Gives a list for each text, the likeliest product first, with `points`: an exact code or barcode has 3000, a whole name about 900 and never 1000 without the code. Only the first 200 letters of a text count. One such request is answered at a time. Two products with nearly the same points need a person to choose |
+| `POST /products/likely` | For the lines of an order. `texts`, at most 100, and `most`, how many products to give for each, at most 10. Gives a list for each text, the likeliest product first, with `points`: an exact code or barcode has 3000, a whole name about 900 and never 1000 without the code. One such request is answered at a time. Two products with nearly the same points need a person to choose |
 | `GET /short-names` | What staff call a maker or a title for short: `id`, `version`, `short`, `means` and `active` of each |
-| `POST /short-names`, `PUT /short-names/{id}` | Owner. `short`, one word, and `means`, what the search looks for as well when it is typed. `active` false takes it out of the search. `PUT` also needs `version` |
+| `POST /short-names`, `PUT /short-names/{id}` | Owner. `short`, one word, and `means`, up to six words, what the search looks for as well when it is typed. `active` false takes it out of the search. `PUT` also needs `version` |
 
 Do not sell a result with `"active": false`: it is off sale. Do not pick a result with `"exact": false` without asking.
 

@@ -2700,6 +2700,9 @@ async fn half_remembered_and_short_names_find_the_goods() {
     let two = json!({ "short": "h b", "means": "River Bend" });
     t.refused("POST", "/short-names", &t.owner, two, "short_is_one_word")
         .await;
+    let long = json!({ "short": "lg", "means": "one two three four five six seven" });
+    t.refused("POST", "/short-names", &t.owner, long, "means_too_long")
+        .await;
     let listed = t.ok("GET", "/short-names", &t.owner, Value::Null).await;
     let off = json!({ "short": "hb", "means": "River Bend", "active": false,
         "version": listed[0]["version"] });
