@@ -316,6 +316,15 @@ static PURCHASE: LazyLock<String> = LazyLock::new(|| {
 fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> ApiResult<Value> {
     session.require(Right::Purchase)?;
     let shop = session.shop()?;
+    let replaced_supplier = input
+        .replaces_id
+        .map(|id| suppliers::supplier_of(db, "purchases", id))
+        .transpose()?;
+    let concerned: Vec<i64> = replaced_supplier
+        .into_iter()
+        .chain([input.supplier_id])
+        .collect();
+    lock::suppliers(db, &concerned)?;
     let undo = match input.replaces_id {
         Some(replaced) => {
             lock::row(db, "purchases", replaced)?;
@@ -419,10 +428,18 @@ fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> Api
         )?;
         undo.finish(db, session, &reason)?;
     }
+    for supplier in concerned {
+        suppliers::settle(db, supplier, shop, Some(id))?;
+    }
+    let credited: i64 = db.query_one(
+        "SELECT credited_cents FROM purchases WHERE id = $1",
+        [id],
+        |row| row.get(0),
+    )?;
     Ok(json!({
         "id": id, "number": number, "subtotal_cents": subtotal,
         "discount_cents": input.discount_cents, "goods_cents": goods, "freight_cents": input.freight_cents,
-        "paid_cents": paid, "due_cents": goods - paid,
+        "paid_cents": paid, "credited_cents": credited, "due_cents": goods - paid - credited,
         "lines": lines.iter().map(|line| shown(line, &arrivals)).collect::<Vec<_>>(),
     }))
 }

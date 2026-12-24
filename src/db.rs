@@ -1090,6 +1090,13 @@ pub mod lock {
         db.exists(&sql, [id]).map(drop)
     }
 
+    /// What a shop owes some suppliers, and what they owe it. Whoever changes any of it takes
+    /// this first, because goods that go back can make every unpaid purchase cheaper.
+    pub fn suppliers(db: &Connection, ids: &[i64]) -> Result<()> {
+        let sql = "SELECT 1 FROM suppliers WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE";
+        db.query(sql, params![ids], |_| Ok(())).map(drop)
+    }
+
     /// One purchase at a time is undone for each of these products, because undoing writes down
     /// what goods should have cost long before it locks the stock.
     pub fn undoing(db: &Connection, products: impl IntoIterator<Item = i64>) -> Result<()> {
