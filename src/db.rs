@@ -33,7 +33,7 @@ use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::unflushed::Unflushed;
 
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 11;
 
 /// Vouchers saved at the same time. More would only wait for the same disk.
 const WRITERS: usize = 8;
@@ -319,6 +319,15 @@ impl Column for String {
             }
             _ if <&str as FromSql>::accepts(ty) => <&str>::from_sql(ty, bytes).map(str::to_owned),
             _ => Err(format!("{ty} is not text").into()),
+        }
+    }
+}
+
+impl Column for serde_json::Value {
+    fn read(ty: &Type, bytes: &[u8]) -> std::result::Result<Self, BoxedError> {
+        match *ty {
+            Type::JSON => Ok(serde_json::from_slice(bytes)?),
+            _ => Err(format!("{ty} is not JSON").into()),
         }
     }
 }
@@ -1109,6 +1118,13 @@ pub mod lock {
     pub fn suppliers(db: &Connection, ids: &[i64]) -> Result<()> {
         let sql = "SELECT 1 FROM suppliers WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE";
         db.query(sql, params![ids], |_| Ok(())).map(drop)
+    }
+
+    /// What a customer owes. Whoever changes any of it takes this first, because a payment or
+    /// goods that come back clear the oldest voucher, whichever that is. A new sale does not
+    /// wait for it.
+    pub fn customer(db: &Connection, id: i64) -> Result<()> {
+        row(db, "customers", id)
     }
 
     /// One purchase at a time is undone for each of these products, because undoing writes down

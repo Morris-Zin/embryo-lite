@@ -334,10 +334,27 @@ const CHECKS: &[(&str, &str)] = &[
                              AND b.base_product_id IS NOT NULL))",
     ),
     (
-        "money received on sales does not match receipts and refunds",
+        "money received on sales does not match the receipts",
         "SELECT COUNT(*) FROM sales s WHERE paid_cents <>
-             (SELECT COALESCE(SUM(amount_cents), 0) FROM receipts WHERE sale_id = s.id AND NOT voided)
-             - (SELECT COALESCE(SUM(refund_cents), 0) FROM sale_returns WHERE sale_id = s.id)",
+             (SELECT COALESCE(SUM(p.amount_cents), 0) FROM receipt_parts p
+              JOIN receipts r ON r.id = p.receipt_id WHERE p.sale_id = s.id AND NOT r.voided)",
+    ),
+    (
+        "a payment for several sales is not divided among sales of that customer",
+        "SELECT COUNT(*) FROM receipts r WHERE customer_id IS NOT NULL AND amount_cents IS DISTINCT FROM
+             (SELECT SUM(p.amount_cents) FROM receipt_shares p JOIN sales s ON s.id = p.sale_id
+              WHERE p.receipt_id = r.id AND s.customer_id = r.customer_id)",
+    ),
+    (
+        "what returns took off sales does not match the returns",
+        "SELECT COUNT(*) FROM sales s WHERE credited_cents <>
+             (SELECT COALESCE(SUM(amount_cents), 0) FROM sale_credits WHERE sale_id = s.id)",
+    ),
+    (
+        "a return is not divided into money back and debts of that customer",
+        "SELECT COUNT(*) FROM sale_returns v WHERE refund_cents < 0 OR total_cents - refund_cents <>
+             (SELECT COALESCE(SUM(c.amount_cents), 0) FROM sale_credits c JOIN sales s ON s.id = c.sale_id
+              WHERE c.return_id = v.id AND s.customer_id = v.customer_id)",
     ),
     (
         "money paid for purchases does not match the payments",
@@ -539,7 +556,7 @@ const CHECKS: &[(&str, &str)] = &[
         "daily totals do not match the vouchers",
         "SELECT COUNT(*) FROM day_totals t
              FULL JOIN (SELECT shop_id, business_date, COUNT(*) AS vouchers, SUM(total_cents) AS sales,
-                               SUM(total_cents - returned_cents - paid_cents) AS due,
+                               SUM(total_cents - paid_cents - credited_cents) AS due,
                                SUM(paid_cents) AS paid, SUM(discount_cents) AS discounts
                         FROM sales GROUP BY 1, 2) s USING (shop_id, business_date)
              FULL JOIN (SELECT shop_id, business_date, SUM(total_cents) AS returns,

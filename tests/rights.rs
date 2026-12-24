@@ -766,6 +766,27 @@ fn routes(world: &World) -> Vec<Line> {
         ),
         (
             "POST",
+            "/customers/{id}/receipts",
+            Staff(&["can_collect_debts"]),
+            "/customers/1/receipts",
+            json!({ "amount_cents": 1 }),
+        ),
+        (
+            "GET",
+            "/customers/{id}/due",
+            Staff(&["can_take_returns"]),
+            "/customers/1/due",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/customers/{id}/products/{product}",
+            Staff(&["can_take_returns"]),
+            "/customers/1/products/1",
+            null.clone(),
+        ),
+        (
+            "POST",
             "/offline-pass",
             Staff(&["can_sell"]),
             "",
@@ -1547,9 +1568,14 @@ fn questions() -> Vec<(&'static str, String, Value)> {
     ];
     let mut asked = Vec::new();
     for (method, route) in real_routes() {
-        // Looking for a sale by its number, and at what a customer owes, may show a little of
-        // what others sold. tests/api.rs checks how much, and that it is limited.
-        let limited = ["/sales/by-number/{number}", "/customers/{id}/unpaid"];
+        // Looking for a sale by its number, and at what a customer owes or bought, may show a
+        // little of what others sold. tests/api.rs checks how much, and that it is limited.
+        let limited = [
+            "/sales/by-number/{number}",
+            "/customers/{id}/unpaid",
+            "/customers/{id}/due",
+            "/customers/{id}/products/{product}",
+        ];
         if method != "GET" || limited.contains(&route.as_str()) {
             continue;
         }

@@ -12,6 +12,7 @@ mod connect;
 mod copies;
 mod costs;
 mod db;
+mod debts;
 mod error;
 mod guesses;
 mod history;
@@ -269,7 +270,10 @@ fn selling() -> Router<App> {
         .route("/sales/{id}", get(sales::show))
         .route("/sales/by-number/{number}", get(sales::find_for_return))
         .route("/sales/{id}/receipts", post(sales::pay))
-        .route("/customers/{id}/unpaid", get(sales::unpaid))
+        .route("/customers/{id}/unpaid", get(debts::unpaid))
+        .route("/customers/{id}/due", get(debts::due))
+        .route("/customers/{id}/receipts", post(debts::pay))
+        .route("/customers/{id}/products/{product}", get(debts::bought))
         .route("/offline-pass", post(offline::pass))
         .route("/offline-sales", get(offline::list).post(offline::record))
         .route("/offline-sales/{id}/seen", post(offline::seen))

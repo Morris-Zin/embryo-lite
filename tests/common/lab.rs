@@ -84,6 +84,8 @@ pub struct Ids {
     pub paid_sale: i64,
     pub paid_line: i64,
     pub receipt: i64,
+    /// It cleared a sale and a part of the next one.
+    pub shared_receipt: i64,
     pub purchase: i64,
     pub debt_purchase: i64,
     pub supplier_payment: i64,
@@ -317,6 +319,19 @@ impl World {
             .await;
         let receipts = setup.ok(b, "GET", "/receipts", Value::Null).await;
         ids.receipt = id(&receipts[0]);
+        let other = json!({ "name": "Other customer", "phone": "0912" });
+        setup.ok(b, "POST", "/parties/customers", other).await;
+        let more = json!({ "supplier_id": 1,
+            "lines": [{ "product_id": CUP, "qty": 3, "unit_price_cents": 211 }] });
+        setup.ok(b, "POST", "/purchases", more).await;
+        for (qty, due) in [(1, 1_000), (2, 2_000)] {
+            let sale = json!({ "customer_id": 2, "paid_cents": 0, "due_cents": due,
+                               "lines": [{ "product_id": CUP, "qty": qty }] });
+            setup.ok(b, "POST", "/sales", sale).await;
+        }
+        let shared = json!({ "amount_cents": 1_500 });
+        let shared = setup.ok(b, "POST", "/customers/2/receipts", shared).await;
+        ids.shared_receipt = id(&shared);
         let back = json!({ "sale_id": ids.paid_sale,
                            "lines": [{ "sale_line_id": ids.paid_line, "qty": 1, "broken": true }] });
         let back = setup.ok(b, "POST", "/returns", back).await;
@@ -538,7 +553,26 @@ impl World {
                 "collect a debt",
                 b,
                 format!("/sales/{}/receipts", ids.credit_sale),
-                json!({ "amount_cents": 3_300 }),
+                json!({ "amount_cents": 2_300 }),
+            ),
+            post(
+                "collect for the oldest sales",
+                b,
+                "/customers/1/receipts".into(),
+                json!({ "amount_cents": 2_100, "method_id": 2 }),
+            ),
+            post(
+                "take back without a voucher",
+                b,
+                "/returns".into(),
+                json!({ "customer_id": 1,
+                        "lines": [{ "product_id": PEN, "qty": 1, "unit_price_cents": 900 }] }),
+            ),
+            post(
+                "void a receipt for several sales",
+                b,
+                format!("/receipts/{}/void", ids.shared_receipt),
+                reason.clone(),
             ),
             post(
                 "void a receipt",

@@ -12,6 +12,7 @@ use crate::App;
 use crate::auth::Session;
 use crate::clock;
 use crate::costs;
+use crate::debts;
 use crate::error::{ApiError, ApiResult};
 use crate::history::{Filter, object};
 use crate::parties::required;
@@ -275,6 +276,9 @@ async fn void(
                 return Err(ApiError::changed_meanwhile());
             }
         }
+        if let Kind::Receipt = kind {
+            debts::lock_payer(db, id)?;
+        }
         lock::row(db, kind.table(), id)?;
         check_voidable(db, session, kind, id)?;
         match kind {
@@ -308,7 +312,7 @@ fn mark_voided(
     reason: &str,
 ) -> ApiResult<()> {
     if let Kind::Receipt = kind {
-        lock_receipt(db, id)?;
+        lock_days_of(db, id)?;
     }
     let voided = db.exists(
         &format!("SELECT 1 FROM {} WHERE id = $1 AND voided", kind.table()),
@@ -347,7 +351,7 @@ fn mark_voided(
             suppliers::unsettle(db, Side::Purchase, id)?;
         }
         Kind::SupplierRefund => purchase_returns::owed_again(db, id)?,
-        Kind::Receipt => owe_again(db, id)?,
+        Kind::Receipt => debts::owe_again(db, id)?,
         Kind::SupplierPayment => suppliers::owe_again(db, id)?,
         Kind::Expense | Kind::CashMove | Kind::PurchaseReturn => {}
     }
@@ -358,48 +362,20 @@ fn mark_voided(
     Ok(())
 }
 
-/// Locks what a payment for the same sale locks, in the same order.
-fn lock_receipt(db: &Connection, id: i64) -> ApiResult<()> {
-    let sale = "SELECT s.id, s.shop_id, s.business_date, r.shop_id, r.business_date
-                FROM receipts r JOIN sales s ON s.id = r.sale_id WHERE r.id = $1";
-    let places: Option<(i64, i64, String, i64, String)> = db.query_opt(sale, [id], |row| {
-        Ok((
-            row.get(0)?,
-            row.get(1)?,
-            row.get(2)?,
-            row.get(3)?,
-            row.get(4)?,
-        ))
-    })?;
-    if let Some((sale, sold_at, sold_on, paid_at, paid_on)) = places {
-        lock::row(db, "sales", sale)?;
-        lock::days(db, &[(sold_at, &sold_on), (paid_at, &paid_on)])?;
-    }
-    Ok(())
-}
-
-/// Puts the money back on the customer's account.
-fn owe_again(db: &Connection, id: i64) -> ApiResult<()> {
-    let sale: i64 = db.query_one("SELECT sale_id FROM receipts WHERE id = $1", [id], |row| {
-        row.get(0)
-    })?;
-    let (amount, paid, customer): (i64, i64, Option<i64>) = db.query_one(
-        "SELECT r.amount_cents, s.paid_cents, s.customer_id
-         FROM receipts r JOIN sales s ON s.id = r.sale_id WHERE r.id = $1",
-        [id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+/// The days that a payment counts in: its own, and those of the sales it was for.
+fn lock_days_of(db: &Connection, receipt: i64) -> ApiResult<()> {
+    let places: Vec<(i64, String)> = db.query(
+        "SELECT shop_id, business_date FROM receipts WHERE id = $1
+         UNION SELECT s.shop_id, s.business_date FROM receipt_parts p JOIN sales s ON s.id = p.sale_id
+         WHERE p.receipt_id = $1",
+        [receipt],
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    if customer.is_none() {
-        return Err(ApiError::invalid("credit_needs_customer"));
-    }
-    if amount > paid {
-        return Err(ApiError::conflict("money_already_refunded"));
-    }
-    db.execute(
-        "UPDATE sales SET paid_cents = paid_cents - $2 WHERE id = $1",
-        [sale, amount],
-    )?;
-    Ok(())
+    let places: Vec<(i64, &str)> = places
+        .iter()
+        .map(|(shop, day)| (*shop, day.as_str()))
+        .collect();
+    Ok(lock::days(db, &places)?)
 }
 
 /// A purchase that is about to be voided. Every shop's stock value and profit end up as if it
