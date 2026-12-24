@@ -325,7 +325,14 @@ async fn a_manager_reaches_only_the_people_of_their_shop() {
                          "left_at": null, "reason": "Did not come" });
     t.refused("PUT", "/attendance", &own, absent.clone(), "forbidden")
         .await;
-    t.ok("PUT", "/attendance", &t.owner, absent).await;
+    // Sent twice, it is written down once.
+    for _ in 0..2 {
+        t.ok("PUT", "/attendance", &t.owner, absent.clone()).await;
+    }
+    let events =
+        "SELECT COUNT(*) FROM attendance_events e JOIN attendance a ON a.id = e.attendance_id
+                  WHERE a.came_at IS NULL";
+    assert_eq!(t.db.query(events, |row| row.get::<_, i64>(0)), [2]);
     let stored = "SELECT shop_id FROM attendance ORDER BY id DESC LIMIT 1";
     assert_eq!(t.db.query(stored, |row| row.get::<_, i64>(0)), [t.b]);
 }

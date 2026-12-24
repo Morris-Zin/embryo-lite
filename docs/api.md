@@ -83,6 +83,8 @@ Routes marked **key** need an `Idempotency-Key` header of 8 to 100 characters.
 
 A refused request does not use up its key. A key that was used for different content, or in another shop, is refused with `idempotency_key_reused`. Staff who changed shops before a reply came must sign in to the first shop again to resend.
 
+Routes without **key** can be sent again too. They change nothing the second time, and some then answer 409, such as `already_answered`, `already_undone` or `not_open`. After a lost reply that means it worked.
+
 ## Selling
 
 `POST /sales` returns `id`, `number`, `subtotal_cents`, `discount_cents`, `total_cents`, `paid_cents` and `due_cents`.
