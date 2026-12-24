@@ -303,12 +303,12 @@ fn check_correctable(db: &Connection, session: &Session, shop: i64, id: i64) -> 
 static PURCHASE: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO purchases (number, shop_id, supplier_id, user_id, business_date, goods_cents, freight_cents,
-                                discount_cents, remark, freight_method_id, freight_date)
+                                discount_cents, remark, freight_method_id, freight_date, created_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
                  CASE WHEN $10::BIGINT IS NULL AND $11::BIGINT IS NOT NULL
                       THEN (SELECT freight_method_id FROM purchases WHERE id = $11)
                       ELSE {} END,
-                 COALESCE((SELECT freight_date FROM purchases WHERE id = $11), $5)) RETURNING id",
+                 COALESCE((SELECT freight_date FROM purchases WHERE id = $11), $5), $12) RETURNING id",
         cash::method("$10")
     )
 });
@@ -350,7 +350,8 @@ fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> Api
             input.discount_cents,
             remark,
             input.freight_method_id,
-            input.replaces_id
+            input.replaces_id,
+            clock::now()
         ],
     )?;
     for line in &lines {

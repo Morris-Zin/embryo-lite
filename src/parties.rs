@@ -35,6 +35,14 @@ impl Kind {
         }
     }
 
+    /// What it takes to see everyone's debts at once.
+    fn debts_right(self) -> Right {
+        match self {
+            Self::Customers => Right::SeeProfit,
+            Self::Suppliers => Right::PaySuppliers,
+        }
+    }
+
     fn table(self) -> &'static str {
         match self {
             Self::Customers => "customers",
@@ -93,6 +101,9 @@ fn set_price_level(
 pub struct Search {
     #[serde(default)]
     pub q: String,
+    /// Only customers who owe something, or suppliers who are owed something. The most first.
+    #[serde(default)]
+    owing: bool,
 }
 
 /// Digits only, in Latin numerals, with the +95 country code written as a leading 0.
@@ -201,6 +212,57 @@ fn find(db: &Connection, kind: Kind, clause: &str, args: impl Params) -> ApiResu
     Ok(rows)
 }
 
+/// Like `find`, with what is still owed in `shop`, as in the debts report. An owner who is in
+/// none sees what is owed to any of them. A shop that takes payments for all shops looks up one
+/// customer at a time in `sales::unpaid`, which counts the looks.
+fn find_with_debts(
+    db: &Connection,
+    shop: Option<i64>,
+    kind: Kind,
+    clause: &str,
+    mut args: Vec<String>,
+    owing: bool,
+) -> ApiResult<Vec<Value>> {
+    let mut shops = "true".to_owned();
+    if let Some(shop) = shop {
+        args.push(shop.to_string());
+        shops = format!("shop_id = ${}::TEXT::BIGINT", args.len());
+    }
+    let (fields, vouchers, party, due, open) = match kind {
+        Kind::Customers => (
+            "id, name, phone, address, price_level",
+            "sales",
+            "customer_id",
+            "total_cents - returned_cents - paid_cents",
+            "paid_cents < total_cents - returned_cents",
+        ),
+        Kind::Suppliers => (
+            "id, name, phone, address",
+            "purchases",
+            "supplier_id",
+            "goods_cents - paid_cents",
+            "NOT voided AND paid_cents < goods_cents",
+        ),
+    };
+    let table = kind.table();
+    let sql = if owing {
+        format!(
+            "SELECT {fields}, due_cents FROM {table}
+             JOIN (SELECT {party} AS party, SUM({due}) AS due_cents FROM {vouchers}
+                   WHERE {open} AND {shops} GROUP BY {party}) owed ON owed.party = id
+             WHERE {clause} ORDER BY due_cents DESC, id LIMIT 100"
+        )
+    } else {
+        format!(
+            "SELECT {fields}, (SELECT COALESCE(SUM({due}), 0) FROM {vouchers}
+                               WHERE {party} = found.id AND {open} AND {shops}) AS due_cents
+             FROM (SELECT * FROM {table} WHERE {clause} ORDER BY name, id LIMIT 30) found
+             ORDER BY name, id"
+        )
+    };
+    Ok(db.query(&sql, args, object)?)
+}
+
 pub async fn search(
     State(app): State<App>,
     session: Session,
@@ -224,7 +286,13 @@ pub async fn search(
                     clause += &format!(" OR STRPOS(phone, ${}) > 0", args.len());
                 }
             }
-            let rows = find(db, kind, &clause, args)?;
+            if query.owing {
+                session.require(kind.debts_right())?;
+            }
+            let rows = match session.may(kind.debts_right()) {
+                true => find_with_debts(db, session.shop().ok(), kind, &clause, args, query.owing)?,
+                false => find(db, kind, &clause, args)?,
+            };
             Ok(Json(json!(rows)))
         })
         .await
