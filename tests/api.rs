@@ -1075,7 +1075,7 @@ async fn imports_are_whole_or_nothing() {
     assert_eq!(found[0]["prices"], json!({ "1": 150_000, "2": 140_000 }));
 
     assert_adds_up(&t);
-    t.sql("UPDATE stock SET qty = qty + 1");
+    t.sql("UPDATE stock SET qty = qty + 1, layers[1] = layers[1] + 1");
     // Both the movements and the replayed history disagree with it.
     assert_eq!(ops::check(&t.db.address).unwrap().len(), 2);
 }
@@ -1268,8 +1268,8 @@ async fn a_mistyped_receipt_can_be_voided_by_the_owner() {
 async fn a_transfer_moves_stock_at_cost_and_both_shops_see_it() {
     let t = Shops::open().await;
     let pen = t.product("PEN", json!({ "1": 1_000 })).await;
-    t.opening(t.wholesale, pen, 3, 0).await;
-    t.opening(t.wholesale, pen, 7, 1_000).await;
+    t.opening(t.wholesale, pen, 2, 0).await;
+    t.opening(t.wholesale, pen, 8, 1_000).await;
     let sender = t.staff("b", &[t.wholesale], false).await;
     let receiver = t.staff("a", &[t.retail], false).await;
     let send = |to: i64, qty: i64| json!({ "to_shop_id": to, "lines": [{ "product_id": pen, "qty": qty }] });
@@ -1322,9 +1322,9 @@ async fn a_transfer_moves_stock_at_cost_and_both_shops_see_it() {
     t.ok("POST", &path, &receiver, count).await;
     assert_eq!(
         t.number("SELECT value_cents FROM stock WHERE qty = 3"),
-        2_100
+        1_000
     );
-    assert_eq!(t.number("SELECT SUM(value_cents) FROM stock"), 7_000);
+    assert_eq!(t.number("SELECT SUM(value_cents) FROM stock"), 8_000);
     for token in [&sender, &receiver] {
         assert_eq!(
             t.ok("GET", "/transfers", token, Value::Null)
@@ -1538,11 +1538,11 @@ async fn a_wrong_purchase_price_can_be_undone_after_some_goods_were_sold() {
     let t = Shops::open().await;
     let pen = t.product("PEN", json!({ "1": 15_000 })).await;
     let supplier = t.party("suppliers", "09222222").await;
-    t.opening(t.retail, pen, 100, 10_000).await;
     let staff = t.staff("a", &[t.retail], false).await;
     let wrong = json!({ "supplier_id": supplier,
         "lines": [{ "product_id": pen, "qty": 10, "unit_price_cents": 1_000_000 }] });
     let purchase = t.ok("POST", "/purchases", &staff, wrong).await["id"].clone();
+    t.opening(t.retail, pen, 100, 10_000).await;
     let sale = json!({ "lines": [{ "product_id": pen, "qty": 50 }], "paid_cents": 750_000 });
     let sale = t.ok("POST", "/sales", &staff, sale).await["id"].clone();
 
@@ -1949,9 +1949,8 @@ async fn only_the_owner_sees_unit_costs_beside_stock() {
         .as_array()
         .unwrap()
     {
-        // 302 for three, and the latest known cost where none is held.
-        let cost = if row["shop_id"] == t.retail { 100 } else { 101 };
-        assert_eq!(row["unit_cost_cents"], cost);
+        // What the newest ones cost, also where none is held.
+        assert_eq!(row["unit_cost_cents"], 101);
     }
     let rows = t.ok("GET", &path, &staff, Value::Null).await;
     assert!(rows[0].get("unit_cost_cents").is_none());
@@ -3627,7 +3626,7 @@ async fn the_sender_can_correct_a_transfer() {
     let [count, correct] = ["count", "correct"].map(|act| format!("{path}/{act}"));
     t.opening(t.wholesale, pen, 5, 220).await;
 
-    // Seven came. Two were forgotten on the voucher, and they left at today's cost.
+    // Seven came. Two were forgotten on the voucher, and they left at the cost of the oldest goods there.
     let answer = t.ok("POST", &count, &receiver, line(pen, 7)).await;
     assert_eq!(answer["lines"][0]["extra_qty"], 2);
     assert_eq!(t.stock(pen, t.retail).await, 5);
@@ -3640,7 +3639,7 @@ async fn the_sender_can_correct_a_transfer() {
     assert_eq!(t.stock(pen, t.wholesale).await, 8);
     assert_eq!(
         t.number("SELECT value_cents FROM stock WHERE shop_id = 1 AND product_id = 1"),
-        500 + 2 * 160
+        500 + 2 * 100
     );
     let shown = t.ok("GET", &path, &receiver, Value::Null).await;
     assert_eq!(shown["status"], "done");

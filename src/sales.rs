@@ -13,6 +13,7 @@ use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::guesses::Lookups;
 use crate::history::{Filter, newest_first, object};
+use crate::layers::Layers;
 use crate::links::{self, Code, Holder};
 use crate::money;
 use crate::parked;
@@ -213,10 +214,11 @@ fn post_sale(db: &Connection, session: &Session, input: &NewSale) -> ApiResult<V
             line: Some(*id),
         };
         let pieces = line.holder.pieces(line.qty)?;
-        costs.push(match settings.below_zero {
+        let taken = match settings.below_zero {
             true => stock.take_below_zero(source, line.holder.id, pieces)?,
             false => stock.take(source, line.holder.id, pieces)?,
-        });
+        };
+        costs.push(taken.value());
     }
     save_lines(db, sale, &ids, &priced, &shares, &costs)?;
     stock.save()?;
@@ -974,7 +976,7 @@ fn save_return(
         let cost = match line.cost {
             _ if line.broken => 0,
             Some(cost) => cost,
-            None => stock.current_cost(shop, line.holder.id, pieces)?,
+            None => stock.newest_cost(line.holder.id, pieces)?,
         };
         costs.push(cost);
         if !line.broken {
@@ -984,7 +986,8 @@ fn save_return(
                 ref_id: Some(id),
                 line: Some(line_id),
             };
-            stock.put(source, line.holder.id, pieces, cost)?;
+            let goods = Layers::one(pieces, cost);
+            stock.put_layers(source, line.holder.id, &goods, false)?;
         }
         db.execute(
             "INSERT INTO sale_return_lines (id, return_id, sale_line_id, product_id, qty, amount_cents,

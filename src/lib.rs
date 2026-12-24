@@ -8,6 +8,7 @@ mod db;
 mod error;
 mod guesses;
 mod history;
+mod layers;
 mod links;
 mod money;
 pub mod ops;

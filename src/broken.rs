@@ -18,6 +18,7 @@ use crate::auth::Session;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::history::{Filter, object};
+use crate::layers::Layers;
 use crate::links::Holder;
 use crate::money;
 use crate::parties::optional;
@@ -238,8 +239,8 @@ fn put_back(
             money::share(cost, before + qty, sold) - money::share(cost, before, sold)
         }
         None if !stock.has_known_cost(now.id) => 0,
-        None => stock.current_cost(source.shop, now.id, pieces)?,
+        None => stock.newest_cost(now.id, pieces)?,
     };
-    stock.put(source, now.id, pieces, cost)?;
+    stock.put_layers(source, now.id, &Layers::one(pieces, cost), false)?;
     stock.save()
 }

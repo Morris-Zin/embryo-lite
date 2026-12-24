@@ -158,17 +158,24 @@ CREATE TABLE stock (
     product_id BIGINT NOT NULL REFERENCES products(id),
     qty BIGINT NOT NULL,
     value_cents BIGINT NOT NULL,
+    -- The goods in the order they came in: quantity, value, quantity, value and so on. The
+    -- oldest leave first. Empty when nothing is there.
+    layers BIGINT[] NOT NULL DEFAULT '{}',
+    -- A column of its own, so that a sale does not have to change the index on it.
+    below_zero BOOLEAN NOT NULL GENERATED ALWAYS AS (qty < 0) STORED,
     PRIMARY KEY (product_id, shop_id),
+    CHECK ((qty > 0) = (CARDINALITY(layers) > 0)),
     CHECK (CASE WHEN qty > 0 THEN value_cents >= 0 WHEN qty = 0 THEN value_cents = 0 ELSE value_cents <= 0 END)
 ) WITH (fillfactor = 50);
-CREATE INDEX stock_below_zero ON stock(shop_id) WHERE qty < 0;
+CREATE INDEX stock_below_zero ON stock(shop_id) WHERE below_zero;
 
--- What the newest goods that came in anywhere cost, kept for sales below zero.
+-- What the newest goods cost, by the last purchase, opening stock or count anywhere. Kept for
+-- sales below zero and returns without a voucher.
 CREATE TABLE known_costs (
     product_id BIGINT PRIMARY KEY REFERENCES products(id),
     qty BIGINT NOT NULL CHECK (qty > 0),
     value_cents BIGINT NOT NULL CHECK (value_cents >= 0),
-    -- False when they were free or worth nothing, and nothing better is known.
+    -- False when nobody entered a cost yet, and these are other goods that came in.
     certain BOOLEAN NOT NULL
 );
 
@@ -382,6 +389,8 @@ CREATE TABLE transfer_lines (
     -- Still on the way, or missing once counted.
     left_qty BIGINT NOT NULL CHECK (left_qty >= 0),
     left_cents BIGINT NOT NULL CHECK (left_cents >= 0),
+    -- As in stock.
+    left_layers BIGINT[] NOT NULL DEFAULT '{}',
     -- The receiver's latest count. Empty means nobody counted, which is not the same as 0.
     counted_qty BIGINT CHECK (counted_qty >= 0),
     -- Put into the receiver's stock.

@@ -266,6 +266,15 @@ impl Column for String {
     }
 }
 
+impl Column for Vec<i64> {
+    fn read(ty: &Type, bytes: &[u8]) -> std::result::Result<Self, BoxedError> {
+        match *ty {
+            Type::INT8_ARRAY => Self::from_sql(ty, bytes),
+            _ => Err(format!("{ty} is not a list of whole numbers").into()),
+        }
+    }
+}
+
 impl<T: Column> Column for Option<T> {
     fn read(ty: &Type, bytes: &[u8]) -> std::result::Result<Self, BoxedError> {
         T::read(ty, bytes).map(Some)

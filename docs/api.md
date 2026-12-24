@@ -201,7 +201,7 @@ Search looks in the name, code and brand. Every word must be there, in any order
 
 Do not sell a result with `"active": false`: it is off sale. Do not pick a result with `"exact": false` without asking.
 
-`reason` is `opening` for stock held before this system, or `count` for a counting difference. Only `count` changes profit. Added stock needs `unit_cost_cents`. The one in `GET /products/{id}/stock` is a good suggestion: the shop's average cost rounded down, or the latest cost in any shop when it holds none, or `null` when nobody ever entered one. The reply is `{"on_hand"}`.
+`reason` is `opening` for stock held before this system, or `count` for a counting difference. Only `count` changes profit. Added stock needs `unit_cost_cents`. The one in `GET /products/{id}/stock` is a good suggestion: what the newest goods cost in any shop, rounded down, or `null` when none came in yet. The reply is `{"on_hand"}`.
 
 ### Linked codes
 

@@ -18,6 +18,7 @@ use crate::auth::Session;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::history::object;
+use crate::layers::Layers;
 use crate::links::{self, Holder};
 use crate::money;
 use crate::parties::{optional, required};
@@ -82,16 +83,24 @@ fn post_transfer(db: &Connection, session: &Session, input: &NewTransfer) -> Api
     )?;
     for line in &lines {
         let nothing_sent = line.qty == 0 && line.requested_qty.is_some();
-        let cost = if nothing_sent {
-            0
+        let goods = if nothing_sent {
+            Layers::default()
         } else {
             let qty = money::check_qty(line.qty)?;
             stock.take(moving(id, shop), line.product_id, qty)?
         };
         db.execute(
-            "INSERT INTO transfer_lines (transfer_id, product_id, requested_qty, qty, left_qty, left_cents)
-             VALUES ($1, $2, $3, $4, $4, $5)",
-            params![id, line.product_id, line.requested_qty, line.qty, cost],
+            "INSERT INTO transfer_lines (transfer_id, product_id, requested_qty, qty, left_qty, left_cents,
+                                         left_layers)
+             VALUES ($1, $2, $3, $4, $4, $5, $6)",
+            params![
+                id,
+                line.product_id,
+                line.requested_qty,
+                line.qty,
+                goods.value(),
+                goods.numbers()
+            ],
         )?;
     }
     stock.save()?;
@@ -213,8 +222,8 @@ impl Transfer {
 struct Line {
     id: i64,
     sent: i64,
-    left: i64,
-    left_cents: i64,
+    /// Still on the way.
+    goods: Layers,
     counted: Option<i64>,
     received: i64,
     ignored: i64,
@@ -223,18 +232,17 @@ struct Line {
 impl Line {
     fn find(db: &Connection, transfer: i64, product: i64) -> ApiResult<Option<Self>> {
         Ok(db.query_opt(
-            "SELECT id, qty, left_qty, left_cents, counted_qty, received_qty, ignored_qty
+            "SELECT id, qty, left_layers, counted_qty, received_qty, ignored_qty
                  FROM transfer_lines WHERE transfer_id = $1 AND product_id = $2",
             [transfer, product],
             |row| {
                 Ok(Self {
                     id: row.get(0)?,
                     sent: row.get(1)?,
-                    left: row.get(2)?,
-                    left_cents: row.get(3)?,
-                    counted: row.get(4)?,
-                    received: row.get(5)?,
-                    ignored: row.get(6)?,
+                    goods: Layers::from_numbers(&row.get::<Vec<i64>>(2)?),
+                    counted: row.get(3)?,
+                    received: row.get(4)?,
+                    ignored: row.get(5)?,
                 })
             },
         )?)
@@ -250,6 +258,10 @@ impl Line {
         Self::find(db, transfer, product)?.ok_or_else(ApiError::not_found)
     }
 
+    fn left(&self) -> i64 {
+        self.goods.qty()
+    }
+
     /// Counted goods that are not in stock yet and that nobody has explained.
     fn claimed(&self) -> i64 {
         (self.counted.unwrap_or(0) - self.received - self.ignored).max(0)
@@ -258,43 +270,40 @@ impl Line {
     /// Only goods beyond what was sent can be ignored. A lower count, or more goods sent,
     /// takes that back, so a later higher count is noticed again.
     fn forget_ignored(&mut self) {
-        let beyond_sent = self.counted.unwrap_or(0) - self.received - self.left;
+        let beyond_sent = self.counted.unwrap_or(0) - self.received - self.left();
         self.ignored = self.ignored.min(beyond_sent.max(0));
     }
 
     /// Counted goods beyond everything that was sent.
     fn extra(&self) -> i64 {
-        (self.claimed() - self.left).max(0)
+        (self.claimed() - self.left()).max(0)
     }
 
     /// Goods on the way that the count does not cover.
     fn missing(&self) -> i64 {
-        (self.left - self.claimed()).max(0)
+        (self.left() - self.claimed()).max(0)
     }
 
     /// Puts counted goods into stock, up to what was sent.
     fn arrive_counted(&mut self, stock: &mut Stock, here: Source, product: i64) -> ApiResult<()> {
-        let qty = self.claimed().min(self.left);
+        let qty = self.claimed().min(self.left());
         self.arrive(stock, here, product, qty)?;
         self.received += qty;
         Ok(())
     }
 
-    /// Takes goods off the road and into a shop, with their share of the cost.
+    /// Takes goods off the road and into a shop.
     fn arrive(&mut self, stock: &mut Stock, to: Source, product: i64, qty: i64) -> ApiResult<()> {
         if qty == 0 {
             return Ok(());
         }
-        let cost = money::share(self.left_cents, qty, self.left);
-        self.left -= qty;
-        self.left_cents -= cost;
-        stock.put(to, product, qty, cost)
+        let goods = self.goods.take(qty);
+        stock.put_layers(to, product, &goods, false)
     }
 
     /// Takes more goods out of the sender's stock and puts them on the way.
     fn send(&mut self, stock: &mut Stock, from: Source, product: i64, qty: i64) -> ApiResult<()> {
-        self.left_cents += stock.take(from, product, qty)?;
-        self.left += qty;
+        self.goods.join(&stock.take(from, product, qty)?);
         self.sent += qty;
         Ok(())
     }
@@ -302,15 +311,16 @@ impl Line {
     fn save(&self, db: &Connection) -> ApiResult<()> {
         db.execute(
             "UPDATE transfer_lines SET left_qty = $2, left_cents = $3, counted_qty = $4,
-                 received_qty = $5, ignored_qty = $6, qty = $7 WHERE id = $1",
+                 received_qty = $5, ignored_qty = $6, qty = $7, left_layers = $8 WHERE id = $1",
             params![
                 self.id,
-                self.left,
-                self.left_cents,
+                self.left(),
+                self.goods.value(),
                 self.counted,
                 self.received,
                 self.ignored,
-                self.sent
+                self.sent,
+                self.goods.numbers()
             ],
         )?;
         Ok(())
@@ -520,10 +530,10 @@ fn post_correction(
         }
     } else {
         let fewer = line.sent - input.qty;
-        if fewer > line.left {
+        if fewer > line.left() {
             // The other shop has them already, or the owner decided what happened.
             return Err(ApiError::conflict("already_received")
-                .with(json!({ "product_id": product, "lowest_qty": line.sent - line.left })));
+                .with(json!({ "product_id": product, "lowest_qty": line.sent - line.left() })));
         }
         line.arrive(stock, moving(transfer.from), product, fewer)?;
         line.sent = input.qty;
@@ -657,7 +667,7 @@ fn post_settlement(
             line.send(stock, moving(transfer.from), product, qty)?;
         }
         Outcome::Found => {
-            let cost = stock.current_cost(transfer.to, product, qty)?;
+            let cost = stock.newest_cost(product, qty)?;
             stock.put(counted(transfer.to), product, qty, cost)?;
             line.received += qty;
         }

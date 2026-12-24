@@ -135,7 +135,7 @@ pub fn set(db: &Connection, session: &Session, id: i64, base: i64, units: i64) -
     Ok(())
 }
 
-/// Stock the packing code still holds becomes pieces at the same cost.
+/// Stock the packing code still holds becomes pieces at the same cost, in the same order.
 fn turn_into_pieces(
     db: &Connection,
     session: &Session,
@@ -158,14 +158,16 @@ fn turn_into_pieces(
             ref_id: None,
             line: None,
         };
-        let pieces = Holder { id: base, units }.pieces(qty.abs())?;
+        let holder = Holder { id: base, units };
+        let pieces = holder.pieces(qty.abs())?;
         if qty > 0 {
-            let cost = stock.take(source, id, qty)?;
-            stock.put(source, base, pieces, cost)?;
+            for (qty, cost) in stock.take(source, id, qty)?.iter() {
+                stock.put(source, base, holder.pieces(qty)?, cost)?;
+            }
         } else {
             // Packs that were sold without being there now come out of the pieces.
-            let cost = stock.take_below_zero(source, base, pieces)?;
-            stock.put(source, id, -qty, cost)?;
+            let taken = stock.take_below_zero(source, base, pieces)?;
+            stock.put(source, id, -qty, taken.value())?;
         }
     }
     stock.save()

@@ -34,7 +34,7 @@ CSV columns are listed in [the API guide](docs/api.md#csv-files).
 - Money is whole cents and quantities are whole units. No amount is stored as a decimal fraction.
 - Every voucher is one database transaction, written to disk before the reply is sent.
 - Every voucher needs an `Idempotency-Key`. Sending it again after a lost reply returns the first answer and posts nothing.
-- Stock is valued at moving average cost. The last unit out takes whatever value is left, so rounding never piles up.
+- The oldest goods in a shop leave first, at what they cost. The last unit out takes whatever value is left, so rounding never piles up.
 - Undoing a wrong purchase replays the product's history in every shop, so each branch's profit comes out as if the mistake was never made.
 - Rights are read again inside each write, so removing someone's access takes effect at once.
 

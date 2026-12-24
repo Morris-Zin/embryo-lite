@@ -9,6 +9,7 @@ use crate::App;
 use crate::auth::Session;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
+use crate::layers::Layers;
 use crate::links::{self, Holder};
 use crate::money;
 use crate::parked;
@@ -351,8 +352,8 @@ fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> Api
         line: None,
     };
     for arrival in &arrivals {
-        let (pieces, landed) = (arrival.pieces, arrival.landed);
-        stock.put_at(source, arrival.holder, pieces, landed, !arrival.free)?;
+        let goods = Layers::one(arrival.pieces, arrival.landed);
+        stock.put_layers(source, arrival.holder, &goods, !arrival.free)?;
     }
     stock.save()?;
     for (line, asked) in lines.iter().zip(&input.lines) {

@@ -10,9 +10,10 @@ use crate::App;
 use crate::auth::Session;
 use crate::catalog::Catalog;
 use crate::clock;
-use crate::costs::{self, Cost};
+use crate::costs;
 use crate::error::{ApiError, ApiResult};
 use crate::history::object;
+use crate::layers::scale;
 use crate::links::{self, Holder};
 use crate::money;
 use crate::parties::{optional, required};
@@ -499,20 +500,9 @@ fn shops_stock(db: &Connection, session: &Session, id: i64) -> ApiResult<Vec<Val
         rows.retain(|row| row["shop_id"] == own);
     }
     if session.may(Right::SeeCosts) {
-        // A shop that holds none gets the latest cost known in any shop.
-        let elsewhere = costs::latest(db, holder.id)?;
-        let here: HashMap<i64, Cost> = db
-            .query(
-                "SELECT shop_id, qty, value_cents FROM stock WHERE product_id = $1 AND qty > 0",
-                [holder.id],
-                |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))),
-            )?
-            .into_iter()
-            .collect();
+        let newest = costs::newest(db, holder.id)?;
+        let cost = newest.map(|known| scale(known, units)).transpose()?;
         for row in &mut rows {
-            let shop = row["shop_id"].as_i64().unwrap_or_default();
-            let known = here.get(&shop).copied().or(elsewhere);
-            let cost = known.map(|known| costs::scale(known, units)).transpose()?;
             row["unit_cost_cents"] = json!(cost);
         }
     }
@@ -545,7 +535,7 @@ pub async fn below_zero(State(app): State<App>, session: Session) -> ApiResult<J
                 "SELECT k.shop_id, s.name AS shop, k.product_id, p.code, p.name, k.qty
                      FROM stock k JOIN shops s ON s.id = k.shop_id
                      JOIN products p ON p.id = k.product_id
-                     WHERE k.qty < 0 ORDER BY k.shop_id, p.name, p.id LIMIT 1000",
+                     WHERE k.below_zero ORDER BY k.shop_id, p.name, p.id LIMIT 1000",
                 (),
                 object,
             )?;

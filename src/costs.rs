@@ -9,13 +9,14 @@
 //! selling, and `Undo::finish` only plays what happened since, once the stock is locked.
 //!
 //! Stock can go below zero, when goods are sold that nobody entered yet. They leave at the
-//! latest known cost. When goods come in, the ones already sold take their real cost and the
-//! difference is posted that day. Posting and playing again both use `Held` for this.
+//! newest known cost. When goods come in, the ones already sold take their real cost and the
+//! difference is posted that day. Posting and playing again both use `layers` for this.
 
 use std::collections::{BTreeMap, HashMap};
 
 use crate::db::{self, Connection, Row, params};
 use crate::error::{ApiError, ApiResult};
+use crate::layers::{Cost, Held, Layers, scale};
 use crate::money;
 use crate::stock::{Source, Stock};
 
@@ -46,58 +47,11 @@ enum Kind {
     Correction(bool),
 }
 
-/// A quantity and what it cost in total.
-pub type Cost = (i64, i64);
-
-/// What a shop holds of one product. Below zero, `value` is what the goods it sold too many
-/// of were taken to cost, as a negative amount.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub struct Held {
-    pub qty: i64,
-    pub value: i64,
-}
-
-impl Held {
-    /// Takes goods out at average cost, and those that are not there at the latest known
-    /// cost, or at 0 if there is none. Returns what they cost.
-    pub fn take(&mut self, qty: i64, known: impl FnOnce() -> Option<Cost>) -> ApiResult<i64> {
-        let there = self.qty.clamp(0, qty);
-        let mut cost = match there {
-            0 => 0,
-            _ => money::share(self.value, there, self.qty),
-        };
-        if there < qty
-            && let Some(known) = known()
-        {
-            cost += scale(known, qty - there)?;
-        }
-        self.qty -= qty;
-        self.value -= cost;
-        if self.value < -money::MAX_STOCK_CENTS {
-            return Err(ApiError::invalid("invalid_amount"));
-        }
-        Ok(cost)
-    }
-
-    /// Adds goods. Returns the change in value because goods sold before they came in were
-    /// taken to cost more, or less, than they did.
-    pub fn put(&mut self, qty: i64, value: i64) -> i64 {
-        let owed = (-self.qty).clamp(0, qty);
-        let difference = match owed {
-            0 => 0,
-            _ => money::share(-self.value, owed, -self.qty) - money::share(value, owed, qty),
-        };
-        self.qty += qty;
-        self.value += value + difference;
-        difference
-    }
-}
-
 /// What the books say about one shop, and what it would hold if the voided purchases had
 /// never been entered.
 #[derive(Default)]
 struct Shop {
-    booked: Held,
+    booked: Cost,
     right: Held,
     /// Cost received from other shops minus cost sent to them.
     booked_transfers: i64,
@@ -115,8 +69,8 @@ struct History {
     /// Those that are not in the database yet.
     unsaved: Vec<(i64, i64)>,
     /// Goods on the way, by transfer.
-    on_the_way: HashMap<i64, Cost>,
-    /// The latest goods that came in anywhere, free ones only if there are no others.
+    on_the_way: HashMap<i64, Layers>,
+    /// The newest goods that someone entered a cost for, or any others while there are none.
     last_in: Option<Cost>,
     last_in_known: bool,
     /// The last time a purchase was voided, and the first cost entered before that.
@@ -156,8 +110,8 @@ impl History {
     fn play(&mut self, product: i64, step: &Move, sold: Option<Sold>) -> ApiResult<()> {
         self.played = step.id;
         let shop = self.shops.entry(step.shop).or_default();
-        shop.booked.qty += step.qty;
-        shop.booked.value += step.value;
+        shop.booked.0 += step.qty;
+        shop.booked.1 += step.value;
         if matches!(step.kind, Kind::Transfer | Kind::Correction(true)) {
             shop.booked_transfers += step.value;
         }
@@ -182,12 +136,12 @@ impl History {
     fn goods_out(&mut self, step: &Move) -> ApiResult<i64> {
         let known = self.known_cost(step);
         let shop = self.shops.entry(step.shop).or_default();
-        let cost = shop.right.take(-step.qty, || known)?;
+        let taken = shop.right.take(-step.qty, || known)?;
+        let cost = taken.value();
         if step.kind == Kind::Transfer {
             shop.right_transfers -= cost;
             let goods = self.on_the_way.entry(step.voucher()?).or_default();
-            goods.0 -= step.qty;
-            goods.1 += cost;
+            goods.join(&taken);
         }
         Ok(cost)
     }
@@ -195,49 +149,38 @@ impl History {
     fn goods_in(&mut self, product: i64, step: &Move, sold: Option<Sold>) -> ApiResult<()> {
         let known = self.known_cost(step);
         let shop = self.shops.entry(step.shop).or_default();
-        let value = match step.kind {
+        let one = |value| Layers::one(step.qty, value);
+        let arrived = match step.kind {
             Kind::Transfer => {
                 let goods = self.on_the_way.entry(step.voucher()?).or_default();
-                if goods.0 < step.qty {
+                let arrived = goods.take(step.qty);
+                if arrived.qty() < step.qty {
                     return Err(missing());
                 }
-                let cost = money::share(goods.1, step.qty, goods.0);
-                goods.0 -= step.qty;
-                goods.1 -= cost;
-                shop.right_transfers += cost;
-                cost
+                shop.right_transfers += arrived.value();
+                arrived
             }
             Kind::Return | Kind::FoundGood => match sold {
                 // Sold before the code was linked, so the sale is in another history.
-                Some(sold) if sold.product != product => step.value,
+                Some(sold) if sold.product != product => one(step.value),
                 Some(sold) => {
                     let cost = self.changed.get(&sold.line).copied().unwrap_or(sold.booked);
                     let before = sold.returned_before;
-                    money::share(cost, before + step.qty, sold.pieces)
-                        - money::share(cost, before, sold.pieces)
+                    one(money::share(cost, before + step.qty, sold.pieces)
+                        - money::share(cost, before, sold.pieces))
                 }
-                None if shop.right.qty > 0 => scale((shop.right.qty, shop.right.value), step.qty)?,
-                None => known.map_or(Ok(step.value), |known| scale(known, step.qty))?,
+                None => one(known.map_or(Ok(step.value), |known| scale(known, step.qty))?),
             },
-            _ => step.value,
+            _ => one(step.value),
         };
-        shop.right.put(step.qty, value);
-        let tells_cost = value > 0 && !step.free;
-        if tells_cost || !self.last_in_known {
-            self.last_in = Some((step.qty, value));
-            self.last_in_known = tells_cost;
+        shop.right.put(&arrived);
+        let entered = step.kind == Kind::Entered && step.value > 0 && !step.free;
+        if entered || !self.last_in_known {
+            self.last_in = Some((step.qty, arrived.value()));
+            self.last_in_known = entered;
         }
         Ok(())
     }
-}
-
-/// The cost of `part` units at the average of a known cost, rounded down.
-pub fn scale((qty, value): Cost, part: i64) -> ApiResult<i64> {
-    let cost = i128::from(value) * i128::from(part) / i128::from(qty);
-    i64::try_from(cost)
-        .ok()
-        .filter(|cost| *cost <= money::MAX_STOCK_CENTS)
-        .ok_or_else(|| ApiError::invalid("invalid_amount"))
 }
 
 impl Move {
@@ -255,8 +198,8 @@ fn last_void(db: &Connection, product: i64) -> ApiResult<Option<i64>> {
     )?)
 }
 
-/// What the latest goods that came in anywhere cost, ignoring voided purchases.
-pub fn latest(db: &Connection, product: i64) -> ApiResult<Option<Cost>> {
+/// What the newest goods anywhere cost, ignoring voided purchases.
+pub fn newest(db: &Connection, product: i64) -> ApiResult<Option<Cost>> {
     Ok(db.query_opt(
         "SELECT qty, value_cents FROM known_costs WHERE product_id = $1",
         [product],
@@ -400,12 +343,12 @@ impl Undo {
         let shops: Vec<i64> = self.history.shops.keys().copied().collect();
         let mut stock = Stock::lock(db, user, date, &shops, [product])?;
         for (&shop, sums) in &self.history.shops {
-            let (books, right) = (sums.booked, sums.right);
-            if books.qty != right.qty {
+            let (books, right) = (sums.booked, &sums.right);
+            if books.0 != right.qty() {
                 return Err(ApiError::internal("replayed stock does not match"));
             }
             let on_transfers = sums.right_transfers - sums.booked_transfers;
-            let elsewhere = right.value - books.value - on_transfers;
+            let elsewhere = right.value() - books.1 - on_transfers;
             for (kind, value) in [
                 ("transfer_correction", on_transfers),
                 ("correction", elsewhere),
@@ -420,16 +363,16 @@ impl Undo {
                     stock.record(source, product, 0, value);
                 }
             }
-            stock.replace(shop, product, right)?;
+            stock.replace(shop, product, right.clone())?;
         }
         stock.know(product, self.history.last_in, self.history.last_in_known)?;
         stock.save()?;
-        for (transfer, (left, cost)) in &self.history.on_the_way {
-            if *left > 0 {
+        for (transfer, left) in &self.history.on_the_way {
+            if !left.is_empty() {
                 db.execute(
-                    "UPDATE transfer_lines SET left_cents = $3
-                     WHERE transfer_id = $1 AND product_id = $2 AND left_cents <> $3",
-                    [*transfer, product, *cost],
+                    "UPDATE transfer_lines SET left_cents = $3, left_layers = $4
+                     WHERE transfer_id = $1 AND product_id = $2 AND left_layers <> $4",
+                    params![transfer, product, left.value(), left.numbers()],
                 )?;
             }
         }
@@ -480,13 +423,10 @@ fn differences(db: &Connection, product: i64, history: &History) -> ApiResult<us
     let mut wrong = history.changed.len();
     let mut held: BTreeMap<i64, Held> = db
         .query(
-            "SELECT shop_id, qty, value_cents FROM stock WHERE product_id = $1",
+            "SELECT shop_id, qty, value_cents, layers FROM stock WHERE product_id = $1",
             [product],
             |row| {
-                let held = Held {
-                    qty: row.get(1)?,
-                    value: row.get(2)?,
-                };
+                let held = Held::stored(row.get(1)?, row.get(2)?, &row.get::<Vec<i64>>(3)?);
                 Ok((row.get(0)?, held))
             },
         )?
@@ -496,15 +436,19 @@ fn differences(db: &Connection, product: i64, history: &History) -> ApiResult<us
         wrong += usize::from(held.remove(shop).unwrap_or_default() != sums.right);
     }
     wrong += held.len();
-    wrong += usize::from(latest(db, product)? != history.last_in);
-    let lines: Vec<(i64, Cost)> = db.query(
-        "SELECT transfer_id, left_qty, left_cents FROM transfer_lines
+    wrong += usize::from(newest(db, product)? != history.last_in);
+    let lines: Vec<(i64, i64, Layers)> = db.query(
+        "SELECT transfer_id, left_cents, left_layers FROM transfer_lines
          WHERE product_id = $1 AND left_qty > 0",
         [product],
-        |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))),
+        |row| {
+            let left = Layers::from_numbers(&row.get::<Vec<i64>>(2)?);
+            Ok((row.get(0)?, row.get(1)?, left))
+        },
     )?;
-    for (transfer, left) in lines {
-        wrong += usize::from(history.on_the_way.get(&transfer) != Some(&left));
+    for (transfer, value, left) in lines {
+        let right = history.on_the_way.get(&transfer);
+        wrong += usize::from(right != Some(&left) || left.value() != value);
     }
     Ok(wrong)
 }
