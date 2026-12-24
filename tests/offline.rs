@@ -73,11 +73,16 @@ impl Lab {
     async fn open() -> Self {
         let world = World::open().await;
         let app = router(App::open(&world.db.address).unwrap());
-        // The goods were there for a while when people signed in, and no drawer is counted yet.
+        // The goods were there for a while when people signed in, nothing was counted since, and
+        // nobody has sold offline yet.
         world.db.run(
             "UPDATE shops SET sells_offline = true;
              UPDATE stock_adjustments SET created_at = created_at - 60;
-             DELETE FROM cash_counts",
+             UPDATE stock_checks SET created_at = created_at - 300 * 86400,
+                    business_date = business_date - 300;
+             DELETE FROM cash_counts;
+             DELETE FROM offline_differences; DELETE FROM offline_sales;
+             DELETE FROM offline_passes",
         );
         Self { app, world }
     }
