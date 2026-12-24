@@ -537,9 +537,13 @@ pub async fn list(
             let to = checked_date(filter.to.as_deref(), today)?;
             let route = newest_first(db, "sales", shop, &from, &to)?;
             let (plus, sorted) = (route.filter, route.order);
+            let asked = filter.condition(
+                &["s.number", "c.search_text", "c.phone", "s.remark"],
+                Some("s.paid_cents < s.total_cents - s.returned_cents"),
+            )?;
             let sql = format!(
                 "{} WHERE s.shop_id{plus} = $1 AND s.business_date{plus} BETWEEN $2 AND $3 AND s.id < $4
-                   AND ($5::BIGINT IS NULL OR s.user_id = $5)
+                   AND ($5::BIGINT IS NULL OR s.user_id = $5) AND {asked}
                  ORDER BY s.id{sorted} DESC LIMIT 100",
                 Sale::SELECT
             );
@@ -550,7 +554,8 @@ pub async fn list(
                         from,
                         to,
                         filter.before_id.unwrap_or(i64::MAX),
-                        only_own(&session)
+                        only_own(&session),
+                        filter.typed()
                     ],
                     |row| Sale::from_row(row).map(|sale| sale.json(&session)))?;
             Ok(Json(json!(rows)))

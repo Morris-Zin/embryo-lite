@@ -342,10 +342,22 @@ pub struct Search {
     q: String,
     ids: Option<String>,
     stock: Option<String>,
+    group: Option<String>,
+    subgroup: Option<String>,
+    brand: Option<String>,
+    after_id: Option<i64>,
+}
+
+impl Search {
+    fn browses(&self) -> bool {
+        let places = [&self.group, &self.subgroup, &self.brand];
+        places.iter().any(|place| place.is_some()) || self.after_id.is_some()
+    }
 }
 
 /// An exact code or barcode wins outright, so a scan never picks a similar product.
-/// `ids` names the products instead. Those that do not exist are left out.
+/// `ids` names the products instead. Those that do not exist are left out. A group or brand
+/// lists what is in it, a page at a time.
 pub async fn search(
     State(app): State<App>,
     session: Session,
@@ -361,6 +373,7 @@ pub async fn search(
             };
             let mut found = match &query.ids {
                 Some(ids) => named(db, ids)?,
+                None if query.browses() => browse(db, &session, &query)?,
                 None => similar(db, &catalog, &session, &query.q)?,
             };
             for product in &mut found {
@@ -399,6 +412,53 @@ fn similar(
         product["exact"] = json!(exact);
     }
     Ok(found)
+}
+
+/// Products of a group or brand by name, after the one with the id `after_id`.
+fn browse(db: &Connection, session: &Session, query: &Search) -> ApiResult<Vec<Value>> {
+    list(
+        db,
+        "($1::TEXT IS NULL OR product_group = $1) AND ($2::TEXT IS NULL OR subgroup = $2)
+         AND ($3::TEXT IS NULL OR brand = $3) AND (active OR $4)
+         AND ($5::BIGINT IS NULL OR (name, id) > (SELECT a.name, a.id FROM products a WHERE a.id = $5))
+         AND NOT EXISTS (SELECT 1 FROM UNNEST($6::TEXT[]) word WHERE STRPOS(search_text, word) = 0)",
+        params![
+            query.group.as_deref().map(text::clean),
+            query.subgroup.as_deref().map(text::clean),
+            query.brand.as_deref().map(text::clean),
+            session.may(Right::ChangePrices),
+            query.after_id,
+            text::words(&query.q)
+        ],
+    )
+}
+
+/// What products already have in the fields that people should choose from, not type again.
+pub async fn choices(State(app): State<App>, _: Session) -> ApiResult<Json<Value>> {
+    app.db
+        .read(|db| {
+            let all = |sql: &str| db.query(sql, (), |row| row.get::<String>(0));
+            let brands = all(
+                "SELECT DISTINCT brand FROM products WHERE brand IS NOT NULL ORDER BY 1",
+            )?;
+            let units = all("SELECT sale_unit FROM products UNION SELECT purchase_unit FROM products ORDER BY 1")?;
+            let pairs: Vec<(String, Option<String>)> = db.query(
+                "SELECT DISTINCT product_group, subgroup FROM products
+                 WHERE product_group IS NOT NULL ORDER BY 1, 2",
+                (),
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for (group, subgroup) in pairs {
+                groups.entry(group).or_default().extend(subgroup);
+            }
+            let groups: Vec<Value> = groups
+                .iter()
+                .map(|(name, subgroups)| json!({ "name": name, "subgroups": subgroups }))
+                .collect();
+            Ok(Json(json!({ "brands": brands, "groups": groups, "units": units })))
+        })
+        .await
 }
 
 /// The products with these numbers, such as `1,2,3`, in the same order.

@@ -58,6 +58,22 @@ pub async fn add_expense(
     .await
 }
 
+/// What expenses were called before, the most used first.
+pub async fn categories(State(app): State<App>, session: Session) -> ApiResult<Json<Value>> {
+    session.require(Right::EnterExpenses)?;
+    app.db
+        .read(|db| {
+            let names: Vec<String> = db.query(
+                "SELECT category FROM expenses WHERE NOT voided
+                 GROUP BY category ORDER BY COUNT(*) DESC, category LIMIT 200",
+                (),
+                |row| row.get(0),
+            )?;
+            Ok(Json(json!(names)))
+        })
+        .await
+}
+
 #[derive(Deserialize)]
 pub struct ShopChoice {
     shop_id: Option<i64>,

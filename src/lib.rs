@@ -113,6 +113,7 @@ fn masters() -> Router<App> {
         )
         .route("/parties/{kind}/{id}", put(parties::update))
         .route("/products", get(products::search).post(products::create))
+        .route("/products/choices", get(products::choices))
         .route("/products/{id}", get(products::show).put(products::update))
         .route(
             "/products/{id}/prices",
@@ -176,6 +177,7 @@ fn money_out_and_reports() -> Router<App> {
             "/expenses",
             get(history::expenses).post(reports::add_expense),
         )
+        .route("/expenses/categories", get(reports::categories))
         .route("/expenses/{id}/void", post(voids::expense))
         .route("/voids", get(voids::list))
         .route("/reports/today", get(reports::today))

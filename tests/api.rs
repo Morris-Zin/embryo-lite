@@ -3871,3 +3871,84 @@ async fn the_owner_sees_what_each_voucher_earned() {
     t.refused("GET", &theirs, &staff, Value::Null, "forbidden")
         .await;
 }
+
+#[tokio::test]
+async fn goods_are_browsed_and_old_vouchers_are_searched() {
+    let t = Shops::open().await;
+    for (code, group, subgroup, brand) in [
+        ("A1", "Paper", Some("Books"), Some("Star")),
+        ("A2", "Paper", Some("Cards"), None),
+        ("A3", "Paper", None, Some("Moon")),
+        ("B1", "Pens", None, Some("Star")),
+    ] {
+        let body = json!({ "code": code, "name": format!("Thing {code}"), "sale_unit": "pcs",
+            "purchase_unit": "box", "group": group, "subgroup": subgroup, "brand": brand,
+            "prices": { "1": 100 } });
+        t.ok("POST", "/products", &t.owner, body).await;
+    }
+    let staff = t.staff("a", &[t.retail], false).await;
+    assert_eq!(
+        t.ok("GET", "/products/choices", &staff, Value::Null).await,
+        json!({ "brands": ["Moon", "Star"], "units": ["box", "pcs"], "groups": [
+            { "name": "Paper", "subgroups": ["Books", "Cards"] }, { "name": "Pens", "subgroups": [] }] })
+    );
+    let codes = async |query: &str| -> Vec<String> {
+        let found = t
+            .ok("GET", &format!("/products?{query}"), &staff, Value::Null)
+            .await;
+        let code = |row: &Value| row["code"].as_str().unwrap().to_owned();
+        found.as_array().unwrap().iter().map(code).collect()
+    };
+    assert_eq!(codes("group=Paper").await, ["A1", "A2", "A3"]);
+    assert_eq!(codes("group=Paper&after_id=1").await, ["A2", "A3"]);
+    assert_eq!(codes("group=Paper&subgroup=Books").await, ["A1"]);
+    assert_eq!(codes("brand=Star&q=thing%20b").await, ["B1"]);
+
+    let customer = t.party("customers", "09123123").await;
+    t.sql("UPDATE shops SET history_days = 1");
+    let sale = |customer: Value, paid: i64, remark: &str| {
+        json!({ "customer_id": customer, "lines": [{ "product_id": 1, "qty": 1 }],
+                "paid_cents": paid, "due_cents": 100 - paid, "remark": remark })
+    };
+    t.ok("POST", "/sales", &staff, sale(json!(customer), 40, ""))
+        .await;
+    t.ok("POST", "/sales", &staff, sale(Value::Null, 100, "Blue Bag"))
+        .await;
+    let found = async |path: &str| -> usize {
+        let rows = t.ok("GET", path, &staff, Value::Null).await;
+        rows.as_array().unwrap().len()
+    };
+    for (query, count) in [
+        ("q=some%20one", 1),
+        ("q=9123", 1),
+        ("q=blueb", 1),
+        ("q=-000", 2),
+        ("q=nobody", 0),
+        ("unpaid=true", 1),
+        ("unpaid=true&q=blue", 0),
+    ] {
+        assert_eq!(found(&format!("/sales?{query}")).await, count, "{query}");
+    }
+    assert_eq!(found("/receipts?q=someone").await, 1);
+    for list in ["returns", "purchases?unpaid=true", "supplier-payments"] {
+        let mark = if list.contains('?') { '&' } else { '?' };
+        assert_eq!(found(&format!("/{list}{mark}q=x")).await, 0);
+    }
+    t.refused(
+        "GET",
+        "/receipts?unpaid=true",
+        &staff,
+        Value::Null,
+        "invalid_unpaid",
+    )
+    .await;
+    for category in ["Tea", "Rent", "Tea"] {
+        let body = json!({ "category": category, "amount_cents": 5 });
+        t.ok("POST", "/expenses", &staff, body).await;
+    }
+    let used = t
+        .ok("GET", "/expenses/categories", &staff, Value::Null)
+        .await;
+    assert_eq!(used, json!(["Tea", "Rent"]));
+    assert_eq!(found("/expenses?q=rent").await, 1);
+}

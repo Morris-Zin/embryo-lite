@@ -14,6 +14,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::purchases::unit_cost;
 use crate::rights::Right;
 use crate::sales::checked_date;
+use crate::text;
 
 #[derive(Deserialize)]
 pub struct Filter {
@@ -21,31 +22,98 @@ pub struct Filter {
     pub from: Option<String>,
     pub to: Option<String>,
     pub before_id: Option<i64>,
+    q: Option<String>,
+    #[serde(default)]
+    unpaid: bool,
 }
 
-const RETURNS: &str = "SELECT v.id, v.number, v.business_date AS date, v.sale_id, v.customer_id,
+impl Filter {
+    /// A condition that one of `fields` contains what was typed, which is `$6`, and that
+    /// `owed` holds if only unpaid vouchers were asked for.
+    pub fn condition(&self, fields: &[&str], owed: Option<&str>) -> ApiResult<String> {
+        let found: Vec<String> = fields
+            .iter()
+            .map(|field| format!("STRPOS(LOWER(REPLACE({field}, ' ', '')), $6) > 0"))
+            .collect();
+        let owed = match (self.unpaid, owed) {
+            (false, _) => "true",
+            (true, Some(owed)) => owed,
+            (true, None) => return Err(ApiError::invalid("invalid_unpaid")),
+        };
+        Ok(format!("($6 = '' OR {}) AND {owed}", found.join(" OR ")))
+    }
+
+    /// What was typed, without spaces, as in `text::search_text`.
+    pub fn typed(&self) -> String {
+        text::words(self.q.as_deref().unwrap_or_default()).concat()
+    }
+}
+
+/// One kind of voucher and how to list it.
+struct Kind {
+    table: &'static str,
+    /// Its vouchers are `v`.
+    select: &'static str,
+    /// Where a search looks.
+    searched: &'static [&'static str],
+    /// The condition that something is still owed.
+    owed: Option<&'static str>,
+    shows_costs: bool,
+}
+
+const RETURNS: Kind = Kind {
+    table: "sale_returns",
+    select: "SELECT v.id, v.number, v.business_date AS date, v.sale_id, v.customer_id,
         c.name AS customer, v.total_cents, v.refund_cents, u.username AS entered_by
-    FROM sale_returns v JOIN users u ON u.id = v.user_id LEFT JOIN customers c ON c.id = v.customer_id";
+    FROM sale_returns v JOIN users u ON u.id = v.user_id LEFT JOIN customers c ON c.id = v.customer_id",
+    searched: &["v.number", "c.search_text", "c.phone"],
+    owed: None,
+    shows_costs: false,
+};
 
-const RECEIPTS: &str = "SELECT v.id, v.number, v.business_date AS date, v.sale_id,
+const RECEIPTS: Kind = Kind {
+    table: "receipts",
+    select: "SELECT v.id, v.number, v.business_date AS date, v.sale_id,
         s.number AS sale_number, c.name AS customer, v.amount_cents, v.voided, u.username AS entered_by
-    FROM receipts v JOIN users u ON u.id = v.user_id JOIN sales s ON s.id = v.sale_id LEFT JOIN customers c ON c.id = s.customer_id";
+    FROM receipts v JOIN users u ON u.id = v.user_id JOIN sales s ON s.id = v.sale_id LEFT JOIN customers c ON c.id = s.customer_id",
+    searched: &["v.number", "s.number", "c.search_text", "c.phone"],
+    owed: None,
+    shows_costs: false,
+};
 
-const PURCHASES: &str = "SELECT v.id, v.number, v.business_date AS date, v.supplier_id,
+const PURCHASES: Kind = Kind {
+    table: "purchases",
+    select: "SELECT v.id, v.number, v.business_date AS date, v.supplier_id,
         p.name AS supplier, p.phone AS supplier_phone, v.goods_cents + v.discount_cents AS subtotal_cents,
         v.discount_cents, v.goods_cents, v.freight_cents, v.paid_cents,
         CASE WHEN v.voided THEN 0 ELSE v.goods_cents - v.paid_cents END AS due_cents,
         v.voided, v.remark, u.username AS entered_by
-    FROM purchases v JOIN suppliers p ON p.id = v.supplier_id JOIN users u ON u.id = v.user_id";
+    FROM purchases v JOIN suppliers p ON p.id = v.supplier_id JOIN users u ON u.id = v.user_id",
+    searched: &["v.number", "p.search_text", "p.phone", "v.remark"],
+    owed: Some("NOT v.voided AND v.paid_cents < v.goods_cents"),
+    shows_costs: true,
+};
 
-const SUPPLIER_PAYMENTS: &str = "SELECT v.id, v.number, v.business_date AS date, v.purchase_id,
+const SUPPLIER_PAYMENTS: Kind = Kind {
+    table: "supplier_payments",
+    select: "SELECT v.id, v.number, v.business_date AS date, v.purchase_id,
         b.number AS purchase_number, b.supplier_id, p.name AS supplier, v.amount_cents, v.voided,
         u.username AS entered_by
-    FROM supplier_payments v JOIN users u ON u.id = v.user_id JOIN purchases b ON b.id = v.purchase_id JOIN suppliers p ON p.id = b.supplier_id";
+    FROM supplier_payments v JOIN users u ON u.id = v.user_id JOIN purchases b ON b.id = v.purchase_id JOIN suppliers p ON p.id = b.supplier_id",
+    searched: &["v.number", "b.number", "p.search_text", "p.phone"],
+    owed: None,
+    shows_costs: true,
+};
 
-const EXPENSES: &str = "SELECT v.id, v.number, v.business_date AS date, v.category, v.note,
+const EXPENSES: Kind = Kind {
+    table: "expenses",
+    select: "SELECT v.id, v.number, v.business_date AS date, v.category, v.note,
         v.amount_cents, v.voided, u.username AS entered_by
-    FROM expenses v JOIN users u ON u.id = v.user_id";
+    FROM expenses v JOIN users u ON u.id = v.user_id",
+    searched: &["v.number", "v.category", "v.note"],
+    owed: None,
+    shows_costs: false,
+};
 
 /// Turns a row into JSON using its column names.
 pub fn object(row: &Row) -> db::Result<Value> {
@@ -62,9 +130,9 @@ pub fn object(row: &Row) -> db::Result<Value> {
 }
 
 /// Whose vouchers this person is limited to. Other people's purchases also show costs.
-fn only_own(session: &Session, select: &str) -> Option<i64> {
-    let everyones = session.may(Right::SeeAllVouchers)
-        && (![PURCHASES, SUPPLIER_PAYMENTS].contains(&select) || session.may(Right::SeeCosts));
+fn only_own(session: &Session, kind: &Kind) -> Option<i64> {
+    let everyones =
+        session.may(Right::SeeAllVouchers) && (!kind.shows_costs || session.may(Right::SeeCosts));
     session.only_own(everyones)
 }
 
@@ -115,8 +183,7 @@ async fn list(
     app: App,
     session: Session,
     filter: Filter,
-    table: &'static str,
-    select: &'static str,
+    kind: &'static Kind,
 ) -> ApiResult<Json<Value>> {
     app.db
         .read(move |db| {
@@ -125,11 +192,13 @@ async fn list(
             let from = checked_date(filter.from.as_deref(), today.clone())?
                 .max(session.earliest_visible(db, shop)?);
             let to = checked_date(filter.to.as_deref(), today)?;
-            let route = newest_first(db, table, shop, &from, &to)?;
+            let route = newest_first(db, kind.table, shop, &from, &to)?;
             let (plus, sorted) = (route.filter, route.order);
+            let select = kind.select;
+            let asked = filter.condition(kind.searched, kind.owed)?;
             let sql = format!(
                 "{select} WHERE v.shop_id{plus} = $1 AND v.business_date{plus} BETWEEN $2 AND $3 AND v.id < $4
-                   AND ($5::BIGINT IS NULL OR v.user_id = $5)
+                   AND ($5::BIGINT IS NULL OR v.user_id = $5) AND {asked}
                  ORDER BY v.id{sorted} DESC LIMIT 100"
             );
             let rows: Vec<Value> = db
@@ -139,7 +208,8 @@ async fn list(
                         from,
                         to,
                         filter.before_id.unwrap_or(i64::MAX),
-                        only_own(&session, select)
+                        only_own(&session, kind),
+                        filter.typed()
                     ],
                     object)?;
             Ok(Json(json!(rows)))
@@ -152,7 +222,7 @@ pub async fn returns(
     session: Session,
     Query(filter): Query<Filter>,
 ) -> ApiResult<Json<Value>> {
-    list(app, session, filter, "sale_returns", RETURNS).await
+    list(app, session, filter, &RETURNS).await
 }
 
 pub async fn receipts(
@@ -160,7 +230,7 @@ pub async fn receipts(
     session: Session,
     Query(filter): Query<Filter>,
 ) -> ApiResult<Json<Value>> {
-    list(app, session, filter, "receipts", RECEIPTS).await
+    list(app, session, filter, &RECEIPTS).await
 }
 
 pub async fn purchases(
@@ -168,7 +238,7 @@ pub async fn purchases(
     session: Session,
     Query(filter): Query<Filter>,
 ) -> ApiResult<Json<Value>> {
-    list(app, session, filter, "purchases", PURCHASES).await
+    list(app, session, filter, &PURCHASES).await
 }
 
 pub async fn supplier_payments(
@@ -176,7 +246,7 @@ pub async fn supplier_payments(
     session: Session,
     Query(filter): Query<Filter>,
 ) -> ApiResult<Json<Value>> {
-    list(app, session, filter, "supplier_payments", SUPPLIER_PAYMENTS).await
+    list(app, session, filter, &SUPPLIER_PAYMENTS).await
 }
 
 pub async fn expenses(
@@ -184,20 +254,14 @@ pub async fn expenses(
     session: Session,
     Query(filter): Query<Filter>,
 ) -> ApiResult<Json<Value>> {
-    list(app, session, filter, "expenses", EXPENSES).await
+    list(app, session, filter, &EXPENSES).await
 }
 
 /// One voucher the caller may see, or "not found" for anything else.
-fn visible(
-    db: &Connection,
-    session: &Session,
-    table: &str,
-    select: &str,
-    id: i64,
-) -> ApiResult<Value> {
+fn visible(db: &Connection, session: &Session, kind: &Kind, id: i64) -> ApiResult<Value> {
     let shop: i64 = db
         .query_opt(
-            &format!("SELECT shop_id FROM {table} WHERE id = $1"),
+            &format!("SELECT shop_id FROM {} WHERE id = $1", kind.table),
             [id],
             |row| row.get(0),
         )?
@@ -207,13 +271,14 @@ fn visible(
         .map_err(|_| ApiError::not_found())?;
     db.query_opt(
         &format!(
-            "{select} WHERE v.id = $1 AND v.business_date >= $2
-           AND ($3::BIGINT IS NULL OR v.user_id = $3)"
+            "{} WHERE v.id = $1 AND v.business_date >= $2
+           AND ($3::BIGINT IS NULL OR v.user_id = $3)",
+            kind.select
         ),
         params![
             id,
             session.earliest_visible(db, shop)?,
-            only_own(session, select)
+            only_own(session, kind)
         ],
         object,
     )?
@@ -232,7 +297,7 @@ pub async fn show_purchase(
 ) -> ApiResult<Json<Value>> {
     app.db
         .read(move |db| {
-            let mut voucher = visible(db, &session, "purchases", PURCHASES, id)?;
+            let mut voucher = visible(db, &session, &PURCHASES, id)?;
             // Paid and free goods of one product came in together, at one cost.
             let mut rows = lines(
                 db,
@@ -274,7 +339,7 @@ pub async fn show_return(
 ) -> ApiResult<Json<Value>> {
     app.db
         .read(move |db| {
-            let mut voucher = visible(db, &session, "sale_returns", RETURNS, id)?;
+            let mut voucher = visible(db, &session, &RETURNS, id)?;
             voucher["lines"] = lines(
                 db,
                 "SELECT l.id, l.sale_line_id, l.product_id, p.code, p.name, p.sale_unit AS unit, l.qty, l.amount_cents,

@@ -183,6 +183,8 @@ A line can be decided in parts. `left_qty` is what still waits. Both lists take 
 |---|---|
 | `GET /products?q=` | An exact code or barcode comes back alone with `"exact": true`. Otherwise up to 30 similar products |
 | `GET /products?ids=1,2,3` | Up to 500 products by number, in that order. Numbers that do not exist are left out. Good for opening a voucher again |
+| `GET /products?group=&subgroup=&brand=&q=` | Products of a group or brand by name, 30 at a time. For the next page, send the last one's `id` as `after_id`. Every filter can be left out |
+| `GET /products/choices` | What to choose from: `brands`, `units`, and `groups` with a `name` and its `subgroups` |
 | `GET /products?...&stock=all` | Adds `stock` to each product: what `GET /products/{id}/stock` returns |
 | `GET /products/{id}` | One product |
 | `POST /products` | `code`, `barcode`, `name`, `brand`, `group`, `subgroup`, `sale_unit`, `purchase_unit`, `units_per_purchase_unit`, `photo_url`, `prices`, `active` |
@@ -322,6 +324,7 @@ The owner can also settle missing goods before anyone has counted. Lists show a 
 |---|---|
 | `POST /expenses` **key** | `category`, `note`, `amount_cents` |
 | `GET /expenses` | |
+| `GET /expenses/categories` | Needs `can_enter_expenses`. The names used before, the most used first |
 | `POST /expenses/{id}/void` **key** | `{"reason"}` |
 | `GET /reports/today` | Needs `can_see_totals`. Sales, returns, money received and money due for one shop |
 | `GET /reports/profit?from=&to=&shop_id=` | Needs `can_see_profit`. Profit per shop. Staff only get their own |
@@ -403,6 +406,8 @@ Dates always come from the server. Nobody can post or change a voucher for anoth
 ## Lists
 
 `GET /sales`, `/receipts`, `/returns`, `/purchases`, `/supplier-payments`, `/expenses` and `/transfers` take `from`, `to`, `shop_id` and `before_id`. Without dates they show today. Staff see only what they entered themselves, within the shop's `history_days`, unless they have `can_see_all_vouchers`. They return up to 100 rows, newest first. For the next page, send the last row's `id` as `before_id`.
+
+`q` finds part of the voucher's number, the customer's or supplier's name or phone, or the remark. Expenses are found by category and note, and receipts and supplier payments also by the number of the voucher they paid. Spaces and letter case make no difference. `/transfers` has no `q`. With `unpaid=true`, `/sales` and `/purchases` show only vouchers that still have something owed.
 
 ## CSV files
 
