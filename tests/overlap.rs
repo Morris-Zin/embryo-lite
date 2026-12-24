@@ -154,13 +154,6 @@ async fn compare(world: &World, held: &Ask, other: &Ask) -> Tried {
     unreachable!()
 }
 
-/// `OVERLAP_PART=2/5` runs the second fifth of all pairs, to spread them over machines.
-fn part() -> (usize, usize) {
-    let part = std::env::var("OVERLAP_PART").unwrap_or_else(|_| "1/1".to_owned());
-    let (this, all) = part.split_once('/').unwrap();
-    (this.parse::<usize>().unwrap() - 1, all.parse().unwrap())
-}
-
 /// A change that is refused even when nobody is in the way would prove nothing below.
 #[tokio::test]
 async fn every_kind_of_change_works_when_it_is_alone() {
@@ -184,14 +177,11 @@ async fn vouchers_at_the_same_moment_end_as_if_they_came_in_turn() {
     let changes = world.changes();
     let others: Vec<Ask> = changes.iter().cloned().chain(world.looks()).collect();
     world.close();
-    let (this, all) = part();
     let pairs: Vec<(&Ask, &Ask)> = changes
         .iter()
         .flat_map(|held| others.iter().map(move |other| (held, other)))
-        .enumerate()
-        .filter(|(number, _)| number % all == this)
-        .map(|(_, pair)| pair)
         .collect();
+    let pairs = common::lab::share(pairs, "OVERLAP_PART");
     let next = AtomicUsize::new(0);
     let all_tried = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
