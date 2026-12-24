@@ -945,8 +945,7 @@ impl World {
 
     /// What a window that was opened now would send with a change.
     fn version(&self, table: &str, id: i64) -> i64 {
-        let sql = format!("SELECT version::BIGINT FROM {table} WHERE id = {id}");
-        self.db.query(&sql, |row| row.get(0)).remove(0)
+        seen::version(&self.db, table, id).unwrap()
     }
 
     /// Reports that would show a voucher that is only half there.

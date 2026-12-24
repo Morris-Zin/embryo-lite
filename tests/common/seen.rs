@@ -14,16 +14,7 @@ pub fn look(db: &Database, method: &str, path: &str, body: &mut Value) {
     let path = path.split('?').next().unwrap_or(path);
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     let number = |sql: String| db.query(&sql, |row| row.get::<_, i64>(0)).first().copied();
-    let version = |table: &str, id: &str| match id.parse::<i64>() {
-        Ok(id) if table == "products" => number(format!(
-            "SELECT p.version + SUM(COALESCE((SELECT MAX(c.id) FROM price_changes c
-                                              WHERE c.product_id = priced), 0))::BIGINT
-             FROM products p, UNNEST(ARRAY[p.id, p.base_product_id]) priced
-             WHERE p.id = {id} GROUP BY p.version"
-        )),
-        Ok(id) => number(format!("SELECT version FROM {table} WHERE id = {id}")),
-        Err(_) => None,
-    };
+    let version = |table: &str, id: &str| version(db, table, id.parse().ok()?);
     let of = |value: &Value, field: &str| value[field].as_i64().unwrap_or(0);
     match (method, &parts[..]) {
         ("PUT", ["staff"]) => {
@@ -77,6 +68,20 @@ pub fn look(db: &Database, method: &str, path: &str, body: &mut Value) {
         }
         _ => {}
     }
+}
+
+/// The `version` that a record is shown with.
+pub fn version(db: &Database, table: &str, id: i64) -> Option<i64> {
+    let sql = match table {
+        "products" => format!(
+            "SELECT p.version + SUM(COALESCE((SELECT MAX(c.id) FROM price_changes c
+                                              WHERE c.product_id = priced), 0))::BIGINT
+             FROM products p, UNNEST(ARRAY[p.id, p.base_product_id]) priced
+             WHERE p.id = {id} GROUP BY p.version"
+        ),
+        _ => format!("SELECT version FROM {table} WHERE id = {id}"),
+    };
+    db.query(&sql, |row| row.get::<_, i64>(0)).first().copied()
 }
 
 /// The same for a count of the shelf in `shop`.
