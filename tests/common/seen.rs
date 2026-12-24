@@ -1,0 +1,103 @@
+//! What somebody who looks at the shops right now has in front of them.
+//!
+//! Requests that replace a record or act on a debt, a stock or a voucher have to say what the
+//! person saw. Most tests are about something else, so this adds it wherever it is left out.
+
+use serde_json::{Value, json};
+
+use super::Database;
+
+pub fn look(db: &Database, method: &str, path: &str, body: &mut Value) {
+    if !body.is_object() {
+        return;
+    }
+    let path = path.split('?').next().unwrap_or(path);
+    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    let number = |sql: String| db.query(&sql, |row| row.get::<_, i64>(0)).first().copied();
+    let version = |table: &str, id: &str| match id.parse::<i64>() {
+        Ok(id) => number(format!("SELECT version FROM {table} WHERE id = {id}")),
+        Err(_) => None,
+    };
+    let of = |value: &Value, field: &str| value[field].as_i64().unwrap_or(0);
+    match (method, &parts[..]) {
+        ("PUT", ["staff"]) => {
+            let id = of(body, "user_id").to_string();
+            add(body, "version", version("users", &id));
+        }
+        ("PUT", ["parties", kind, id]) if matches!(*kind, "customers" | "suppliers") => {
+            add(body, "version", version(kind, id));
+        }
+        ("PUT", [table, id]) => {
+            let table = table.replace('-', "_");
+            let edited =
+                "products shops people payment_methods bank_accounts orders owed_goods parked";
+            if edited.split(' ').any(|name| name == table) {
+                add(body, "version", version(&table, id));
+            }
+        }
+        ("POST", ["stock-adjustments"]) => {
+            let (shop, product) = (of(body, "shop_id"), of(body, "product_id"));
+            let held = number(format!(
+                "SELECT s.qty FROM stock s JOIN products p ON s.product_id = COALESCE(p.base_product_id, p.id)
+                 WHERE p.id = {product} AND s.shop_id = {shop}"
+            ));
+            add(body, "seen_qty", held);
+        }
+        ("POST", ["sales", id, "receipts"]) => {
+            let sql = "SELECT total_cents - returned_cents - paid_cents FROM sales WHERE id =";
+            add(body, "seen_due_cents", number(format!("{sql} {id}")));
+        }
+        ("POST", ["purchases", id, "payments"]) => {
+            let sql = "SELECT goods_cents - paid_cents - credited_cents FROM purchases WHERE id =";
+            add(body, "seen_due_cents", number(format!("{sql} {id}")));
+        }
+        ("POST", ["purchase-returns", id, "receive"]) => {
+            let sql = "SELECT total_cents - received_cents - credited_cents FROM purchase_returns WHERE id =";
+            add(body, "seen_open_cents", number(format!("{sql} {id}")));
+        }
+        ("POST", ["returns" | "purchase-returns"]) => {
+            for line in lines(body) {
+                for (kind, column, field) in [
+                    ("sale", "returned_qty", "seen_returned_qty"),
+                    ("purchase", "returned_stock_qty", "seen_returned_stock_qty"),
+                ] {
+                    let id = of(line, &format!("{kind}_line_id"));
+                    if id != 0 {
+                        let sql = format!("SELECT {column} FROM {kind}_lines WHERE id = {id}");
+                        add(line, field, number(sql));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The same for a count of the shelf in `shop`.
+pub fn look_at_shelf(db: &Database, shop: i64, body: &mut Value) {
+    for line in lines(body) {
+        let product = line["product_id"].as_i64().unwrap_or(0);
+        let newest = db.query(
+            &format!(
+                "SELECT COALESCE(MAX(m.id), 0) FROM stock_moves m
+                 WHERE m.shop_id = {shop} AND m.product_id =
+                     (SELECT COALESCE(base_product_id, id) FROM products WHERE id = {product})"
+            ),
+            |row| row.get::<_, i64>(0),
+        );
+        add(line, "last_move", newest.first().copied());
+    }
+}
+
+fn lines(body: &mut Value) -> &mut [Value] {
+    match body.get_mut("lines").and_then(Value::as_array_mut) {
+        Some(lines) => lines,
+        None => &mut [],
+    }
+}
+
+fn add(to: &mut Value, field: &str, seen: Option<i64>) {
+    if let Some(fields) = to.as_object_mut() {
+        fields.entry(field).or_insert(json!(seen.unwrap_or(0)));
+    }
+}

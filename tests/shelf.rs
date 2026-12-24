@@ -73,7 +73,10 @@ impl Shelf {
     async fn step(&mut self, step: Step) -> bool {
         match step {
             Step::Count => {
-                let lines = json!([{ "product_id": CUP, "qty": self.really }]);
+                let path = format!("/products?ids={CUP}&counting=true");
+                let (_, cups) = self.ask("GET", &path, Value::Null).await;
+                let lines = json!([{ "product_id": CUP, "qty": self.really,
+                                     "last_move": cups[0]["last_move"] }]);
                 let (worked, answer) = self
                     .ask("POST", "/stock-checks", json!({ "lines": lines }))
                     .await;
@@ -82,10 +85,12 @@ impl Shelf {
                 self.lines.push(id(&checks[0]["lines"][0]));
             }
             Step::ByHand => {
-                let difference = self.really - self.in_the_books().await;
+                let seen = self.in_the_books().await;
+                let difference = self.really - seen;
                 if difference != 0 {
                     let body = json!({ "shop_id": 2, "product_id": CUP, "reason": "count",
-                                       "qty_change": difference, "unit_cost_cents": 200 });
+                                       "qty_change": difference, "unit_cost_cents": 200,
+                                       "seen_qty": seen });
                     let (worked, answer) = self.ask("POST", "/stock-adjustments", body).await;
                     assert!(worked, "{answer}");
                 }
@@ -144,7 +149,7 @@ async fn try_out(world: &World, found: i64, steps: &[Step]) -> usize {
     };
     // Enough cups to sell some and still miss some.
     let cups = json!({ "shop_id": 2, "product_id": CUP, "reason": "opening", "qty_change": 9,
-                       "unit_cost_cents": 200 });
+                       "unit_cost_cents": 200, "seen_qty": shelf.in_the_books().await });
     let (worked, answer) = shelf.ask("POST", "/stock-adjustments", cups).await;
     assert!(worked, "{answer}");
     shelf.really = shelf.in_the_books().await + found;

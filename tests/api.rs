@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
-use common::Database;
+use common::{Database, seen};
 use embryo_lite::{App, admin, ops, router};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -96,8 +96,9 @@ impl Shops {
         method: &str,
         path: &str,
         token: &str,
-        body: Value,
+        mut body: Value,
     ) -> (StatusCode, Value) {
+        seen::look(&self.db, method, path, &mut body);
         let key = format!("test-key-{}", NEXT_KEY.fetch_add(1, Ordering::Relaxed));
         self.send(method, path, token, &key, body).await
     }
@@ -4537,6 +4538,7 @@ async fn a_shops_copy_holds_what_the_product_pages_show() {
         // Empty fields are left out, and so is the stock, which comes by itself.
         let mut expected = shown.clone();
         expected.as_object_mut().unwrap().remove("stock_here");
+        expected.as_object_mut().unwrap().remove("version");
         if let Some(base) = expected["base"].as_object_mut() {
             base.remove("stock_here");
         }

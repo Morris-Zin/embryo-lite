@@ -10,8 +10,8 @@ mod common;
 use std::fmt::Write as _;
 
 use axum::Router;
-use common::Database;
 use common::lab::{Ask, Setup, difference, send};
+use common::{Database, seen};
 use embryo_lite::{App, admin, ops, router};
 use serde_json::json;
 
@@ -50,7 +50,7 @@ impl Shops {
             .await
             .unwrap();
         let app = router(state);
-        let setup = Setup::new(&app);
+        let setup = Setup::new(&app, &db);
         let owner = setup.login("owner", None).await;
         for code in ["A", "B", "C"] {
             let body = json!({ "code": code, "name": format!("Shop {code}"),
@@ -330,7 +330,8 @@ async fn compare(seed: u64) -> Vec<&'static str> {
             nights.a_night_passes();
         }
         let before = nights.settled();
-        let ask = next(&mut dice, &calm);
+        let mut ask = next(&mut dice, &calm);
+        seen::look(&calm.db, ask.method, &ask.path, &mut ask.body);
         let key = format!("day-{step}");
         let (one, other) = tokio::join!(
             send(&calm.app, &calm.tokens[ask.who], &key, &ask),

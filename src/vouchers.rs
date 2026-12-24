@@ -1,7 +1,11 @@
 //! What every voucher shares: numbering and safe retries.
 
 use crate::db::{Asked, Connection, params};
+use axum::Json;
+use axum::extract::{FromRequest, Request};
 use axum::http::HeaderMap;
+use axum::response::{IntoResponse, Response};
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -134,7 +138,101 @@ pub fn require_all(body: &Value, fields: &[&str]) -> ApiResult<()> {
     }
 }
 
-pub fn parse<T: serde::de::DeserializeOwned>(body: &Value) -> ApiResult<T> {
+/// The body of a request that replaces a record: what it should be, and the version of it that
+/// the person had in front of them.
+pub struct Edit<T> {
+    pub seen: i64,
+    pub new: T,
+}
+
+impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Edit<T> {
+    type Rejection = Response;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Response> {
+        let Json(mut body) = Json::<Value>::from_request(request, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        require_all(&body, &["version"]).map_err(IntoResponse::into_response)?;
+        let version = body.as_object_mut().and_then(|it| it.remove("version"));
+        let read = |body: &Value| {
+            Ok(Self {
+                seen: parse(&version.unwrap_or_default())?,
+                new: parse(body)?,
+            })
+        };
+        read(&body).map_err(ApiError::into_response)
+    }
+}
+
+/// A record that is being replaced, locked until it is saved.
+#[must_use]
+pub struct Replaced {
+    table: &'static str,
+    id: i64,
+    version: i64,
+    /// What it held before, if someone changed it since the person read it.
+    stale: Option<Value>,
+}
+
+impl Replaced {
+    pub fn lock(db: &Connection, table: &'static str, id: i64, seen: i64) -> ApiResult<Self> {
+        let sql = format!("SELECT version FROM {table} WHERE id = $1 FOR NO KEY UPDATE");
+        let version = db
+            .query_opt(&sql, [id], |row| row.get(0))?
+            .ok_or_else(ApiError::not_found)?;
+        let mut replaced = Self {
+            table,
+            id,
+            version,
+            stale: None,
+        };
+        if version != seen {
+            replaced.stale = Some(replaced.content(db)?);
+        }
+        Ok(replaced)
+    }
+
+    /// Comes after the change. Refuses to undo what the person has not seen, unless it already
+    /// was what they want, as when the same change is sent again after a lost answer.
+    pub fn finish(self, db: &Connection) -> ApiResult<()> {
+        match &self.stale {
+            Some(before) if *before != self.content(db)? => {
+                Err(ApiError::conflict("changed_since").with(json!({ "version": self.version })))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// All that the request can replace.
+    fn content(&self, db: &Connection) -> ApiResult<Value> {
+        let beside = match self.table {
+            "users" => {
+                "(SELECT JSONB_AGG(shop_id ORDER BY shop_id) FROM user_shops WHERE user_id = t.id)"
+            }
+            "products" => {
+                "(SELECT JSONB_AGG(p ORDER BY level) FROM prices p WHERE product_id = t.id)"
+            }
+            _ => "NULL",
+        };
+        let sql = format!(
+            "SELECT JSONB_BUILD_ARRAY(TO_JSONB(t) - 'version', {beside})::TEXT
+             FROM {} t WHERE id = $1",
+            self.table
+        );
+        let text: String = db.query_one(&sql, [self.id], |row| row.get(0))?;
+        serde_json::from_str(&text).map_err(ApiError::internal)
+    }
+}
+
+/// Refuses to act on a number that is no longer so. The answer has the one that is.
+pub fn still(code: &'static str, field: &str, seen: i64, now: i64) -> ApiResult<()> {
+    match seen == now {
+        true => Ok(()),
+        false => Err(ApiError::conflict(code).with(json!({ field: now }))),
+    }
+}
+
+pub fn parse<T: DeserializeOwned>(body: &Value) -> ApiResult<T> {
     T::deserialize(body)
         .map_err(|error| ApiError::invalid("invalid_request").with(error.to_string().into()))
 }

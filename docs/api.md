@@ -81,6 +81,10 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `linked_since` | A transfer counted or corrected under a code that became a packing code after it was sent. Send a new transfer instead | `product_id` |
 | `goods_on_the_way` | A code to be linked is in an unfinished transfer | `product_id` |
 | `all_fields_required` | A change left fields out | `missing` |
+| `changed_since` | Someone else changed the record after it was read | `version` |
+| `stock_changed`, `due_changed`, `returned_changed`, `moved_since` | The stock, the debt or the goods are no longer as the person saw them, see [Saying what the person saw](#saying-what-the-person-saw) | What to send next |
+| `already_entered` | The arrival belongs to another purchase | `purchase_id` |
+| `already_sold` | The order belongs to another sale | `sale_id` |
 
 ## Posting vouchers safely
 
@@ -94,16 +98,34 @@ A refused request does not use up its key. A key that was used for different con
 
 Routes without **key** can be sent again too. They change nothing the second time, and some then answer 409, such as `already_answered`, `already_undone` or `not_open`. After a lost reply that means it worked.
 
+## Saying what the person saw
+
+Two people can work on the same thing without knowing of each other. So whoever acts on something they read says what they read. If it is no longer so, the answer is 409 and nothing is saved. Show the new value and ask again. Never send it again without asking.
+
+| Request | Field | Where it comes from | Refused with |
+|---|---|---|---|
+| `PUT` of a product, customer, supplier, shop, staff account, person, payment method, bank account, order, parked voucher or owed goods | `version` | The record's `version`. It changes with every change | `changed_since`. If the record already is as it was sent, that counts as saved |
+| `POST /stock-checks`, on every line | `last_move` | `GET /products?counting=true` with `q` or `ids`. Ask when the product is first scanned, before it is counted | `moved_since`, with the `product_ids` to count again |
+| `POST /stock-adjustments` | `seen_qty` | `base_qty` of that shop where there is one, otherwise `qty` | `stock_changed`, with `seen_qty` |
+| `POST /sales/{id}/receipts`, `POST /purchases/{id}/payments` | `seen_due_cents` | `due_cents` | `due_changed`, with `seen_due_cents` |
+| `POST /purchase-returns/{id}/receive` | `seen_open_cents` | `open_cents` | `due_changed`, with `seen_open_cents` |
+| `POST /returns`, on every line with a `sale_line_id` | `seen_returned_qty` | The line's `returned_qty` | `returned_changed`, with `sale_line_id` and `seen_returned_qty` |
+| `POST /purchase-returns`, on every line with a `purchase_line_id` | `seen_returned_stock_qty` | The line's `returned_stock_qty` | `returned_changed`, with `purchase_line_id` and `seen_returned_stock_qty` |
+
+`PUT /products/{id}/prices` needs no version, because it only changes the levels it names. The answer for someone else's sale leaves the new value out.
+
+An arrival and its purchase must be of the same supplier, and an order and its sale of the same customer. If not, the answer is `unknown_reference`.
+
 ## Selling
 
 `POST /sales` returns `id`, `number`, `subtotal_cents`, `discount_cents`, `total_cents`, `paid_cents` and `due_cents`.
 
 | Route | Body |
 |---|---|
-| `POST /sales` **key** | `customer_id`, `price_level`, `lines`, `discount_cents`, `paid_cents` or `payments`, `due_cents`, `remark`, `parked_id` |
+| `POST /sales` **key** | `customer_id`, `price_level`, `lines`, `discount_cents`, `paid_cents` or `payments`, `due_cents`, `remark`, `parked_id`, `order_id` |
 | `GET /sales` | List. See [Lists](#lists) |
 | `GET /sales/{id}` | One sale with its lines |
-| `POST /sales/{id}/receipts` **key** | `amount_cents` and `method_id`, for money paid later |
+| `POST /sales/{id}/receipts` **key** | `amount_cents`, `method_id` and `seen_due_cents`, for money paid later |
 | `GET /customers/{id}/unpaid` | What this customer still owes this shop |
 | `GET /receipts` | List |
 | `POST /receipts/{id}/void` **key** | `{"reason"}`. See [Undoing](#undoing-a-voucher) |
@@ -186,7 +208,7 @@ A pass records the sales of one person on one day in one shop. It opens nothing 
 |---|---|
 | `POST /parked` **key** | `kind`, which is `sale` or `purchase`, and `body`, any JSON. Returns `id` |
 | `GET /parked?kind=sale` | The caller's own in this shop, with `id`, `created_at` and `body` |
-| `PUT /parked/{id}` | `{"body"}` |
+| `PUT /parked/{id}` | `{"body", "version"}` |
 | `DELETE /parked/{id}` | |
 
 A parked voucher holds no stock and has no number. Send its id as `parked_id` when the real sale or purchase is posted. Both happen together, so two tills cannot save it twice. If the sale is refused, it stays parked.
@@ -202,7 +224,8 @@ A parked voucher holds no stock and has no number. Send its id as `parked_id` wh
 | `GET /sales/by-number/{number}` | Finds the sale printed on a customer's receipt |
 
 ```json
-{ "sale_id": 90, "lines": [{ "sale_line_id": 301, "qty": 1 }, { "sale_line_id": 301, "qty": 2, "broken": true }] }
+{ "sale_id": 90, "lines": [{ "sale_line_id": 301, "qty": 1, "seen_returned_qty": 0 },
+                           { "sale_line_id": 301, "qty": 2, "seen_returned_qty": 0, "broken": true }] }
 ```
 
 ```json
@@ -247,12 +270,12 @@ A line can be decided in parts. `left_qty` is what still waits. Both lists take 
 | `GET /products/{id}` | One product |
 | `GET /products/{id}/recent-purchases` | Needs `can_purchase`. The latest lines of this code, up to 30, from the purchases in this shop that the person also finds in `GET /purchases`. A purchase with a paid and a free line comes twice: `purchase_id`, `number`, `date`, `supplier`, `qty` of `unit`, `stock_qty` of `sale_unit`, `unit_price_cents`, `foc`, and `landed_unit_cost_cents` for one `sale_unit` with transport |
 | `POST /products` | `code`, `barcode`, `name`, `brand`, `group`, `subgroup`, `sale_unit`, `purchase_unit`, `units_per_purchase_unit`, `photo_url`, `prices`, `active` |
-| `PUT /products/{id}` | The same fields, all given. `null` empties one. Only `prices` can be left out. Needs `can_change_prices` |
+| `PUT /products/{id}` | The same fields and `version`, all given. `null` empties one. Only `prices` can be left out. Needs `can_change_prices` |
 | `PUT /products/{id}/prices` | `{"1": 50000, "4": null}`. Only the levels given change. `null` or `0` removes one. Needs `can_change_prices` |
 | `GET /products/{id}/prices` | Owner. Who changed which price, and when |
 | `GET /products/{id}/stock` | Quantity in the caller's shop, and with `can_see_other_shops_stock` in every shop. `unit_cost_cents` needs `can_see_costs`. `on_the_way_qty` is on its way to that shop |
 | `GET /products/{id}/recent-sales?customer_id=` | The latest sales of this product that the caller can see, up to 30 lines. `customer_id` is optional |
-| `POST /stock-adjustments` **key** | Owner. `shop_id`, `product_id`, `reason`, `qty_change`, `unit_cost_cents`, `note` |
+| `POST /stock-adjustments` **key** | Owner. `shop_id`, `product_id`, `reason`, `qty_change`, `unit_cost_cents`, `seen_qty`, `note` |
 | `GET /stock-adjustments` | Owner. What was corrected by hand, with `code`, `name`, `unit`, `entered_by`, `created_at` and `note`. Without `shop_id` in every shop. See [Lists](#lists) |
 
 A product has the fields above plus `id`, `prices` such as `{"1": 50000}`, and `stock_here` for the caller's shop.
@@ -293,7 +316,7 @@ Do not sell a result with `"active": false`: it is off sale. Do not pick a resul
 |---|---|
 | `GET /parties/customers?q=` | Searches names, or phones when `q` has no letters. With `can_see_profit` each has `due_cents`, and `owing=true` lists up to 100 who owe something, the most first |
 | `POST /parties/customers` | `name`, `phone`, `address`, `price_level`, `allow_duplicate` |
-| `PUT /parties/customers/{id}` | `name`, `phone` and `address`, all given. `price_level` stays as it is if left out |
+| `PUT /parties/customers/{id}` | `name`, `phone`, `address` and `version`, all given. `price_level` stays as it is if left out |
 
 A customer's `price_level` is the price number they usually pay, or `null`. Changing it needs `can_change_prices`. Suppliers have none.
 
@@ -306,10 +329,10 @@ Use `/parties/suppliers` for suppliers. Suppliers need `can_purchase`, and addin
 | Route | Body |
 |---|---|
 | `POST /purchases/preview` | Shows costs beside current prices. Saves nothing |
-| `POST /purchases` **key** | `supplier_id`, `lines`, `discount_cents`, `freight_cents`, `paid_cents`, `method_id`, `freight_method_id`, `remark`, `parked_id`, `replaces_id` with `reason` |
+| `POST /purchases` **key** | `supplier_id`, `lines`, `discount_cents`, `freight_cents`, `paid_cents`, `method_id`, `freight_method_id`, `remark`, `parked_id`, `arrival_id`, `replaces_id` with `reason` |
 | `GET /purchases`, `GET /purchases/{id}` | One purchase has its `lines`, `payments` with `date`, `method` and `amount_cents`, and `returns`. Both have `freight_method` |
 | `POST /purchases/{id}/void` **key** | `{"reason"}`. See [Undoing](#undoing-a-voucher) |
-| `POST /purchases/{id}/payments` **key** | `amount_cents` and `method_id`, for money paid later. Needs `can_pay_suppliers` |
+| `POST /purchases/{id}/payments` **key** | `amount_cents`, `method_id` and `seen_due_cents`, for money paid later. Needs `can_pay_suppliers` |
 | `GET /suppliers/{id}/unpaid` | The purchases this shop still owes for. Needs `can_pay_suppliers` |
 | `GET /supplier-payments` | List |
 | `POST /supplier-payments/{id}/void` **key** | `{"reason"}` |
@@ -342,7 +365,7 @@ Use `/parties/suppliers` for suppliers. Suppliers need `can_purchase`, and addin
 |---|---|
 | `POST /purchase-returns` **key** | Needs `can_purchase`. `supplier_id`, `purchase_id`, `lines`, `received_cents`, `method_id`, `remark` |
 | `GET /purchase-returns`, `GET /purchase-returns/{id}` | One return has its `lines`, `refunds`, which is money that came, and `credits`, the purchases it was taken off. Its lines have `cost_cents` with `can_see_costs` |
-| `POST /purchase-returns/{id}/receive` **key** | `amount_cents` and `method_id`, for money that comes later. Needs `can_pay_suppliers` |
+| `POST /purchase-returns/{id}/receive` **key** | `amount_cents`, `method_id` and `seen_open_cents`, for money that comes later. Needs `can_pay_suppliers` |
 | `GET /suppliers/{id}/open-returns` | The returns this supplier still owes the shop for. Needs `can_pay_suppliers` |
 | `POST /purchase-returns/{id}/void` **key** | `{"reason"}` |
 | `POST /supplier-refunds/{id}/void` **key** | `{"reason"}`, for one amount of money that was typed wrong. Its `id` is in `refunds` |
@@ -473,7 +496,7 @@ Transport is part of the cost of goods. Do not also enter it as an expense.
 | Route | Body |
 |---|---|
 | `GET /payment-methods` | `id`, `name`, `cash`, `box` and `active` of each, cash first |
-| `POST /payment-methods`, `PUT /payment-methods/{id}` | Owner. `name`, `active`, and `box` for a new one |
+| `POST /payment-methods`, `PUT /payment-methods/{id}` | Owner. `name`, `active`, and `box` for a new one. `PUT` also needs `version` |
 
 There is one method with `cash: true`. It goes into the drawer, can be renamed, and cannot be switched off. The owner adds the others, such as a bank or a mobile wallet.
 
@@ -534,7 +557,7 @@ People are everyone who works in the shops. Most have no account. They move betw
 | Route | Notes |
 |---|---|
 | `GET /people` | Needs `can_manage_people`. Everyone in every shop. Only the owner gets `monthly_pay_cents` |
-| `POST /people` **key**, `PUT /people/{id}` | Owner. `name`, `shop_id`, `joined`, `monthly_pay_cents`, `active`. `PUT` needs all of them |
+| `POST /people` **key**, `PUT /people/{id}` | Owner. `name`, `shop_id`, `joined`, `monthly_pay_cents`, `active`. `PUT` needs all of them and `version` |
 | `POST /people/{id}/badge` | Needs `can_manage_people`. A new `badge`, to be printed as a QR code. It is told only once, and the old one stops working. Managers can do this for people who usually work in their shop |
 | `GET /shops/{id}/hours`, `PUT /shops/{id}/hours` | `start` and `end`, such as `08:00`, or both `null`. Reading them needs `can_manage_people`. Only the owner changes them |
 | `POST /attendance/scan` **key** | Needs `can_record_attendance`. `action` is `come` or `leave`, with the scanned `badge`. Who has `can_manage_people` can send `person_id` instead |
@@ -563,10 +586,10 @@ These routes need `can_receive_goods` and move no stock. Everyone in a shop sees
 | Route | Notes |
 |---|---|
 | `GET /arrivals`, `POST /arrivals` **key** | One of `supplier_id`, `supplier_name` and `transfer_id`, with `badge` of who brought them, `photo` and `note` |
-| `PUT /arrivals/{id}/purchase` | Needs `can_purchase` instead. `purchase_id` says which purchase it was entered as, and `null` takes that back |
+| `PUT /arrivals/{id}/purchase` | Needs `can_purchase` instead. `purchase_id` says which purchase it was entered as, and `null` takes that back. Better is `arrival_id` on the purchase itself, which joins them as it is saved. An arrival is entered once: another purchase is refused with `already_entered` |
 | `POST /arrivals/{id}/cancel` | `reason` |
 | `GET /owed-goods`, `POST /owed-goods` **key** | Goods a customer bought and still has to get: `customer_id`, `note`, `sale_id`, `photo` |
-| `PUT /owed-goods/{id}` | `note`, `photo` and `receipt_back`. After the delivery only `receipt_back` can change |
+| `PUT /owed-goods/{id}` | `note`, `photo`, `receipt_back` and `version`. After the delivery only `receipt_back` can change |
 | `POST /owed-goods/{id}/deliver` | `photo` as proof |
 | `POST /owed-goods/{id}/cancel` | `reason` |
 
@@ -580,7 +603,7 @@ What customers ordered, and who prepares and brings it. These routes need `can_h
 |---|---|
 | `GET /orders`, `POST /orders` **key** | `customer_id` or `destination`, or both. `lines` with `product_id` and `qty`, `note`, `photo`, and at least one of these three. `urgent` |
 | `GET /orders/{id}` | With its `lines` and the `work` of everyone who prepared it |
-| `PUT /orders/{id}` | `destination`, `note`, `photo`, `urgent`, `sale_id`. `sale_id` must be a voucher the caller can see. After the delivery only that can change. For other goods, cancel it and enter a new one |
+| `PUT /orders/{id}` | `destination`, `note`, `photo`, `urgent`, `sale_id`, `version`. An order is sold once. Better is `order_id` on the sale itself, which needs `can_handle_orders` and joins them as it is saved. `sale_id` must be a voucher the caller can see. After the delivery only that can change. For other goods, cancel it and enter a new one |
 | `POST /orders/{id}/start` **key**, `/finish` **key** | `status`, the one the order is shown with, and `badge` of who does it, or `person_id` with `can_manage_people`. `photo` when finished |
 | `POST /orders/{id}/back` **key** | `status` and `reason`. One stage back, for example when the check found something missing |
 | `POST /orders/{id}/collected` | The customer came for a packed order. No body |
@@ -608,7 +631,7 @@ Staff count some goods, and the server compares them with what the shop has to h
 
 | Route | Notes |
 |---|---|
-| `GET /stock-checks`, `POST /stock-checks` **key** | `lines` with `product_id` and the counted `qty`, which can be 0. `note`, `photo`, and `badges` of who counted. Everyone in a shop sees all of its checks. The owner sees every shop when no `shop_id` is given. With `open=true` only checks that wait for the owner, from any day |
+| `GET /stock-checks`, `POST /stock-checks` **key** | `lines` with `product_id`, `last_move` and the counted `qty`, which can be 0. `note`, `photo`, and `badges` of who counted. Everyone in a shop sees all of its checks. The owner sees every shop when no `shop_id` is given. With `open=true` only checks that wait for the owner, from any day |
 | `POST /stock-check-lines/{id}/correct` **key** | Owner. `came_since_qty`, `went_since_qty`, `note`, and `unit_cost_cents` when goods were found. Posts a stock adjustment with `reason` `count` over the difference |
 | `POST /stock-check-lines/{id}/accept` | Owner. `note` says why nothing is corrected |
 
@@ -632,7 +655,7 @@ Compares receipts with bank statements. It never changes a voucher or a total. A
 | Route | Notes |
 |---|---|
 | `GET /bank-accounts` | Where the money arrives |
-| `POST /bank-accounts` **key**, `PUT /bank-accounts/{id}` | Owner. `method_id` for a new one, `name`, and `since` and `until`, the first and last day on which customers paid into it |
+| `POST /bank-accounts` **key**, `PUT /bank-accounts/{id}` | Owner. `method_id` for a new one, `name`, and `since` and `until`, the first and last day on which customers paid into it. `PUT` also needs `version` |
 | `POST /bank-statements` **key** | `account_id`, `from_at` and `to_at`, the first and last second it covers, and `lines` of money that came in: `at`, `amount_cents`, `sender`, `reference`. Answers how many are `new` and `known`, and how many payments it `found` |
 | `GET /bank-statements?before_id=` | The statements that were added, newest first |
 | `POST /bank-statements/{id}/undo` | Owner. `reason`. For a statement of the wrong account. Its lines no longer count and their matches are undone. If a newer one covers some of the same time, that one has to go first (`newer_statement_first`) |
@@ -658,9 +681,9 @@ These are for the owner, except `GET /shops`.
 |---|---|
 | `GET /shops`, `POST /shops`, `PUT /shops/{id}` | `code`, `name`, `history_days`, `default_price_level`, `scan_asks_qty`, `sell_without_stock`, `takes_all_payments`, `uses_customer_prices`, `cash_difference_cents`, `opening_cash_cents`, `sells_offline`. Only the owner gets the two amounts |
 | `GET /staff`, `POST /staff` | `username`, `password`, `shop_ids`, and the rights below |
-| `PUT /staff` | `user_id`, `shop_ids`, `active`, and all the rights |
+| `PUT /staff` | `user_id`, `shop_ids`, `active`, `version`, and all the rights |
 
-`scan_asks_qty` tells the till what a scan does: `true` asks for the quantity, `false` adds one at once. New shops start with `true`, and so does `sell_without_stock`. `takes_all_payments` and `uses_customer_prices` start with `false`. `PUT` needs every field up to `takes_all_payments`. The two amounts are explained in [Counting the drawer](#counting-the-drawer) and start with `0`. `sells_offline` starts with `false`, see [Selling while the server cannot be reached](#selling-while-the-server-cannot-be-reached). Left out of a `PUT`, these three stay as they are.
+`scan_asks_qty` tells the till what a scan does: `true` asks for the quantity, `false` adds one at once. New shops start with `true`, and so does `sell_without_stock`. `takes_all_payments` and `uses_customer_prices` start with `false`. `PUT` needs `version` and every field up to `uses_customer_prices`. The two amounts are explained in [Counting the drawer](#counting-the-drawer) and start with `0`. `sells_offline` starts with `false`, see [Selling while the server cannot be reached](#selling-while-the-server-cannot-be-reached). Left out of a `PUT`, these three stay as they are.
 
 `history_days` is how many business days of vouchers staff can see. `1` means today only, and `4` means today and the three days before. A shop's `code` starts its voucher numbers and cannot change after the first one.
 

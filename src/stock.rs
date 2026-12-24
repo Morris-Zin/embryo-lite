@@ -1,6 +1,6 @@
 //! What each shop holds, and the movements that change it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde_json::json;
 
@@ -332,4 +332,21 @@ impl<'a> Stock<'a> {
         )?;
         Ok(())
     }
+}
+
+/// The newest movement of each of these products in one shop. Those without any are left out.
+pub fn newest_moves(
+    db: &Connection,
+    shop: i64,
+    products: impl IntoIterator<Item = i64>,
+) -> ApiResult<HashMap<i64, i64>> {
+    let products: Vec<i64> = products.into_iter().collect();
+    let found = db.query(
+        "SELECT p.id, m.id FROM UNNEST($1::BIGINT[]) p(id)
+         CROSS JOIN LATERAL (SELECT id FROM stock_moves WHERE product_id = p.id AND shop_id = $2
+                             ORDER BY id DESC LIMIT 1) m",
+        params![products, shop],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok(found.into_iter().collect())
 }

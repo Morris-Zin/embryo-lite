@@ -18,6 +18,7 @@ use crate::history::{Filter, object, start};
 use crate::layers::Layers;
 use crate::links::{self, Code, Holder};
 use crate::money;
+use crate::orders;
 use crate::parked;
 use crate::parties::optional;
 use crate::products;
@@ -50,6 +51,8 @@ pub struct NewSale {
     pub remark: Option<String>,
     /// The parked voucher that this one finishes.
     pub parked_id: Option<i64>,
+    /// What the customer had ordered. Sold once.
+    pub order_id: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -155,6 +158,9 @@ pub fn post_sale(
     if !when.over {
         session.require(Right::Sell)?;
     }
+    if let Some(order) = input.order_id {
+        orders::to_sell(db, session, order, input.customer_id)?;
+    }
     lock::keep_links(db)?;
     let settings = db.ask(
         "SELECT (SELECT c.price_level FROM customers c
@@ -258,6 +264,9 @@ pub fn post_sale(
             false => stock.take(source, line.holder.id, pieces)?,
         };
         costs.push(taken.value());
+    }
+    if let Some(order) = input.order_id {
+        orders::sold(db, order, sale)?;
     }
     save_lines(db, sale, &ids, &priced, &shares, &costs)?;
     stock.save()?;
@@ -760,6 +769,8 @@ fn with_lines(db: &Connection, session: &Session, sale: &Sale) -> ApiResult<Valu
 #[serde(deny_unknown_fields)]
 struct NewReceipt {
     amount_cents: i64,
+    /// What was still owed when they looked.
+    seen_due_cents: i64,
     /// How it was paid. Left out: in cash.
     method_id: Option<i64>,
 }
@@ -785,6 +796,11 @@ pub async fn pay(
         let amount = money::check_cents(input.amount_cents)?;
         if amount == 0 {
             return Err(ApiError::invalid("invalid_amount"));
+        }
+        if input.seen_due_cents != sale.due() {
+            let error = ApiError::conflict("due_changed");
+            let detail = json!({ "seen_due_cents": sale.due() });
+            return Err(sale.refuse(session, &lookups, error, detail));
         }
         if amount > sale.due() {
             let error = ApiError::invalid("paid_more_than_due");
@@ -828,6 +844,8 @@ enum NewReturn {
 struct LinkedLine {
     sale_line_id: i64,
     qty: i64,
+    /// How many had come back when they looked.
+    seen_returned_qty: i64,
     /// Goes to the broken goods instead of back into stock.
     #[serde(default)]
     broken: bool,
@@ -910,7 +928,7 @@ fn post_linked_return(
         |row| row.get(0),
     )?;
     lock::stock(db, holders)?;
-    let mut returned = Vec::with_capacity(lines.len());
+    let mut returned: Vec<ReturnLine> = Vec::with_capacity(lines.len());
     for line in lines {
         let qty = money::check_qty(line.qty)?;
         let (product, sold, amount, cost, before, from): (i64, i64, i64, i64, i64, Holder) = db
@@ -936,6 +954,16 @@ fn post_linked_return(
                 },
             )?
             .ok_or_else(ApiError::not_found)?;
+        // Whole and broken goods of one line come on two lines of the return.
+        let here = returned
+            .iter()
+            .filter(|it| it.sale_line == Some(line.sale_line_id));
+        let earlier = before - here.map(|it| it.qty).sum::<i64>();
+        if line.seen_returned_qty != earlier {
+            let error = ApiError::conflict("returned_changed");
+            let detail = json!({ "sale_line_id": line.sale_line_id, "seen_returned_qty": earlier });
+            return Err(sale.refuse(session, lookups, error, detail));
+        }
         // Goods go back to the stock they came from. If that code became a packing code
         // since then, they go to its pieces.
         let now = Holder::of(db, from.id)?;

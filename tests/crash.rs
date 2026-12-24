@@ -117,7 +117,7 @@ fn open_a_shop(address: &str) -> String {
     let pen = json!({ "code": "PEN", "name": "Pen", "sale_unit": "pcs", "prices": { "1": 100 } });
     send("/products", "", pen);
     let opening = json!({ "shop_id": 1, "product_id": 1, "reason": "opening",
-                          "qty_change": 1_000_000, "unit_cost_cents": 37 });
+                          "qty_change": 1_000_000, "unit_cost_cents": 37, "seen_qty": 0 });
     send("/stock-adjustments", "opening-stock", opening);
     login(json!(1))
 }

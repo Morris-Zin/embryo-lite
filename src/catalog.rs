@@ -42,7 +42,7 @@ impl Catalog {
 
     fn names(&self, db: &Connection) -> ApiResult<Arc<Names>> {
         let revision = db.query_one(
-            "SELECT COALESCE(MAX(revision), 0) FROM products",
+            "SELECT COALESCE(MAX(version), 0) FROM products",
             (),
             |row| row.get(0),
         )?;

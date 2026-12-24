@@ -9,8 +9,8 @@ mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use common::Database;
 use common::lab::{Answer, Ask, Setup, World, id, rights, send};
+use common::{Database, seen};
 use embryo_lite::{App, admin, router};
 use serde_json::{Value, json};
 
@@ -1077,6 +1077,13 @@ async fn every_route_asks_for_its_rights_and_no_others() {
     table.extend(work_routes());
     table.extend(order_routes());
     table.extend(stock_check_routes());
+    for (method, path, _, real, body) in &mut table {
+        let path = if real.is_empty() { *path } else { *real };
+        seen::look(&world.db, method, path, body);
+        if path == "/stock-checks" {
+            seen::look_at_shelf(&world.db, 2, body);
+        }
+    }
     let listed: BTreeSet<(String, String)> = table
         .iter()
         .map(|(method, path, ..)| ((*method).to_owned(), (*path).to_owned()))
@@ -1091,7 +1098,7 @@ async fn every_route_asks_for_its_rights_and_no_others() {
 
     let all = rights(&world.db);
     let app = router(App::open(&world.db.address).unwrap());
-    let setup = Setup::new(&app);
+    let setup = Setup::new(&app, &world.db);
     let owner = &world.tokens[1];
     let everything: BTreeSet<&str> = all.iter().map(String::as_str).collect();
     // One person who lacks each right, one with each set of rights a route needs, and one
@@ -1277,7 +1284,7 @@ impl Twin {
             .await
             .unwrap();
         let app = router(state);
-        let setup = Setup::new(&app);
+        let setup = Setup::new(&app, &db);
         let when = |which: Secret| if secret == which { more } else { 0 };
         let (other, cost) = (when(Secret::OtherShop), when(Secret::Costs));
         let (colleague, drawer) = (when(Secret::Colleague), when(Secret::Drawer));

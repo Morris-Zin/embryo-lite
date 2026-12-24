@@ -47,7 +47,7 @@ Undoing a purchase from the start of the three years, of a product with 403,529 
 ## What keeps it fast
 
 - `day_totals` holds what the reports add up, for each shop and day. Only triggers write it, and `check` compares it with the vouchers.
-- Product names are searched in memory (`src/catalog.rs`). Any change to a product is noticed through `products.revision`.
+- Product names are searched in memory (`src/catalog.rs`). Any change to a product is noticed through `products.version`.
 - A voucher locks only the products it moves (`lock` in `src/db.rs`), and writes all its lines in one statement.
 - Undoing a purchase plays the product's history again before it locks anything (`src/costs.rs`).
 - The app is usually far from the server, so one request should bring everything a page needs: `ids=` and `stock=all` in `GET /products`.

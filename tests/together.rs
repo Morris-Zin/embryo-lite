@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::Request;
-use common::Database;
+use common::{Database, seen};
 use embryo_lite::{App, admin, ops, router};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -56,6 +56,7 @@ struct Made {
 #[derive(Clone)]
 struct Till {
     app: Router,
+    db: Arc<Database>,
     made: Arc<Made>,
     /// The owner, signed in to each shop.
     tokens: Vec<String>,
@@ -95,8 +96,9 @@ impl Till {
         what: &'static str,
         shop: usize,
         path: &str,
-        body: Value,
+        mut body: Value,
     ) -> Option<Value> {
+        seen::look(&self.db, "POST", path, &mut body);
         let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
         let token = &self.tokens[shop];
         let once = self.send(token, "POST", path, key, &body);
@@ -382,13 +384,14 @@ impl Till {
 }
 
 /// Three shops, some goods and one owner who is signed in to each shop.
-async fn open_shops(db: &Database) -> Till {
+async fn open_shops(db: &Arc<Database>) -> Till {
     let state = App::open(&db.address).unwrap();
     admin::create_owner(&state, "owner", "owner-password")
         .await
         .unwrap();
     let mut till = Till {
         app: router(state),
+        db: db.clone(),
         made: Arc::default(),
         tokens: Vec::new(),
     };
@@ -421,7 +424,7 @@ async fn open_shops(db: &Database) -> Till {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn whatever_happens_at_once_the_books_add_up() {
-    let db = Database::new();
+    let db = Arc::new(Database::new());
     let till = open_shops(&db).await;
 
     let work: Vec<_> = (1..=TILLS)
@@ -466,7 +469,7 @@ async fn whatever_happens_at_once_the_books_add_up() {
 /// Payments and returns for sales of another day or shop change what two days add up to.
 #[tokio::test(flavor = "multi_thread")]
 async fn old_and_new_sales_never_wait_for_each_other_in_a_circle() {
-    let db = Database::new();
+    let db = Arc::new(Database::new());
     let till = open_shops(&db).await;
     let sale = |paid: i64| {
         json!({ "customer_id": 1, "paid_cents": paid, "due_cents": 1_000 - paid,

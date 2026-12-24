@@ -19,7 +19,7 @@ use crate::history::object;
 use crate::parties::{optional, required};
 use crate::people::{When, scanned};
 use crate::rights::Right;
-use crate::vouchers::{parse, post_once, require_all};
+use crate::vouchers::{Edit, Replaced, parse, post_once, require_all};
 
 /// Lines in an order, orders on a delivery, and photos of one.
 const MOST: usize = 200;
@@ -116,7 +116,7 @@ pub async fn create(
 /// What every view of an order shows. Prices are not among it.
 const ORDER: &str = "o.id, o.business_date AS date, o.created_at, u.username AS entered_by,
     o.customer_id, c.name AS customer, c.phone, COALESCE(o.destination, c.address) AS destination,
-    o.note, o.photo, o.urgent, o.sale_id, s.number AS sale, o.delivery_id, o.cancelled_reason,
+    o.note, o.photo, o.urgent, o.version, o.sale_id, s.number AS sale, o.delivery_id, o.cancelled_reason,
     CASE WHEN o.cancelled_reason IS NOT NULL THEN 'cancelled' ELSE o.status END AS status
     FROM orders o JOIN users u ON u.id = o.user_id
     LEFT JOIN customers c ON c.id = o.customer_id LEFT JOIN sales s ON s.id = o.sale_id";
@@ -238,7 +238,7 @@ pub async fn change(
     State(app): State<App>,
     session: Session,
     Path(id): Path<i64>,
-    Json(body): Json<Value>,
+    Edit { seen, new: body }: Edit<Value>,
 ) -> ApiResult<Json<Value>> {
     require_all(&body, &["destination", "photo", "sale_id"])?;
     let input: Change = parse(&body)?;
@@ -248,6 +248,7 @@ pub async fn change(
     app.write_as(session, move |db, session| {
         session.require(Right::HandleOrders)?;
         let order = Order::lock(db, session, id)?;
+        let replaced = Replaced::lock(db, "orders", id, seen)?;
         if order.customer.is_none() && destination.is_none() {
             return Err(ApiError::invalid("customer_or_destination"));
         }
@@ -256,6 +257,7 @@ pub async fn change(
             return Err(ApiError::invalid("empty_order"));
         }
         if let Some(sale) = input.sale_id.filter(|sale| order.sale != Some(*sale)) {
+            order.not_sold()?;
             // Only a voucher they can see, so that nobody finds out about others by trying.
             let theirs = db.exists(
                 "SELECT 1 FROM sales WHERE id = $1 AND shop_id = $2
@@ -284,6 +286,7 @@ pub async fn change(
         if changed == 0 {
             return Err(ApiError::conflict("not_open"));
         }
+        replaced.finish(db)?;
         Ok(Json(json!({ "id": id })))
     })
     .await
@@ -297,13 +300,15 @@ struct Order {
     delivery: Option<i64>,
     sale: Option<i64>,
     closed: bool,
+    cancelled: bool,
 }
 
 impl Order {
     fn lock(db: &Connection, session: &Session, id: i64) -> ApiResult<Self> {
         let shop = in_shop(db, session, "orders", id)?;
         let (order, closed) = db.query_one(
-            "SELECT customer_id, status, delivery_id, sale_id, closed_on FROM orders WHERE id = $1",
+            "SELECT customer_id, status, delivery_id, sale_id, closed_on,
+                    cancelled_reason IS NOT NULL FROM orders WHERE id = $1",
             [id],
             |row| {
                 let closed: Option<String> = row.get(4)?;
@@ -314,12 +319,21 @@ impl Order {
                     delivery: row.get(2)?,
                     sale: row.get(3)?,
                     closed: closed.is_some(),
+                    cancelled: row.get(5)?,
                 };
                 Ok((order, closed))
             },
         )?;
         still_shown(db, session, shop, closed.as_deref())?;
         Ok(order)
+    }
+
+    /// Refuses a second voucher for the same goods.
+    fn not_sold(&self) -> ApiResult<()> {
+        match self.sale {
+            Some(sale) => Err(ApiError::conflict("already_sold").with(json!({ "sale_id": sale }))),
+            None => Ok(()),
+        }
     }
 
     /// Refuses a step that was meant for another moment, such as the same scan sent twice.
@@ -342,6 +356,31 @@ impl Order {
             _ => Err(ApiError::conflict("already_packed")),
         }
     }
+}
+
+/// Locks the order that a sale is for, before anything else of the sale. Nobody else can sell
+/// it meanwhile.
+pub fn to_sell(
+    db: &Connection,
+    session: &Session,
+    id: i64,
+    customer: Option<i64>,
+) -> ApiResult<()> {
+    session.require(Right::HandleOrders)?;
+    let order = Order::lock(db, session, id)?;
+    order.not_sold()?;
+    if session.shop()? != order.shop || order.customer.is_some() && order.customer != customer {
+        return Err(ApiError::invalid("unknown_reference"));
+    }
+    match order.cancelled {
+        true => Err(ApiError::conflict("not_open")),
+        false => Ok(()),
+    }
+}
+
+pub fn sold(db: &Connection, id: i64, sale: i64) -> ApiResult<()> {
+    db.later("UPDATE orders SET sale_id = $2 WHERE id = $1", [id, sale])?;
+    Ok(())
 }
 
 #[derive(Deserialize)]
