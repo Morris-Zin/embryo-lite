@@ -1,0 +1,9 @@
+[Unit]
+Description=Tell the alarm service that this server and the standby are well
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+# ADDRESS is this server's private address, ALIVE_URL comes from the alarm service.
+EnvironmentFile=/etc/embryo/alive.env
+ExecStart=/usr/local/bin/embryo-alive

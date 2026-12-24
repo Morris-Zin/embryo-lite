@@ -54,6 +54,7 @@ EMBRYO_TEST_DB='postgresql://embryo@localhost/postgres' cargo test
 - [API guide](docs/api.md)
 - [The web app](web/README.md)
 - [Running it on a server](docs/deploy.md)
+- [A second server that takes over](docs/standby.md)
 - [Measured speed and memory](docs/performance.md)
 - [What is proven, tested and still open](docs/verification.md)
 - [Adding something that changes the books](docs/safe-changes.md)

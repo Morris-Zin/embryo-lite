@@ -10,7 +10,7 @@ Requests and replies are JSON. Amounts are whole cents (`150000` is 1,500 kyat).
 
 | Route | Notes |
 |---|---|
-| `GET /health` | Answers `ok`. No sign-in needed. The header `api` says what an app can rely on: it goes up with every change that a newer app needs. The header `oldest` is the lowest number an app may have been written for. An older one has to be updated before it can save anything |
+| `GET /health` | Answers `ok` while this server can serve the shops. No sign-in needed. With two servers, [standby.md](standby.md) says how an app uses the number in the `reign` header. The header `api` says what an app can rely on: it goes up with every change that a newer app needs. The header `oldest` is the lowest number an app may have been written for. An older one has to be updated before it can save anything |
 | `POST /logout` | Answers 204 with no body |
 | `POST /switch-shop` | `{"shop_id"}`. Goes on in another shop the person may work in, without the password. Answers like `/login`. The old token stops working at once, so sign in again if the answer got lost. The owner can send `null` for no shop |
 | `GET /me` | Who is signed in, their shop and rights, and `today`, the business date |

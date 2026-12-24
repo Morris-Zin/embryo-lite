@@ -1,0 +1,16 @@
+#!/bin/sh
+# Tells an outside service that this server is well and that there is a standby. Runs every
+# minute on both. When the service hears nothing for a few minutes, it writes to the owner.
+# See docs/standby.md.
+set -eu
+# On the standby these wait, and have to be ready to take over.
+for unit in embryo-lite caddy; do
+    systemctl is-active --quiet "$unit" || { echo "$unit does not run" >&2; exit 1; }
+done
+state=$(curl --silent --fail --max-time 5 "http://${ADDRESS:?}:8008/cluster")
+# One main server, and a standby that has every confirmed sale.
+echo "$state" | jq --exit-status '
+    ([.members[] | select(.role == "leader" and .state == "running")] | length == 1) and
+    ([.members[] | select(.role == "sync_standby" and .state == "streaming")] | length == 1)
+' > /dev/null || { echo "there is no standby at the moment" >&2; exit 1; }
+curl --silent --fail --show-error --max-time 10 --output /dev/null "${ALIVE_URL:?}"
