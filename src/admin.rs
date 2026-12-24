@@ -25,7 +25,7 @@ use crate::sales::checked_date;
 use crate::stock::{Source, Stock};
 use crate::stock_checks;
 use crate::text;
-use crate::vouchers::{parse, post_once, require_all};
+use crate::vouchers::{Edit, Replaced, parse, post_once, require_all, still};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -96,7 +96,7 @@ pub async fn update_shop(
     State(app): State<App>,
     session: Session,
     Path(id): Path<i64>,
-    Json(input): Json<NewShop>,
+    Edit { seen, new: input }: Edit<NewShop>,
 ) -> ApiResult<Json<Value>> {
     session.require_owner()?;
     if input.history_days.is_none()
@@ -112,6 +112,7 @@ pub async fn update_shop(
     app.write_as(session, move |db, _| {
         // No voucher takes a number meanwhile.
         lock::change_links(db)?;
+        let replaced = Replaced::lock(db, "shops", id, seen)?;
         // Old voucher numbers carry the code, so giving it away would repeat them.
         let in_use: bool = db.query_one(
             "SELECT EXISTS (SELECT 1 FROM counters c JOIN shops s ON s.id = c.shop_id
@@ -122,7 +123,7 @@ pub async fn update_shop(
         if in_use {
             return Err(ApiError::conflict("shop_code_in_use"));
         }
-        let changed = db.execute(
+        db.execute(
             "UPDATE shops SET code = $2, name = $3, history_days = $4, default_price_level = $5,
                     scan_asks_qty = $6, sell_without_stock = $7, takes_all_payments = $8,
                     uses_customer_prices = $9,
@@ -145,9 +146,7 @@ pub async fn update_shop(
                 new.sells_offline
             ],
         )?;
-        if changed == 0 {
-            return Err(ApiError::not_found());
-        }
+        replaced.finish(db)?;
         Ok(Json(json!({ "id": id })))
     })
     .await
@@ -193,7 +192,7 @@ pub async fn list_shops(State(app): State<App>, session: Session) -> ApiResult<J
                 .query(
                     "SELECT id, code, name, history_days, default_price_level, scan_asks_qty, sell_without_stock,
                             takes_all_payments, uses_customer_prices, cash_difference_cents,
-                            opening_cash_cents, sells_offline
+                            opening_cash_cents, sells_offline, version
                      FROM shops ORDER BY id", (), |row| {
                     Ok(json!({
                         "id": row.get::<i64>(0)?,
@@ -208,6 +207,7 @@ pub async fn list_shops(State(app): State<App>, session: Session) -> ApiResult<J
                         "cash_difference_cents": row.get::<i64>(9)?,
                         "opening_cash_cents": row.get::<i64>(10)?,
                         "sells_offline": row.get::<bool>(11)?,
+                        "version": row.get::<i64>(12)?,
                     }))
                 })?;
             // Whoever knows what the drawer may be off by knows how much can go missing unseen.
@@ -292,16 +292,26 @@ struct StaffUpdate {
 pub async fn update_staff(
     State(app): State<App>,
     session: Session,
-    Json(body): Json<Value>,
+    Edit { seen, new: body }: Edit<Value>,
 ) -> ApiResult<Json<Value>> {
     session.require_owner()?;
     // A right that is missing here must not quietly fall back to its default.
     require_all(&body, &rights::names().collect::<Vec<_>>())?;
     let (input, rights): (StaffUpdate, _) = with_rights(body)?;
     app.write_as(session, move |db, _| {
+        let replaced = Replaced::lock(db, "users", input.user_id, seen)?;
+        let shops: BTreeSet<i64> = input.shop_ids.iter().copied().collect();
+        // The shops are not on this row, so a change of them has to say so.
         let changed = db.execute(
-            "UPDATE users SET active = $2 WHERE id = $1 AND role = 'staff'",
-            params![input.user_id, input.active],
+            "UPDATE users SET active = $2, version = version +
+                 ((SELECT ARRAY_AGG(shop_id ORDER BY shop_id) FROM user_shops WHERE user_id = $1)
+                  IS DISTINCT FROM NULLIF($3::BIGINT[], '{}'))::INT
+             WHERE id = $1 AND role = 'staff'",
+            params![
+                input.user_id,
+                input.active,
+                shops.iter().copied().collect::<Vec<i64>>()
+            ],
         )?;
         if changed == 0 {
             return Err(ApiError::not_found());
@@ -311,12 +321,13 @@ pub async fn update_staff(
             db.execute("DELETE FROM sessions WHERE user_id = $1", [input.user_id])?;
         }
         db.execute("DELETE FROM user_shops WHERE user_id = $1", [input.user_id])?;
-        for shop in input.shop_ids.iter().collect::<BTreeSet<_>>() {
+        for shop in &shops {
             db.execute(
                 "INSERT INTO user_shops (user_id, shop_id) VALUES ($1, $2)",
                 [&input.user_id, shop],
             )?;
         }
+        replaced.finish(db)?;
         Ok(Json(json!({ "id": input.user_id })))
     })
     .await
@@ -328,15 +339,16 @@ pub async fn list_staff(State(app): State<App>, session: Session) -> ApiResult<J
         .read(|db| {
             let mut staff: Vec<Value> = db
                 .query(&format!(
-                    "SELECT id, username, active, {} FROM users WHERE role = 'staff' ORDER BY username",
+                    "SELECT id, username, active, version, {} FROM users WHERE role = 'staff' ORDER BY username",
                     *rights::COLUMNS
                 ), (), |row| {
                     let mut person = json!({
                         "id": row.get::<i64>(0)?,
                         "username": row.get::<String>(1)?,
                         "active": row.get::<bool>(2)?,
+                        "version": row.get::<i64>(3)?,
                     });
-                    Rights::from_row(row, 3)?.show(&mut person);
+                    Rights::from_row(row, 4)?.show(&mut person);
                     Ok(person)
                 })?;
             for person in &mut staff {
@@ -446,6 +458,9 @@ pub struct Adjustment {
     pub qty_change: i64,
     /// Needed when stock is added.
     pub unit_cost_cents: Option<i64>,
+    /// The stock that they saw, in the pieces it is held in. Only a difference found by a
+    /// count has none, because the count itself says what moved since.
+    pub seen_qty: Option<i64>,
     #[serde(default)]
     pub note: String,
 }
@@ -458,6 +473,9 @@ pub async fn adjust_stock(
 ) -> ApiResult<Json<Value>> {
     session.require_owner()?;
     let input: Adjustment = parse(&body)?;
+    if input.seen_qty.is_none() {
+        return Err(ApiError::invalid("invalid_request").with("seen_qty is missing".into()));
+    }
     post_once(
         &app,
         session,
@@ -487,6 +505,10 @@ pub fn post_adjustment(db: &Connection, session: &Session, input: &Adjustment) -
     let holder = Holder::of(db, input.product_id)?;
     let pieces = holder.pieces(qty)?;
     let mut stock = Stock::lock(db, session.user_id, &date, &[source.shop], [holder.id])?;
+    if let Some(seen) = input.seen_qty {
+        let now = stock.on_hand(source.shop, holder.id);
+        still("stock_changed", "seen_qty", seen, now)?;
+    }
     if input.qty_change > 0 {
         let unit = input
             .unit_cost_cents

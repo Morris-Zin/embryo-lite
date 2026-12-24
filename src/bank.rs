@@ -25,7 +25,7 @@ use crate::parties::{optional, required};
 use crate::rights::Right;
 use crate::sales::checked_date;
 use crate::text;
-use crate::vouchers::{parse, post_once, require_all};
+use crate::vouchers::{Edit, Replaced, parse, post_once, require_all};
 
 const MOST_DAYS: i64 = 62;
 /// Payments and lines in one match.
@@ -48,7 +48,7 @@ pub async fn accounts(State(app): State<App>, session: Session) -> ApiResult<Jso
     app.db
         .read(|db| {
             let rows: Vec<Value> = db.query(
-                "SELECT a.id, a.method_id, m.name AS method, a.name, a.since, a.until,
+                "SELECT a.id, a.method_id, m.name AS method, a.name, a.since, a.until, a.version,
                         (SELECT MAX(to_at) FROM bank_imports
                          WHERE account_id = a.id AND undone_by IS NULL) AS known_to
                  FROM bank_accounts a JOIN payment_methods m ON m.id = a.method_id
@@ -106,7 +106,7 @@ pub async fn change_account(
     State(app): State<App>,
     session: Session,
     Path(id): Path<i64>,
-    Json(body): Json<Value>,
+    Edit { seen, new: body }: Edit<Value>,
 ) -> ApiResult<Json<Value>> {
     session.require_owner()?;
     require_all(&body, &["until"])?;
@@ -117,13 +117,12 @@ pub async fn change_account(
     let name = required(&input.name, "name_required")?;
     let (since, until) = days_of(&input)?;
     app.write_as(session, move |db, _| {
-        let changed = db.execute(
+        let replaced = Replaced::lock(db, "bank_accounts", id, seen)?;
+        db.execute(
             "UPDATE bank_accounts SET name = $2, since = $3, until = $4 WHERE id = $1",
             params![id, name, since, until],
         )?;
-        if changed == 0 {
-            return Err(ApiError::not_found());
-        }
+        replaced.finish(db)?;
         Ok(Json(json!({ "id": id })))
     })
     .await

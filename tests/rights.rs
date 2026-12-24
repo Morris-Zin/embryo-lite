@@ -9,10 +9,14 @@ mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use common::Database;
-use common::lab::{Answer, Ask, Setup, World, id, rights, send};
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::Request;
+use common::lab::{Answer, Ask, CLERK_OFFLINE, Setup, World, id, rights, send};
+use common::{Database, seen};
 use embryo_lite::{App, admin, router};
 use serde_json::{Value, json};
+use tower::ServiceExt;
 
 /// Who may use a route.
 #[derive(Clone, Debug)]
@@ -1077,6 +1081,13 @@ async fn every_route_asks_for_its_rights_and_no_others() {
     table.extend(work_routes());
     table.extend(order_routes());
     table.extend(stock_check_routes());
+    for (method, path, _, real, body) in &mut table {
+        let path = if real.is_empty() { *path } else { *real };
+        seen::look(&world.db, method, path, body);
+        if path == "/stock-checks" {
+            seen::look_at_shelf(&world.db, 2, body);
+        }
+    }
     let listed: BTreeSet<(String, String)> = table
         .iter()
         .map(|(method, path, ..)| ((*method).to_owned(), (*path).to_owned()))
@@ -1091,7 +1102,7 @@ async fn every_route_asks_for_its_rights_and_no_others() {
 
     let all = rights(&world.db);
     let app = router(App::open(&world.db.address).unwrap());
-    let setup = Setup::new(&app);
+    let setup = Setup::new(&app, &world.db);
     let owner = &world.tokens[1];
     let everything: BTreeSet<&str> = all.iter().map(String::as_str).collect();
     // One person who lacks each right, one with each set of rights a route needs, and one
@@ -1277,7 +1288,7 @@ impl Twin {
             .await
             .unwrap();
         let app = router(state);
-        let setup = Setup::new(&app);
+        let setup = Setup::new(&app, &db);
         let when = |which: Secret| if secret == which { more } else { 0 };
         let (other, cost) = (when(Secret::OtherShop), when(Secret::Costs));
         let (colleague, drawer) = (when(Secret::Colleague), when(Secret::Drawer));
@@ -1636,4 +1647,179 @@ async fn only_the_owner_learns_what_people_are_paid() {
 async fn whoever_counts_the_drawer_never_learns_what_should_be_in_it() {
     let without = ["can_see_all_vouchers", "can_see_totals", "can_see_profit"];
     cannot_learn(Secret::Drawer, &without).await;
+}
+
+/// Does the same as `send`, but as a program that forgot the key.
+async fn send_without_key(app: &Router, token: &str, ask: &Ask) -> Answer {
+    let request = Request::builder()
+        .method(ask.method)
+        .uri(&ask.path)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(ask.body.to_string()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    Answer { status, body }
+}
+
+fn fits(route: &str, path: &str) -> bool {
+    let (route, path) = (route.split('/'), path.split('/'));
+    route.clone().count() == path.clone().count()
+        && (route.zip(path)).all(|(one, other)| one == other || one.starts_with('{'))
+}
+
+/// Two people who change the same record: the second one has to look again.
+const VERSION: &str = "version";
+/// The second time it is refused, because it is done already.
+const ONCE: &str = "once";
+/// The second time comes to the same. When two people disagree, the later one counts, and what
+/// it was before is kept or can be seen at once.
+const SAME: &str = "same";
+/// The code, name or phone number is taken after the first time.
+const UNIQUE: &str = "unique";
+const NEWEST: &str = "only the newest badge works, and the old one says so at the door";
+const NO_RECORD: &str = "signs in or calculates, and changes nothing that anyone works with";
+const ONE_ROW: &str = "saves one row that no voucher counts with";
+const FINDS: &str = "the same search runs with every bank statement";
+
+/// Every changing route needs an `Idempotency-Key`, or it is here with what else keeps it safe.
+const WITHOUT_KEY: &[(&str, &str, &str)] = &[
+    ("DELETE", "/parked/{id}", ONCE),
+    ("POST", "/arrivals/{id}/cancel", ONCE),
+    ("POST", "/attendance/{id}/answer", ONCE),
+    ("POST", "/bank-matches/find", SAME),
+    ("POST", "/bank-matches/{id}/undo", ONCE),
+    ("POST", "/bank-statements/{id}/undo", ONCE),
+    ("POST", "/deliveries/{id}/cancel", ONCE),
+    ("POST", "/deliveries/{id}/deliver", ONCE),
+    ("POST", "/login", NO_RECORD),
+    ("POST", "/logout", NO_RECORD),
+    ("POST", "/offline-missing/{pass_id}/seen", SAME),
+    ("POST", "/offline-pass", NO_RECORD),
+    ("POST", "/offline-sales/{id}/seen", SAME),
+    ("POST", "/orders/{id}/cancel", ONCE),
+    ("POST", "/orders/{id}/collected", ONCE),
+    ("POST", "/owed-goods/{id}/cancel", ONCE),
+    ("POST", "/owed-goods/{id}/deliver", ONCE),
+    ("POST", "/parties/{kind}", UNIQUE),
+    ("POST", "/payment-methods", UNIQUE),
+    ("POST", "/people/{id}/badge", NEWEST),
+    ("POST", "/products", UNIQUE),
+    ("POST", "/purchases/preview", NO_RECORD),
+    ("POST", "/shops", UNIQUE),
+    ("POST", "/staff", UNIQUE),
+    ("POST", "/stock-check-lines/{id}/accept", ONCE),
+    ("POST", "/switch-shop", NO_RECORD),
+    ("PUT", "/arrivals/{id}/purchase", ONCE),
+    ("PUT", "/attendance", SAME),
+    ("PUT", "/bank-accounts/{id}", VERSION),
+    ("PUT", "/orders/{id}", VERSION),
+    ("PUT", "/owed-goods/{id}", VERSION),
+    ("PUT", "/parked/{id}", VERSION),
+    ("PUT", "/parties/{kind}/{id}", VERSION),
+    ("PUT", "/password", NO_RECORD),
+    ("PUT", "/payment-methods/{id}", VERSION),
+    ("PUT", "/people/{id}", VERSION),
+    ("PUT", "/products/{id}", VERSION),
+    ("PUT", "/products/{id}/link", SAME),
+    ("PUT", "/products/{id}/prices", SAME),
+    ("PUT", "/shops/{id}", VERSION),
+    ("PUT", "/shops/{id}/hours", SAME),
+    ("PUT", "/staff", VERSION),
+];
+
+/// tests/overlap.rs and tests/faults.rs try every changing route that `World::changes` has. The
+/// others are here, with the reason.
+const NOT_IN_THE_LAB: &[(&str, &str, &str)] = &[
+    ("POST", "/bank-accounts", ONE_ROW),
+    ("POST", "/orders", ONE_ROW),
+    ("POST", "/owed-goods", ONE_ROW),
+    ("POST", "/parked", ONE_ROW),
+    ("POST", "/people", ONE_ROW),
+    ("POST", "/parties/{kind}", ONE_ROW),
+    ("POST", "/payment-methods", ONE_ROW),
+    ("POST", "/products", ONE_ROW),
+    ("POST", "/shops", ONE_ROW),
+    ("POST", "/staff", ONE_ROW),
+    ("POST", "/login", NO_RECORD),
+    ("POST", "/logout", NO_RECORD),
+    ("POST", "/offline-pass", NO_RECORD),
+    ("POST", "/purchases/preview", NO_RECORD),
+    ("POST", "/switch-shop", NO_RECORD),
+    ("PUT", "/password", NO_RECORD),
+    ("POST", "/bank-matches/find", FINDS),
+    ("POST", "/offline-missing/{pass_id}/seen", ONE_ROW),
+    ("POST", "/people/{id}/badge", ONE_ROW),
+    ("PUT", "/payment-methods/{id}", ONE_ROW),
+    ("PUT", "/bank-accounts/{id}", ONE_ROW),
+    ("PUT", "/shops/{id}/hours", ONE_ROW),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_change_is_safe_to_send_twice_and_by_two_people() {
+    let world = World::open().await;
+    let app = router(App::open(&world.db.address).unwrap());
+    let mut table = routes(&world);
+    table.extend(work_routes());
+    table.extend(order_routes());
+    table.extend(stock_check_routes());
+    let changes = world.changes();
+    let reason = |list: &[(&str, &str, &'static str)], method: &str, route: &str| {
+        let mut found = list
+            .iter()
+            .filter(|line| (line.0, line.1) == (method, route));
+        found.next().map(|line| line.2)
+    };
+    let mut wrong = Vec::new();
+    for (method, route, who, path, body) in table {
+        if method == "GET" {
+            continue;
+        }
+        let tried = (changes.iter()).any(|ask| ask.method == method && fits(route, &ask.path));
+        if tried == reason(NOT_IN_THE_LAB, method, route).is_some() {
+            wrong.push(format!("{method} {route}: in `World::changes` {tried}"));
+        }
+        let excuse = reason(WITHOUT_KEY, method, route);
+        let mut ask = Ask {
+            name: "route",
+            who: 0,
+            method,
+            path: if path.is_empty() { route } else { path }.to_owned(),
+            body,
+        };
+        seen::look(&world.db, method, &ask.path, &mut ask.body);
+        if route == "/stock-checks" {
+            seen::look_at_shelf(&world.db, 2, &mut ask.body);
+        }
+        // They would sign out the one who asks.
+        if ["/logout", "/switch-shop"].contains(&route) {
+            continue;
+        }
+        let token = match who {
+            PassOnly => &world.tokens[CLERK_OFFLINE],
+            _ => &world.tokens[1],
+        };
+        if excuse == Some(VERSION) {
+            ask.body.as_object_mut().unwrap().remove("version");
+            let answer = send(&app, token, "no-version", &ask).await;
+            let missing = answer.body["detail"]["missing"].as_array();
+            if missing.is_none_or(|fields| !fields.contains(&json!("version"))) {
+                wrong.push(format!("{method} {route} without a version: {answer:?}"));
+            }
+            continue;
+        }
+        let answer = send_without_key(&app, token, &ask).await;
+        let needs_key = answer.body["error"] == "idempotency_key_required";
+        if needs_key == excuse.is_some() {
+            wrong.push(format!("{method} {route} without a key: {answer:?}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "docs/safe-changes.md says how to make a change safe:\n{}",
+        wrong.join("\n")
+    );
 }

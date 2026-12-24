@@ -19,9 +19,10 @@ use crate::money;
 use crate::parties::{optional, required};
 use crate::rights::Right;
 use crate::sales::MAX_LINES;
+use crate::stock;
 use crate::text;
 use crate::transfers;
-use crate::vouchers::{parse, require_all};
+use crate::vouchers::{Edit, PRODUCT_VERSION, Replaced, parse, require_all};
 
 /// The most products one search returns.
 const SHOWN: usize = 30;
@@ -262,7 +263,7 @@ pub async fn update(
     State(app): State<App>,
     session: Session,
     Path(id): Path<i64>,
-    Json(body): Json<Value>,
+    Edit { seen, new: body }: Edit<Value>,
 ) -> ApiResult<Json<Value>> {
     require_all(
         &body,
@@ -284,8 +285,9 @@ pub async fn update(
     app.write_as(session, move |db, session| {
             session.require(Right::ChangePrices)?;
             lock::product_list(db)?;
+            let replaced = Replaced::lock(db, "products", id, seen)?;
             check_scans(db, &new, id)?;
-            let changed = db.execute(
+            db.execute(
                 "UPDATE products SET code = $2, barcode = $3, name = $4, brand = $5, product_group = $6,
                      subgroup = $7, sale_unit = $8, purchase_unit = $9, units_per_purchase_unit = $10,
                      active = $11, search_text = $12, photo_url = $13
@@ -296,10 +298,8 @@ pub async fn update(
                     new.photo_url
                 ],
             )?;
-            if changed == 0 {
-                return Err(ApiError::not_found());
-            }
             set_prices(db, session, id, &prices)?;
+            replaced.finish(db)?;
             Ok(Json(json!({ "id": id })))
         })
         .await
@@ -346,6 +346,9 @@ pub struct Search {
     q: String,
     ids: Option<String>,
     stock: Option<String>,
+    /// For counting the shelf: with the newest movement of each product.
+    #[serde(default)]
+    counting: bool,
     group: Option<String>,
     subgroup: Option<String>,
     brand: Option<String>,
@@ -381,6 +384,15 @@ pub async fn search(
                 None => similar(db, &catalog, &session, &query.q)?,
             };
             let holders = complete(db, &session, &mut found)?;
+            if query.counting {
+                let shop = session.shop()?;
+                let moves = stock::newest_moves(db, shop, holders.values().map(|held| held.id))?;
+                for product in &mut found {
+                    let holder = holders.get(&id_of(product)).map(|held| held.id);
+                    let newest = holder.and_then(|id| moves.get(&id)).copied();
+                    product["last_move"] = json!(newest.unwrap_or(0));
+                }
+            }
             if everywhere {
                 let mut stock = shops_stock(db, &session, &holders)?;
                 for product in &mut found {
@@ -532,7 +544,7 @@ fn complete(
 fn list(db: &Connection, clause: &str, args: impl Params, limit: usize) -> ApiResult<Vec<Value>> {
     let sql = format!(
         "SELECT id, code, barcode, name, brand, product_group, subgroup, sale_unit,
-                purchase_unit, units_per_purchase_unit, active, photo_url
+                purchase_unit, units_per_purchase_unit, active, photo_url, {PRODUCT_VERSION}
          FROM products WHERE {clause} ORDER BY name, id LIMIT {limit}"
     );
     let rows = db.query(&sql, args, |row| {
@@ -549,6 +561,7 @@ fn list(db: &Connection, clause: &str, args: impl Params, limit: usize) -> ApiRe
             "units_per_purchase_unit": row.get::<i64>(9)?,
             "active": row.get::<bool>(10)?,
             "photo_url": row.get::<Option<String>>(11)?,
+            "version": row.get::<i64>(12)?,
         }))
     })?;
     Ok(rows)

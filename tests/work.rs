@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
-use common::Database;
+use common::{Database, seen};
 use embryo_lite::{App, admin, router};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -83,7 +83,17 @@ impl Shops {
         )
     }
 
-    async fn ok(&self, method: &str, path: &str, token: &str, body: Value) -> Value {
+    /// Adds what the person has in front of them.
+    fn look(&self, method: &str, path: &str, token: &str, body: &mut Value) {
+        seen::look(&self.db, method, path, body);
+        if (method, path) == ("POST", "/stock-checks") {
+            let shop = if token == self.till_a { self.a } else { self.b };
+            seen::look_at_shelf(&self.db, shop, body);
+        }
+    }
+
+    async fn ok(&self, method: &str, path: &str, token: &str, mut body: Value) -> Value {
+        self.look(method, path, token, &mut body);
         let (status, value) = self.send(method, path, token, &new_key(), body).await;
         assert_eq!(status, StatusCode::OK, "{method} {path}: {value}");
         value
@@ -97,7 +107,8 @@ impl Shops {
         self.ok("POST", path, token, body).await
     }
 
-    async fn refused(&self, method: &str, path: &str, token: &str, body: Value, code: &str) {
+    async fn refused(&self, method: &str, path: &str, token: &str, mut body: Value, code: &str) {
+        self.look(method, path, token, &mut body);
         let (status, value) = self.send(method, path, token, &new_key(), body).await;
         assert!(
             status.is_client_error(),

@@ -108,9 +108,11 @@ impl App {
 }
 
 /// What an app can rely on. Goes up by one with every change of a request or an answer that a newer
-/// app needs. An app only updates itself once the server in use offers what it needs. Apps that are
-/// older than the server must go on working, so what they send and read stays.
-pub const API: u32 = 1;
+/// app needs. An app only updates itself once the server in use offers what it needs.
+pub const API: u32 = 2;
+/// Apps that were written for less than this are refused. While shops use the app, they must go on
+/// working, so raise this only when none of them runs such an app any more.
+pub const OLDEST: u32 = 2;
 
 pub fn router(app: App) -> Router {
     Router::new()
@@ -137,7 +139,11 @@ pub fn router(app: App) -> Router {
 async fn health(State(app): State<App>) -> ApiResult<impl IntoResponse> {
     match timeout(HEALTH, app.db.look_up(|db| Ok(db::reign(db)?))).await {
         Ok(reign) => {
-            let headers = [("reign", reign?.to_string()), ("api", API.to_string())];
+            let headers = [
+                ("reign", reign?.to_string()),
+                ("api", API.to_string()),
+                ("oldest", OLDEST.to_string()),
+            ];
             Ok((headers, "ok"))
         }
         Err(_) => Err(ApiError::busy()),

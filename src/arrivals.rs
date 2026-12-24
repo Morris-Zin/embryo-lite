@@ -18,7 +18,7 @@ use crate::history::object;
 use crate::parties::{optional, required};
 use crate::rights::Right;
 use crate::sales::checked_date;
-use crate::vouchers::{parse, post_once, require_all};
+use crate::vouchers::{Edit, Replaced, parse, post_once, require_all};
 
 /// Characters of an address where a photo is kept.
 pub const PHOTO: usize = 500;
@@ -214,35 +214,80 @@ pub async fn entered(
             lock::row(db, "purchases", purchase)?;
         }
         let shop = in_shop(db, session, "arrivals", id)?;
-        let known = match input.purchase_id {
-            None => true,
-            Some(purchase) => db.exists(
-                "SELECT 1 FROM purchases v JOIN arrivals a ON a.id = $2
-                 WHERE v.id = $1 AND NOT v.voided AND v.shop_id = $3
-                   AND (a.supplier_id IS NULL OR a.supplier_id = v.supplier_id)",
-                [purchase, id, shop],
-            )?,
-        };
-        if !known {
-            return Err(ApiError::invalid("unknown_reference"));
+        if let Some(purchase) = input.purchase_id {
+            let supplier: i64 = db
+                .query_opt(
+                    "SELECT supplier_id FROM purchases
+                     WHERE id = $1 AND NOT voided AND shop_id = $2",
+                    [purchase, shop],
+                    |row| row.get(0),
+                )?
+                .ok_or_else(|| ApiError::invalid("unknown_reference"))?;
+            to_enter(db, id, supplier, &[purchase])?;
         }
-        let changed = db.execute(
-            "UPDATE arrivals SET purchase_id = $2
-             WHERE id = $1 AND transfer_id IS NULL AND cancelled_reason IS NULL",
-            params![id, input.purchase_id],
-        )?;
-        if changed == 0 {
-            return Err(ApiError::conflict("not_open"));
-        }
+        enter(db, id, input.purchase_id)?;
         Ok(Json(json!({ "id": id })))
     })
     .await
 }
 
-/// A corrected purchase stands for the same goods as the one it replaces.
+/// Refuses a second purchase for goods that came in once. The arrival is locked, and can only
+/// have been entered as one of `known`.
+fn to_enter(db: &Connection, id: i64, supplier: i64, known: &[i64]) -> ApiResult<()> {
+    let (from, entered): (Option<i64>, Option<i64>) = db.query_one(
+        "SELECT supplier_id, purchase_id FROM arrivals WHERE id = $1",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if from.is_some_and(|from| from != supplier) {
+        return Err(ApiError::invalid("unknown_reference"));
+    }
+    match entered.filter(|purchase| !known.contains(purchase)) {
+        Some(purchase) => {
+            Err(ApiError::conflict("already_entered").with(json!({ "purchase_id": purchase })))
+        }
+        None => Ok(()),
+    }
+}
+
+fn enter(db: &Connection, id: i64, purchase: Option<i64>) -> ApiResult<()> {
+    let changed = db.execute(
+        "UPDATE arrivals SET purchase_id = $2
+         WHERE id = $1 AND transfer_id IS NULL AND cancelled_reason IS NULL",
+        params![id, purchase],
+    )?;
+    match changed {
+        0 => Err(ApiError::conflict("not_open")),
+        _ => Ok(()),
+    }
+}
+
+/// Locks the arrival that a new purchase is for. Comes after the locks on suppliers and
+/// purchases, and before those on stock.
+pub fn to_buy(
+    db: &Connection,
+    session: &Session,
+    id: i64,
+    supplier: i64,
+    replaces: Option<i64>,
+) -> ApiResult<()> {
+    if in_shop(db, session, "arrivals", id)? != session.shop()? {
+        return Err(ApiError::not_found());
+    }
+    to_enter(db, id, supplier, replaces.as_slice())
+}
+
+pub fn bought(db: &Connection, id: i64, purchase: i64) -> ApiResult<()> {
+    enter(db, id, Some(purchase))
+}
+
+/// A corrected purchase stands for the same goods as the one it replaces. If the supplier was
+/// what had to be corrected, an arrival from the wrong one is open again.
 pub fn purchase_replaced(db: &Connection, old: i64, new: i64) -> ApiResult<()> {
     db.execute(
-        "UPDATE arrivals SET purchase_id = $2 WHERE purchase_id = $1",
+        "UPDATE arrivals a SET purchase_id =
+             CASE WHEN a.supplier_id IS NULL OR a.supplier_id = p.supplier_id THEN p.id END
+         FROM purchases p WHERE p.id = $2 AND a.purchase_id = $1",
         [old, new],
     )?;
     Ok(())
@@ -376,7 +421,7 @@ pub async fn owed(
             let sql = format!(
                 "SELECT o.id, o.business_date AS date, o.created_at, u.username AS entered_by,
                         o.customer_id, c.name AS customer, c.phone, c.address, o.sale_id,
-                        s.number AS sale, o.note, o.photo, o.receipt_back, o.delivered_at,
+                        s.number AS sale, o.note, o.photo, o.receipt_back, o.version, o.delivered_at,
                         d.username AS delivered_by, o.delivered_photo, o.cancelled_reason,
                         CASE WHEN o.cancelled_reason IS NOT NULL THEN 'cancelled'
                              WHEN o.delivered_at IS NOT NULL THEN 'done' ELSE 'open' END AS status
@@ -407,13 +452,14 @@ pub async fn change_owed(
     State(app): State<App>,
     session: Session,
     Path(id): Path<i64>,
-    Json(body): Json<Value>,
+    Edit { seen, new: body }: Edit<Value>,
 ) -> ApiResult<Json<Value>> {
     require_all(&body, &["photo"])?;
     let input: OwedChange = parse(&body)?;
     app.write_as(session, move |db, session| {
         session.require(Right::ReceiveGoods)?;
         in_shop(db, session, "owed_goods", id)?;
+        let replaced = Replaced::lock(db, "owed_goods", id, seen)?;
         let changed = db.execute(
             "UPDATE owed_goods SET note = $2, photo = $3, receipt_back = $4
              WHERE id = $1 AND cancelled_reason IS NULL
@@ -429,6 +475,7 @@ pub async fn change_owed(
         if changed == 0 {
             return Err(ApiError::conflict("not_open"));
         }
+        replaced.finish(db)?;
         Ok(Json(json!({ "id": id })))
     })
     .await

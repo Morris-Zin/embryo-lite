@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
-use common::Database;
+use common::{Database, seen};
 use embryo_lite::{App, admin, ops, router};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -96,8 +96,9 @@ impl Shops {
         method: &str,
         path: &str,
         token: &str,
-        body: Value,
+        mut body: Value,
     ) -> (StatusCode, Value) {
+        seen::look(&self.db, method, path, &mut body);
         let key = format!("test-key-{}", NEXT_KEY.fetch_add(1, Ordering::Relaxed));
         self.send(method, path, token, &key, body).await
     }
@@ -4537,6 +4538,7 @@ async fn a_shops_copy_holds_what_the_product_pages_show() {
         // Empty fields are left out, and so is the stock, which comes by itself.
         let mut expected = shown.clone();
         expected.as_object_mut().unwrap().remove("stock_here");
+        expected.as_object_mut().unwrap().remove("version");
         if let Some(base) = expected["base"].as_object_mut() {
             base.remove("stock_here");
         }
@@ -5325,12 +5327,150 @@ async fn a_payment_that_moves_to_another_supplier_is_voided_there() {
 }
 
 #[tokio::test]
+async fn a_colleagues_new_price_is_not_undone_by_an_old_form() {
+    let t = Shops::open().await;
+    let cup = t.product("CUP", json!({ "1": 1_000, "2": 900 })).await;
+    let dozen = t.product("DOZEN", json!({})).await;
+    let link = json!({ "base_product_id": cup, "units": 12 });
+    t.ok("PUT", &format!("/products/{dozen}/link"), &t.owner, link)
+        .await;
+    let read = async |id: i64| {
+        let found = t
+            .ok("GET", &format!("/products?ids={id}"), &t.owner, Value::Null)
+            .await;
+        found[0].clone()
+    };
+    let form = |product: &Value, name: &str, prices: &Value| {
+        let mut form = json!({ "name": name, "prices": prices });
+        for field in "code barcode brand group subgroup sale_unit purchase_unit
+                      units_per_purchase_unit active photo_url version"
+            .split_whitespace()
+        {
+            form[field] = product[field].clone();
+        }
+        form
+    };
+    let raise = async |cents: i64| {
+        let path = format!("/products/{cup}/prices");
+        t.ok("PUT", &path, &t.owner, json!({ "1": cents })).await;
+    };
+
+    let path = format!("/products/{cup}");
+    let old = read(cup).await;
+    raise(1_500).await;
+    let stale = form(&old, "Tea cup", &old["prices"]);
+    let detail = t
+        .refused("PUT", &path, &t.owner, stale, "changed_since")
+        .await;
+    let now = read(cup).await;
+    assert_eq!(now["prices"]["1"], 1_500);
+    assert_eq!(now["name"], old["name"]);
+    assert_eq!(detail["version"], now["version"]);
+    t.ok(
+        "PUT",
+        &path,
+        &t.owner,
+        form(&now, "Tea cup", &now["prices"]),
+    )
+    .await;
+
+    // A box without a price of its own shows what the pieces in it cost.
+    let path = format!("/products/{dozen}");
+    let old = read(dozen).await;
+    assert_eq!(old["prices"]["1"], 18_000);
+    raise(2_000).await;
+    let stale = form(&old, "Twelve cups", &old["prices"]);
+    t.refused("PUT", &path, &t.owner, stale, "changed_since")
+        .await;
+    let now = read(dozen).await;
+    assert_eq!(now["prices"]["1"], 24_000);
+    t.ok(
+        "PUT",
+        &path,
+        &t.owner,
+        form(&now, "Twelve cups", &now["prices"]),
+    )
+    .await;
+    raise(2_500).await;
+    assert_eq!(read(dozen).await["prices"]["1"], 30_000);
+}
+
+#[tokio::test]
+async fn a_changed_cost_does_not_make_anyone_count_again() {
+    let t = Shops::open().await;
+    let cup = t.product("CUP", json!({ "1": 1_000 })).await;
+    let supplier = t.party("suppliers", "09222222").await;
+    let there = t.login("owner", "owner-password", Some(t.wholesale)).await;
+    let here = t.login("owner", "owner-password", Some(t.retail)).await;
+    let bought = json!({ "supplier_id": supplier, "freight_cents": 0,
+                         "lines": [{ "product_id": cup, "qty": 10, "unit_price_cents": 500 }] });
+    t.ok("POST", "/purchases", &there, bought.clone()).await;
+    let mut dearer = bought;
+    dearer["lines"][0]["unit_price_cents"] = json!(700);
+    let purchase = t.ok("POST", "/purchases", &there, dearer.clone()).await;
+    t.moved(&there, &here, t.retail, cup, 14).await;
+
+    let look = format!("/products?ids={cup}&counting=true");
+    let seen = t.ok("GET", &look, &here, Value::Null).await[0]["last_move"].clone();
+    let costs = "SELECT COUNT(*) FROM stock_moves WHERE qty = 0";
+    assert_eq!(t.number(costs), 0);
+    dearer["lines"][0]["unit_price_cents"] = json!(600);
+    dearer["replaces_id"] = purchase["id"].clone();
+    dearer["reason"] = json!("typed wrong");
+    t.ok("POST", "/purchases", &there, dearer).await;
+    assert!(
+        t.number(costs) > 0,
+        "the cost of the goods here did not change"
+    );
+    let count = json!({ "lines": [{ "product_id": cup, "qty": 14, "last_move": seen }] });
+    t.ok("POST", "/stock-checks", &here, count.clone()).await;
+
+    let sale = json!({ "paid_cents": 1_000, "lines": [{ "product_id": cup, "qty": 1 }] });
+    t.ok("POST", "/sales", &here, sale).await;
+    t.refused("POST", "/stock-checks", &here, count, "moved_since")
+        .await;
+}
+
+#[tokio::test]
+async fn an_arrival_is_open_again_when_the_supplier_was_wrong() {
+    let t = Shops::open().await;
+    let cup = t.product("CUP", json!({ "1": 1_000 })).await;
+    let right = t.party("suppliers", "09222222").await;
+    let wrong = t.party("suppliers", "09333333").await;
+    let here = t.login("owner", "owner-password", Some(t.retail)).await;
+    let goods = json!({ "supplier_id": wrong, "photo": "a/1.jpg" });
+    let arrival = t.ok("POST", "/arrivals", &here, goods).await["id"].clone();
+    let bought = |supplier: i64| {
+        json!({ "supplier_id": supplier, "freight_cents": 0,
+                "lines": [{ "product_id": cup, "qty": 10, "unit_price_cents": 500 }] })
+    };
+    let mut first = bought(wrong);
+    first["arrival_id"] = arrival.clone();
+    let first = t.ok("POST", "/purchases", &here, first).await["id"].clone();
+    let holds = format!("SELECT COALESCE(purchase_id, 0) FROM arrivals WHERE id = {arrival}");
+    assert_eq!(t.number(&holds), first.as_i64().unwrap());
+
+    let mut same = bought(wrong);
+    same["replaces_id"] = first;
+    same["reason"] = json!("typed wrong");
+    let same = t.ok("POST", "/purchases", &here, same).await["id"].clone();
+    assert_eq!(t.number(&holds), same.as_i64().unwrap());
+
+    let mut other = bought(right);
+    other["replaces_id"] = same;
+    other["reason"] = json!("other supplier");
+    t.ok("POST", "/purchases", &here, other).await;
+    assert_eq!(t.number(&holds), 0);
+}
+
+#[tokio::test]
 async fn an_app_can_ask_what_the_server_offers() {
     let shops = Shops::open().await;
     let request = Request::get("/health").body(Body::empty()).unwrap();
     let reply = shops.app.clone().oneshot(request).await.unwrap();
     assert_eq!(reply.status(), StatusCode::OK);
     assert_eq!(reply.headers()["api"], embryo_lite::API.to_string());
+    assert_eq!(reply.headers()["oldest"], embryo_lite::OLDEST.to_string());
     let body = to_bytes(reply.into_body(), 100).await.unwrap();
     assert_eq!(body, "ok");
 }

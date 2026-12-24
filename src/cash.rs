@@ -20,7 +20,7 @@ use crate::money;
 use crate::parties::{optional, required};
 use crate::rights::Right;
 use crate::sales::checked_date;
-use crate::vouchers::{next_number, parse, post_once};
+use crate::vouchers::{Edit, Replaced, next_number, parse, post_once};
 
 /// How often staff may count a day before the owner has to look at it. With more tries they
 /// could find out what the drawer should hold.
@@ -87,7 +87,7 @@ pub async fn methods(State(app): State<App>, _: Session) -> ApiResult<Json<Value
     app.db
         .read(|db| {
             let rows: Vec<Value> = db.query(
-                "SELECT id, name, cash, box, active FROM payment_methods ORDER BY NOT cash, id",
+                "SELECT id, name, cash, box, active, version FROM payment_methods ORDER BY NOT cash, id",
                 (),
                 object,
             )?;
@@ -132,11 +132,12 @@ pub async fn update_method(
     State(app): State<App>,
     session: Session,
     Path(id): Path<i64>,
-    Json(input): Json<Method>,
+    Edit { seen, new: input }: Edit<Method>,
 ) -> ApiResult<Json<Value>> {
     session.require_owner()?;
     let name = required(&input.name, "name_required")?;
     app.write_as(session, move |db, _| {
+        let replaced = Replaced::lock(db, "payment_methods", id, seen)?;
         let (cash, is_box): (bool, bool) = db
             .query_opt(
                 "UPDATE payment_methods SET name = $2, active = $3 WHERE id = $1
@@ -151,6 +152,7 @@ pub async fn update_method(
         if input.is_box && !is_box {
             return Err(ApiError::invalid("box_is_new"));
         }
+        replaced.finish(db)?;
         Ok(Json(json!({ "id": id })))
     })
     .await

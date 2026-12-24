@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use common::lab::{Answer, Ask, CLERK, CUP, OWNER_IN, PEN, PEN_BOX, World, id, send};
+use common::seen;
 use embryo_lite::{App, ops, router};
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
@@ -91,7 +92,8 @@ impl Lab {
         &self.world.tokens[who]
     }
 
-    async fn call(&self, token: &str, method: &'static str, path: &str, body: Value) -> Answer {
+    async fn call(&self, token: &str, method: &'static str, path: &str, mut body: Value) -> Answer {
+        seen::look(&self.world.db, method, path, &mut body);
         ask(&self.app, token, &new_key(), (method, path), body).await
     }
 
@@ -625,7 +627,8 @@ async fn counts_that_missed_a_sale_are_shown_to_the_owner() {
         t.ok(b, "POST", "/cash-counts", count).await["status"],
         "closed"
     );
-    let shelf = json!({ "lines": [{ "product_id": PEN, "qty": 1 }] });
+    let mut shelf = json!({ "lines": [{ "product_id": PEN, "qty": 1 }] });
+    seen::look_at_shelf(&t.world.db, 2, &mut shelf);
     t.ok(b, "POST", "/stock-checks", shelf).await;
 
     let mut sale = pens(1, 1);

@@ -261,6 +261,17 @@ impl Sale {
     }
 }
 
+/// An order, or goods that came in at the door: the server's id, the shop, whom it is from or
+/// for, and the sale or purchase it is joined to.
+#[derive(Clone)]
+struct Paper {
+    id: i64,
+    shop: usize,
+    /// The supplier, or whether the order is by the customer who buys on credit.
+    party: usize,
+    voucher: Option<usize>,
+}
+
 /// A quantity and its total cost.
 type Layer = (i64, i64);
 
@@ -1056,6 +1067,8 @@ struct Model {
     uses_customer_prices: [bool; SHOPS],
     customer_level: Option<usize>,
     broken: Vec<Broken>,
+    orders: Vec<Paper>,
+    arrivals: Vec<Paper>,
     /// Money taken for sales and paid back for returns. The rest of the money is kept with the
     /// purchases, expenses and cash moves, so that undoing them takes it along.
     taken: Vec<Money>,
@@ -1077,7 +1090,28 @@ struct Model {
     noted: BTreeSet<&'static str>,
 }
 
+/// What can be changed of the shops and the customer.
+type Settings = (
+    [bool; SHOPS],
+    [bool; SHOPS],
+    [bool; SHOPS],
+    [i64; SHOPS],
+    [i64; SHOPS],
+    Option<usize>,
+);
+
 impl Model {
+    fn settings(&self) -> Settings {
+        (
+            self.strict,
+            self.takes_all,
+            self.uses_customer_prices,
+            self.opening,
+            self.allowed,
+            self.customer_level,
+        )
+    }
+
     /// Every movement of money that stands.
     fn money(&self) -> Vec<Money> {
         let at = |shop, method, flow, amount| Money {
@@ -1973,6 +2007,15 @@ impl Model {
         self.purchases[index].voided = true;
         self.purchases[index].void_payments();
         self.purchases[index].credited = 0;
+        // Goods whose purchase is undone are waiting at the door again.
+        for arrival in self
+            .arrivals
+            .iter_mut()
+            .filter(|a| a.voucher == Some(index))
+        {
+            arrival.voucher = None;
+            self.noted.insert("arrival open again after a void");
+        }
         for back in &mut self.backs {
             if back.credits.remove(&index).is_some() {
                 self.noted.insert("credit freed by voiding its purchase");
@@ -2093,6 +2136,15 @@ impl Model {
         }
         self.purchases[new].payments = kept;
         let mut fields = self.pay_for(new, paid, added, fields);
+        // What came in follows the corrected purchase.
+        for arrival in self
+            .arrivals
+            .iter_mut()
+            .filter(|a| a.voucher == Some(index))
+        {
+            arrival.voucher = Some(new);
+            self.noted.insert("arrival following a replacement");
+        }
         self.void(index);
         let (old, new_supplier) = (self.purchases[index].supplier, buying.supplier);
         self.set_off(new_supplier, shop, Some(new));
@@ -4105,6 +4157,15 @@ struct Call {
     staff: bool,
 }
 
+/// A request with one value from an old screen.
+struct Outdated {
+    call: Call,
+    code: &'static str,
+    detail: Value,
+    /// The line that is old, in a return.
+    line: usize,
+}
+
 struct Server {
     app: Router,
     db: Database,
@@ -4159,6 +4220,238 @@ impl Server {
         };
         self.send(call.method, &call.path, &tokens[call.shop], Some(call))
             .await
+    }
+
+    /// The version of the shop or customer that this changes, as it is now.
+    async fn version(&self, path: &str) -> i64 {
+        let (list, id) = match path.strip_prefix("/shops/") {
+            Some(id) => (self.get(0, "/shops").await, id),
+            None => {
+                let id = path.strip_prefix("/parties/customers/").expect(path);
+                (self.get(0, "/parties/customers?q=Someone").await, id)
+            }
+        };
+        let id: i64 = id.parse().unwrap();
+        let found = list.as_array().unwrap().iter().find(|r| r["id"] == id);
+        found.and_then(|r| r["version"].as_i64()).expect("version")
+    }
+
+    /// Sometimes a sale is of an order, or a purchase is of goods that came in: a new one, or
+    /// one from before, which may be joined already. Returns which, and says so in the call.
+    async fn at_the_door(
+        &self,
+        model: &mut Model,
+        shop: usize,
+        op: &Op,
+        call: &mut Call,
+        rng: &mut Rng,
+    ) -> Option<usize> {
+        let (party, sale) = match op {
+            Op::Sale(_, _, _, _, named, _) => (usize::from(*named), true),
+            Op::Purchase(buying) | Op::Replace(_, _, buying) => (buying.supplier, false),
+            _ => return None,
+        };
+        if !rng.chance(25) {
+            return None;
+        }
+        let (list, path, field) = if sale {
+            (&mut model.orders, "/orders", "order_id")
+        } else {
+            (&mut model.arrivals, "/arrivals", "arrival_id")
+        };
+        // Both are refused for another customer or supplier, so only fitting ones are named.
+        let old: Vec<usize> = (0..list.len())
+            .filter(|&i| list[i].shop == shop && list[i].party == party)
+            .collect();
+        let found = if !old.is_empty() && rng.chance(50) {
+            old[rng.index(old.len())]
+        } else {
+            let body = match (sale, party) {
+                (false, _) => json!({ "supplier_id": self.suppliers[party] }),
+                (true, 0) => json!({ "destination": "Far", "note": "n" }),
+                (true, _) => json!({ "customer_id": self.customer, "note": "n" }),
+            };
+            let new = Call {
+                method: "POST",
+                shop,
+                path: path.into(),
+                key: format!("{}-door", call.key),
+                body,
+                staff: false,
+            };
+            let (status, value) = self.post(&new).await;
+            assert_eq!(status, 200, "POST {path}: {value}");
+            list.push(Paper {
+                id: value["id"].as_i64().unwrap(),
+                shop,
+                party,
+                voucher: None,
+            });
+            list.len() - 1
+        };
+        call.body[field] = list[found].id.into();
+        Some(found)
+    }
+
+    /// Every order and arrival is joined to the voucher the model says, or to none.
+    async fn check_door(&self, model: &Model) {
+        for shop in 0..SHOPS {
+            for (path, list, field) in [
+                ("/orders", &model.orders, "sale_id"),
+                ("/arrivals", &model.arrivals, "purchase_id"),
+            ] {
+                let shown = self.get(shop, path).await;
+                for paper in list.iter().filter(|p| p.shop == shop) {
+                    let rows = shown.as_array().unwrap();
+                    let row = rows.iter().find(|r| r["id"] == paper.id).expect(path);
+                    let voucher = paper.voucher.map(|v| match field {
+                        "sale_id" => model.sales[v].id,
+                        _ => model.purchases[v].id,
+                    });
+                    assert_eq!(row[field], json!(voucher), "{path} {row}");
+                }
+            }
+        }
+    }
+
+    /// The same request with one value as an old screen had it, and the refusal that fits.
+    /// Nothing where the request says nothing about what was seen.
+    fn outdated(&self, call: &Call, rng: &mut Rng) -> Option<Outdated> {
+        let mut old = call.clone();
+        let stale = |old, code, detail, line| {
+            Some(Outdated {
+                call: old,
+                code,
+                detail,
+                line,
+            })
+        };
+        if let Some(version) = call.body.get("version") {
+            let version = version.as_i64().unwrap();
+            old.body["version"] = (version - 1).into();
+            return stale(old, "changed_since", json!({ "version": version }), 0);
+        }
+        let fields = [
+            ("seen_due_cents", "due_changed"),
+            ("seen_open_cents", "due_changed"),
+            ("seen_qty", "stock_changed"),
+        ];
+        for (field, code) in fields {
+            if let Some(seen) = call.body.get(field) {
+                let seen = seen.as_i64().unwrap();
+                old.body[field] = other_than(seen, field == "seen_qty", rng).into();
+                return stale(old, code, json!({ field: seen }), 0);
+            }
+        }
+        let (field, line) = if call.path == "/returns" {
+            ("seen_returned_qty", "sale_line_id")
+        } else {
+            ("seen_returned_stock_qty", "purchase_line_id")
+        };
+        let lines = call.body.get("lines")?.as_array()?;
+        let with: Vec<usize> = (0..lines.len())
+            .filter(|&i| lines[i].get(field).is_some())
+            .collect();
+        if with.is_empty() {
+            return None;
+        }
+        let i = rng.pick(&with);
+        let seen = lines[i][field].as_i64().unwrap();
+        old.body["lines"][i][field] = other_than(seen, false, rng).into();
+        let detail = json!({ line: lines[i][line], field: seen });
+        stale(old, "returned_changed", detail, i)
+    }
+
+    /// Posts what an old screen would send, and holds the answer against the model's. `expected`
+    /// and `next` are what the model says of the same request with nothing old in it. Nothing may
+    /// be saved.
+    #[allow(clippy::too_many_arguments)]
+    async fn refuse_old_screen(
+        &self,
+        model: &Model,
+        next: &Model,
+        shop: usize,
+        op: &Op,
+        old: Outdated,
+        expected: &Outcome,
+        seen: &mut Seen,
+    ) {
+        let (status, body) = self.post(&old.call).await;
+        let kind = match op {
+            Op::Receipt(..) => "old due of a sale",
+            Op::Pay(..) => "old due of a purchase",
+            Op::Receive(..) => "old money still open",
+            Op::Adjust(..) => "old stock",
+            Op::Return(..) => "old returns of a sale",
+            Op::SendBack(..) => "old returns of a purchase",
+            Op::CustomerPrice(_) => "old customer",
+            _ => "old shop",
+        };
+        // A record that already is as it was sent counts as saved, however old the version.
+        let as_sent = old.code == "changed_since" && model.settings() == next.settings();
+        let codes = expected.as_ref().err();
+        // What is looked at before the old value.
+        let first = codes.map_or(Vec::new(), |codes| {
+            let mut first: Vec<_> = codes
+                .iter()
+                .copied()
+                .filter(|code| {
+                    [
+                        "not_found",
+                        "already_voided",
+                        "invalid_amount",
+                        "invalid_quantity",
+                        "another_supplier",
+                    ]
+                    .contains(code)
+                })
+                .collect();
+            // The lines of a return of a sale are looked at one after the other.
+            if let Op::Return(sale, lines, _) = op
+                && model
+                    .clone()
+                    .take_back(shop, *sale, &lines[..old.line])
+                    .is_err()
+            {
+                first.push("returned_more_than_sold");
+            }
+            first
+        });
+        if as_sent {
+            assert_eq!(status, 200, "{} {}: {body}", old.call.path, old.call.body);
+            seen.insert(("old version of what is as sent", true));
+        } else if first.is_empty() {
+            let right = (409, json!({ "error": old.code, "detail": old.detail }));
+            assert_eq!((status, body), right, "{} {}", old.call.path, old.call.body);
+            seen.extend([(old.code, false), (kind, false)]);
+            if codes.is_some() {
+                seen.insert(("old value told before another rule", false));
+            }
+        } else {
+            let code = body["error"].as_str().unwrap_or_default();
+            assert!(
+                (400..500).contains(&status) && first.contains(&code),
+                "model refuses with {first:?}, server says {status} {body}"
+            );
+            seen.insert(("another rule told before the old value", false));
+        }
+        self.check_stock(model);
+        self.check_payments(model);
+        self.check_profit(model).await;
+        self.check_drawers(model).await;
+        self.check_supplier_debts(model).await;
+        // Saving what already is there may still count the version up, which is not said.
+        if let Some(version) = old.call.body.get("version").filter(|_| !as_sent) {
+            let kept = version.as_i64().unwrap() + 1;
+            assert_eq!(self.version(&old.call.path).await, kept);
+        }
+    }
+
+    /// Says which version a change of a shop or customer was made from.
+    async fn say_version(&self, call: &mut Call) {
+        if call.path.starts_with("/shops/") || call.path.starts_with("/parties/") {
+            call.body["version"] = self.version(&call.path).await.into();
+        }
     }
 
     async fn get(&self, shop: usize, path: &str) -> Value {
@@ -4221,7 +4514,7 @@ impl Server {
         }
         // The switches as the model starts.
         for (s, id) in server.shops.iter().enumerate() {
-            let call = Call {
+            let mut call = Call {
                 method: "PUT",
                 shop: 0,
                 path: format!("/shops/{id}"),
@@ -4229,6 +4522,7 @@ impl Server {
                 body: shop_body(model, s, s == 2, s == 1, s != 2),
                 staff: false,
             };
+            server.say_version(&mut call).await;
             let (status, value) = server.post(&call).await;
             assert_eq!(status, 200, "{value}");
         }
@@ -4348,14 +4642,16 @@ impl Server {
                 ("/sales".into(), body)
             }
             Op::Receipt(sale, amount, method) => {
-                let mut body = json!({ "amount_cents": amount });
+                let sale = &model.sales[*sale];
+                let mut body = json!({ "amount_cents": amount, "seen_due_cents": sale.due() });
                 named(&mut body, "method_id", method);
-                (format!("/sales/{}/receipts", model.sales[*sale].id), body)
+                (format!("/sales/{}/receipts", sale.id), body)
             }
             Op::Return(sale, lines, method) => {
                 let sale = &model.sales[*sale];
                 let back = |&(i, qty, broken): &(usize, i64, bool)| {
-                    let mut line = json!({ "sale_line_id": sale.lines[i].id, "qty": qty });
+                    let mut line = json!({ "sale_line_id": sale.lines[i].id, "qty": qty,
+                        "seen_returned_qty": sale.lines[i].returned });
                     if broken {
                         line["broken"] = true.into();
                     }
@@ -4374,6 +4670,9 @@ impl Server {
                     if sent.purchase.is_some() && !l.bare {
                         let bought = found.and_then(|p| p.lines.get(l.line));
                         line["purchase_line_id"] = bought.map_or(MISSING, |b| b.id).into();
+                        let back = sent.purchase.filter(|_| bought.is_some());
+                        let back = back.map_or(0, |p| model.returned(p, l.line).0);
+                        line["seen_returned_stock_qty"] = back.into();
                     } else {
                         line["product_id"] = self.products[l.product].into();
                     }
@@ -4401,7 +4700,8 @@ impl Server {
             }
             Op::Receive(index, amount, method) => {
                 let id = model.backs.get(*index).map_or(MISSING, |b| b.id);
-                let mut body = json!({ "amount_cents": amount });
+                let open = model.backs.get(*index).map_or(0, Back::open);
+                let mut body = json!({ "amount_cents": amount, "seen_open_cents": open });
                 named(&mut body, "method_id", method);
                 (format!("/purchase-returns/{id}/receive"), body)
             }
@@ -4440,7 +4740,8 @@ impl Server {
             }
             Op::Pay(index, amount, method) => {
                 let id = model.purchases.get(*index).map_or(MISSING, |p| p.id);
-                let mut body = json!({ "amount_cents": amount });
+                let due = model.purchases.get(*index).map_or(0, Purchase::due);
+                let mut body = json!({ "amount_cents": amount, "seen_due_cents": due });
                 named(&mut body, "method_id", method);
                 (format!("/purchases/{id}/payments"), body)
             }
@@ -4617,7 +4918,8 @@ impl Server {
                 json!({
                 "shop_id": self.shops[shop], "product_id": self.products[*product],
                 "reason": if *count { "count" } else { "opening" },
-                "qty_change": change, "unit_cost_cents": unit }),
+                "qty_change": change, "unit_cost_cents": unit,
+                "seen_qty": model.stock[shop][model.stock_of(*product).0].total().0 }),
             ),
         };
         Call {
@@ -4999,6 +5301,7 @@ impl Server {
     }
 
     async fn check_all(&self, model: &Model) {
+        self.check_door(model).await;
         self.check_prices(model).await;
         for (p, id) in self.products.iter().enumerate() {
             for s in 0..SHOPS {
@@ -5171,6 +5474,16 @@ fn shop_body(
         "scan_asks_qty": true, "sell_without_stock": !strict,
         "takes_all_payments": takes_all, "uses_customer_prices": uses_prices,
         "cash_difference_cents": model.allowed[shop], "opening_cash_cents": model.opening[shop] })
+}
+
+/// A value that is no longer right. Only stock can have been below zero.
+fn other_than(seen: i64, signed: bool, rng: &mut Rng) -> i64 {
+    let other = rng.pick(&[0, seen - 1, seen + 1, seen + 7]);
+    if other == seen || (other < 0 && !signed) {
+        seen + 1
+    } else {
+        other
+    }
 }
 
 /// A reply to staff never tells what the drawer should hold, at any depth.
@@ -5581,9 +5894,15 @@ async fn perform(
     posted: &mut Vec<(Call, Value)>,
     seen: &mut Seen,
 ) {
-    let call = server.call(model, shop, &op, key);
+    let mut call = server.call(model, shop, &op, key);
+    server.say_version(&mut call).await;
+    // Its own numbers, so that the run's operations do not depend on what is added here.
+    let mut aside = Rng(call
+        .key
+        .bytes()
+        .fold(0, |n, b| (n * 131 + u64::from(b)) % 1_000_000_007));
     let mut next = model.clone();
-    let expected = next.apply(shop, &op);
+    let mut expected = next.apply(shop, &op);
     // Whether a preview minds what is paid is not said, so it is not sent.
     let overpaid = |codes: &Vec<_>| codes.contains(&"paid_more_than_due");
     if matches!(op, Op::Purchase(..)) && !expected.as_ref().is_err_and(overpaid) && rng.chance(25) {
@@ -5606,6 +5925,70 @@ async fn perform(
         seen.insert(("preview", expected.is_ok()));
         server.check_stock(model);
     }
+    // A sale of an order, or a purchase of what came in at the door.
+    let door = server
+        .at_the_door(model, shop, &op, &mut call, &mut aside)
+        .await;
+    let mut joined = None;
+    if let Some(i) = door {
+        let sale = matches!(op, Op::Sale(..));
+        let paper = if sale {
+            &model.orders[i]
+        } else {
+            &model.arrivals[i]
+        };
+        // A correction may name what the purchase it replaces was joined to.
+        let replaced = match op {
+            Op::Replace(index, ..) => Some(index),
+            _ => None,
+        };
+        // A purchase that cannot be replaced at all is told before that.
+        let gone = matches!(op, Op::Replace(..))
+            && expected.as_ref().is_err_and(|codes| {
+                codes.contains(&"not_found") || codes.contains(&"already_voided")
+            });
+        let taken = paper.voucher.filter(|&v| Some(v) != replaced && !gone);
+        if let Some(voucher) = taken {
+            // This is told before the other rules of the request.
+            let (code, detail) = if sale {
+                (
+                    "already_sold",
+                    json!({ "sale_id": model.sales[voucher].id }),
+                )
+            } else {
+                let id = model.purchases[voucher].id;
+                ("already_entered", json!({ "purchase_id": id }))
+            };
+            let got = server.post(&call).await;
+            assert_eq!(got, (409, json!({ "error": code, "detail": detail })));
+            seen.insert((code, false));
+            assert_eq!(server.post(&call).await, got, "refused retry");
+            server.check_door(model).await;
+            return;
+        }
+        // Again, as the model may have a new order or arrival by now.
+        next = model.clone();
+        expected = next.apply(shop, &op);
+        if expected.is_ok() {
+            let (list, voucher, name) = if sale {
+                (&mut next.orders, next.sales.len(), "sale of an order")
+            } else {
+                let name = "purchase of an arrival";
+                (&mut next.arrivals, next.purchases.len(), name)
+            };
+            list[i].voucher = Some(voucher - 1);
+            joined = Some(name);
+        }
+    }
+    // Now and then someone with an old screen comes first.
+    if aside.chance(10)
+        && let Some(old) = server.outdated(&call, &mut aside)
+    {
+        server
+            .refuse_old_screen(model, &next, shop, &op, old, &expected, seen)
+            .await;
+    }
+    seen.extend(joined.map(|name| (name, true)));
     let (status, body) = server.post(&call).await;
     if call.staff {
         assert_blind(&body);
@@ -5877,8 +6260,29 @@ fn the_server_agrees_with_the_reference_model() {
         "supplier_required",
         "purchase_or_product",
         "code_linked_since",
+        "already_sold",
+        "already_entered",
+        "changed_since",
+        "due_changed",
+        "stock_changed",
+        "returned_changed",
+        "old due of a sale",
+        "old due of a purchase",
+        "old money still open",
+        "old stock",
+        "old returns of a sale",
+        "old returns of a purchase",
+        "old shop",
+        "old customer",
+        "old value told before another rule",
+        "another rule told before the old value",
     ];
     let situations = [
+        "old version of what is as sent",
+        "sale of an order",
+        "purchase of an arrival",
+        "arrival open again after a void",
+        "arrival following a replacement",
         "sale below zero with a known cost",
         "sale below zero without a known cost",
         "sale while already below zero",

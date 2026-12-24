@@ -13,7 +13,7 @@ use crate::auth::Session;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::rights::Right;
-use crate::vouchers::{parse, post_once};
+use crate::vouchers::{Edit, Replaced, parse, post_once};
 
 /// Per person and shop. More than this is a till that saves in a loop.
 const MOST: i64 = 100;
@@ -94,17 +94,17 @@ pub async fn list(
 ) -> ApiResult<Json<Value>> {
     app.db
         .read(move |db| {
-            let rows: Vec<(i64, i64, String)> = db.query(
-                "SELECT id, created_at, body FROM parked
+            let rows: Vec<(i64, i64, String, i64)> = db.query(
+                "SELECT id, created_at, body, version FROM parked
                      WHERE user_id = $1 AND shop_id = $2 AND kind = $3 ORDER BY id",
                 params![session.user_id, session.shop()?, filter.kind.name()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )?;
             let rows: Vec<Value> = rows
                 .into_iter()
-                .map(|(id, created_at, body)| {
+                .map(|(id, created_at, body, version)| {
                     let body: Value = serde_json::from_str(&body).map_err(ApiError::internal)?;
-                    Ok(json!({ "id": id, "created_at": created_at, "body": body }))
+                    Ok(json!({ "id": id, "created_at": created_at, "body": body, "version": version }))
                 })
                 .collect::<ApiResult<_>>()?;
             Ok(Json(json!(rows)))
@@ -116,13 +116,22 @@ pub async fn update(
     State(app): State<App>,
     session: Session,
     Path(id): Path<i64>,
-    Json(input): Json<Change>,
+    Edit { seen, new: input }: Edit<Change>,
 ) -> ApiResult<Json<Value>> {
     app.write_as(session, move |db, session| {
+        let theirs = db.exists(
+            "SELECT 1 FROM parked WHERE id = $1 AND user_id = $2 AND shop_id = $3",
+            [id, session.user_id, session.shop()?],
+        )?;
+        if !theirs {
+            return Err(ApiError::not_found());
+        }
+        let replaced = Replaced::lock(db, "parked", id, seen)?;
         let changed = db.execute(
             "UPDATE parked SET body = $4 WHERE id = $1 AND user_id = $2 AND shop_id = $3",
             params![id, session.user_id, session.shop()?, input.body.to_string()],
         )?;
+        replaced.finish(db)?;
         found(changed, id)
     })
     .await

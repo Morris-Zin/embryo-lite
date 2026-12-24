@@ -343,6 +343,7 @@ impl OfflineSale {
             discount_cents: self.discount_cents,
             remark: self.remark.clone(),
             parked_id: None,
+            order_id: None,
         }
     }
 }

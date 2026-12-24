@@ -159,7 +159,7 @@ pub async fn changes(
 
 fn read(db: &Connection, known: Option<&Marks>) -> ApiResult<News> {
     let marks = db.query_one(
-        "SELECT (SELECT COALESCE(MAX(revision), 0) FROM products),
+        "SELECT (SELECT COALESCE(MAX(version), 0) FROM products),
                 (SELECT MD5(STRING_AGG(id::TEXT, ',')) FROM
                      (SELECT id FROM price_changes ORDER BY id DESC LIMIT 5000) newest)",
         (),
