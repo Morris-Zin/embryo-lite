@@ -13,7 +13,9 @@ pg_restore --file=/dev/null "$name.part"
 sync "$name.part"
 mv "$name.part" "$name"
 # After the database, so that every photo the backup names is there.
-embryo-lite save-photos "$folder/photos"
+# Trouble with one photo must not stop the rest of this, but it is told at the end.
+photos=0
+embryo-lite save-photos "$folder/photos" || photos=$?
 find "$folder" -maxdepth 1 -name 'embryo-*.dump' | sort -r | tail -n +15 | while read -r old; do
     rm -- "${old:?}"
 done
@@ -26,3 +28,5 @@ if [ -n "${EMBRYO_COPY_TO:-}" ]; then
 else
     echo "only on this machine: set EMBRYO_COPY_TO to keep a second copy"
 fi
+[ "$photos" -eq 0 ] || echo "not every photo is in the backup, see above" >&2
+exit "$photos"

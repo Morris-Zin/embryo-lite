@@ -80,6 +80,7 @@ pub struct App {
     /// Where the internet finds this server. Without it, no assistant can sign in.
     address: Option<Arc<str>>,
     photos_arriving: Arc<Semaphore>,
+    photos_from: photos::Senders,
     photo_turn: Arc<Semaphore>,
 }
 
@@ -123,6 +124,7 @@ impl App {
             assistants: Arc::new(Semaphore::new(agents::AT_ONCE)),
             address: None,
             photos_arriving: Arc::new(Semaphore::new(photos::ARRIVING)),
+            photos_from: photos::Senders::default(),
             photo_turn: Arc::new(Semaphore::new(1)),
         })
     }
@@ -196,6 +198,7 @@ fn pictures() -> Router<App> {
     Router::new()
         .route("/photos", get(photos::list).post(photos::add))
         .route("/photos/recent", get(photos::recent))
+        .route("/photos/counts", get(photos::counts))
         .route("/photos/{id}", get(photos::whole).delete(photos::remove))
         .route("/photos/{id}/small", get(photos::small))
         .route(

@@ -15,13 +15,14 @@ use crate::photos;
 
 /// Every photo that something names, with the month it was taken in.
 const NAMED: &str =
-    "SELECT p.id, to_char(to_timestamp(p.created_at) AT TIME ZONE 'UTC', 'YYYY-MM'), p.hash
+    "SELECT p.id, to_char(to_timestamp(p.created_at) AT TIME ZONE 'UTC', 'YYYY-MM'), p.hash, p.bytes
     FROM photos p WHERE NOT p.waiting";
 
 struct Copy {
     id: i64,
     file: PathBuf,
     hash: String,
+    bytes: u64,
 }
 
 fn copies(db: &Connection, folder: &Path, which: &str) -> Result<Vec<Copy>, String> {
@@ -32,19 +33,22 @@ fn copies(db: &Connection, folder: &Path, which: &str) -> Result<Vec<Copy>, Stri
             id,
             file: folder.join(month).join(format!("{id}.jpg")),
             hash: row.get(2)?,
+            bytes: u64::try_from(row.get::<i64>(3)?).unwrap_or(0),
         })
     })
     .map_err(|error| error.to_string())
 }
 
-/// Writes every photo that the folder does not have yet, and says how many those were.
-pub fn save(address: &str, folder: &Path) -> Result<usize, String> {
+/// Writes every photo that the folder does not have yet or only in part. Returns how many those
+/// were, and how many the database itself has no picture for. Those never keep others waiting.
+pub fn save(address: &str, folder: &Path) -> Result<(usize, usize), String> {
     db::apart(|| {
         let db = db::prepare(address, false)?;
-        let mut saved = 0;
+        fs::create_dir_all(folder).map_err(|error| format!("{}: {error}", folder.display()))?;
+        let (mut saved, mut missing) = (0, 0);
         let mut months = HashSet::new();
         for copy in copies(&db, folder, "true")? {
-            if copy.file.exists() {
+            if fs::metadata(&copy.file).is_ok_and(|file| file.len() == copy.bytes) {
                 continue;
             }
             let told = |error: std::io::Error| format!("{}: {error}", copy.file.display());
@@ -55,8 +59,11 @@ pub fn save(address: &str, folder: &Path) -> Result<usize, String> {
                     |row| row.get(0),
                 )
                 .map_err(|error| error.to_string())?;
-            let whole = whole
-                .ok_or_else(|| format!("the database has no picture for photo {}", copy.id))?;
+            let Some(whole) = whole else {
+                eprintln!("the database has no picture for photo {}", copy.id);
+                missing += 1;
+                continue;
+            };
             let month = copy.file.parent().unwrap_or(folder);
             if months.insert(month.to_owned()) {
                 fs::create_dir_all(month).map_err(told)?;
@@ -70,7 +77,7 @@ pub fn save(address: &str, folder: &Path) -> Result<usize, String> {
                 .map_err(told)?;
             saved += 1;
         }
-        Ok(saved)
+        Ok((saved, missing))
     })
 }
 
@@ -105,6 +112,13 @@ pub fn restore(address: &str, folder: &Path) -> Result<(usize, usize), String> {
             .map_err(|error| error.to_string())?;
             back += 1;
         }
+        // Nothing names these yet, and backups leave them out. The app sends them again.
+        db.execute(
+            "DELETE FROM photos p WHERE p.waiting
+             AND NOT EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.id)",
+            (),
+        )
+        .map_err(|error| error.to_string())?;
         Ok((back, missing))
     })
 }

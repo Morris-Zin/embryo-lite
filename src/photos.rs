@@ -7,7 +7,9 @@
 //! The pictures are in the database, so a standby has them too. Backups copy them as files,
 //! because writing all of them into every backup would take longer each night. See `ops`.
 
+use std::collections::HashMap;
 use std::io::Cursor;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Json;
 use axum::body::Bytes;
@@ -18,7 +20,7 @@ use axum::response::{IntoResponse, Response};
 use image::codecs::jpeg::{JpegDecoder, JpegEncoder};
 use image::{DynamicImage, ImageDecoder};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::App;
@@ -34,6 +36,8 @@ use crate::sales::checked_date;
 pub const MAX_PHOTO: usize = 1_536 * 1024;
 /// Photos that arrive at the same time. They stay in memory until they are complete.
 pub const ARRIVING: usize = 12;
+/// Of these, how many one person may send. A bad line must not hold up the other shops.
+const FROM_ONE: usize = 4;
 /// Reading a photo needs three bytes for each of these.
 const MOST_PIXELS: u64 = 8_400_000;
 const LONGEST_SIDE: u32 = 4096;
@@ -41,6 +45,8 @@ const LONGEST_SIDE: u32 = 4096;
 const SMALL: u32 = 360;
 /// Photos of one voucher.
 const MOST: usize = 20;
+/// Things in one question about how many photos they have.
+const COUNTED: usize = 200;
 const WAITING_DAYS: i64 = 30;
 /// Photos in one part of the list of all of them, and how many are looked at for it.
 const PAGE: usize = 60;
@@ -89,7 +95,7 @@ struct Rule {
     whose: Whose,
     /// The day that has to be within the shop's history, or NULL for things that do not age.
     day: &'static str,
-    /// Another shop that sees it.
+    /// Another shop that sees it, whoever made it.
     other_shop: &'static str,
     /// What the list of all photos calls it.
     title: &'static str,
@@ -157,12 +163,15 @@ const RULES: &[Rule] = &[
     voucher(Kind::Expense, "expense", "expenses", Whose::Own),
     Rule {
         rights: &[Right::MoveCash],
+        other_shop: "CASE WHEN v.from_shop_id IS NOT NULL THEN v.to_shop_id END",
         ..voucher(Kind::CashMove, "cash_move", "cash_moves", Whose::Own)
     },
     Rule {
         rights: &[Right::Transfer],
-        // It counts as new while something is still done with it.
-        day: "GREATEST(v.business_date, v.last_date)",
+        // It does not age while something is still done with it.
+        day: "CASE WHEN NOT EXISTS (SELECT 1 FROM transfer_lines l WHERE l.transfer_id = v.id
+                       AND (l.left_qty > 0 OR l.counted_qty > l.received_qty + l.ignored_qty))
+                   THEN GREATEST(v.business_date, v.last_date) END",
         other_shop: "v.to_shop_id",
         ..voucher(Kind::Transfer, "transfer", "transfers", Whose::All)
     },
@@ -292,6 +301,7 @@ impl Kind {
             .find(|shop| session.readable_shop(Some(*shop)).is_ok())
             .ok_or_else(ApiError::not_found)?;
         let everyones = match rule.whose {
+            _ if other_shop == Some(shop) => true,
             Whose::All => true,
             Whose::Own => session.may(Right::SeeAllVouchers),
             Whose::OwnCosts => session.may(Right::SeeAllVouchers) && session.may(Right::SeeCosts),
@@ -329,6 +339,42 @@ impl Kind {
             _ => {}
         }
         self.seen(db, session, id)
+    }
+}
+
+/// How many photos each person is sending now.
+#[derive(Clone, Default)]
+pub struct Senders(Arc<Mutex<HashMap<i64, usize>>>);
+
+struct Sending {
+    senders: Senders,
+    user: i64,
+}
+
+impl Senders {
+    fn enter(&self, user: i64) -> Option<Sending> {
+        let mut now = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let sending = now.entry(user).or_default();
+        if *sending >= FROM_ONE {
+            return None;
+        }
+        *sending += 1;
+        Some(Sending {
+            senders: self.clone(),
+            user,
+        })
+    }
+}
+
+impl Drop for Sending {
+    fn drop(&mut self) {
+        let mut now = (self.senders.0.lock()).unwrap_or_else(PoisonError::into_inner);
+        if let Some(sending) = now.get_mut(&self.user) {
+            *sending -= 1;
+            if *sending == 0 {
+                now.remove(&self.user);
+            }
+        }
     }
 }
 
@@ -377,9 +423,15 @@ impl Picture {
     }
 }
 
-/// The size of a JPEG and a small copy of it. `None` for anything else, and for one that
-/// would need too much memory.
+/// Every JPEG ends with these. One that was cut off would still be read, and be grey below.
+const END: [u8; 2] = [0xff, 0xd9];
+
+/// The size of a JPEG and a small copy of it. `None` for anything else, for a part of one, and
+/// for one that would need too much memory.
 pub fn shrink(whole: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if !whole.ends_with(&END) {
+        return None;
+    }
     let decoder = JpegDecoder::new(Cursor::new(whole)).ok()?;
     let (width, height) = decoder.dimensions();
     let pixels = u64::from(width) * u64::from(height);
@@ -414,6 +466,10 @@ pub async fn add(
         ));
     }
     let picture = {
+        let _from = app
+            .photos_from
+            .enter(session.user_id)
+            .ok_or_else(ApiError::busy)?;
         let _place = app
             .photos_arriving
             .try_acquire()
@@ -469,9 +525,9 @@ fn keep(db: &Connection, session: &Session, id: i64, picture: &Picture) -> ApiRe
             picture.hash
         ],
     )?;
-    if added == 0 {
+    let id = if added == 0 {
         // Begins to wait anew, so that it is not deleted right after this.
-        return Ok(db.query_one(
+        let known = db.query_opt(
             "UPDATE photos SET created_at = CASE WHEN waiting THEN $3 ELSE created_at END,
                                shop_id = CASE WHEN waiting THEN $4 ELSE shop_id END
              WHERE user_id = $1 AND hash = $2 RETURNING id",
@@ -482,10 +538,16 @@ fn keep(db: &Connection, session: &Session, id: i64, picture: &Picture) -> ApiRe
                 session.shop().ok()
             ],
             |row| row.get(0),
-        )?);
-    }
+        )?;
+        // Unused for a month, and deleted this very moment.
+        known.ok_or_else(ApiError::busy)?
+    } else {
+        id
+    };
+    // After a backup was put back, a photo can be known without its picture.
     db.execute(
-        "INSERT INTO photo_files (photo_id, small, whole) VALUES ($1, $2, $3)",
+        "INSERT INTO photo_files (photo_id, small, whole) VALUES ($1, $2, $3)
+         ON CONFLICT DO NOTHING",
         params![id, &picture.small[..], &picture.whole[..]],
     )?;
     Ok(id)
@@ -541,16 +603,18 @@ pub fn attach_to_number(
 }
 
 fn link(db: &Connection, session: &Session, thing: &Thing, photos: &[i64]) -> ApiResult<()> {
+    let photos = &once(photos);
     if photos.len() > MOST {
         return Err(ApiError::invalid("too_many_photos"));
     }
+    let rule = thing.kind.rule();
     if thing.kind == Kind::Product {
         lock::product_list(db)?;
     }
+    lock::photos_of(db, rule.name, thing.id)?;
     // In one order, so that two vouchers with the same photos never wait for each other.
     let mut sorted = photos.to_vec();
     sorted.sort_unstable();
-    sorted.dedup();
     for photo in sorted {
         // From now on nobody deletes it.
         let known = db.execute(
@@ -562,12 +626,15 @@ fn link(db: &Connection, session: &Session, thing: &Thing, photos: &[i64]) -> Ap
             return Err(ApiError::invalid("unknown_photo").with(json!({ "photo_id": photo })));
         }
     }
-    let rule = thing.kind.rule();
+    // One that was taken off and comes back says who brought it back.
     db.execute(
         "INSERT INTO photo_links (photo_id, kind, of_id, shop_id, business_date, added_at, added_by)
          SELECT photo, $2, $3, $4, $5, $6, $7
          FROM UNNEST($1::BIGINT[]) WITH ORDINALITY AS p(photo, place) ORDER BY place
-         ON CONFLICT (kind, of_id, photo_id) DO UPDATE SET removed_at = NULL, removed_by = NULL",
+         ON CONFLICT (kind, of_id, photo_id) DO UPDATE
+             SET removed_at = NULL, removed_by = NULL, added_at = EXCLUDED.added_at,
+                 added_by = EXCLUDED.added_by, business_date = EXCLUDED.business_date
+             WHERE photo_links.removed_at IS NOT NULL",
         params![
             photos,
             rule.name,
@@ -593,6 +660,17 @@ fn link(db: &Connection, session: &Session, thing: &Thing, photos: &[i64]) -> Ap
         )?;
     }
     Ok(())
+}
+
+/// Somebody may pick the same picture twice, and it has one number then.
+fn once(photos: &[i64]) -> Vec<i64> {
+    let mut each = Vec::with_capacity(photos.len());
+    for photo in photos {
+        if !each.contains(photo) {
+            each.push(*photo);
+        }
+    }
+    each
 }
 
 /// What a product says about the photo that stands for it, when it is kept here.
@@ -705,6 +783,48 @@ fn first_one_first(db: &Connection, product: i64, photos: &mut [Value]) -> ApiRe
 }
 
 #[derive(Deserialize)]
+pub struct Several {
+    r#for: String,
+    /// Numbers with commas between.
+    of: String,
+}
+
+/// How many photos each of these has, for a mark in a list. What has none is left out, and so
+/// is what this person may not see.
+pub async fn counts(
+    State(app): State<App>,
+    session: Session,
+    Query(several): Query<Several>,
+) -> ApiResult<Json<Value>> {
+    let kind = Kind::named(&several.r#for)?;
+    let ids: Option<Vec<i64>> = (several.of.split(',')).map(|id| id.parse().ok()).collect();
+    let ids = ids
+        .filter(|ids| ids.len() <= COUNTED)
+        .ok_or_else(|| ApiError::invalid("invalid_request"))?;
+    app.db
+        .read(move |db| {
+            let counts: Vec<(i64, i64)> = db.query(
+                "SELECT of_id, COUNT(*) FROM photo_links
+                 WHERE kind = $1 AND of_id = ANY($2) AND removed_at IS NULL GROUP BY of_id",
+                params![kind.rule().name, &ids[..]],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let mut seen = Map::new();
+            for (id, count) in counts {
+                match kind.seen(db, &session, id) {
+                    Ok(_) => {
+                        seen.insert(id.to_string(), json!(count));
+                    }
+                    Err(error) if error.status.is_client_error() => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(Json(Value::Object(seen)))
+        })
+        .await
+}
+
+#[derive(Deserialize)]
 pub struct Recent {
     r#for: Option<String>,
     shop_id: Option<i64>,
@@ -733,7 +853,11 @@ pub async fn recent(
             let sql = format!(
                 "{SHOWN} WHERE l.removed_at IS NULL AND l.id < $3
                    AND ($4::TEXT IS NULL OR l.kind = $4)
-                   AND ($5::BIGINT IS NULL OR l.shop_id = $5 OR l.kind = 'product')
+                   AND ($5::BIGINT IS NULL OR l.shop_id = $5 OR l.kind = 'product'
+                        OR l.kind = 'transfer' AND EXISTS (SELECT 1 FROM transfers t
+                               WHERE t.id = l.of_id AND t.to_shop_id = $5)
+                        OR l.kind = 'cash_move' AND EXISTS (SELECT 1 FROM cash_moves c
+                               WHERE c.id = l.of_id AND c.to_shop_id = $5))
                    AND l.business_date BETWEEN $6 AND $7
                  ORDER BY l.id DESC LIMIT {LOOKED_AT}"
             );
@@ -831,8 +955,9 @@ fn may_look(db: &Connection, session: &Session, id: i64) -> ApiResult<()> {
     }
     let links: Vec<(String, i64)> = db.query(
         "SELECT kind, of_id FROM photo_links
-         WHERE photo_id = $1 AND (removed_at IS NULL OR $2) ORDER BY id DESC LIMIT 50",
-        params![id, session.is_owner()],
+         WHERE photo_id = $1 AND (removed_at IS NULL OR $2)
+         ORDER BY shop_id = $3 DESC NULLS LAST, id DESC LIMIT 1000",
+        params![id, session.is_owner(), session.shop().ok()],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     for (name, of) in links {
@@ -946,6 +1071,8 @@ mod tests {
         // A small one is not made larger.
         assert_eq!(shrink(&shrink(&jpeg(90, 40)).unwrap().2).unwrap().0, 90);
         assert!(shrink(b"<html>no photo</html>").is_none());
+        let cut = jpeg(1000, 500);
+        assert!(shrink(&cut[..cut.len() * 9 / 10]).is_none());
         assert!(shrink(&jpeg(4097, 1)).is_none());
         // It says that it is too large to read into memory.
         assert!(shrink(&jpeg(3000, 2900)).is_none());

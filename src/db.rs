@@ -1125,6 +1125,15 @@ pub mod lock {
         exclusive(db, BANK)
     }
 
+    /// One change to the photos of a voucher at a time, so that they are counted right.
+    pub fn photos_of(db: &Connection, kind: &str, id: i64) -> Result<()> {
+        db.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, $2))",
+            super::params![kind, id],
+        )?;
+        Ok(())
+    }
+
     /// One program at a time creates the tables.
     pub fn tables(db: &Connection) -> Result<()> {
         exclusive(db, TABLES)
