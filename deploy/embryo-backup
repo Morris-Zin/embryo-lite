@@ -1,20 +1,23 @@
 #!/bin/sh
-# Makes one checked backup, keeps the newest 14, and copies them to a second place
+# Makes one backup, keeps the newest 14, and copies them to a second place
 # when EMBRYO_COPY_TO names one, such as "offsite:shop-backups".
 set -eu
 folder="${1:?give the backup folder}"
 mkdir -p "$folder"
-name="$folder/embryo-$(date -u +%Y%m%dT%H%M%SZ).db"
+name="$folder/embryo-$(date -u +%Y%m%dT%H%M%SZ).dump"
 rm -f "${folder:?}"/*.part
-/usr/local/bin/embryo-lite backup "$name.part"
+pg_dump --format=custom --file="$name.part" "$EMBRYO_DB"
+# A file that cannot be read to its end is no backup.
+pg_restore --file=/dev/null "$name.part"
+sync "$name.part"
 mv "$name.part" "$name"
-find "$folder" -maxdepth 1 -name 'embryo-*.db' | sort -r | tail -n +15 | while read -r old; do
+find "$folder" -maxdepth 1 -name 'embryo-*.dump' | sort -r | tail -n +15 | while read -r old; do
     rm -- "${old:?}"
 done
 if [ -n "${EMBRYO_COPY_TO:-}" ]; then
     # The whole folder, so a night when the network failed is caught up on the next one.
     # rclone compares checksums after each upload and fails if they differ.
-    rclone copy --immutable --include 'embryo-*.db' "$folder" "$EMBRYO_COPY_TO"
+    rclone copy --immutable --include 'embryo-*.dump' "$folder" "$EMBRYO_COPY_TO"
     echo "copied to $EMBRYO_COPY_TO"
 else
     echo "only on this machine: set EMBRYO_COPY_TO to keep a second copy"

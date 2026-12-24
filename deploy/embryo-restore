@@ -1,50 +1,29 @@
 #!/bin/sh
-# Puts a backup in place of the live database. The live one is moved aside, never deleted.
-# The backup is prepared and checked first, so the server only stops for the swap. If the
-# swap fails, everything is put back and the server starts again.
+# Puts a backup in place of the live database. The live one is renamed, never deleted.
+# The backup is loaded and checked beside it first, so the server only stops for the swap.
 set -eu
 backup="${1:?give the backup file}"
-home=/var/lib/embryo
-as_embryo() { runuser -u embryo -- env EMBRYO_DB="$new/embryo.db" /usr/local/bin/embryo-lite "$1"; }
+stamp=$(date -u +%Y%m%dt%H%M%S)
+new="embryo_restore_$stamp"
+old="embryo_before_$stamp"
+as() { user="$1"; shift; (cd / && exec runuser -u "$user" -- "$@"); }
 
-exec 9> "$home/.restore.lock"
+exec 9> /run/embryo-restore.lock
 flock -n 9 || { echo "another restore is running" >&2; exit 1; }
-new=$(mktemp -d "$home/restore-$(date -u +%Y%m%dT%H%M%SZ)-XXXX")
-mkdir "$new/before"
-chown embryo:embryo "$new" "$new/before"
-install -o embryo -g embryo -m 600 "$backup" "$new/embryo.db"
-as_embryo upgrade
-as_embryo check
-if [ -e "$new/embryo.db-wal" ]; then
-    echo "the backup is still open in another program" >&2
-    exit 1
-fi
+as postgres createdb --owner embryo --template template0 "$new"
+trap 'as postgres dropdb "$new"; echo "nothing was changed" >&2' EXIT
+as embryo pg_restore --exit-on-error --no-owner --dbname "$new" < "$backup"
+as embryo env EMBRYO_DB="postgresql:///$new?host=/var/run/postgresql" /usr/local/bin/embryo-lite check
 
-undo() {
-    trap - EXIT
-    echo "the restore failed; putting the old database back" >&2
-    if [ -e "$new/before/embryo.db" ]; then
-        # Whatever is in place now belongs to the backup, not to the old database.
-        systemctl stop embryo-lite.service || true
-        mkdir -p "$new/failed"
-        for part in embryo.db embryo.db-wal embryo.db-shm; do
-            if [ -e "$home/$part" ]; then mv "$home/$part" "$new/failed/"; fi
-        done
-    fi
-    for part in embryo.db embryo.db-wal embryo.db-shm; do
-        if [ -e "$new/before/$part" ]; then mv "$new/before/$part" "$home/"; fi
-    done
-    systemctl start embryo-lite.service
-    echo "the old database is back and the server is running" >&2
-    exit 1
-}
-trap undo EXIT
+# Whatever happens to the swap, the server starts again.
+trap 'systemctl start embryo-lite.service' EXIT
 systemctl stop embryo-lite.service
-# The log files belong to the old database. Left behind, they would damage the new one.
-for part in embryo.db-wal embryo.db-shm embryo.db; do
-    if [ -e "$home/$part" ]; then mv "$home/$part" "$new/before/"; fi
-done
-mv "$new/embryo.db" "$home/"
-systemctl start embryo-lite.service
-trap - EXIT
-echo "restored $backup; the database it replaced is in $new/before"
+# Both names change or neither does.
+as postgres psql --quiet --set ON_ERROR_STOP=1 postgres <<SQL
+SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname IN ('embryo', '$new') \g /dev/null
+BEGIN;
+ALTER DATABASE embryo RENAME TO $old;
+ALTER DATABASE $new RENAME TO embryo;
+COMMIT;
+SQL
+echo "restored $backup; the database it replaced is now called $old"

@@ -1,8 +1,10 @@
 # Running it on a server
 
-These steps are for Ubuntu or Debian. A small rented server (2 cores, 4 GB) is far more than it needs.
+These steps are for Ubuntu or Debian. A small rented server (2 cores, 4 GB) is enough.
 
 ## Install
+
+Install PostgreSQL 18 from [its own packages](https://www.postgresql.org/download/linux/ubuntu/), because the ones of Ubuntu and Debian can be older. It should only listen on the machine itself, which is how it comes.
 
 Build on a machine with Rust and the same or an older Linux version, then copy `target/release/embryo-lite` and the `deploy` folder to the server. On the server, as root:
 
@@ -11,13 +13,19 @@ useradd --system --home-dir /var/lib/embryo --shell /usr/sbin/nologin embryo
 install -m 755 embryo-lite deploy/embryo-backup deploy/embryo-restore /usr/local/bin/
 install -m 644 deploy/*.service deploy/*.timer /etc/systemd/system/
 install -d -o embryo -g embryo -m 700 /var/lib/embryo
+install -m 644 deploy/embryo.conf /etc/postgresql/18/main/conf.d/
+systemctl restart postgresql@18-main
+cd / && runuser -u postgres -- createuser embryo
+runuser -u postgres -- createdb --owner embryo --template template0 --locale-provider builtin --locale C.UTF-8 embryo
 systemctl daemon-reload
 ```
+
+There is no database password. PostgreSQL lets the system account `embryo` in as the user of the same name, and nobody else.
 
 Create the owner account. Run this line by itself, then type the password. It shows as you type.
 
 ```bash
-sudo -u embryo env EMBRYO_DB=/var/lib/embryo/embryo.db embryo-lite create-owner owner
+sudo -u embryo env EMBRYO_DB='postgresql:///embryo?host=/var/run/postgresql' embryo-lite create-owner owner
 ```
 
 Start the server. The last command should print `ok`.
@@ -35,13 +43,13 @@ Allow only SSH, port 80 and port 443 in the firewall. Keep Caddy on the same mac
 
 ## Backups
 
-A checked backup is made every night in `/var/lib/embryo/backups`, and the newest 14 are kept. To make one at any time, as root:
+A backup is made every night in `/var/lib/embryo/backups`, and the newest 14 are kept. To make one at any time, as root:
 
 ```bash
 systemctl start embryo-backup.service
 ```
 
-Copy only finished backups, never the live `embryo.db`.
+A nightly backup can lose a day of vouchers if the disk fails. To lose only minutes, add [pgBackRest](https://pgbackrest.org), which also copies every change as it happens.
 
 ### A second place
 
@@ -67,12 +75,14 @@ The last line should say `copied to offsite:backups`. Set how long the storage k
 As root, with a backup from the server or fetched with `rclone copy`:
 
 ```bash
-embryo-restore /var/lib/embryo/backups/NAME.db
+embryo-restore /var/lib/embryo/backups/NAME.dump
 ```
 
-It checks the backup before it stops the server. The database it replaces is moved aside, not deleted. If anything fails, it puts the old database back and starts the server again. **Try this once before you need it.**
+It loads the backup beside the live database and checks it before it stops the server. The database it replaces is renamed, not deleted, and the last line says to what. If anything fails, the live one stays as it was. **Try this once before you need it.**
 
 Vouchers entered after the backup are gone, and their numbers will be used again. Enter those vouchers again from the printed receipts before anyone takes returns.
+
+Once you are sure, remove the replaced database with `dropdb`, because it takes as much room as the live one.
 
 ## Updating
 
@@ -80,13 +90,4 @@ Vouchers entered after the backup are gone, and their numbers will be used again
 2. Keep the old program: `cp /usr/local/bin/embryo-lite /root/embryo-lite.old`.
 3. Install the new one and run `systemctl restart embryo-lite`.
 
-If the new version stores data differently, it upgrades the database when it starts. It first keeps the old one as `embryo.db.version2`, or whichever version it was. The older program can only open that copy.
-
-To go back, as root:
-
-```bash
-install -m 755 /root/embryo-lite.old /usr/local/bin/embryo-lite
-embryo-restore /var/lib/embryo/embryo.db.version2
-```
-
-Vouchers entered since the update are lost, so decide early.
+A program refuses to start on tables of another version. To go back, install the old program and restore the backup from step 1. Vouchers entered since then are lost, so decide early.

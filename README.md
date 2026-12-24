@@ -1,30 +1,32 @@
 # Embryo Lite
 
-A small, fast back office server for a group of retail and wholesale shops. One program and one database file cover sales, returns, receipts, purchases, transport costs, expenses, stock and branch profit.
+A small, fast back office server for a group of retail and wholesale shops. One program and one PostgreSQL database cover sales, returns, receipts, purchases, transport costs, expenses, stock and branch profit.
 
-It is written in Rust with Axum and SQLite. There is no separate database server, cache or worker to run.
+It is written in Rust with Axum and needs PostgreSQL 18. There is no cache or worker to run.
 
 ## Try it
 
+With PostgreSQL 18 running on the same machine:
+
 ```bash
+createuser embryo && createdb --owner embryo embryo
 cargo build --release
+export EMBRYO_DB='postgresql://embryo@localhost/embryo'
 echo 'a-long-password' | ./target/release/embryo-lite create-owner owner
 ./target/release/embryo-lite serve
 ```
 
-The server listens on `127.0.0.1:8088` and keeps its data in `embryo.db`. Change these with `EMBRYO_BIND` and `EMBRYO_DB`.
+The server listens on `127.0.0.1:8088`. Change that with `EMBRYO_BIND`. `EMBRYO_DB` is the address of the database, with `:password` after the user name if it has one.
 
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `serve` | Runs the server |
-| `create-owner <username>` | Creates the database if there is none, and the one owner account |
+| `create-owner <username>` | Creates the tables if there are none, and the one owner account |
 | `reset-password <username>` | Sets a new password and signs that person out |
 | `import products\|customers\|suppliers <file.csv>` | Adds every row, or none if any row is wrong |
 | `import stock <shop code> <file.csv>` | Adds opening stock for one shop |
-| `backup <new file>` | Copies the live database and checks the copy |
-| `upgrade` | Brings an older database up to date and stops. `serve` does this too |
 | `check` | Recalculates every total from the vouchers and reports differences |
 
 CSV columns are listed in [the API guide](docs/api.md#csv-files).
@@ -36,9 +38,16 @@ CSV columns are listed in [the API guide](docs/api.md#csv-files).
 - Every voucher needs an `Idempotency-Key`. Sending it again after a lost reply returns the first answer and posts nothing.
 - The oldest goods in a shop leave first, at what they cost. The last unit out takes whatever value is left, so rounding never piles up.
 - Undoing a wrong purchase replays the product's history in every shop, so each branch's profit comes out as if the mistake was never made.
+- Vouchers that touch different products are saved side by side. Those that share a product take turns, so no sale works from an old quantity or cost.
 - Rights are read again inside each write, so removing someone's access takes effect at once.
 
-The tests include a randomised comparison with a separately written model (`tests/model.rs`) and a test that kills the running server in the middle of posting sales (`tests/crash.rs`).
+The tests include a randomised comparison with a separately written model (`tests/model.rs`), twelve tills changing the same goods at once (`tests/together.rs`), and a server that is killed in the middle of posting sales (`tests/crash.rs`).
+
+Each test makes a database of its own and drops it again. `EMBRYO_TEST_DB` names a server where that is allowed:
+
+```bash
+EMBRYO_TEST_DB='postgresql://embryo@localhost/postgres' cargo test
+```
 
 ## Learn more
 
