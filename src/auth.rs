@@ -336,6 +336,44 @@ fn choose_shop(
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Destination {
+    shop_id: Option<i64>,
+}
+
+/// Goes on in another shop without typing the password. The old token stops working, and the
+/// new one lasts no longer than the old one would have.
+pub async fn switch_shop(
+    State(app): State<App>,
+    session: Session,
+    Json(input): Json<Destination>,
+) -> ApiResult<Json<Value>> {
+    let token = hex::encode(random::<32>()?);
+    let hash = token_hash(&token);
+    let shop_id = app
+        .db
+        .write(move |db| {
+            let account = Account {
+                id: session.user_id,
+                hash: String::new(),
+                owner: session.is_owner(),
+            };
+            let shop_id = choose_shop(db, &account, input.shop_id)?;
+            // The same row, so whatever ends this person's sessions also ends this one.
+            let moved = db.execute(
+                "UPDATE sessions SET token_hash = $2, shop_id = $3 WHERE token_hash = $1",
+                params![session.token_hash, hash, shop_id],
+            )?;
+            if moved == 0 {
+                return Err(ApiError::unauthorized());
+            }
+            Ok(shop_id)
+        })
+        .await?;
+    Ok(Json(json!({ "token": token, "shop_id": shop_id })))
+}
+
 pub async fn me(State(app): State<App>, session: Session) -> ApiResult<Json<Value>> {
     app.db
         .read(move |db| {
