@@ -41,3 +41,7 @@ opt-level = 3
 
 [profile.dev.package.blake2]
 opt-level = 3
+
+[lints.rust]
+# Set by `cargo kani` for src/proofs.rs.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

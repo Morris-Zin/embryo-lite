@@ -35,3 +35,26 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+
+  long:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: embryo
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U embryo" --health-interval 2s --health-timeout 5s --health-retries 30
+    env:
+      EMBRYO_TEST_DB: postgresql://embryo@localhost/postgres
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # Another twentieth of the overlaps each time. The log says which.
+      - run: echo "OVERLAP_PART=$((GITHUB_RUN_NUMBER % 20 + 1))/20" | tee -a "$GITHUB_ENV"
+      - run: cargo test --locked --no-fail-fast --test faults --test overlap --test crash -- --ignored

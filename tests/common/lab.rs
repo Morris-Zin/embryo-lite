@@ -92,12 +92,24 @@ pub struct Ids {
     pub parked_purchase: i64,
     pub count: i64,
     pub expected: i64,
+    pub arrival: i64,
+    pub other_arrival: i64,
+    pub owed: i64,
+    pub asked: i64,
+    pub statement: i64,
+    pub free_lines: [i64; 2],
+    pub found: i64,
+    pub order: i64,
+    pub packed: i64,
+    pub counted_line: i64,
 }
 
 pub struct World {
     pub db: Database,
     pub tokens: Vec<String>,
     pub ids: Ids,
+    /// When, in seconds since 1970.
+    made: i64,
 }
 
 pub const PEN: i64 = 1;
@@ -106,6 +118,11 @@ pub const CUP: i64 = 2;
 pub const PEN_BOX: i64 = 3;
 /// Can become a box of cups.
 pub const CUP_BOX: i64 = 4;
+
+fn seconds() -> i64 {
+    let since = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap();
+    since.as_secs().try_into().unwrap()
+}
 
 pub fn id(answer: &Value) -> i64 {
     answer["id"].as_i64().unwrap()
@@ -192,7 +209,12 @@ impl World {
         tokens.push(setup.login("clerk", None).await);
         let ids = Self::vouchers(&setup, &tokens).await;
         drop(app);
-        Self { db, tokens, ids }
+        Self {
+            db,
+            tokens,
+            ids,
+            made: seconds(),
+        }
     }
 
     /// A little of everything, for others to change.
@@ -281,7 +303,75 @@ impl World {
         ids.count = id(day["counts"].as_array().unwrap().last().unwrap());
         ids.expected = day["expected_cents"].as_i64().unwrap();
         setup.ok(c, "GET", "/me", Value::Null).await;
+        Self::everyday_work(setup, a, b, &mut ids).await;
         ids
+    }
+
+    /// People at work, goods at the door, and a bank statement.
+    async fn everyday_work(setup: &Setup<'_>, a: &str, b: &str, ids: &mut Ids) {
+        let whole_day = json!({ "start": "00:00", "end": "23:59" });
+        setup.ok(b, "PUT", "/shops/2/hours", whole_day).await;
+        for name in ["At work", "At home"] {
+            let person = json!({ "name": name, "shop_id": 2, "joined": "2020-01-01",
+                                 "monthly_pay_cents": 100, "active": true });
+            setup.ok(b, "POST", "/people", person).await;
+        }
+        for action in ["come", "leave"] {
+            let scan = json!({ "action": action, "person_id": 1 });
+            setup.ok(b, "POST", "/attendance/scan", scan).await;
+        }
+        ids.asked = id(&setup.ok(b, "GET", "/attendance/waiting", Value::Null).await[0]);
+        for (purchase, kept) in [
+            (Some(ids.purchase), &mut ids.arrival),
+            (None, &mut ids.other_arrival),
+        ] {
+            let van = json!({ "supplier_id": 1, "note": "van" });
+            *kept = id(&setup.ok(b, "POST", "/arrivals", van).await);
+            if let Some(purchase) = purchase {
+                let body = json!({ "purchase_id": purchase });
+                setup
+                    .ok(b, "PUT", &format!("/arrivals/{kept}/purchase"), body)
+                    .await;
+            }
+        }
+        let chairs = json!({ "customer_id": 1, "note": "Chairs", "sale_id": ids.paid_sale });
+        ids.owed = id(&setup.ok(b, "POST", "/owed-goods", chairs).await);
+
+        // One line is the payment that was collected for the credit sale. Two are unknown.
+        let account = json!({ "method_id": 2, "name": "Account", "since": "2020-01-01" });
+        setup.ok(a, "POST", "/bank-accounts", account).await;
+        let now = seconds();
+        let line = |amount: i64| json!({ "at": now - 1, "amount_cents": amount, "sender": "S", "reference": "R" });
+        let statement = json!({ "account_id": 1, "from_at": now - 9, "to_at": now,
+                                "lines": [line(700), line(41), line(42)] });
+        let added = setup.ok(a, "POST", "/bank-statements", statement).await;
+        assert_eq!(added["found"], 1, "{added}");
+        ids.statement = id(&setup.ok(a, "GET", "/bank-statements", Value::Null).await[0]);
+        ids.found = id(&setup.ok(a, "GET", "/bank-matches", Value::Null).await[0]);
+        let day = setup
+            .ok(a, "GET", "/bank-day?method_id=2", Value::Null)
+            .await;
+        let free = day["only_in_bank"].as_array().unwrap();
+        ids.free_lines = [id(&free[0]), id(&free[1])];
+
+        for (stages, kept) in [(0, &mut ids.order), (3, &mut ids.packed)] {
+            let wanted = json!({ "customer_id": 1, "lines": [{ "product_id": PEN, "qty": 2 }] });
+            *kept = id(&setup.ok(b, "POST", "/orders", wanted).await);
+            for status in ["ordered", "gathered", "checked"].iter().take(stages) {
+                for route in ["start", "finish"] {
+                    let who = json!({ "status": status, "person_id": 1 });
+                    setup
+                        .ok(b, "POST", &format!("/orders/{kept}/{route}"), who)
+                        .await;
+                }
+            }
+        }
+        let counted = json!({ "lines": [{ "product_id": PEN, "qty": 1 }] });
+        setup.ok(b, "POST", "/stock-checks", counted).await;
+        let open = setup
+            .ok(b, "GET", "/stock-checks?open=true", Value::Null)
+            .await;
+        ids.counted_line = id(&open[0]["lines"][0]);
     }
 
     /// One of every kind of change, chosen so that they want the same goods, debts and days.
@@ -492,6 +582,119 @@ impl World {
                 path: "/staff".into(),
                 body: self.clerk_without_rights(),
             },
+            post(
+                "come to work",
+                b,
+                "/attendance/scan".into(),
+                json!({ "action": "come", "person_id": 2 }),
+            ),
+            post(
+                "say who was absent",
+                b,
+                "/attendance/absences".into(),
+                json!({ "absences": [{ "person_id": 2, "dates": [self.today()] }] }),
+            ),
+            post(
+                "let someone leave",
+                b,
+                format!("/attendance/{}/answer", ids.asked),
+                json!({ "allow": true, "note": "ill" }),
+            ),
+            Ask {
+                name: "correct who was here",
+                who: b,
+                method: "PUT",
+                path: "/attendance".into(),
+                body: json!({ "person_id": 1, "date": self.today(), "shop_id": 2, "came_at": null,
+                              "left_at": null, "reason": "mixed up" }),
+            },
+            post(
+                "receive goods",
+                b,
+                "/arrivals".into(),
+                json!({ "supplier_name": "Someone new" }),
+            ),
+            Ask {
+                name: "say which purchase came",
+                who: b,
+                method: "PUT",
+                path: format!("/arrivals/{}/purchase", ids.other_arrival),
+                body: json!({ "purchase_id": ids.debt_purchase }),
+            },
+            post(
+                "deliver owed goods",
+                b,
+                format!("/owed-goods/{}/deliver", ids.owed),
+                json!({ "photo": null }),
+            ),
+            post(
+                "add a bank statement",
+                b,
+                "/bank-statements".into(),
+                json!({ "account_id": 1, "from_at": self.made - 99, "to_at": self.made, "lines": [
+                    { "at": self.made - 50, "amount_cents": 700, "sender": "T", "reference": "" }] }),
+            ),
+            post(
+                "undo a bank statement",
+                b,
+                format!("/bank-statements/{}/undo", ids.statement),
+                json!({ "reason": "wrong account" }),
+            ),
+            post(
+                "match by hand",
+                b,
+                "/bank-matches".into(),
+                json!({ "receipt_ids": [], "line_ids": ids.free_lines, "reason": "a gift" }),
+            ),
+            post(
+                "undo a match",
+                b,
+                format!("/bank-matches/{}/undo", ids.found),
+                json!({ "reason": "another one" }),
+            ),
+            post(
+                "begin an order",
+                b,
+                format!("/orders/{}/start", ids.order),
+                json!({ "status": "ordered", "person_id": 1 }),
+            ),
+            post(
+                "send an order back",
+                b,
+                format!("/orders/{}/back", ids.packed),
+                json!({ "status": "packed", "reason": "missing" }),
+            ),
+            post(
+                "bring an order",
+                b,
+                "/deliveries".into(),
+                json!({ "order_ids": [ids.packed], "person_id": 1 }),
+            ),
+            post(
+                "cancel an order",
+                b,
+                format!("/orders/{}/cancel", ids.packed),
+                json!({ "reason": "not wanted" }),
+            ),
+            post(
+                "count a shelf again",
+                b,
+                "/stock-checks".into(),
+                json!({ "lines": [{ "product_id": PEN, "qty": 2 }, { "product_id": CUP, "qty": 9 }] }),
+            ),
+            post(
+                "correct a counted shelf",
+                b,
+                format!("/stock-check-lines/{}/correct", ids.counted_line),
+                json!({ "came_since_qty": 0, "went_since_qty": 0, "note": "gone",
+                        "unit_cost_cents": 300 }),
+            ),
+            post(
+                "accept a counted shelf",
+                b,
+                format!("/stock-check-lines/{}/accept", ids.counted_line),
+                json!({ "note": "entered twice" }),
+            ),
         ]
     }
 
@@ -626,6 +829,18 @@ const KEPT: &[&str] = &[
     "refund_method_id",
     "freight_method_id",
 ];
+/// Only whether it happened.
+const TIMES: &[&str] = &[
+    "at",
+    "came_at",
+    "left_at",
+    "asked_at",
+    "delivered_at",
+    "undone_at",
+    "started_at",
+    "finished_at",
+    "answered_at",
+];
 const LEFT_OUT: &[&str] = &[
     "id",
     "created_at",
@@ -656,7 +871,11 @@ fn content(client: &mut Client) -> String {
         }
         let internal = column.ends_with("_id") && !KEPT.contains(&column.as_str());
         if !internal && !LEFT_OUT.contains(&column.as_str()) {
-            tables.last_mut().unwrap().1.push(column);
+            let shown = match TIMES.contains(&column.as_str()) {
+                true => format!("{column} IS NULL"),
+                false => column,
+            };
+            tables.last_mut().unwrap().1.push(shown);
         }
     }
     let parts: Vec<String> = tables
