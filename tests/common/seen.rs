@@ -15,6 +15,12 @@ pub fn look(db: &Database, method: &str, path: &str, body: &mut Value) {
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     let number = |sql: String| db.query(&sql, |row| row.get::<_, i64>(0)).first().copied();
     let version = |table: &str, id: &str| match id.parse::<i64>() {
+        Ok(id) if table == "products" => number(format!(
+            "SELECT p.version + SUM(COALESCE((SELECT MAX(c.id) FROM price_changes c
+                                              WHERE c.product_id = priced), 0))::BIGINT
+             FROM products p, UNNEST(ARRAY[p.id, p.base_product_id]) priced
+             WHERE p.id = {id} GROUP BY p.version"
+        )),
         Ok(id) => number(format!("SELECT version FROM {table} WHERE id = {id}")),
         Err(_) => None,
     };
@@ -79,7 +85,7 @@ pub fn look_at_shelf(db: &Database, shop: i64, body: &mut Value) {
         let product = line["product_id"].as_i64().unwrap_or(0);
         let newest = db.query(
             &format!(
-                "SELECT COALESCE(MAX(m.id), 0) FROM stock_moves m
+                "SELECT m.last_move FROM stock m
                  WHERE m.shop_id = {shop} AND m.product_id =
                      (SELECT COALESCE(base_product_id, id) FROM products WHERE id = {product})"
             ),

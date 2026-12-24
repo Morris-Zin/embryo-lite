@@ -112,9 +112,11 @@ Two people can work on the same thing without knowing of each other. So whoever 
 | `POST /returns`, on every line with a `sale_line_id` | `seen_returned_qty` | The line's `returned_qty` | `returned_changed`, with `sale_line_id` and `seen_returned_qty` |
 | `POST /purchase-returns`, on every line with a `purchase_line_id` | `seen_returned_stock_qty` | The line's `returned_stock_qty` | `returned_changed`, with `purchase_line_id` and `seen_returned_stock_qty` |
 
+A new price also changes the `version` of the product, and of the packing codes that follow its price. `last_move` changes when the quantity does, not when only the cost is corrected.
+
 `PUT /products/{id}/prices` needs no version, because it only changes the levels it names. The answer for someone else's sale leaves the new value out.
 
-An arrival and its purchase must be of the same supplier, and an order and its sale of the same customer. If not, the answer is `unknown_reference`.
+An arrival and its purchase must be of the same supplier, and an order and its sale of the same customer. If not, the answer is `unknown_reference`. When a corrected purchase has another supplier, the arrival is open again.
 
 ## Selling
 

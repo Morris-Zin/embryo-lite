@@ -281,10 +281,13 @@ pub fn bought(db: &Connection, id: i64, purchase: i64) -> ApiResult<()> {
     enter(db, id, Some(purchase))
 }
 
-/// A corrected purchase stands for the same goods as the one it replaces.
+/// A corrected purchase stands for the same goods as the one it replaces. If the supplier was
+/// what had to be corrected, an arrival from the wrong one is open again.
 pub fn purchase_replaced(db: &Connection, old: i64, new: i64) -> ApiResult<()> {
     db.execute(
-        "UPDATE arrivals SET purchase_id = $2 WHERE purchase_id = $1",
+        "UPDATE arrivals a SET purchase_id =
+             CASE WHEN a.supplier_id IS NULL OR a.supplier_id = p.supplier_id THEN p.id END
+         FROM purchases p WHERE p.id = $2 AND a.purchase_id = $1",
         [old, new],
     )?;
     Ok(())

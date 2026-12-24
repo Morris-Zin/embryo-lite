@@ -275,7 +275,9 @@ impl<'a> Stock<'a> {
              FROM UNNEST($1::BIGINT[], $2::BIGINT[], $3::BIGINT[], $4::BIGINT[], $5::TEXT[])
                  AS s(shop, product, qty, value, layers)
              ON CONFLICT (product_id, shop_id) DO UPDATE SET qty = excluded.qty,
-                 value_cents = excluded.value_cents, layers = excluded.layers",
+                 value_cents = excluded.value_cents, layers = excluded.layers,
+                 last_move = CASE WHEN stock.qty = excluded.qty THEN stock.last_move
+                                  ELSE excluded.last_move END",
             params![shops, products, quantities, values, layers],
         )?;
         Ok(())
@@ -334,7 +336,8 @@ impl<'a> Stock<'a> {
     }
 }
 
-/// The newest movement of each of these products in one shop. Those without any are left out.
+/// Which change of the quantity was the newest for each of these products in one shop. Those
+/// that were never there are left out.
 pub fn newest_moves(
     db: &Connection,
     shop: i64,
@@ -342,9 +345,7 @@ pub fn newest_moves(
 ) -> ApiResult<HashMap<i64, i64>> {
     let products: Vec<i64> = products.into_iter().collect();
     let found = db.query(
-        "SELECT p.id, m.id FROM UNNEST($1::BIGINT[]) p(id)
-         CROSS JOIN LATERAL (SELECT id FROM stock_moves WHERE product_id = p.id AND shop_id = $2
-                             ORDER BY id DESC LIMIT 1) m",
+        "SELECT product_id, last_move FROM stock WHERE product_id = ANY($1) AND shop_id = $2",
         params![products, shop],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;

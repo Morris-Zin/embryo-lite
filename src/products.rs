@@ -22,7 +22,7 @@ use crate::sales::MAX_LINES;
 use crate::stock;
 use crate::text;
 use crate::transfers;
-use crate::vouchers::{Edit, Replaced, parse, require_all};
+use crate::vouchers::{Edit, PRODUCT_VERSION, Replaced, parse, require_all};
 
 /// The most products one search returns.
 const SHOWN: usize = 30;
@@ -544,7 +544,7 @@ fn complete(
 fn list(db: &Connection, clause: &str, args: impl Params, limit: usize) -> ApiResult<Vec<Value>> {
     let sql = format!(
         "SELECT id, code, barcode, name, brand, product_group, subgroup, sale_unit,
-                purchase_unit, units_per_purchase_unit, active, photo_url, version
+                purchase_unit, units_per_purchase_unit, active, photo_url, {PRODUCT_VERSION}
          FROM products WHERE {clause} ORDER BY name, id LIMIT {limit}"
     );
     let rows = db.query(&sql, args, |row| {
