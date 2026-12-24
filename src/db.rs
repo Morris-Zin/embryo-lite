@@ -33,7 +33,7 @@ use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::unflushed::Unflushed;
 
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// Vouchers saved at the same time. More would only wait for the same disk.
 const WRITERS: usize = 8;
@@ -1048,6 +1048,7 @@ pub mod lock {
     const PRODUCT_LIST: i64 = -2;
     const TABLES: i64 = -3;
     const PARTIES: i64 = -4;
+    const BANK: i64 = -5;
     /// Undoing a purchase of product 7 is this plus 7.
     const UNDOING: i64 = i64::MIN;
 
@@ -1070,6 +1071,12 @@ pub mod lock {
     /// One new customer or supplier at a time, so that a phone number is noticed twice.
     pub fn parties(db: &Connection) -> Result<()> {
         exclusive(db, PARTIES)
+    }
+
+    /// One change to what was found in the bank's statements at a time. Taken before any
+    /// receipt is locked.
+    pub fn bank(db: &Connection) -> Result<()> {
+        exclusive(db, BANK)
     }
 
     /// One program at a time creates the tables.
@@ -1144,6 +1151,7 @@ pub fn prepare(address: &str, create: bool) -> std::result::Result<Connection, S
                 return Err(ApiError::conflict("this is not a shop database"));
             }
             db.batch(include_str!("schema.sql"))?;
+            db.batch(include_str!("work.sql"))?;
             db.execute("INSERT INTO schema_version VALUES ($1)", [SCHEMA_VERSION])?;
             return Ok(Some(SCHEMA_VERSION));
         }

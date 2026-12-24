@@ -174,8 +174,13 @@ fn bearer(parts: &Parts) -> ApiResult<&str> {
         .ok_or_else(ApiError::unauthorized)
 }
 
-fn token_hash(token: &str) -> String {
+/// What is kept of a secret that is long and random.
+pub fn token_hash(token: &str) -> String {
     hex::encode(Sha256::digest(token))
+}
+
+pub fn new_token() -> ApiResult<String> {
+    Ok(hex::encode(random::<32>()?))
 }
 
 fn random<const N: usize>() -> ApiResult<[u8; N]> {
@@ -281,7 +286,7 @@ pub async fn login(
     .await?;
     let account = found.ok_or_else(ApiError::unauthorized)?;
 
-    let token = hex::encode(random::<32>()?);
+    let token = new_token()?;
     let hash = token_hash(&token);
     let requested = input.shop_id;
     let shop_id = app

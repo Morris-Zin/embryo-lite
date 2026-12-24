@@ -225,8 +225,12 @@ CREATE TABLE payment_methods (
     name TEXT NOT NULL,
     -- Goes into the drawer and is counted at the end of the day.
     cash BOOLEAN NOT NULL DEFAULT false,
-    active BOOLEAN NOT NULL DEFAULT true
+    active BOOLEAN NOT NULL DEFAULT true,
+    -- A box of cash beside the drawer for small expenses. Every shop has its own.
+    box BOOLEAN NOT NULL DEFAULT false,
+    CHECK (NOT (cash AND box))
 );
+CREATE UNIQUE INDEX payment_methods_box_key ON payment_methods(box) WHERE box;
 CREATE UNIQUE INDEX payment_methods_name_key ON payment_methods(LOWER(name));
 CREATE UNIQUE INDEX payment_methods_cash ON payment_methods(cash) WHERE cash;
 INSERT INTO payment_methods (name, cash) VALUES ('Cash', true);
@@ -477,6 +481,7 @@ CREATE TABLE expenses (
     voided BOOLEAN NOT NULL DEFAULT false
 );
 CREATE INDEX expenses_shop_date ON expenses(shop_id, business_date, id);
+CREATE INDEX expenses_method ON expenses(method_id, shop_id, business_date);
 
 -- Who undid what, and why.
 CREATE TABLE voids (
@@ -503,8 +508,12 @@ CREATE TABLE cash_moves (
     amount_cents BIGINT NOT NULL CHECK (amount_cents > 0),
     note TEXT NOT NULL DEFAULT '',
     voided BOOLEAN NOT NULL DEFAULT false,
-    CHECK (from_shop_id IS DISTINCT FROM to_shop_id)
+    -- The other side is the shop's own box for small expenses.
+    box BOOLEAN NOT NULL DEFAULT false,
+    CHECK (from_shop_id IS DISTINCT FROM to_shop_id),
+    CHECK (NOT box OR from_shop_id IS NULL OR to_shop_id IS NULL)
 );
+CREATE INDEX cash_moves_box ON cash_moves(shop_id) WHERE box AND NOT voided;
 CREATE INDEX cash_moves_from ON cash_moves(from_shop_id, business_date);
 CREATE INDEX cash_moves_to ON cash_moves(to_shop_id, business_date);
 
@@ -531,7 +540,12 @@ CREATE VIEW money_moves AS
     UNION ALL
     SELECT c.to_shop_id, c.business_date, m.id, 'moved', c.amount_cents
     FROM cash_moves c JOIN payment_methods m ON m.cash
-    WHERE NOT c.voided AND c.to_shop_id IS NOT NULL;
+    WHERE NOT c.voided AND c.to_shop_id IS NOT NULL
+    UNION ALL
+    SELECT c.shop_id, c.business_date, m.id, 'moved',
+           CASE WHEN c.from_shop_id IS NULL THEN -c.amount_cents ELSE c.amount_cents END
+    FROM cash_moves c JOIN payment_methods m ON m.box
+    WHERE NOT c.voided AND c.box;
 
 -- Every time somebody counted a drawer. A day is closed while its last count is right, or was
 -- accepted, and the drawer should still hold what it should have held then.

@@ -408,6 +408,9 @@ fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> Api
         (input.paid_cents, input.method_id),
         input.replaces_id,
     )?;
+    if let Some(replaced) = input.replaces_id {
+        crate::arrivals::purchase_replaced(db, replaced, id)?;
+    }
     if let Some(undo) = undo {
         // The right goods are in first, so the wrong ones can go even if some were sold.
         let reason = required(

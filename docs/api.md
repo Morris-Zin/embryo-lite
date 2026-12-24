@@ -392,8 +392,8 @@ Transport is part of the cost of goods. Do not also enter it as an expense.
 
 | Route | Body |
 |---|---|
-| `GET /payment-methods` | `id`, `name`, `cash` and `active` of each, cash first |
-| `POST /payment-methods`, `PUT /payment-methods/{id}` | Owner. `name`, `active` |
+| `GET /payment-methods` | `id`, `name`, `cash`, `box` and `active` of each, cash first |
+| `POST /payment-methods`, `PUT /payment-methods/{id}` | Owner. `name`, `active`, and `box` for a new one |
 
 There is one method with `cash: true`. It goes into the drawer, can be renamed, and cannot be switched off. The owner adds the others, such as a bank or a mobile wallet.
 
@@ -403,11 +403,21 @@ Sales, receipts, returns, purchases, payments to suppliers and expenses all say 
 
 | Route | Notes |
 |---|---|
-| `POST /cash-moves` **key** | Needs `can_move_cash`. `direction`, `amount_cents`, `other_shop_id`, `note` |
+| `POST /cash-moves` **key** | Needs `can_move_cash`. `direction`, `amount_cents`, `other_shop_id`, `box`, `note` |
 | `GET /cash-moves` | What went in or out of this shop's drawer. See [Lists](#lists) |
 | `POST /cash-moves/{id}/void` **key** | `{"reason"}` |
 
 This is for cash that was neither earned nor spent. With `direction` `out` it leaves the caller's drawer. With `other_shop_id` it joins that shop's drawer on the same day. Without, it went to the owner, the bank or the safe. With `in` it came from there. The shop that gives cash to another shop enters it, so `in` with `other_shop_id` gives `sender_enters_it`.
+
+### The box for small expenses
+
+A method with `box: true` is a box of cash beside the drawer. There is one such method, and every shop has its own box. A cash move with `box: true` and `direction` `out` fills it from the drawer, and `in` puts money back. Before the owner has added the method, both give `no_box`. Expenses paid with it take the money out. Nothing else can be paid with it.
+
+| Route | Notes |
+|---|---|
+| `GET /box?date=&shop_id=` | Needs `can_enter_expenses`. `method_id`, `name`, `balance_cents` at the end of the day, and the day's `put_in_cents` and `spent_cents` |
+
+The balance is below zero when more was spent than was put in, so somebody forgot to write a refill down.
 
 ### Counting the drawer
 
@@ -436,6 +446,76 @@ Staff can count today, yesterday, and any day within `history_days`. A new `open
 | `for_owner` | Two counts were wrong, or four in all on a day that kept changing. Staff get `waiting_for_owner`. The owner counts or accepts it |
 | `closed` | A count was right, or the owner accepted it. Another count gives `already_closed`. If the cash changes, the day opens again, and a newer count replaces what was accepted |
 | `changed` | The day's cash changed after the last count, for example because a voucher was undone. It has to be counted again, with new tries, or the owner accepts the last count. If the cash goes back to what it was, the day is again what it was before |
+
+## People and attendance
+
+People are everyone who works in the shops. Most have no account. They move between shops from day to day, so `shop_id` is only where they usually are.
+
+| Route | Notes |
+|---|---|
+| `GET /people` | Needs `can_manage_people`. Everyone in every shop. Only the owner gets `monthly_pay_cents` |
+| `POST /people` **key**, `PUT /people/{id}` | Owner. `name`, `shop_id`, `joined`, `monthly_pay_cents`, `active`. `PUT` needs all of them |
+| `POST /people/{id}/badge` | Needs `can_manage_people`. A new `badge`, to be printed as a QR code. It is told only once, and the old one stops working. Managers can do this for people who usually work in their shop |
+| `GET /shops/{id}/hours`, `PUT /shops/{id}/hours` | `start` and `end`, such as `08:00`, or both `null`. Reading them needs `can_manage_people`. Only the owner changes them |
+| `POST /attendance/scan` **key** | Needs `can_record_attendance`. `action` is `come` or `leave`, with the scanned `badge`. Who has `can_manage_people` can send `person_id` instead |
+| `GET /attendance/waiting` | Needs `can_manage_people`, as all routes below. Who asked to leave. The owner sees every shop |
+| `POST /attendance/{id}/answer` | `allow`, `note` |
+| `GET /attendance?date=&shop_id=` | One day in one shop: who came there, and who usually works there and has no record. `status` is `here`, `asked`, `left`, `absent` or `none` |
+| `GET /people/{id}/attendance?from=&to=` | Every day of one person, each with its `events`. For someone who usually works elsewhere, a manager sees only the days in their own shop |
+| `POST /attendance/absences` **key** | `absences`, each with `person_id` and `dates`. A day that has a record keeps it |
+| `PUT /attendance` | Corrects a day: `person_id`, `date`, `shop_id`, `came_at`, `left_at`, `reason`. `left_at` can be until 06:00 of the next day. Both times `null` means absent |
+| `GET /attendance/summary?from=&to=&shop_id=` | For each person `present`, `absent`, `never_left` and `minutes` worked. Starts with this month |
+
+Times are in seconds since 1970, dates are the shops' days. Everyone has one record a day, in the shop where they came in. The answer to a scan has the `person`, the time `at`, and a `status`:
+
+| `status` | Meaning |
+|---|---|
+| `came`, `left` | Written down |
+| `already_here` | They came before. Nothing changed |
+| `asked` | It is within the hours of the shop where they scan, so a manager has to agree. Once one does, they have left at the time they asked |
+
+Whoever left cannot come back the same day (`already_left`). A manager corrects the record instead. Leaving without having come gives `not_here`, and an old or unknown badge `unknown_badge`. Until 06:00, whoever leaves ends the day before. Whoever asked to leave and stayed until the end of the working hours just scans again.
+
+## Goods at the door
+
+These routes need `can_receive_goods` and move no stock. Everyone in a shop sees all of them. With `open=true` a list shows what is still open from any day. Otherwise it takes `from`, `to` and `before_id` like other [lists](#lists). `photo` is the address of a picture that is kept somewhere else.
+
+| Route | Notes |
+|---|---|
+| `GET /arrivals`, `POST /arrivals` **key** | One of `supplier_id`, `supplier_name` and `transfer_id`, with `badge` of who brought them, `photo` and `note` |
+| `PUT /arrivals/{id}/purchase` | Needs `can_purchase` instead. `purchase_id` says which purchase it was entered as, and `null` takes that back |
+| `POST /arrivals/{id}/cancel` | `reason` |
+| `GET /owed-goods`, `POST /owed-goods` **key** | Goods a customer bought and still has to get: `customer_id`, `note`, `sale_id`, `photo` |
+| `PUT /owed-goods/{id}` | `note`, `photo` and `receipt_back`. After the delivery only `receipt_back` can change |
+| `POST /owed-goods/{id}/deliver` | `photo` as proof |
+| `POST /owed-goods/{id}/cancel` | `reason` |
+
+An arrival is `open` until its purchase is entered or its transfer is counted, so an open one means goods that are here but not in stock. If its purchase is corrected, it follows the new one. If the purchase is undone, it is open again.
+
+## Finding electronic payments at the bank
+
+Compares receipts with bank statements. It never changes a voucher or a total. All routes need `can_check_bank`, and only the owner matches by hand or undoes a match.
+
+| Route | Notes |
+|---|---|
+| `GET /bank-accounts` | Where the money arrives |
+| `POST /bank-accounts` **key**, `PUT /bank-accounts/{id}` | Owner. `method_id` for a new one, `name`, and `since` and `until`, the first and last day on which customers paid into it |
+| `POST /bank-statements` **key** | `account_id`, `from_at` and `to_at`, the first and last second it covers, and `lines` of money that came in: `at`, `amount_cents`, `sender`, `reference`. Answers how many are `new` and `known`, and how many payments it `found` |
+| `GET /bank-statements?before_id=` | The statements that were added, newest first |
+| `POST /bank-statements/{id}/undo` | Owner. `reason`. For a statement of the wrong account. Its lines no longer count and their matches are undone. If a newer one covers some of the same time, that one has to go first (`newer_statement_first`) |
+| `POST /bank-matches/find?from=&to=` | Looks again, for payments that were entered after the statement. As long as a day is not `covered`, what was found by itself can change: if there are more payments of an amount than lines, all of them are shown as not found, because nobody can tell which one is wrong |
+| `GET /bank-days?method_id=&from=&to=` | For each day how much was `found`, was `explained` by the owner, is `not_in_bank` and is `only_in_bank`, and whether it is `covered`. The method cannot be cash or the box |
+| `GET /bank-day?method_id=&date=&shop_id=` | One day's `payments`, those not found first, and the lines `only_in_bank` |
+| `GET /receipts/{id}/likely-lines` | Free lines of about the same amount, at most three days away |
+| `POST /bank-matches` **key** | Owner. `receipt_ids`, `line_ids`, `reason` |
+| `GET /bank-matches?before_id=` | Every match that was made, also the undone ones |
+| `POST /bank-matches/{id}/undo` | Owner. `reason` |
+
+A statement can be added twice or overlap another. Lines that say the same are one payment, unless one statement has them more than once. A statement can cover 62 days, but a request can have only 256 KB, so send a long one in parts.
+
+Payments are found by themselves when, on one day and for one method, there are as many payments of an amount as lines of that amount. Everything else is for the owner, who can match several payments with several lines. If the sums differ, or one side is empty, a `reason` is needed, and the payments count as `explained` instead of `found`. A match the owner undid is not made again by itself. When a receipt is voided, its match is undone and the lines are free.
+
+`covered` is true once the statements of every account in use cover the whole day. Until then, do not call a payment missing: it may be in a statement that nobody has added yet.
 
 ## Setup
 
@@ -475,6 +555,10 @@ These are for the owner, except `GET /shops`.
 | `can_fix_recent_vouchers` | Off | Replacing or voiding anyone's vouchers in their shop from today and the three days before. To find them in the lists they also need `can_see_all_vouchers` and `can_see_costs` |
 | `can_close_day` | On | Counting the drawer at the end of the day |
 | `can_move_cash` | Off | Writing down cash that went to or came from outside the shop, and seeing it |
+| `can_manage_people` | Off | Seeing who works in their shop and when, answering who asks to leave, and correcting it |
+| `can_record_attendance` | On | Scanning badges |
+| `can_receive_goods` | On | Writing down goods that came in, and goods still owed to customers |
+| `can_check_bank` | Off | Adding bank statements, and seeing the electronic payments of every shop |
 
 A route whose right is missing answers `forbidden` with the right's name. The owner has all of them, and only the owner sees accounts. Rights left out for a new account take the values above.
 

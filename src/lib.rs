@@ -1,5 +1,7 @@
 pub mod admin;
+mod arrivals;
 mod auth;
+mod bank;
 mod broken;
 mod cash;
 mod catalog;
@@ -16,6 +18,7 @@ mod money;
 pub mod ops;
 mod parked;
 mod parties;
+mod people;
 mod products;
 mod purchases;
 mod reports;
@@ -97,6 +100,8 @@ pub fn router(app: App) -> Router {
         .merge(set_aside())
         .merge(money_out_and_reports())
         .merge(drawer())
+        .merge(everyday_work())
+        .merge(checking_the_bank())
         .layer(from_fn(serve::body_in_time))
         .layer(DefaultBodyLimit::max(serve::MAX_BODY))
         .layer(map_response(error::always_json))
@@ -207,6 +212,7 @@ fn drawer() -> Router<App> {
         .route("/payment-methods/{id}", put(cash::update_method))
         .route("/cash-moves", get(cash::cash_moves).post(cash::move_cash))
         .route("/cash-moves/{id}/void", post(voids::cash_move))
+        .route("/box", get(cash::small_box))
         .route("/cash-counts", post(cash::count))
         .route("/cash-counts/accept", post(cash::accept))
         .route("/cash-day", get(cash::day))
@@ -227,4 +233,54 @@ fn money_out_and_reports() -> Router<App> {
         .route("/reports/sales-profit", get(reports::sales_profit))
         .route("/reports/debts", get(reports::debts))
         .route("/reports/supplier-debts", get(suppliers::debts))
+}
+
+/// What people do in the shops beside vouchers.
+fn everyday_work() -> Router<App> {
+    Router::new()
+        .route("/people", get(people::list).post(people::create))
+        .route("/people/{id}", put(people::update))
+        .route("/people/{id}/badge", post(people::new_badge))
+        .route("/people/{id}/attendance", get(people::of_person))
+        .route(
+            "/shops/{id}/hours",
+            get(people::hours).put(people::set_hours),
+        )
+        .route("/attendance", get(people::day).put(people::correct))
+        .route("/attendance/scan", post(people::scan))
+        .route("/attendance/waiting", get(people::waiting))
+        .route("/attendance/absences", post(people::add_absences))
+        .route("/attendance/summary", get(people::summary))
+        .route("/attendance/{id}/answer", post(people::answer))
+        .route("/arrivals", get(arrivals::arrivals).post(arrivals::arrive))
+        .route("/arrivals/{id}/purchase", put(arrivals::entered))
+        .route("/arrivals/{id}/cancel", post(arrivals::cancel_arrival))
+        .route("/owed-goods", get(arrivals::owed).post(arrivals::owe))
+        .route("/owed-goods/{id}", put(arrivals::change_owed))
+        .route("/owed-goods/{id}/deliver", post(arrivals::deliver))
+        .route("/owed-goods/{id}/cancel", post(arrivals::cancel_owed))
+}
+
+/// Finding electronic payments in the bank's statements.
+fn checking_the_bank() -> Router<App> {
+    Router::new()
+        .route(
+            "/bank-accounts",
+            get(bank::accounts).post(bank::add_account),
+        )
+        .route("/bank-accounts/{id}", put(bank::change_account))
+        .route(
+            "/bank-statements",
+            get(bank::statements).post(bank::add_statement),
+        )
+        .route("/bank-statements/{id}/undo", post(bank::undo_statement))
+        .route("/bank-days", get(bank::days))
+        .route("/bank-day", get(bank::day))
+        .route("/receipts/{id}/likely-lines", get(bank::likely))
+        .route(
+            "/bank-matches",
+            get(bank::matches).post(bank::match_by_hand),
+        )
+        .route("/bank-matches/find", post(bank::find_again))
+        .route("/bank-matches/{id}/undo", post(bank::undo_match))
 }
