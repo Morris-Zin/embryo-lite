@@ -480,10 +480,10 @@ async fn a_backup_has_every_photo_once_and_brings_it_back() {
     let photo = shops.photo(&shops.clerk, "/photos", 1).await;
     // It may still be deleted.
     let save = || photo_copies::save(&shops.db.address, folder.path()).unwrap();
-    assert_eq!(save(), 0);
+    assert_eq!(save(), (0, 0));
     let rent = json!({ "category": "Rent", "amount_cents": 500, "photos": [photo] });
     setup.ok(&shops.clerk, "POST", "/expenses", rent).await;
-    assert_eq!((save(), save()), (1, 0));
+    assert_eq!([save(), save()], [(1, 0), (0, 0)]);
     let restore = || photo_copies::restore(&shops.db.address, folder.path());
     assert_eq!(restore().unwrap(), (0, 0));
 
@@ -495,11 +495,15 @@ async fn a_backup_has_every_photo_once_and_brings_it_back() {
     let after = shops.ask(&shops.clerk, "GET", &small, "", vec![]).await;
     assert!(before == after);
 
-    // A damaged file is not put in the place of the photo.
-    shops.db.run("DELETE FROM photo_files");
     let month = fs::read_dir(folder.path()).unwrap().next().unwrap();
     let file = fs::read_dir(month.unwrap().path()).unwrap().next().unwrap();
-    fs::write(file.unwrap().path(), jpeg(9, 9, 9)).unwrap();
+    let file = file.unwrap().path();
+    // A file that was cut off is written again.
+    fs::write(&file, "").unwrap();
+    assert_eq!([save(), save()], [(1, 0), (0, 0)]);
+    // A damaged one is not put in the place of the photo.
+    shops.db.run("DELETE FROM photo_files");
+    fs::write(&file, jpeg(9, 9, 9)).unwrap();
     assert_eq!(restore().unwrap(), (0, 1));
 }
 
@@ -576,4 +580,125 @@ async fn whoever_leaves_in_another_shop_is_still_seen_by_the_manager_of_that_day
     assert_eq!(day.await["people"][0]["left_photo"], photo);
     let photo = format!("/photos/{photo}");
     assert_eq!(shops.status(&shops.neighbour, "GET", &photo).await, 200);
+}
+
+/// A backup has no pictures of photos that still wait. They must not come back as numbers
+/// without a picture, and one without a picture must not hold up the next backup.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_photo_without_its_picture_gets_it_back_and_holds_nothing_up() {
+    let shops = Shops::open().await;
+    let setup = shops.setup();
+    let folder = tempfile::tempdir().unwrap();
+    let save = || photo_copies::save(&shops.db.address, folder.path()).unwrap();
+    let waiting = shops.photo(&shops.clerk, "/photos", 1).await;
+    shops.db.run("DELETE FROM photo_files");
+    assert_eq!(shops.photo(&shops.clerk, "/photos", 1).await, waiting);
+    let path = format!("/photos/{waiting}");
+    assert_eq!(shops.status(&shops.clerk, "GET", &path).await, 200);
+    shops.db.run("DELETE FROM photo_files");
+    photo_copies::restore(&shops.db.address, folder.path()).unwrap();
+    assert_eq!(shops.status(&shops.clerk, "GET", &path).await, 404);
+    let mut photos = Vec::new();
+    for number in 1..4 {
+        photos.push(shops.photo(&shops.clerk, "/photos", number).await);
+    }
+    let rent = json!({ "category": "Rent", "amount_cents": 500, "photos": photos });
+    setup.ok(&shops.clerk, "POST", "/expenses", rent).await;
+    let lost = format!("DELETE FROM photo_files WHERE photo_id = {}", photos[1]);
+    shops.db.run(&lost);
+    assert_eq!([save(), save()], [(2, 1), (0, 1)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_same_photo_twice_in_one_voucher_is_there_once() {
+    let shops = Shops::open().await;
+    let setup = shops.setup();
+    let (one, two) = (
+        shops.photo(&shops.clerk, "/photos", 1).await,
+        shops.photo(&shops.clerk, "/photos", 2).await,
+    );
+    let rent =
+        json!({ "category": "Rent", "amount_cents": 500, "photos": [two, one, two, two, one] });
+    let rent = id(&setup.ok(&shops.clerk, "POST", "/expenses", rent).await);
+    let of = format!("/photos?for=expense&of={rent}");
+    assert_eq!(shops.ids(&shops.clerk, &of).await, [two, one]);
+    let path = format!("/photos/counts?for=expense&of={rent},{}", rent + 1);
+    let two = json!({ rent.to_string(): 2 });
+    for (who, seen) in [
+        (&shops.clerk, two.clone()),
+        (&shops.owner, two),
+        (&shops.neighbour, json!({})),
+    ] {
+        assert_eq!(setup.ok(who, "GET", &path, Value::Null).await, seen);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_receiving_shop_sees_photos_of_goods_and_cash_on_the_way() {
+    let shops = Shops::open().await;
+    let setup = shops.setup();
+    let goods = json!({ "supplier_id": 1,
+        "lines": [{ "product_id": 1, "qty": 5, "unit_price_cents": 300 }] });
+    setup.ok(&shops.owner, "POST", "/purchases", goods).await;
+    let goods = json!({ "to_shop_id": 2, "lines": [{ "product_id": 1, "qty": 2 }] });
+    let goods = id(&setup.ok(&shops.owner, "POST", "/transfers", goods).await);
+    let cash = json!({ "direction": "out", "other_shop_id": 2, "amount_cents": 100, "note": "x" });
+    let cash = id(&setup.ok(&shops.owner, "POST", "/cash-moves", cash).await);
+    let goods = format!("/photos?for=transfer&of={goods}");
+    let cash = format!("/photos?for=cash_move&of={cash}");
+    let one = shops.photo(&shops.owner, &goods, 1).await;
+    let two = shops.photo(&shops.owner, &cash, 2).await;
+    let there = &shops.neighbour;
+    assert_eq!(shops.ids(there, &goods).await, [one]);
+    assert_eq!(shops.ids(there, &cash).await, [two]);
+    assert_eq!(shops.ids(there, "/photos/recent").await, [two, one]);
+    // Goods that nobody counted yet stay in view however old they are.
+    shops
+        .db
+        .run("UPDATE transfers SET business_date = business_date - 30, last_date = last_date - 30");
+    assert_eq!(shops.ids(there, &goods).await, [one]);
+    shops
+        .db
+        .run("UPDATE transfer_lines SET left_qty = 0, left_cents = 0, received_qty = qty");
+    assert_eq!(shops.status(there, "GET", &goods).await, 404);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_photo_of_many_things_is_seen_through_any_of_them() {
+    let shops = Shops::open().await;
+    let setup = shops.setup();
+    let photo = shops.photo(&shops.clerk, "/photos", 1).await;
+    let order = json!({ "customer_id": 1, "photos": [photo] });
+    setup.ok(&shops.clerk, "POST", "/orders", order).await;
+    for _ in 0..60 {
+        let rent = json!({ "category": "Rent", "amount_cents": 5, "photos": [photo] });
+        setup.ok(&shops.clerk, "POST", "/expenses", rent).await;
+    }
+    let path = format!("/photos/{photo}");
+    assert_eq!(shops.status(&shops.colleague, "GET", &path).await, 200);
+}
+
+/// Several phones add to one voucher in the same moment.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_limit_holds_for_photos_at_the_same_moment() {
+    let shops = Shops::open().await;
+    let setup = shops.setup();
+    let rent = json!({ "category": "Rent", "amount_cents": 500 });
+    let rent = id(&setup.ok(&shops.clerk, "POST", "/expenses", rent).await);
+    let of = format!("/photos?for=expense&of={rent}");
+    for number in 0..19 {
+        shops.photo(&shops.clerk, &of, number).await;
+    }
+    // Widens the moment between counting and saving.
+    shops.db.run(
+        "CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql
+             AS $$ BEGIN PERFORM pg_sleep(0.3); RETURN NULL; END $$;
+         CREATE CONSTRAINT TRIGGER slow AFTER INSERT ON photo_links
+             INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION slow()",
+    );
+    let send = |number| shops.send(&shops.clerk, &of, jpeg(number, 80, 60));
+    let (a, b, c, d) = tokio::join!(send(19), send(20), send(21), send(22));
+    let kept = [a, b, c, d].iter().filter(|sent| sent.0 == 200).count();
+    assert_eq!(kept, 1);
+    assert_eq!(shops.ids(&shops.clerk, &of).await.len(), 20);
 }

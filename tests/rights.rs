@@ -51,6 +51,13 @@ fn work_routes() -> Vec<Line> {
         ),
         ("POST", "/photos", SignedIn, "", null.clone()),
         ("GET", "/photos/recent", SignedIn, "", null.clone()),
+        (
+            "GET",
+            "/photos/counts",
+            SignedIn,
+            "/photos/counts?for=product&of=1",
+            null.clone(),
+        ),
         ("GET", "/photos/{id}", SignedIn, "/photos/72", null.clone()),
         (
             "GET",
@@ -535,6 +542,13 @@ fn order_routes() -> Vec<Line> {
             Staff(&["can_handle_orders"]),
             "/orders/1/cancel",
             reason.clone(),
+        ),
+        (
+            "GET",
+            "/assorted",
+            Staff(&["can_handle_orders"]),
+            "/assorted?q=pen",
+            null.clone(),
         ),
         (
             "GET",

@@ -5,6 +5,7 @@
   import { place } from './lib/place.svelte.ts'
   import { session } from './lib/session.svelte.ts'
   import Goods from './pages/Goods.svelte'
+  import Order from './pages/Order.svelte'
   import Person from './pages/Person.svelte'
   import Reports from './pages/Reports.svelte'
   import SignIn from './pages/SignIn.svelte'
@@ -12,11 +13,13 @@
 
   const TODAY = { id: 'today', name: 'ယနေ့' }
   const GOODS = { id: 'goods', name: 'ကုန်ပစ္စည်း' }
+  const ORDER = { id: 'order', name: 'အော်ဒါ' }
   const REPORTS = { id: 'reports', name: 'အစီရင်ခံစာ' }
 
   const pages = $derived([
     ...(session.me?.can_see_totals || session.me?.can_see_profit ? [TODAY] : []),
     GOODS,
+    ...(session.me?.can_handle_orders && session.me.shop_id ? [ORDER] : []),
     ...(session.me?.can_see_profit ? [REPORTS] : []),
   ])
   const page = $derived(pages.find(({ id }) => id === place.page) ?? pages[0]!)
@@ -55,7 +58,7 @@
   {#if menu}<Person close={() => (menu = false)} />{/if}
   {#key JSON.stringify(session.me)}
     <main>
-      {#if page.id === 'today'}<Today />{:else if page.id === 'goods'}<Goods />{:else}<Reports />{/if}
+      {#if page.id === 'today'}<Today />{:else if page.id === 'goods'}<Goods />{:else if page.id === 'order'}<Order />{:else}<Reports />{/if}
     </main>
   {/key}
   {#if pages.length > 1}
@@ -65,6 +68,7 @@
           <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">
             {#if id === 'today'}<path d="M4 20V10m5.3 10V4m5.4 16v-8M20 20V7" />
             {:else if id === 'goods'}<path d="m4 8 8-4 8 4v8l-8 4-8-4zm0 0 8 4 8-4m-8 4v8" />
+            {:else if id === 'order'}<path d="M4 8h3.5L9 5.5h6l1.5 2.5H20v11H4zm8 2.5a3 3 0 1 0 0 6 3 3 0 0 0 0-6" />
             {:else}<path d="M6 3h9l4 4v14H6zM9.5 11h6m-6 4h6" />{/if}
           </svg>
           {name}

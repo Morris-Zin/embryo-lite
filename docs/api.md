@@ -76,7 +76,7 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `offline_number_used` | Another sale has this number on its slip | |
 | `parked_gone` | The parked voucher was already saved or deleted | |
 | `too_many_parked` | 100 vouchers are parked already | |
-| `too_many_lookups` | Within an hour, 30 looks at sales of other people or other shops: by number, by a customer's unpaid sales, or by a refused return or payment | |
+| `too_many_lookups` | Within an hour, 30 looks at sales of other people or other shops: by number, by a customer's unpaid sales, by what a customer bought, or by a refused return or payment | |
 | `invalid_link`, `link_too_deep` | A code linked to itself, or to or from another packing code | |
 | `linked_since` | A transfer counted or corrected under a code that became a packing code after it was sent. Send a new transfer instead | `product_id` |
 | `goods_on_the_way` | A code to be linked is in an unfinished transfer | `product_id` |
@@ -274,10 +274,11 @@ An app makes a photo smaller before it sends it, for example to 1600 pixels on t
 | `GET /photos/{id}` | The JPEG |
 | `GET /photos/{id}/small` | The same with 360 pixels on the longer side, for lists |
 | `GET /photos/recent` | All that the caller may see, newest first, in parts of up to 60. `for`, `shop_id`, `from` and `to` narrow it down. Returns `photos`, each with the `title` of what it belongs to, and `before` to send for the next part, or `null` after the last one |
-| `DELETE /photos/{id}?for=expense&of=12` | Takes it off. Staff can do that on the day they added it, the owner always. The owner still sees it in the list of that voucher, with `removed_at` and `removed_by` |
+| `GET /photos/counts?for=sale&of=7,8,9` | How many each of up to 200 has, such as `{"8": 2}`, for a mark in a list |
+| `DELETE /photos/{id}?for=expense&of=12` | Takes it off. Staff can do that on the day they added it, the owner always. The owner still sees it in the list of that voucher, with `removed_at` and `removed_by`. Sent again it is back, and says who brought it |
 | `PUT /products/{id}/photos/{photo}/first` | Needs `can_change_prices`. The photo that stands for the product |
 
-These take `photos`, a list of up to 20 numbers, and save it together with everything else: `POST /sales`, `/sales/{id}/receipts`, `/purchases`, `/purchases/{id}/payments`, `/expenses`, `/arrivals`, `/owed-goods`, `/orders` and `/stock-checks`. A purchase that replaces another keeps its photos. One photo can be named on several vouchers by the person who sent it. `unknown_photo` means that the photo is gone or somebody else's.
+These take `photos`, a list of up to 20 numbers, and save it together with everything else: `POST /sales`, `/sales/{id}/receipts`, `/purchases`, `/purchases/{id}/payments`, `/expenses`, `/arrivals`, `/owed-goods`, `/orders` and `/stock-checks`. A purchase that replaces another keeps its photos. One photo can be named on several vouchers by the person who sent it. Until a photo is used, a colleague in the same shop who has its number can name it too. `unknown_photo` means that it is gone or somebody else's.
 
 Every request needs the usual sign-in, also for the picture itself: a number alone opens nothing. A person sees a photo if they may see one of the things it belongs to.
 
@@ -285,12 +286,13 @@ Every request needs the usual sign-in, also for the picture itself: a number alo
 |---|---|
 | `product` | Everyone sees it. Adding needs `can_change_prices`. The first one becomes the product's `photo_url`, as `photos/{id}`. A `photo_url` can also be an `https://` address somewhere else |
 | `sale`, `receipt`, `return`, `purchase`, `purchase_return`, `supplier_payment`, `expense`, `cash_move` | Whoever sees the voucher |
+| `transfer`, `cash_move` | The receiving shop sees them too |
 | `transfer`, `arrival`, `owed`, `order`, `delivery`, `stock_check` | Whoever has the right for that work, in that shop |
 | `attendance` | An event of a day's record, by the `event_id` of the scan. `can_manage_people` sees it. Whoever scanned the badge can add it, until the next day |
 | `late_scan` | The same for a badge that was scanned while the server was away. Once a manager agrees, its photos belong to that day |
 | `person` | A face. `can_record_attendance` or `can_manage_people` sees it in every shop. Adding needs `can_manage_people` |
 
-Sending the same photo again gives the same `id`, so it needs no `Idempotency-Key`. A request may take 60 seconds. 503 `busy` means that many photos are arriving at once: send it again.
+Sending the same photo again gives the same `id`, so it needs no `Idempotency-Key`. A request may take 60 seconds. 503 `busy` means that many photos are arriving at once, or four from this person: send it again.
 
 ## Products
 
@@ -315,7 +317,7 @@ Sending the same photo again gives the same `id`, so it needs no `Idempotency-Ke
 
 A product has the fields above plus `id`, `prices` such as `{"1": 50000}`, and `stock_here` for the caller's shop.
 
-`photo_url` is an `https://` address. The server does not store pictures.
+`photo_url` is an `https://` address, or `photos/{id}` for one of the product's own [photos](#photos).
 
 Search looks in the name, code and brand. Every word must be there, in any order. Spaces, letter case, and Burmese or Latin digits make no difference. Only people with `can_change_prices` find products that are off sale by name.
 
@@ -667,6 +669,16 @@ An order goes from `ordered` to `gathered`, `checked`, `packed` and `delivered`.
 
 Someone who starts and never finishes holds the order up. A manager can finish for them, also after they left the shops, or anyone can send the order `back`. Before anything is gathered, that only stops who was at it. Stopped work does not count in `/order-work`.
 
+### Choosing an assortment
+
+`GET /assorted?q=&customer_id=` helps when a customer orders assorted goods, for example of one maker, and the salesperson picks them. It needs `can_handle_orders` and at least one word in `q` (`words_required`). `customer_id` is optional.
+
+`products` are up to 100 that match and are in the caller's shop, the ones that sold most since `from` first: `id`, `code`, `name`, `unit`, `left_qty`, and `sells`, which is false when none was sold in that time. With a customer, `last_bought` and `last_bought_qty` say when and how many this customer took the last time in this shop, or `null`. `sold_qty` is there only with `can_see_totals`. No amounts of money are shown.
+
+The last time can be longer ago than `history_days`, and the sale can be somebody else's. That is on purpose: it is a date and a number, never the voucher.
+
+For someone without `can_see_all_vouchers`, each look with a customer counts as a look at sales of other people (`too_many_lookups`).
+
 ## Counting goods on the shelf
 
 Staff count some goods, and the server compares them with what the shop has to have at that moment. No stock changes until the owner corrects it. These routes need `can_check_stock`.
@@ -772,7 +784,7 @@ These routes are for the owner.
 
 | Route | Notes |
 |---|---|
-| `GET /agents`, `POST /agents` | `name` and `user_id` say who may connect an assistant. That person then signs in. `sees_vouchers`, `sees_money` and `prepares` are off when left out. It ends after 90 days, or when the same person is allowed again. With `key`, the answer has a `token` for a program instead, which is told only once, and `shop_id` is the only shop it reads. It is needed unless the owner's program sees everything and prepares nothing |
+| `GET /agents`, `POST /agents` | `name` and `user_id` say who may connect an assistant. That person then signs in. `sees_vouchers`, `sees_money` and `prepares` are off when left out. It ends after 90 days, or when the same person is allowed again. With `key`, the answer has a `token` for a program instead, which is told only once, and `shop_id` is the only shop it reads, also for stock. It is needed unless the owner's program sees everything and prepares nothing |
 | `POST /agents/{id}/end` | Its next question is refused |
 | `GET /agents/{id}/calls` | The last 100 things it asked for |
 

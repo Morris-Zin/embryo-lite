@@ -1,0 +1,195 @@
+/** The order pages that somebody is checking. They stay while other pages of the app are open. */
+import { Failure } from './api.ts'
+import { choose, prepare, ready, toSave, typedOrder, type Choice, type Line, type ReadOrder, type Suggested } from './order.ts'
+import { session } from './session.svelte.ts'
+
+export type Customer = { id: number; name: string; phone: string }
+
+/** Long enough for a model to read a full page. */
+const READING = 90_000
+/** How many lines are looked up at once. */
+const TOGETHER = 6
+/** Refused before the server looks whether it was saved: signed out, not allowed, too slow, too often. */
+const UNSEEN = [401, 403, 408, 429]
+/** Larger than this, a phone sends for long and nothing is read better. */
+const LONGEST_SIDE = 2000
+
+export class Order {
+  written = $state('')
+  customer = $state.raw<Customer | null>(null)
+  lines = $state.raw<Line[]>([])
+  /** `sent` has no answer yet: it can be saved already, so only the same may be sent again. */
+  state = $state<'open' | 'sending' | 'sent' | 'saved'>('open')
+  number = $state(0)
+  readonly #key = crypto.randomUUID()
+
+  constructor(written: string, lines: Line[]) {
+    this.written = written
+    this.lines = lines
+  }
+
+  get open(): number {
+    return this.lines.filter((line) => !ready(line)).length
+  }
+  get complete(): boolean {
+    return this.open === 0 && this.lines.some(({ kept }) => kept) && (this.customer !== null || this.written.trim() !== '')
+  }
+
+  change(key: number, next: (line: Line) => Line): void {
+    if (this.state === 'open') this.lines = this.lines.map((line) => (line.key === key ? next(line) : line))
+  }
+  /** Somebody from the list, or `null` and the name as it is written. */
+  of(customer: Customer | null, written = this.written): void {
+    if (this.state === 'open') [this.customer, this.written] = [customer, written]
+  }
+  /** It may be saved already, and only this page knows its key. */
+  get waiting(): boolean {
+    return this.state === 'sending' || this.state === 'sent'
+  }
+  choose(key: number, product: Choice): void {
+    this.change(key, (line) => choose(line, product))
+  }
+
+  async save(): Promise<void> {
+    if (!this.complete || this.state === 'sending' || this.state === 'saved') return
+    const again = this.state === 'sent'
+    this.state = 'sending'
+    try {
+      const { id } = await session.post<{ id: number }>('/orders', toSave(this.lines, this.customer, this.written), { key: this.#key })
+      this.number = id
+      this.state = 'saved'
+    } catch (error) {
+      // Refused means that nothing was saved, so it can be changed. When an earlier try may have
+      // been saved, that is only so if the server got as far as looking for it.
+      const status = error instanceof Failure ? error.status : 0
+      const refused = status >= 400 && status < 500 && !(again && UNSEEN.includes(status))
+      this.state = refused ? 'open' : 'sent'
+      throw error
+    }
+  }
+}
+
+class Pages {
+  #person = ''
+  /** What is being looked up. Anything else that ends then is too late. */
+  #work: object | null = null
+  /** Orders without an answer, for whoever comes back to them. */
+  readonly #left = new Map<string, Order[]>()
+  photo = $state('')
+  busy = $state(false)
+  orders = $state.raw<Order[] | null>(null)
+
+  /** Another person or shop starts without the pages of the one before. */
+  open(person: string): void {
+    if (this.#person === person) return
+    const waiting = this.orders?.filter((order) => order.waiting) ?? []
+    if (waiting.length) this.#left.set(this.#person, waiting)
+    this.clear()
+    this.#person = person
+    this.orders = this.#left.get(person) ?? null
+    this.#left.delete(person)
+  }
+
+  /** Another photo would lose an order that may be saved already. */
+  get waiting(): boolean {
+    return this.orders?.some((order) => order.waiting) ?? false
+  }
+
+  clear(): void {
+    this.#work = null
+    if (this.photo) URL.revokeObjectURL(this.photo)
+    this.photo = ''
+    this.busy = false
+    this.orders = null
+  }
+
+  /** An order that somebody typed or copied. No model sees it. */
+  async write(value: string): Promise<void> {
+    const order = typedOrder(value)
+    if (!order.lines.length) return
+    this.clear()
+    const mine = (this.#work = {})
+    this.busy = true
+    try {
+      const checked = await check([order])
+      if (this.#work === mine) this.orders = checked
+    } finally {
+      if (this.#work === mine) this.busy = false
+    }
+  }
+
+  async read(file: File): Promise<void> {
+    this.clear()
+    const photo = await smaller(file)
+    const address = (this.photo = URL.createObjectURL(photo))
+    this.busy = true
+    try {
+      const { orders } = await session.post<{ orders: ReadOrder[] }>('/order-page', photo, { patience: READING })
+      const checked = await check(orders)
+      if (this.photo === address) this.orders = checked
+    } finally {
+      if (this.photo === address) this.busy = false
+    }
+  }
+}
+
+/** The products are looked up, so that a person can check the orders. */
+async function check(orders: ReadOrder[]): Promise<Order[]> {
+  const found = await look(orders.flatMap(({ lines }) => lines.map(({ text }) => text)))
+  let key = 0
+  return orders.map(({ customer, lines }) => new Order(customer ?? '', lines.map((line) => prepare(key, line, found[key++]!))))
+}
+
+/** Likely products for each text. */
+export async function look(texts: string[]): Promise<Choice[][]> {
+  const found: Choice[][] = []
+  let next = 0
+  const work = async () => {
+    while (next < texts.length) {
+      const at = next++
+      try {
+        found[at] = texts[at] ? await find(texts[at]) : []
+      } catch (error) {
+        if (!(error instanceof Failure) || error.status === 401 || error.code === 'left') throw error
+        // The page was read and paid for. The person can still search for this one.
+        found[at] = []
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: TOGETHER }, work))
+  return found
+}
+
+export function find(text: string): Promise<Choice[]> {
+  return session.get<Choice[]>(`/products?q=${encodeURIComponent(text)}`)
+}
+
+/** What is here of these goods, what sells best, and what this customer took before. */
+export async function suggest(words: string, customer: Customer | null): Promise<Suggested[]> {
+  const buyer = customer ? `&customer_id=${customer.id}` : ''
+  return (await session.get<{ products: Suggested[] }>(`/assorted?q=${encodeURIComponent(words)}${buyer}`)).products
+}
+
+/** The photo upright and small enough to send. */
+async function smaller(file: File): Promise<Blob> {
+  const image = new Image()
+  const address = URL.createObjectURL(file)
+  try {
+    image.src = address
+    await image.decode()
+    const scale = Math.min(1, LONGEST_SIDE / Math.max(image.naturalWidth, image.naturalHeight))
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.round(image.naturalWidth * scale)
+    canvas.height = Math.round(image.naturalHeight * scale)
+    canvas.getContext('2d')!.drawImage(image, 0, 0, canvas.width, canvas.height)
+    const photo = await new Promise<Blob | null>((done) => canvas.toBlob(done, 'image/jpeg', 0.85))
+    if (photo) return photo
+  } catch {
+    // Not a picture, or one that this browser cannot open.
+  } finally {
+    URL.revokeObjectURL(address)
+  }
+  throw new Failure('not_a_photo')
+}
+
+export const pages = new Pages()

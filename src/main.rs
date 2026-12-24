@@ -74,9 +74,12 @@ async fn run() -> Result<(), String> {
             }
         }
         ["save-photos", folder] => {
-            let saved = photo_copies::save(&address, Path::new(folder))?;
+            let (saved, missing) = photo_copies::save(&address, Path::new(folder))?;
             println!("{saved} new photos in {folder}");
-            Ok(())
+            match missing {
+                0 => Ok(()),
+                _ => Err(format!("{missing} photos have no picture in the database")),
+            }
         }
         ["restore-photos", folder] => match photo_copies::restore(&address, Path::new(folder))? {
             (back, 0) => {

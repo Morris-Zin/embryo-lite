@@ -220,6 +220,13 @@ impl Session {
                 true => Rights::every(),
                 false => Rights::from_row(row, 9)?,
             };
+            // A key for one shop stays in that shop. Whoever signs in also chooses one, but may
+            // look at the others as in the shop app.
+            let shop_id: Option<i64> = row.get(2)?;
+            let one_shop = row.get(8)? && shop_id.is_some();
+            if one_shop {
+                rights.take_away(&[Right::SeeOtherShopsStock]);
+            }
             if !agent.sees_vouchers {
                 rights.take_away(&[Right::SeeAllVouchers]);
             }
@@ -231,10 +238,6 @@ impl Session {
                     Right::PaySuppliers,
                 ]);
             }
-            // A key for one shop stays in that shop. Whoever signs in also chooses one, but may
-            // look at the others as in the shop app.
-            let shop_id: Option<i64> = row.get(2)?;
-            let one_shop = row.get(8)? && shop_id.is_some();
             let session = Session {
                 user_id: row.get(0)?,
                 // The owner sees costs and profit without any right, so an assistant that may
