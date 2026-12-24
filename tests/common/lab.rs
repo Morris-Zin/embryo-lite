@@ -1120,7 +1120,8 @@ const LEFT_OUT: &[&str] = &[
     "created_at",
     "accepted_at",
     "expires_at",
-    "revision",
+    "version",
+    "last_move",
     "linked_after_move",
     // Holds internal numbers.
     "response",
