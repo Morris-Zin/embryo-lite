@@ -18,6 +18,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::history::object;
 use crate::parties::{optional, required};
 use crate::people::{When, scanned};
+use crate::photos::{self, Kind};
 use crate::rights::Right;
 use crate::vouchers::{Edit, Replaced, parse, post_once, require_all};
 
@@ -46,6 +47,9 @@ struct NewOrder {
     urgent: bool,
     #[serde(default)]
     lines: Vec<Line>,
+    /// Waiting photos that belong to it.
+    #[serde(default)]
+    photos: Vec<i64>,
 }
 
 pub async fn create(
@@ -61,7 +65,7 @@ pub async fn create(
     if input.customer_id.is_none() && destination.is_none() {
         return Err(ApiError::invalid("customer_or_destination"));
     }
-    if input.lines.is_empty() && note.is_none() && photo.is_none() {
+    if input.lines.is_empty() && note.is_none() && photo.is_none() && input.photos.is_empty() {
         return Err(ApiError::invalid("empty_order"));
     }
     if input.lines.len() > MOST {
@@ -107,6 +111,7 @@ pub async fn create(
             if known != products.len() as u64 {
                 return Err(ApiError::invalid("unknown_reference"));
             }
+            photos::attach(db, session, Kind::Order, id, &input.photos)?;
             Ok(json!({ "id": id }))
         },
     )

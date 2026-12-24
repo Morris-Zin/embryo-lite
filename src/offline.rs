@@ -344,6 +344,7 @@ impl OfflineSale {
             remark: self.remark.clone(),
             parked_id: None,
             order_id: None,
+            photos: Vec::new(),
         }
     }
 }

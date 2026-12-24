@@ -35,6 +35,9 @@ rights! {
     Discount "can_discount" true,
     /// Change the stored price list.
     ChangePrices "can_change_prices" false,
+    /// Change many prices at once, keep copies of the price list and go back to one. Only
+    /// together with the right before.
+    ChangeManyPrices "can_change_many_prices" false,
     /// Sell or take back goods at a price that is not on the list.
     TypePrices "can_type_prices" false,
     /// Take back goods without a voucher, or from a sale outside the shop's history.

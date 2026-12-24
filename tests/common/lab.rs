@@ -117,12 +117,16 @@ pub struct Ids {
     pub delivery: i64,
     pub counted_line: i64,
     pub offline_differs: i64,
+    pub price_copy: i64,
 }
 
 pub struct World {
     pub db: Database,
     pub tokens: Vec<String>,
     pub ids: Ids,
+    /// Raises prices, and brings back those of a copy. Both as somebody saw them.
+    raise: Value,
+    bring_back: Value,
     /// When, in seconds since 1970.
     made: i64,
 }
@@ -131,6 +135,8 @@ pub const PEN: i64 = 1;
 pub const CUP: i64 = 2;
 /// Ten pens.
 pub const PEN_BOX: i64 = 3;
+/// A photo that the owner has sent and that nothing names yet.
+pub const WAITING_PHOTO: i64 = 71;
 /// Can become a box of cups.
 pub const CUP_BOX: i64 = 4;
 
@@ -247,11 +253,45 @@ impl World {
             .ok(&tokens[OWNER_OFFLINE_IN_C], "POST", "/offline-sales", odd)
             .await;
         ids.offline_differs = id(&odd);
+        // One waits for a voucher, and two show the pen.
+        db.run(&format!(
+            "INSERT INTO photos (id, shop_id, user_id, created_at, width, height, bytes, hash, waiting)
+             SELECT n, 2, 1, 0, 1, 1, 1, n, n = {WAITING_PHOTO} FROM UNNEST(ARRAY[{WAITING_PHOTO}, 72, 73]) n;
+             INSERT INTO photo_files SELECT id, '\\x00', '\\x00' FROM photos;
+             INSERT INTO photo_links (photo_id, kind, of_id, business_date, added_at, added_by)
+             SELECT id, 'product', {PEN}, CURRENT_DATE, 0, 1 FROM photos WHERE NOT waiting ORDER BY id;
+             UPDATE products SET photo_url = 'photos/72' WHERE id = {PEN}"
+        ));
+        let first = tokens[OWNER_IN[0]].as_str();
+        let one = |seen: Option<i64>, price: i64| {
+            json!({ "prices": [{ "product_id": CUP, "level": 5, "seen_cents": seen,
+                                 "price_cents": price }] })
+        };
+        setup
+            .ok(first, "POST", "/price-list/typed", one(None, 700))
+            .await;
+        let kept = json!({ "name": "Before" });
+        ids.price_copy = id(&setup.ok(first, "POST", "/price-list/copies", kept).await);
+        setup
+            .ok(first, "POST", "/price-list/typed", one(Some(700), 800))
+            .await;
+        let mut raise = json!({ "products": [PEN, CUP], "levels": [1, 2],
+                                "percent_hundredths": 1_000 });
+        let mut bring_back = json!({ "all": true, "levels": [1, 2, 3, 4, 5],
+                                     "copy_id": ids.price_copy });
+        for change in [&mut raise, &mut bring_back] {
+            let shown = setup
+                .ok(first, "POST", "/price-list/preview", change.clone())
+                .await;
+            change["seen"] = shown["seen"].clone();
+        }
         drop(app);
         Self {
             db,
             tokens,
             ids,
+            raise,
+            bring_back,
             made: seconds(),
         }
     }
@@ -499,6 +539,26 @@ impl World {
                   "unit_price_cents": price }] })
         };
         vec![
+            post(
+                "raise many prices",
+                a,
+                "/price-list/changes".into(),
+                self.raise.clone(),
+            ),
+            post(
+                "go back to a copy of the prices",
+                b,
+                "/price-list/changes".into(),
+                self.bring_back.clone(),
+            ),
+            post(
+                "type prices into the list",
+                c,
+                "/price-list/typed".into(),
+                json!({ "prices": [
+                    { "product_id": PEN_BOX, "level": 2, "seen_cents": 900, "price_cents": null },
+                    { "product_id": PEN, "level": 2, "seen_cents": 900, "price_cents": 800 }] }),
+            ),
             post(
                 "sold offline by staff",
                 CLERK_OFFLINE,
@@ -967,6 +1027,30 @@ impl World {
                 json!({ "note": "Two chairs", "photo": null, "receipt_back": true,
                         "version": self.version("owed_goods", ids.owed) }),
             ),
+            post(
+                "an expense with a photo",
+                b,
+                "/expenses".into(),
+                json!({ "category": "Rent", "amount_cents": 60, "photos": [WAITING_PHOTO] }),
+            ),
+            post(
+                "goods at the door on the same photo",
+                b,
+                "/arrivals".into(),
+                json!({ "supplier_id": 1, "photos": [WAITING_PHOTO] }),
+            ),
+            Ask {
+                name: "take the first photo off a product",
+                who: b,
+                method: "DELETE",
+                path: format!("/photos/72?for=product&of={PEN}"),
+                body: Value::Null,
+            },
+            put(
+                "let another photo stand for a product",
+                format!("/products/{PEN}/photos/73/first"),
+                Value::Null,
+            ),
             put(
                 "change a person",
                 "/people/2".into(),
@@ -1138,6 +1222,8 @@ const KEPT: &[&str] = &[
 /// Only whether it happened.
 const TIMES: &[&str] = &[
     "at",
+    "added_at",
+    "removed_at",
     "came_at",
     "left_at",
     "asked_at",

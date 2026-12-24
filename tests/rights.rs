@@ -41,6 +41,45 @@ fn work_routes() -> Vec<Line> {
     let reason = json!({ "reason": "typed wrong" });
     vec![
         ("GET", "/agents", Owner, "", null.clone()),
+        // Who sees which photo is in tests/photos.rs.
+        (
+            "GET",
+            "/photos",
+            SignedIn,
+            "/photos?for=product&of=1",
+            null.clone(),
+        ),
+        ("POST", "/photos", SignedIn, "", null.clone()),
+        ("GET", "/photos/recent", SignedIn, "", null.clone()),
+        (
+            "GET",
+            "/photos/counts",
+            SignedIn,
+            "/photos/counts?for=product&of=1",
+            null.clone(),
+        ),
+        ("GET", "/photos/{id}", SignedIn, "/photos/72", null.clone()),
+        (
+            "GET",
+            "/photos/{id}/small",
+            SignedIn,
+            "/photos/72/small",
+            null.clone(),
+        ),
+        (
+            "PUT",
+            "/products/{id}/photos/{photo}/first",
+            Staff(&["can_change_prices"]),
+            "/products/1/photos/73/first",
+            null.clone(),
+        ),
+        (
+            "DELETE",
+            "/photos/{id}",
+            Staff(&["can_change_prices"]),
+            "/photos/72?for=product&of=1",
+            null.clone(),
+        ),
         (
             "POST",
             "/agents",
@@ -516,6 +555,7 @@ fn routes(world: &World) -> Vec<Line> {
     let product_change = json!({ "code": "CUP", "barcode": null, "name": "Cup", "brand": null,
         "group": null, "subgroup": null, "sale_unit": "pcs", "purchase_unit": "pcs",
         "units_per_purchase_unit": 1, "photo_url": null, "active": true });
+    let raise = json!({ "all": true, "levels": [1], "add_cents": 100, "seen": "an old mark" });
     let shop = json!({ "code": "D", "name": "Shop D" });
     let shop_change = json!({ "code": "C", "name": "Shop C", "history_days": 4,
         "default_price_level": 1, "scan_asks_qty": true, "sell_without_stock": false,
@@ -646,6 +686,49 @@ fn routes(world: &World) -> Vec<Line> {
             Staff(&["can_change_prices"]),
             "/products/1/prices",
             json!({ "2": 901 }),
+        ),
+        (
+            "GET",
+            "/price-list",
+            Staff(&["can_change_prices"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/price-list/typed",
+            Staff(&["can_change_prices"]),
+            "",
+            json!({ "prices": [{ "product_id": 1, "level": 4, "seen_cents": null,
+                                 "price_cents": null }] }),
+        ),
+        (
+            "POST",
+            "/price-list/preview",
+            Staff(&["can_change_prices", "can_change_many_prices"]),
+            "",
+            raise.clone(),
+        ),
+        (
+            "POST",
+            "/price-list/changes",
+            Staff(&["can_change_prices", "can_change_many_prices"]),
+            "",
+            raise,
+        ),
+        (
+            "GET",
+            "/price-list/copies",
+            Staff(&["can_change_prices", "can_change_many_prices"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/price-list/copies",
+            Staff(&["can_change_prices", "can_change_many_prices"]),
+            "",
+            json!({ "name": "Before the new year" }),
         ),
         (
             "PUT",
@@ -1762,6 +1845,7 @@ const ONCE: &str = "once";
 const SAME: &str = "same";
 /// The code, name or phone number is taken after the first time.
 const UNIQUE: &str = "unique";
+const ONE_PHOTO: &str = "the same photo from the same person is kept once, see tests/photos.rs";
 const NEWEST: &str = "only the newest badge works, and the old one says so at the door";
 const REPLACED: &str =
     "allowing a person again replaces the first time, and a key nobody received can be ended";
@@ -1773,6 +1857,9 @@ const FINDS: &str = "the same search runs with every bank statement";
 /// Every changing route needs an `Idempotency-Key`, or it is here with what else keeps it safe.
 const WITHOUT_KEY: &[(&str, &str, &str)] = &[
     ("DELETE", "/parked/{id}", ONCE),
+    ("DELETE", "/photos/{id}", SAME),
+    ("POST", "/photos", ONE_PHOTO),
+    ("PUT", "/products/{id}/photos/{photo}/first", SAME),
     ("POST", "/agents", REPLACED),
     ("POST", "/agents/{id}/end", SAME),
     ("POST", "/arrivals/{id}/cancel", ONCE),
@@ -1796,6 +1883,8 @@ const WITHOUT_KEY: &[(&str, &str, &str)] = &[
     ("POST", "/parties/{kind}", UNIQUE),
     ("POST", "/payment-methods", UNIQUE),
     ("POST", "/people/{id}/badge", NEWEST),
+    ("POST", "/price-list/preview", NO_RECORD),
+    ("POST", "/price-list/typed", SAME),
     ("POST", "/products", UNIQUE),
     ("POST", "/purchases/preview", NO_RECORD),
     ("POST", "/shops", UNIQUE),
@@ -1824,6 +1913,7 @@ const WITHOUT_KEY: &[(&str, &str, &str)] = &[
 /// tests/overlap.rs and tests/faults.rs try every changing route that `World::changes` has. The
 /// others are here, with the reason.
 const NOT_IN_THE_LAB: &[(&str, &str, &str)] = &[
+    ("POST", "/photos", ONE_PHOTO),
     ("POST", "/agents", ONE_ROW),
     ("POST", "/agents/{id}/end", ONE_ROW),
     ("POST", "/authorize", NO_RECORD),
@@ -1836,6 +1926,8 @@ const NOT_IN_THE_LAB: &[(&str, &str, &str)] = &[
     ("POST", "/people", ONE_ROW),
     ("POST", "/parties/{kind}", ONE_ROW),
     ("POST", "/payment-methods", ONE_ROW),
+    ("POST", "/price-list/copies", ONE_ROW),
+    ("POST", "/price-list/preview", NO_RECORD),
     ("POST", "/products", ONE_ROW),
     ("POST", "/shops", ONE_ROW),
     ("POST", "/staff", ONE_ROW),

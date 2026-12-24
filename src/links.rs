@@ -109,7 +109,14 @@ pub async fn update(
         let now = Holder::found(db, id)?;
         match &link {
             Some(link) => set(db, session, id, link.base_product_id, link.units)?,
-            None if now.id != id => remove(db, id)?,
+            None if now.id != id => {
+                // Its prices follow from the piece until this is saved.
+                lock::product_list(db)?;
+                for code in [id.min(now.id), id.max(now.id)] {
+                    lock::row(db, "products", code)?;
+                }
+                remove(db, id)?;
+            }
             None => {}
         }
         Ok(Json(json!({ "id": id })))

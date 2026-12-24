@@ -81,6 +81,13 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `all_fields_required` | A change left fields out | `missing` |
 | `changed_since` | Someone else changed the record after it was read | `version` |
 | `stock_changed`, `due_changed`, `returned_changed`, `refund_changed`, `moved_since` | The stock, the debt or the goods are no longer as the person saw them, see [Saying what the person saw](#saying-what-the-person-saw) | What to send next |
+| `invalid_photo` | Not a JPEG, damaged, or too many pixels | |
+| `unknown_photo` | See [Photos](#photos) | `photo_id` |
+| `too_many_photos` | One thing has 20 at most | |
+| `price_changed` | Somebody else changed a price before it was typed over | `product_id`, `level`, `seen_cents` |
+| `prices_changed` | Prices are no longer as the preview showed them. Show it again | |
+| `price_too_low` | A change would leave goods without a price | `product_ids` |
+| `nothing_to_change` | Every chosen price is already so | |
 | `already_entered` | The arrival belongs to another purchase | `purchase_id` |
 | `already_sold` | The order belongs to another sale | `sale_id` |
 
@@ -111,6 +118,8 @@ Two people can work on the same thing without knowing of each other. So whoever 
 | `POST /purchase-returns/{id}/receive` | `seen_open_cents` | `open_cents` | `due_changed`, with `seen_open_cents` |
 | `POST /returns`, on every line with a `sale_line_id` | `seen_returned_qty` | The line's `returned_qty` | `returned_changed`, with `sale_line_id` and `seen_returned_qty` |
 | `POST /purchase-returns`, on every line with a `purchase_line_id` | `seen_returned_stock_qty` | The line's `returned_stock_qty` | `returned_changed`, with `purchase_line_id` and `seen_returned_stock_qty` |
+| `POST /price-list/typed`, on every price | `seen_cents` | The price in the list, or `null` | `price_changed`, with `seen_cents` |
+| `POST /price-list/changes` | `seen` | `POST /price-list/preview` | `prices_changed` |
 
 A new price also changes the `version` of the product, and of the packing codes that follow its price. `last_move` changes when the quantity does, not when only the cost is corrected.
 
@@ -266,6 +275,37 @@ The customer gets the usual refund for a line with `broken`, but the goods do no
 
 A line can be decided in parts. `left_qty` is what still waits. Both lists take `before_id`.
 
+## Photos
+
+An app makes a photo smaller before it sends it, for example to 1600 pixels on the longer side. The server takes a JPEG of up to 1.5 MB, 8.4 million pixels and 4096 pixels on one side, with `Content-Type: image/jpeg` and the picture itself as the body. Turn it upright and leave out where it was taken: the server keeps the file as it is.
+
+| Route | Notes |
+|---|---|
+| `POST /photos` | Returns `id`, `width` and `height`. The photo waits until a voucher names it in `photos`. Until then only the person who sent it can see it, and after 30 days it is deleted |
+| `POST /photos?for=expense&of=12` | The same, for something that is already saved |
+| `GET /photos?for=expense&of=12` | Its photos in the order they were added. For a `receipt`, those of its sale follow. `may_remove` says whether to offer that |
+| `GET /photos/{id}` | The JPEG |
+| `GET /photos/{id}/small` | The same with 360 pixels on the longer side, for lists |
+| `GET /photos/recent` | All that the caller may see, newest first, in parts of up to 60. `for`, `shop_id`, `from` and `to` narrow it down. Returns `photos`, each with the `title` of what it belongs to, and `before` to send for the next part, or `null` after the last one |
+| `GET /photos/counts?for=sale&of=7,8,9` | How many each of up to 200 has, such as `{"8": 2}`, for a mark in a list |
+| `DELETE /photos/{id}?for=expense&of=12` | Takes it off. Staff can do that on the day they added it, the owner always. The owner still sees it in the list of that voucher, with `removed_at` and `removed_by`. Sent again it is back, and says who brought it |
+| `PUT /products/{id}/photos/{photo}/first` | Needs `can_change_prices`. The photo that stands for the product |
+
+These take `photos`, a list of up to 20 numbers, and save it together with everything else: `POST /sales`, `/sales/{id}/receipts`, `/purchases`, `/purchases/{id}/payments`, `/expenses`, `/arrivals`, `/owed-goods`, `/orders` and `/stock-checks`. A purchase that replaces another keeps its photos. One photo can be named on several vouchers by the person who sent it. Until a photo is used, a colleague in the same shop who has its number can name it too. `unknown_photo` means that it is gone or somebody else's.
+
+Every request needs the usual sign-in, also for the picture itself: a number alone opens nothing. A person sees a photo if they may see one of the things it belongs to.
+
+| `for` | Who sees and adds |
+|---|---|
+| `product` | Everyone sees it. Adding needs `can_change_prices`. The first one becomes the product's `photo_url`, as `photos/{id}`. A `photo_url` can also be an `https://` address somewhere else |
+| `sale`, `receipt`, `return`, `purchase`, `purchase_return`, `supplier_payment`, `expense`, `cash_move` | Whoever sees the voucher |
+| `transfer`, `cash_move` | The receiving shop sees them too |
+| `transfer`, `arrival`, `owed`, `order`, `delivery`, `stock_check` | Whoever has the right for that work, in that shop |
+| `attendance` | An event of a day's record. `can_manage_people` sees it. Whoever scanned the badge can add it, until the next day |
+| `person` | A face. `can_record_attendance` or `can_manage_people` sees it in every shop. Adding needs `can_manage_people` |
+
+Sending the same photo again gives the same `id`, so it needs no `Idempotency-Key`. A request may take 60 seconds. 503 `busy` means that many photos are arriving at once, or four from this person: send it again.
+
 ## Products
 
 | Route | Body |
@@ -289,13 +329,50 @@ A line can be decided in parts. `left_qty` is what still waits. Both lists take 
 
 A product has the fields above plus `id`, `prices` such as `{"1": 50000}`, and `stock_here` for the caller's shop.
 
-`photo_url` is an `https://` address. The server does not store pictures.
+`photo_url` is an `https://` address, or `photos/{id}` for one of the product's own [photos](#photos).
 
 Search looks in the name, code and brand. Every word must be there, in any order. Spaces, letter case, and Burmese or Latin digits make no difference. Only people with `can_change_prices` find products that are off sale by name.
 
 Do not sell a result with `"active": false`: it is off sale. Do not pick a result with `"exact": false` without asking.
 
 `reason` is `opening` for stock held before this system, or `count` for a counting difference. Only `count` changes profit. Added stock needs `unit_cost_cents`. The one in `GET /products/{id}/stock` is a good suggestion: what the newest goods cost in any shop, rounded down, or `null` when none came in yet. The reply is `{"on_hand"}`.
+
+### Many prices at once
+
+The list for people who set prices, and changes of many of them. All of it needs `can_change_prices`. The last four rows also need `can_change_many_prices`.
+
+| Route | Body |
+|---|---|
+| `GET /price-list?group=&subgroup=&brand=&q=` | `products` by name, 1,000 at a time, and `more`. For the next page, send the last one's `id` as `after_id` |
+| `POST /price-list/typed` | `prices`, up to 500, each with `product_id`, `level`, `seen_cents` and `price_cents`. `null` takes a price away. Each `seen_cents` is what the list showed before any of them. Answers with the `products` as the list shows them |
+| `POST /price-list/preview` | A change as below. Shows what it would do and saves nothing |
+| `POST /price-list/changes` **key** | The same change with `seen` from the preview |
+| `GET /price-list/copies` | The kept copies, the newest first: `id`, `name`, `username`, `created_at` and `change`. The newest 200 that changes made, and all that people made |
+| `POST /price-list/copies` **key** | `name`. Keeps all prices as they are now |
+
+A product in the list has `prices`, and with `can_see_costs` also `cost`: `purchase_cents`, `transport_cents`, `total_cents` for one `sale_unit`, and the `date`. They are of the newest purchase in any shop, under its own code or one linked to it now, with its discounts and free goods. For goods that never were in a purchase only the total is known. `cost` is `null` when nothing is. A packing code has `base` and `own_prices`.
+
+```json
+{ "brands": ["Brand A", "Brand B"], "levels": [1, 2], "percent_hundredths": 550, "round_to_cents": 1000, "seen": "5f1c…" }
+```
+
+- Which products: `products` with their numbers, or `"all": true`, or any of `brands`, `groups` and `subgroups`. A product has to be in one of the brands and in one of the groups, as far as both are given. Those that are off sale change too.
+- `levels` are the price numbers.
+- How: one of `percent_hundredths` (550 is 5.5%, below 0 is cheaper), `add_cents` (below 0 too), `set_cents`, or `copy_id` to go back to a copy.
+- `round_to_cents` rounds to the nearest multiple, in whole kyat. Without it, prices are rounded to 1 kyat. If rounding would turn a rise into a fall, or leave nothing of a price, the price stays as it is.
+- A percentage or an amount skips products without a price at that number. A packing code that follows its piece rises with it and gets no price of its own, if both are chosen.
+- Going back makes every chosen price what it was. A price that a product did not have then is taken away. A packing code that followed its piece does so again, or gets the price it had if it is no longer linked that way. Products that are newer than the copy keep their prices.
+
+The preview has `seen`, the first 500 products as `lines` with their `prices` (`level`, `old_cents`, `new_cents`, and `follows` for packing codes that only follow), and these counts, which are of all products:
+
+| Field | Meaning |
+|---|---|
+| `changed_products`, `changed_prices` | What will be different, with the packing codes that follow |
+| `same_prices` | Chosen, but the rounding leaves them as they are |
+| `not_in_copy` | Prices that stay because the product is newer than the copy |
+| `packs_left` | Packing codes with a price of their own that were not chosen, although their piece changes |
+
+`POST /price-list/changes` answers with the counts and `copy_id`: it first keeps a copy of all prices as they were.
 
 ### A copy in the shop
 
@@ -718,6 +795,7 @@ These are for the owner, except `GET /shops`.
 | `can_transfer` | On | Sending, counting and seeing transfers |
 | `can_enter_expenses` | On | Entering expenses |
 | `can_change_prices` | Off | Changing products, links and the price list |
+| `can_change_many_prices` | Off | Changing many prices at once, and keeping and bringing back copies of the price list. Needs `can_change_prices` too |
 | `can_type_prices` | Off | Selling at a price that is not listed |
 | `can_take_old_returns` | Off | Returns without a voucher, or from an older sale |
 | `can_see_all_vouchers` | Off | Vouchers made by others in the shop. Purchases and returns to suppliers also need `can_see_costs` |
