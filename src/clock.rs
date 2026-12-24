@@ -16,7 +16,9 @@ pub fn text(date: Date) -> String {
 }
 
 pub fn parse(value: &str) -> Option<Date> {
-    Date::parse(value, format_description!("[year]-[month]-[day]")).ok()
+    let date = Date::parse(value, format_description!("[year]-[month]-[day]")).ok()?;
+    // Years before that are written with a sign, and no shop needs them.
+    (date.year() >= 0).then_some(date)
 }
 
 /// First visible day when `days` business days, today included, are allowed.

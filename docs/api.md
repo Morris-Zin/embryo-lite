@@ -450,15 +450,15 @@ People are everyone who works in the shops. Most have no account. They move betw
 |---|---|
 | `GET /people` | Needs `can_manage_people`. Everyone in every shop. Only the owner gets `monthly_pay_cents` |
 | `POST /people` **key**, `PUT /people/{id}` | Owner. `name`, `shop_id`, `joined`, `monthly_pay_cents`, `active`. `PUT` needs all of them |
-| `POST /people/{id}/badge` | Needs `can_manage_people`. A new `badge`, to be printed as a QR code. It is told only once, and the old one stops working |
+| `POST /people/{id}/badge` | Needs `can_manage_people`. A new `badge`, to be printed as a QR code. It is told only once, and the old one stops working. Managers can do this for people who usually work in their shop |
 | `GET /shops/{id}/hours`, `PUT /shops/{id}/hours` | `start` and `end`, such as `08:00`, or both `null`. Only the owner changes them |
 | `POST /attendance/scan` **key** | Needs `can_record_attendance`. `action` is `come` or `leave`, with the scanned `badge`. Who has `can_manage_people` can send `person_id` instead |
 | `GET /attendance/waiting` | Needs `can_manage_people`, as all routes below. Who asked to leave. The owner sees every shop |
 | `POST /attendance/{id}/answer` | `allow`, `note` |
 | `GET /attendance?date=&shop_id=` | One day in one shop: who came there, and who usually works there and has no record. `status` is `here`, `asked`, `left`, `absent` or `none` |
-| `GET /people/{id}/attendance?from=&to=` | Every day of one person, each with its `events` |
+| `GET /people/{id}/attendance?from=&to=` | Every day of one person, each with its `events`. For someone who usually works elsewhere, a manager sees only the days in their own shop |
 | `POST /attendance/absences` **key** | `absences`, each with `person_id` and `dates`. A day that has a record keeps it |
-| `PUT /attendance` | Corrects a day: `person_id`, `date`, `shop_id`, `came_at`, `left_at`, `reason`. Both times `null` means absent |
+| `PUT /attendance` | Corrects a day: `person_id`, `date`, `shop_id`, `came_at`, `left_at`, `reason`. `left_at` can be until 06:00 of the next day. Both times `null` means absent |
 | `GET /attendance/summary?from=&to=&shop_id=` | For each person `present`, `absent`, `never_left` and `minutes` worked. Starts with this month |
 
 Times are in seconds since 1970, dates are the shops' days. Everyone has one record a day, in the shop where they came in. The answer to a scan has the `person`, the time `at`, and a `status`:
@@ -469,7 +469,7 @@ Times are in seconds since 1970, dates are the shops' days. Everyone has one rec
 | `already_here` | They came before. Nothing changed |
 | `asked` | It is within the hours of the shop where they scan, so a manager has to agree. Once one does, they have left at the time they asked |
 
-Whoever left cannot come back the same day (`already_left`). A manager corrects the record instead. Leaving without having come gives `not_here`, and an old or unknown badge `unknown_badge`.
+Whoever left cannot come back the same day (`already_left`). A manager corrects the record instead. Leaving without having come gives `not_here`, and an old or unknown badge `unknown_badge`. Until 06:00, whoever leaves ends the day before. Whoever asked to leave and stayed until the end of the working hours just scans again.
 
 ## Goods at the door
 
@@ -496,17 +496,19 @@ Compares receipts with bank statements. It never changes a voucher or a total. A
 | `GET /bank-accounts` | Where the money arrives |
 | `POST /bank-accounts` **key**, `PUT /bank-accounts/{id}` | Owner. `method_id` for a new one, `name`, and `since` and `until`, the first and last day on which customers paid into it |
 | `POST /bank-statements` **key** | `account_id`, `from_at` and `to_at`, the first and last second it covers, and `lines` of money that came in: `at`, `amount_cents`, `sender`, `reference`. Answers how many are `new` and `known`, and how many payments it `found` |
+| `GET /bank-statements?before_id=` | The statements that were added, newest first |
+| `POST /bank-statements/{id}/undo` | Owner. `reason`. For a statement of the wrong account. Its lines no longer count and their matches are undone. If a newer one covers some of the same time, that one has to go first (`newer_statement_first`) |
 | `POST /bank-matches/find?from=&to=` | Looks again, for payments that were entered after the statement |
-| `GET /bank-days?method_id=&from=&to=` | For each day how much was `found`, is `not_in_bank` and is `only_in_bank`, and whether it is `covered` |
+| `GET /bank-days?method_id=&from=&to=` | For each day how much was `found`, was `explained` by the owner, is `not_in_bank` and is `only_in_bank`, and whether it is `covered`. The method cannot be cash or the box |
 | `GET /bank-day?method_id=&date=&shop_id=` | One day's `payments`, those not found first, and the lines `only_in_bank` |
 | `GET /receipts/{id}/likely-lines` | Free lines of about the same amount, at most three days away |
 | `POST /bank-matches` **key** | Owner. `receipt_ids`, `line_ids`, `reason` |
 | `GET /bank-matches?before_id=` | Every match that was made, also the undone ones |
 | `POST /bank-matches/{id}/undo` | Owner. `reason` |
 
-A statement can be added twice or overlap another. Lines that say the same are one payment, unless one statement has them more than once. Send a long statement day by day, because a request can have 256 KB.
+A statement can be added twice or overlap another. Lines that say the same are one payment, unless one statement has them more than once. A statement can cover 62 days, but a request can have only 256 KB, so send a long one in parts.
 
-Payments are found by themselves when, on one day and for one method, there are as many payments of an amount as lines of that amount. Everything else is for the owner, who can match several payments with several lines. If the sums differ, or one side is empty, a `reason` is needed. A match the owner undid is not made again by itself. When a receipt is voided, its match is undone and the lines are free.
+Payments are found by themselves when, on one day and for one method, there are as many payments of an amount as lines of that amount. Everything else is for the owner, who can match several payments with several lines. If the sums differ, or one side is empty, a `reason` is needed, and the payments count as `explained` instead of `found`. A match the owner undid is not made again by itself. When a receipt is voided, its match is undone and the lines are free.
 
 `covered` is true once the statements of every account in use cover the whole day. Until then, do not call a payment missing: it may be in a statement that nobody has added yet.
 

@@ -3,7 +3,7 @@
 //! Only receipts and statement lines are compared. Nothing here changes a voucher or any
 //! total. A payment is found once it is in a match with the lines that brought it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -49,7 +49,8 @@ pub async fn accounts(State(app): State<App>, session: Session) -> ApiResult<Jso
         .read(|db| {
             let rows: Vec<Value> = db.query(
                 "SELECT a.id, a.method_id, m.name AS method, a.name, a.since, a.until,
-                        (SELECT MAX(to_at) FROM bank_imports WHERE account_id = a.id) AS known_to
+                        (SELECT MAX(to_at) FROM bank_imports
+                         WHERE account_id = a.id AND undone_by IS NULL) AS known_to
                  FROM bank_accounts a JOIN payment_methods m ON m.id = a.method_id
                  ORDER BY a.method_id, a.id",
                 (),
@@ -221,6 +222,9 @@ pub async fn add_statement(
         // One that says it covers tomorrow would make tomorrow's payments look lost.
         return Err(ApiError::invalid("invalid_time"));
     }
+    if input.to_at - input.from_at >= MOST_DAYS * DAY {
+        return Err(ApiError::invalid("too_long"));
+    }
     let columns = columns(&input)?;
     post_once(
         &app,
@@ -231,14 +235,26 @@ pub async fn add_statement(
         move |db, session| {
             session.require(Right::CheckBank)?;
             lock::bank(db)?;
+            let id = db.insert(
+                "INSERT INTO bank_imports (account_id, from_at, to_at, user_id, created_at)
+                 VALUES ($1, $2, $3, $4, $5) RETURNING id",
+                [
+                    input.account_id,
+                    input.from_at,
+                    input.to_at,
+                    session.user_id,
+                    clock::now(),
+                ],
+            )?;
             let new = db.execute(
                 "INSERT INTO bank_lines (account_id, at, business_date, amount_cents, sender,
-                                     reference, mark, nth)
-             SELECT $1, at, day::DATE, amount, sender, reference, mark, nth
-             FROM UNNEST($2::BIGINT[], $3::TEXT[], $4::BIGINT[], $5::TEXT[], $6::TEXT[],
-                         $7::TEXT[], $8::BIGINT[])
-                  AS t(at, day, amount, sender, reference, mark, nth)
-             ON CONFLICT DO NOTHING",
+                                         reference, mark, nth, import_id)
+                 SELECT $1, at, day::DATE, amount, sender, reference, mark, nth, $9
+                 FROM UNNEST($2::BIGINT[], $3::TEXT[], $4::BIGINT[], $5::TEXT[], $6::TEXT[],
+                             $7::TEXT[], $8::BIGINT[])
+                      AS t(at, day, amount, sender, reference, mark, nth)
+                 ON CONFLICT (account_id, mark, nth) DO UPDATE SET import_id = excluded.import_id
+                     WHERE bank_lines.import_id IS NULL",
                 params![
                     input.account_id,
                     columns.at,
@@ -247,18 +263,8 @@ pub async fn add_statement(
                     columns.senders,
                     columns.references,
                     columns.marks,
-                    columns.nth
-                ],
-            )?;
-            let id = db.insert(
-                "INSERT INTO bank_imports (account_id, from_at, to_at, user_id, created_at)
-             VALUES ($1, $2, $3, $4, $5) RETURNING id",
-                [
-                    input.account_id,
-                    input.from_at,
-                    input.to_at,
-                    session.user_id,
-                    clock::now(),
+                    columns.nth,
+                    id
                 ],
             )?;
             let (from, to) = (day_of(input.from_at)?, day_of(input.to_at)?);
@@ -272,6 +278,98 @@ pub async fn add_statement(
         },
     )
     .await
+}
+
+/// The newest statements, to take back one that was added by mistake.
+pub async fn statements(
+    State(app): State<App>,
+    session: Session,
+    Query(page): Query<Page>,
+) -> ApiResult<Json<Value>> {
+    session.require(Right::CheckBank)?;
+    app.db
+        .read(move |db| {
+            let rows: Vec<Value> = db.query(
+                "SELECT i.id, i.account_id, a.name AS account, i.from_at, i.to_at,
+                        u.username AS entered_by, i.created_at, d.username AS undone_by,
+                        i.undone_reason
+                 FROM bank_imports i JOIN bank_accounts a ON a.id = i.account_id
+                 JOIN users u ON u.id = i.user_id LEFT JOIN users d ON d.id = i.undone_by
+                 WHERE i.id < $1 ORDER BY i.id DESC LIMIT 100",
+                [page.before_id.unwrap_or(i64::MAX)],
+                object,
+            )?;
+            Ok(Json(json!(rows)))
+        })
+        .await
+}
+
+/// Takes a statement back, for example because it was added to the wrong account. The lines
+/// it brought no longer count, and their matches are undone.
+pub async fn undo_statement(
+    State(app): State<App>,
+    session: Session,
+    Path(id): Path<i64>,
+    Json(input): Json<Undo>,
+) -> ApiResult<Json<Value>> {
+    session.require_owner()?;
+    let reason = required(&input.reason, "reason_required")?;
+    app.write_as(session, move |db, session| {
+        lock::bank(db)?;
+        let undone: bool = db
+            .query_opt(
+                "SELECT undone_by IS NOT NULL FROM bank_imports WHERE id = $1",
+                [id],
+                |row| row.get(0),
+            )?
+            .ok_or_else(ApiError::not_found)?;
+        if undone {
+            return Err(ApiError::conflict("already_undone"));
+        }
+        // A newer one of the same time also has these lines, and only counted them as known.
+        let shared = db.exists(
+            "SELECT 1 FROM bank_imports old JOIN bank_imports new
+                 ON new.account_id = old.account_id AND new.id > old.id AND new.undone_by IS NULL
+                    AND new.from_at <= old.to_at AND new.to_at >= old.from_at
+             WHERE old.id = $1",
+            [id],
+        )?;
+        if shared {
+            return Err(ApiError::conflict("newer_statement_first"));
+        }
+        let matches: Vec<i64> = db.query(
+            "SELECT DISTINCT i.match_id FROM bank_match_items i JOIN bank_lines l ON l.id = i.line_id
+             WHERE i.active AND l.import_id = $1 ORDER BY 1",
+            [id],
+            |row| row.get(0),
+        )?;
+        // Nobody said that these do not belong together, so they can be found again.
+        end_matches(db, None, &matches, "statement_undone")?;
+        db.execute(
+            "UPDATE bank_lines SET import_id = NULL WHERE import_id = $1",
+            [id],
+        )?;
+        db.execute(
+            "UPDATE bank_imports SET undone_by = $2, undone_reason = $3 WHERE id = $1",
+            params![id, session.user_id, reason],
+        )?;
+        Ok(Json(json!({ "id": id })))
+    })
+    .await
+}
+
+/// Undoes those of these matches that still hold, and gives how many.
+fn end_matches(db: &Connection, user: Option<i64>, ids: &[i64], reason: &str) -> ApiResult<u64> {
+    let ended = db.execute(
+        "UPDATE bank_matches SET undone_at = $2, undone_by = $3, undone_reason = $4
+         WHERE id = ANY($1) AND undone_at IS NULL",
+        params![ids, clock::now(), user, reason],
+    )?;
+    db.execute(
+        "UPDATE bank_match_items SET active = false WHERE match_id = ANY($1) AND active",
+        params![ids],
+    )?;
+    Ok(ended)
 }
 
 #[derive(Deserialize)]
@@ -292,8 +390,8 @@ impl When {
             Some(text) => clock::parse(text).ok_or_else(|| ApiError::invalid("invalid_date")),
         };
         let to = day(&self.to, today)?;
-        let from = day(&self.from, to - Duration::days(6))?;
-        if !(0..MOST_DAYS).contains(&(to - from).whole_days()) {
+        let from = day(&self.from, to.saturating_sub(Duration::days(6)))?;
+        if from.year() < 1 || !(0..MOST_DAYS).contains(&(to - from).whole_days()) {
             return Err(ApiError::invalid("invalid_date"));
         }
         Ok((from, to))
@@ -332,31 +430,56 @@ fn find(db: &Connection, from: &str, to: &str) -> ApiResult<usize> {
                AND NOT EXISTS (SELECT 1 FROM bank_match_items i WHERE i.receipt_id = r.id AND i.active)
              GROUP BY 1, 2, 3
          ), came AS (
-             SELECT a.method_id, l.business_date, l.amount_cents, ARRAY_AGG(l.id ORDER BY l.id) AS ids
-             FROM bank_lines l JOIN bank_accounts a ON a.id = l.account_id
+             SELECT l.method_id, l.business_date, l.amount_cents, ARRAY_AGG(l.id ORDER BY l.id) AS ids
+             FROM bank_money l
              WHERE l.business_date BETWEEN $1 AND $2
                AND NOT EXISTS (SELECT 1 FROM bank_match_items i WHERE i.line_id = l.id AND i.active)
              GROUP BY 1, 2, 3
          )
          SELECT p.ids, c.ids FROM paid p JOIN came c USING (method_id, business_date, amount_cents)
          WHERE CARDINALITY(p.ids) = CARDINALITY(c.ids) AND CARDINALITY(p.ids) <= $3
-           AND NOT EXISTS (
-               SELECT 1 FROM bank_matches m
-               JOIN bank_match_items r ON r.match_id = m.id AND r.receipt_id = ANY(p.ids)
-               JOIN bank_match_items l ON l.match_id = m.id AND l.line_id = ANY(c.ids)
-               WHERE m.undone_by IS NOT NULL)
          ORDER BY p.ids",
         params![from, to, MOST_ITEMS as i64 / 2],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    let apart: Vec<(i64, i64)> = db.query(
+        "SELECT p.receipt_id, l.line_id FROM bank_matches m
+         JOIN bank_match_items p ON p.match_id = m.id AND p.receipt_id IS NOT NULL
+         JOIN bank_match_items l ON l.match_id = m.id AND l.line_id IS NOT NULL
+         WHERE m.undone_by IS NOT NULL",
+        (),
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let apart = Apart::new(apart);
     let mut found = 0;
     for (receipts, lines) in pairs {
+        if apart.any(&receipts, &lines) {
+            continue;
+        }
         if hold(db, &receipts)?.len() == receipts.len() {
             found += receipts.len();
             save_match(db, "exact", None, None, &receipts, &lines)?;
         }
     }
     Ok(found)
+}
+
+/// Payments and lines that somebody said do not belong together.
+struct Apart(HashMap<i64, HashSet<i64>>);
+
+impl Apart {
+    fn new(pairs: Vec<(i64, i64)>) -> Self {
+        let mut apart = Self(HashMap::new());
+        for (receipt, line) in pairs {
+            apart.0.entry(receipt).or_default().insert(line);
+        }
+        apart
+    }
+
+    fn any(&self, receipts: &[i64], lines: &[i64]) -> bool {
+        let mut known = receipts.iter().filter_map(|receipt| self.0.get(receipt));
+        known.any(|apart| lines.iter().any(|line| apart.contains(line)))
+    }
 }
 
 /// A payment that is being compared.
@@ -441,8 +564,7 @@ pub async fn match_by_hand(
             lock::bank(db)?;
             let payments = hold(db, &input.receipt_ids)?;
             let lines: Vec<Payment> = db.query(
-                "SELECT l.amount_cents, a.method_id FROM bank_lines l
-             JOIN bank_accounts a ON a.id = l.account_id WHERE l.id = ANY($1)",
+                "SELECT amount_cents, method_id FROM bank_money WHERE id = ANY($1)",
                 params![input.line_ids],
                 |row| {
                     Ok(Payment {
@@ -508,21 +630,12 @@ pub async fn undo_match(
     let reason = required(&input.reason, "reason_required")?;
     app.write_as(session, move |db, session| {
         lock::bank(db)?;
-        let changed = db.execute(
-            "UPDATE bank_matches SET undone_at = $2, undone_by = $3, undone_reason = $4
-             WHERE id = $1 AND undone_at IS NULL",
-            params![id, clock::now(), session.user_id, reason],
-        )?;
-        if changed == 0 {
+        if end_matches(db, Some(session.user_id), &[id], &reason)? == 0 {
             return match db.exists("SELECT 1 FROM bank_matches WHERE id = $1", [id])? {
                 true => Err(ApiError::conflict("already_undone")),
                 false => Err(ApiError::not_found()),
             };
         }
-        db.execute(
-            "UPDATE bank_match_items SET active = false WHERE match_id = $1",
-            [id],
-        )?;
         Ok(Json(json!({ "id": id })))
     })
     .await
@@ -552,7 +665,8 @@ impl Coverage {
         for (id, since, until) in accounts {
             let periods = db.query(
                 "SELECT from_at, to_at FROM bank_imports
-                 WHERE account_id = $1 AND to_at >= $2 AND from_at < $3 ORDER BY from_at",
+                 WHERE account_id = $1 AND to_at >= $2 AND from_at < $3 AND undone_by IS NULL
+                 ORDER BY from_at",
                 [id, start_of(from), start_of(to) + DAY],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
@@ -589,6 +703,16 @@ fn covers(periods: &[(i64, i64)], start: i64) -> bool {
     next >= start + DAY
 }
 
+/// The way of paying that was asked for. What the drawers took in cash is not shown here.
+fn electronic(db: &Connection, method: Option<i64>) -> ApiResult<i64> {
+    let method = method.ok_or_else(|| ApiError::invalid("invalid_request"))?;
+    let known = "SELECT 1 FROM payment_methods WHERE id = $1 AND NOT cash AND NOT box";
+    match db.exists(known, [method])? {
+        true => Ok(method),
+        false => Err(ApiError::invalid("unknown_reference")),
+    }
+}
+
 /// What matches of some days look like, for one way of paying.
 pub async fn days(
     State(app): State<App>,
@@ -597,35 +721,37 @@ pub async fn days(
 ) -> ApiResult<Json<Value>> {
     session.require(Right::CheckBank)?;
     let (from, to) = when.range()?;
-    let method = when
-        .method_id
-        .ok_or_else(|| ApiError::invalid("invalid_request"))?;
     app.db
         .read(move |db| {
+            let method = electronic(db, when.method_id)?;
             let coverage = Coverage::load(db, method, from, to)?;
             let mut rows: Vec<Value> = db.query(
                 "SELECT day AS date,
-                        COUNT(*) FILTER (WHERE paid AND found) AS found,
-                        COALESCE(SUM(amount_cents) FILTER (WHERE paid AND found), 0) AS found_cents,
-                        COUNT(*) FILTER (WHERE paid AND NOT found) AS not_in_bank,
-                        COALESCE(SUM(amount_cents) FILTER (WHERE paid AND NOT found), 0)
+                        COUNT(*) FILTER (WHERE paid AND kind <> 'explained') AS found,
+                        COALESCE(SUM(amount_cents) FILTER (WHERE paid AND kind <> 'explained'), 0)
+                            AS found_cents,
+                        COUNT(*) FILTER (WHERE paid AND kind = 'explained') AS explained,
+                        COALESCE(SUM(amount_cents) FILTER (WHERE paid AND kind = 'explained'), 0)
+                            AS explained_cents,
+                        COUNT(*) FILTER (WHERE paid AND kind IS NULL) AS not_in_bank,
+                        COALESCE(SUM(amount_cents) FILTER (WHERE paid AND kind IS NULL), 0)
                             AS not_in_bank_cents,
-                        COUNT(*) FILTER (WHERE NOT paid AND NOT found) AS only_in_bank,
-                        COALESCE(SUM(amount_cents) FILTER (WHERE NOT paid AND NOT found), 0)
+                        COUNT(*) FILTER (WHERE NOT paid AND kind IS NULL) AS only_in_bank,
+                        COALESCE(SUM(amount_cents) FILTER (WHERE NOT paid AND kind IS NULL), 0)
                             AS only_in_bank_cents
                  FROM (
-                     SELECT r.business_date AS day, true AS paid, r.amount_cents,
-                            EXISTS (SELECT 1 FROM bank_match_items i
-                                    WHERE i.receipt_id = r.id AND i.active) AS found
+                     SELECT r.business_date AS day, true AS paid, r.amount_cents, m.kind
                      FROM receipts r
+                     LEFT JOIN bank_match_items i ON i.receipt_id = r.id AND i.active
+                     LEFT JOIN bank_matches m ON m.id = i.match_id
                      WHERE r.shop_id = ANY(ARRAY(SELECT id FROM shops)) AND r.method_id = $1
                        AND r.business_date BETWEEN $2 AND $3 AND NOT r.voided
                      UNION ALL
-                     SELECT l.business_date, false, l.amount_cents,
-                            EXISTS (SELECT 1 FROM bank_match_items i
-                                    WHERE i.line_id = l.id AND i.active)
-                     FROM bank_lines l JOIN bank_accounts a ON a.id = l.account_id
-                     WHERE a.method_id = $1 AND l.business_date BETWEEN $2 AND $3
+                     SELECT l.business_date, false, l.amount_cents, m.kind
+                     FROM bank_money l
+                     LEFT JOIN bank_match_items i ON i.line_id = l.id AND i.active
+                     LEFT JOIN bank_matches m ON m.id = i.match_id
+                     WHERE l.method_id = $1 AND l.business_date BETWEEN $2 AND $3
                  ) both_sides
                  GROUP BY day ORDER BY day DESC",
                 params![method, clock::text(from), clock::text(to)],
@@ -647,11 +773,9 @@ pub async fn day(
     Query(when): Query<When>,
 ) -> ApiResult<Json<Value>> {
     session.require(Right::CheckBank)?;
-    let method = when
-        .method_id
-        .ok_or_else(|| ApiError::invalid("invalid_request"))?;
     app.db
         .read(move |db| {
+            let method = electronic(db, when.method_id)?;
             let date = checked_date(when.date.as_deref(), clock::text(clock::today()))?;
             let day = clock::parse(&date).ok_or_else(|| ApiError::invalid("invalid_date"))?;
             let payments: Vec<Value> = db.query(
@@ -671,9 +795,9 @@ pub async fn day(
                 object,
             )?;
             let lines: Vec<Value> = db.query(
-                "SELECT l.id, a.name AS account, l.at, l.amount_cents, l.sender, l.reference
-                 FROM bank_lines l JOIN bank_accounts a ON a.id = l.account_id
-                 WHERE a.method_id = $1 AND l.business_date = $2
+                "SELECT l.id, l.account, l.at, l.amount_cents, l.sender, l.reference
+                 FROM bank_money l
+                 WHERE l.method_id = $1 AND l.business_date = $2
                    AND NOT EXISTS (SELECT 1 FROM bank_match_items i
                                    WHERE i.line_id = l.id AND i.active)
                  ORDER BY l.amount_cents DESC, l.id",
@@ -701,10 +825,9 @@ pub async fn likely(
     app.db
         .read(move |db| {
             let rows: Vec<Value> = db.query(
-                "SELECT l.id, a.name AS account, l.business_date AS date, l.at, l.amount_cents,
+                "SELECT l.id, l.account, l.business_date AS date, l.at, l.amount_cents,
                         l.amount_cents - r.amount_cents AS difference_cents, l.sender, l.reference
-                 FROM receipts r JOIN bank_accounts a ON a.method_id = r.method_id
-                 JOIN bank_lines l ON l.account_id = a.id
+                 FROM receipts r JOIN bank_money l ON l.method_id = r.method_id
                       AND l.business_date BETWEEN r.business_date - 3 AND r.business_date + 3
                  WHERE r.id = $1 AND NOT r.voided
                    AND ABS(l.amount_cents - r.amount_cents) <= GREATEST(50000, r.amount_cents / 100)

@@ -3,6 +3,7 @@
 mod common;
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -234,6 +235,87 @@ async fn leaving_during_working_hours_waits_for_a_manager() {
     assert_eq!(events[2]["note"], "Still busy");
 }
 
+/// Seconds since 1970 of a time on 6 January 2026 in the shops.
+fn january_6(hour: i64) -> i64 {
+    JANUARY_6 + hour * 60 * 60
+}
+
+#[tokio::test]
+async fn whoever_asked_and_then_stayed_until_the_end_has_left() {
+    let t = Shops::open().await;
+    let (_, badge) = t.person("May", t.a).await;
+    t.always_working(t.a).await;
+    // Hours can be entered twice.
+    t.always_working(t.a).await;
+    t.post(SCAN, &t.till_a, come(&badge)).await;
+    let asked = t.post(SCAN, &t.till_a, leave(&badge)).await;
+    assert_eq!(asked["status"], "asked");
+    let none = json!({ "start": null, "end": null });
+    let hours = format!("/shops/{}/hours", t.a);
+    t.ok("PUT", &hours, &t.owner, none).await;
+    let left = t.post(SCAN, &t.till_a, leave(&badge)).await;
+    assert_eq!(left["status"], "left");
+    assert_eq!(t.get("/attendance/waiting", &t.owner).await, json!([]));
+}
+
+#[tokio::test]
+async fn whoever_works_past_midnight_ends_the_day_before() {
+    let t = Shops::open().await;
+    let (may, badge) = t.person("May", t.a).await;
+    t.post(SCAN, &t.till_a, come(&badge)).await;
+    t.db.run("UPDATE attendance SET came_at = came_at - 86400, business_date = business_date - 1");
+    // This depends on when the test runs: only the night still belongs to the day before.
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let now = (now.as_secs() as i64 - JANUARY_6) % DAY;
+    match now < 6 * 60 * 60 {
+        true => assert_eq!(
+            t.post(SCAN, &t.till_a, leave(&badge)).await["status"],
+            "left"
+        ),
+        false => {
+            t.refused("POST", SCAN, &t.till_a, leave(&badge), "not_here")
+                .await
+        }
+    }
+
+    let correction = |came: i64, left: i64| {
+        json!({ "person_id": may, "date": "2026-01-06", "shop_id": t.a,
+                "came_at": january_6(came), "left_at": january_6(left), "reason": "Forgot" })
+    };
+    for (came, left) in [(9, 31), (-1, 17), (25, 26)] {
+        let wrong = correction(came, left);
+        t.refused("PUT", "/attendance", &t.owner, wrong, "invalid_time")
+            .await;
+    }
+    t.ok("PUT", "/attendance", &t.owner, correction(20, 26))
+        .await;
+    // Seconds that do not make a whole minute are left out of the sum.
+    t.db.run("UPDATE attendance SET left_at = left_at + 59 WHERE business_date = '2026-01-06'");
+    let sum = "/attendance/summary?from=2026-01-06&to=2026-01-06";
+    let sum = t.get(&format!("{sum}&shop_id={}", t.a), &t.owner).await;
+    assert_eq!(sum["people"][0]["minutes"], 6 * 60);
+}
+
+#[tokio::test]
+async fn a_manager_reaches_only_the_people_of_their_shop() {
+    let t = Shops::open().await;
+    let (may, badge) = t.person("May", t.a).await;
+    let own = t.staff("manager-a", t.a, &["can_manage_people"]).await;
+    let other = t.staff("manager-b", t.b, &["can_manage_people"]).await;
+    let new_badge = format!("/people/{may}/badge");
+    t.refused("POST", &new_badge, &other, Value::Null, "not_found")
+        .await;
+    t.post(SCAN, &t.till_a, come(&badge)).await;
+    let days = format!("/people/{may}/attendance");
+    assert_eq!(t.get(&days, &other).await, json!([]));
+    assert_eq!(t.get(&days, &own).await.as_array().unwrap().len(), 1);
+    // A day in shop B is for the manager there as well.
+    t.db.run(&format!("UPDATE attendance SET shop_id = {}", t.b));
+    assert_eq!(t.get(&days, &other).await.as_array().unwrap().len(), 1);
+    assert_eq!(t.get(&days, &own).await.as_array().unwrap().len(), 1);
+    t.post(&new_badge, &own, Value::Null).await;
+}
+
 #[tokio::test]
 async fn two_scans_at_once_make_one_record() {
     let t = Shops::open().await;
@@ -423,6 +505,20 @@ async fn the_small_box_is_filled_from_the_drawer_and_pays_small_expenses() {
     assert_eq!(in_box().await, [470_000, 500_000, 30_000]);
     assert_eq!(drawer().await, -500_000);
 
+    // A box that is no longer used can only be emptied.
+    let off = json!({ "name": "Small box", "active": false });
+    let path = format!("/payment-methods/{method}");
+    t.ok("PUT", &path, &t.owner, off).await;
+    t.refused("POST", "/cash-moves", &keeper, fill(1), "no_box")
+        .await;
+    let rest = json!({ "direction": "in", "amount_cents": 470_000, "box": true });
+    let rest = id(&t.post("/cash-moves", &keeper, rest).await);
+    let reason = json!({ "reason": "Still in use" });
+    t.post(&format!("/cash-moves/{rest}/void"), &t.owner, reason)
+        .await;
+    let on = json!({ "name": "Small box", "active": true });
+    t.ok("PUT", &path, &t.owner, on).await;
+
     // Shop B has a box of its own, and customers cannot pay into any.
     assert_eq!(t.get("/box", &t.till_b).await["balance_cents"], 0);
     let to_shop = json!({ "direction": "out", "amount_cents": 1, "box": true,
@@ -521,6 +617,13 @@ async fn an_arrival_stays_open_until_its_purchase_is_entered() {
     t.post(&format!("/purchases/{second}/void"), &t.owner, reason)
         .await;
     assert_eq!(t.statuses(open, &t.till_a).await, ["open"]);
+    // It is not tied to the undone purchase any more, so it can be cancelled.
+    t.post(
+        &format!("/arrivals/{arrival}/cancel"),
+        &t.till_a,
+        json!({ "reason": "Sent back" }),
+    )
+    .await;
     // Nothing here moved stock beside the purchases.
     let stock = t.get(&format!("/products/{pen}/stock"), &t.owner).await;
     assert_eq!(stock[0]["qty"], 0);
@@ -796,7 +899,15 @@ async fn the_owner_matches_what_differs_and_says_why() {
     assert_eq!(made["difference_cents"], -160);
     t.refused("POST", path, &t.owner, fee, "already_matched")
         .await;
-    assert_eq!(w.counts().await[..2], [1, 0]);
+    // What was explained did not all come in, so it does not count as found.
+    assert_eq!(w.counts().await[..2], [0, 0]);
+    let days = format!(
+        "/bank-days?method_id={}&from=2026-01-06&to=2026-01-06",
+        w.method
+    );
+    let days = t.get(&days, &w.checker).await;
+    assert_eq!(days[0]["explained"], 1);
+    assert_eq!(days[0]["explained_cents"], 50_000);
 
     let undo = format!("/bank-matches/{}/undo", made["id"]);
     let reason = json!({ "reason": "Someone else's" });
@@ -885,6 +996,7 @@ async fn a_statement_cannot_promise_more_than_it_shows() {
         (w.statement(0, 10, &[(1, 0)]), "invalid_amount"),
         (w.statement(10, 0, &[]), "invalid_time"),
         (w.statement(0, 400 * 365 * DAY, &[]), "invalid_time"),
+        (w.statement(0, 62 * DAY, &[]), "too_long"),
     ] {
         t.refused("POST", "/bank-statements", &w.checker, wrong, code)
             .await;
@@ -895,4 +1007,98 @@ async fn a_statement_cannot_promise_more_than_it_shows() {
     let day = format!("/bank-day?method_id={}", w.method);
     t.refused("GET", &day, &t.till_a, Value::Null, "forbidden")
         .await;
+}
+
+#[tokio::test]
+async fn whoever_checks_the_bank_does_not_see_the_drawers() {
+    let w = Wallet::open().await;
+    let small_box = json!({ "name": "Small box", "box": true });
+    w.t.post("/payment-methods", &w.t.owner, small_box).await;
+    let methods = "SELECT id FROM payment_methods WHERE cash OR box";
+    let methods = w.t.db.query(methods, |row| row.get::<_, i64>(0));
+    assert_eq!(methods.len(), 2);
+    for method in methods {
+        for view in ["bank-day", "bank-days"] {
+            let path = format!("/{view}?method_id={method}");
+            w.t.refused("GET", &path, &w.checker, Value::Null, "unknown_reference")
+                .await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn days_that_no_calendar_has_are_refused() {
+    let w = Wallet::open().await;
+    for days in ["to=-9999-01-01", "from=-9999-01-01", "to=0000-01-01"] {
+        let path = format!("/bank-days?method_id={}&{days}", w.method);
+        w.t.refused("GET", &path, &w.checker, Value::Null, "invalid_date")
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn a_statement_of_the_wrong_account_can_be_taken_back() {
+    let w = Wallet::open().await;
+    let t = &w.t;
+    w.paid(&t.till_a, 1).await;
+    let whole = w.statement(0, DAY - 1, &[(1, 10_000), (2, 30_000)]);
+    assert_eq!(w.add(whole.clone()).await, [2, 0, 1]);
+    let newest = async || id(&t.get("/bank-statements", &w.checker).await[0]);
+    let first = newest().await;
+    assert_eq!(w.add(whole.clone()).await, [0, 2, 0]);
+    let second = newest().await;
+
+    let undo = |statement: i64| format!("/bank-statements/{statement}/undo");
+    let reason = json!({ "reason": "Wrong account" });
+    t.refused(
+        "POST",
+        &undo(first),
+        &w.checker,
+        reason.clone(),
+        "forbidden",
+    )
+    .await;
+    // The newer one relies on the lines of the first.
+    let code = "newer_statement_first";
+    t.refused("POST", &undo(first), &t.owner, reason.clone(), code)
+        .await;
+    t.post(&undo(second), &t.owner, reason.clone()).await;
+    assert_eq!(w.counts().await, [1, 0, 1]);
+    assert_eq!(w.day().await["covered"], true);
+    t.post(&undo(first), &t.owner, reason.clone()).await;
+    assert_eq!(w.counts().await, [0, 1, 0]);
+    let day = w.day().await;
+    assert_eq!(day["covered"], false);
+    assert_eq!(day["only_in_bank"], json!([]));
+    let accounts = t.get("/bank-accounts", &w.checker).await;
+    assert_eq!(accounts[0]["known_to"], Value::Null);
+    let gone = json!({ "receipt_ids": [], "line_ids": w.lines(), "reason": "x" });
+    t.refused("POST", "/bank-matches", &t.owner, gone, "unknown_reference")
+        .await;
+    let again = reason.clone();
+    t.refused("POST", &undo(first), &t.owner, again, "already_undone")
+        .await;
+    t.refused("POST", &undo(999), &t.owner, reason, "not_found")
+        .await;
+
+    // Added again, its lines count again.
+    assert_eq!(w.add(whole).await, [2, 0, 1]);
+    assert_eq!(w.day().await["covered"], true);
+}
+
+#[tokio::test]
+async fn why_the_owner_undid_a_match_is_kept_when_its_payment_is_undone() {
+    let w = Wallet::open().await;
+    let t = &w.t;
+    let payment = w.paid(&t.till_a, 1).await;
+    w.add(w.statement(0, DAY - 1, &[(1, 10_000)])).await;
+    let made = t.get("/bank-matches", &t.owner).await[0]["id"].clone();
+    let undo = format!("/bank-matches/{made}/undo");
+    t.post(&undo, &t.owner, json!({ "reason": "Another customer" }))
+        .await;
+    let void = format!("/receipts/{payment}/void");
+    t.post(&void, &t.owner, json!({ "reason": "Entered twice" }))
+        .await;
+    let kept = t.get("/bank-matches", &t.owner).await[0]["undone_reason"].clone();
+    assert_eq!(kept, "Another customer");
 }

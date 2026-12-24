@@ -200,7 +200,10 @@ pub async fn move_cash(
             if input.other_shop_id.is_some() {
                 return Err(ApiError::invalid("invalid_request"));
             }
-            if !db.exists("SELECT 1 FROM payment_methods WHERE box AND active", ())? {
+            // What is left in a box that is no longer used can still go back.
+            let back = matches!(input.direction, Direction::In);
+            let usable = "SELECT 1 FROM payment_methods WHERE box AND (active OR $1)";
+            if !db.exists(usable, [back])? {
                 return Err(ApiError::invalid("no_box"));
             }
         }

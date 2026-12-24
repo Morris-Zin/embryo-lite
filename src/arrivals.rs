@@ -144,20 +144,23 @@ pub async fn arrivals(
         .read(move |db| {
             let shop = session.readable_shop(filter.shop_id)?;
             let (from, to) = filter.days(db, &session, shop)?;
-            let rows: Vec<Value> = db.query(
+            let open = match filter.open {
+                true => "purchase_id IS NULL AND cancelled_reason IS NULL AND status = 'open'",
+                false => "true",
+            };
+            let sql = format!(
                 "SELECT * FROM (
                      SELECT a.id, a.business_date AS date, a.created_at, u.username AS entered_by,
                             a.supplier_id, COALESCE(s.name, a.supplier_name) AS supplier,
                             a.transfer_id, t.number AS transfer, f.name AS from_shop,
                             p.name AS brought_by, a.photo, a.note, a.cancelled_reason,
-                            CASE WHEN v.voided THEN NULL ELSE v.id END AS purchase_id,
-                            CASE WHEN v.voided THEN NULL ELSE v.number END AS purchase,
+                            a.purchase_id, v.number AS purchase,
                             CASE WHEN a.cancelled_reason IS NOT NULL THEN 'cancelled'
                                  WHEN a.transfer_id IS NOT NULL THEN
                                      CASE WHEN EXISTS (SELECT 1 FROM transfer_lines l
                                               WHERE l.transfer_id = t.id AND l.counted_qty IS NULL)
                                           THEN 'open' ELSE 'done' END
-                                 WHEN v.id IS NULL OR v.voided THEN 'open'
+                                 WHEN a.purchase_id IS NULL THEN 'open'
                                  ELSE 'done' END AS status
                      FROM arrivals a JOIN users u ON u.id = a.user_id
                      LEFT JOIN suppliers s ON s.id = a.supplier_id
@@ -167,17 +170,10 @@ pub async fn arrivals(
                      LEFT JOIN purchases v ON v.id = a.purchase_id
                      WHERE a.shop_id = $1 AND a.business_date BETWEEN $2 AND $3 AND a.id < $4
                  ) found
-                 WHERE NOT $5 OR status = 'open'
-                 ORDER BY id DESC LIMIT 100",
-                params![
-                    shop,
-                    from,
-                    to,
-                    filter.before_id.unwrap_or(i64::MAX),
-                    filter.open
-                ],
-                object,
-            )?;
+                 WHERE {open} ORDER BY id DESC LIMIT 100"
+            );
+            let before = filter.before_id.unwrap_or(i64::MAX);
+            let rows: Vec<Value> = db.query(&sql, params![shop, from, to, before], object)?;
             Ok(Json(json!(rows)))
         })
         .await
@@ -199,6 +195,10 @@ pub async fn entered(
 ) -> ApiResult<Json<Value>> {
     app.write_as(session, move |db, session| {
         session.require(Right::Purchase)?;
+        if let Some(purchase) = input.purchase_id {
+            // It may be corrected right now. A correction takes the purchase first, too.
+            lock::row(db, "purchases", purchase)?;
+        }
         let shop = in_shop(db, session, "arrivals", id)?;
         let known = match input.purchase_id {
             None => true,
@@ -355,7 +355,11 @@ pub async fn owed(
         .read(move |db| {
             let shop = session.readable_shop(filter.shop_id)?;
             let (from, to) = filter.days(db, &session, shop)?;
-            let rows: Vec<Value> = db.query(
+            let open = match filter.open {
+                true => "o.delivered_at IS NULL AND o.cancelled_reason IS NULL",
+                false => "true",
+            };
+            let sql = format!(
                 "SELECT o.id, o.business_date AS date, o.created_at, u.username AS entered_by,
                         o.customer_id, c.name AS customer, c.phone, c.address, o.sale_id,
                         s.number AS sale, o.note, o.photo, o.receipt_back, o.delivered_at,
@@ -366,17 +370,11 @@ pub async fn owed(
                  JOIN customers c ON c.id = o.customer_id LEFT JOIN sales s ON s.id = o.sale_id
                  LEFT JOIN users d ON d.id = o.delivered_by
                  WHERE o.shop_id = $1 AND o.business_date BETWEEN $2 AND $3 AND o.id < $4
-                   AND (NOT $5 OR (o.delivered_at IS NULL AND o.cancelled_reason IS NULL))
-                 ORDER BY o.id DESC LIMIT 100",
-                params![
-                    shop,
-                    from,
-                    to,
-                    filter.before_id.unwrap_or(i64::MAX),
-                    filter.open
-                ],
-                object,
-            )?;
+                   AND {open}
+                 ORDER BY o.id DESC LIMIT 100"
+            );
+            let before = filter.before_id.unwrap_or(i64::MAX);
+            let rows: Vec<Value> = db.query(&sql, params![shop, from, to, before], object)?;
             Ok(Json(json!(rows)))
         })
         .await

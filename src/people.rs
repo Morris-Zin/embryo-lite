@@ -28,6 +28,8 @@ use crate::vouchers::{parse, post_once, require_all};
 
 /// Days that one question about attendance may cover.
 const MOST_DAYS: i64 = 366;
+/// Until this minute of the day, whoever leaves still ends the day before.
+const NIGHT_ENDS: i64 = 6 * 60;
 /// Absences that can be written down at once.
 const MOST_ABSENCES: usize = 10_000;
 
@@ -156,8 +158,9 @@ pub async fn new_badge(
     app.write_as(session, move |db, session| {
         session.require(Right::ManagePeople)?;
         let changed = db.execute(
-            "UPDATE people SET badge_hash = $2 WHERE id = $1 AND active",
-            params![id, hash],
+            "UPDATE people SET badge_hash = $2
+             WHERE id = $1 AND active AND ($3::BIGINT IS NULL OR shop_id = $3)",
+            params![id, hash, only_shop(session)?],
         )?;
         if changed == 0 {
             return Err(ApiError::not_found());
@@ -166,6 +169,14 @@ pub async fn new_badge(
     })
     .await?;
     Ok(Json(json!({ "badge": badge })))
+}
+
+/// The shop a manager is limited to. The owner is not.
+fn only_shop(session: &Session) -> ApiResult<Option<i64>> {
+    match session.is_owner() {
+        true => Ok(None),
+        false => session.shop().map(Some),
+    }
 }
 
 #[derive(Deserialize)]
@@ -228,13 +239,15 @@ pub async fn set_hours(
         return Err(ApiError::invalid("invalid_time"));
     }
     app.write_as(session, move |db, _| {
-        db.execute("DELETE FROM work_hours WHERE shop_id = $1", [shop])?;
-        if let Some((start, end)) = hours {
-            db.execute(
-                "INSERT INTO work_hours (shop_id, start_minute, end_minute) VALUES ($1, $2, $3)",
+        match hours {
+            None => db.execute("DELETE FROM work_hours WHERE shop_id = $1", [shop])?,
+            Some((start, end)) => db.execute(
+                "INSERT INTO work_hours (shop_id, start_minute, end_minute) VALUES ($1, $2, $3)
+                 ON CONFLICT (shop_id) DO UPDATE SET start_minute = excluded.start_minute,
+                                                     end_minute = excluded.end_minute",
                 [shop, start, end],
-            )?;
-        }
+            )?,
+        };
         Ok(Json(json!({ "id": shop })))
     })
     .await
@@ -254,6 +267,12 @@ fn minute_of_day(at: i64) -> ApiResult<i64> {
         .map_err(|_| ApiError::invalid("invalid_time"))?
         .to_offset(offset!(+6:30));
     Ok(i64::from(at.hour()) * 60 + i64::from(at.minute()))
+}
+
+fn day_of(at: i64) -> ApiResult<String> {
+    OffsetDateTime::from_unix_timestamp(at)
+        .map(|at| clock::text(at.to_offset(offset!(+6:30)).date()))
+        .map_err(|_| ApiError::invalid("invalid_time"))
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -297,6 +316,10 @@ fn record(db: &Connection, person: i64, date: &str) -> ApiResult<Option<Record>>
             })
         },
     )?)
+}
+
+fn yesterday() -> String {
+    clock::window_start(2)
 }
 
 /// Writes down what happened, so that a day's record can always be explained.
@@ -361,7 +384,15 @@ pub async fn scan(
             let today = record(db, person, &date)?;
             let status = match input.action {
                 Action::Come => come(db, session, (person, shop), &date, now, today)?,
-                Action::Leave => leave(db, session, shop, now, today)?,
+                Action::Leave => {
+                    let day = match today {
+                        None if minute_of_day(now)? < NIGHT_ENDS => {
+                            record(db, person, &yesterday())?
+                        }
+                        today => today,
+                    };
+                    leave(db, session, shop, now, day)?
+                }
             };
             Ok(json!({ "status": status, "person": { "id": person, "name": name }, "at": now }))
         },
@@ -411,19 +442,20 @@ fn leave(
     if today.left.is_some() {
         return Err(ApiError::conflict("already_left"));
     }
-    if today.asked.is_some() {
-        return Ok("asked");
-    }
     let minute = minute_of_day(now)?;
     let working =
-        working_hours(db, shop)?.is_some_and(|(start, end)| (start..=end).contains(&minute));
-    let (column, status) = match working {
-        true => ("asked_at", "asked"),
-        false => ("left_at", "left"),
+        working_hours(db, shop)?.is_some_and(|(start, end)| (start..end).contains(&minute));
+    if working && today.asked.is_some() {
+        return Ok("asked");
+    }
+    // Whoever asked and then stayed until the end needs no answer any more.
+    let (left, asked, status) = match working {
+        true => (None, Some(now), "asked"),
+        false => (Some(now), None, "left"),
     };
     db.execute(
-        &format!("UPDATE attendance SET {column} = $2 WHERE id = $1"),
-        [today.id, now],
+        "UPDATE attendance SET left_at = $2, asked_at = $3 WHERE id = $1",
+        params![today.id, left, asked],
     )?;
     tell(db, session, today.id, status, Some(now), shop, "")?;
     Ok(status)
@@ -434,10 +466,7 @@ pub async fn waiting(State(app): State<App>, session: Session) -> ApiResult<Json
     session.require(Right::ManagePeople)?;
     app.db
         .read(move |db| {
-            let shop = match session.is_owner() {
-                true => None,
-                false => Some(session.shop()?),
-            };
+            let shop = only_shop(&session)?;
             let rows: Vec<Value> = db.query(
                 "SELECT a.id, a.business_date AS date, a.person_id, p.name, a.shop_id,
                         s.name AS shop, a.came_at, a.asked_at
@@ -521,11 +550,11 @@ pub async fn correct(
         lock::row(db, "people", input.person_id)?;
         let date = workday(db, input.person_id, &input.date)?;
         let now = clock::now();
-        for at in [input.came_at, input.left_at].into_iter().flatten() {
-            let local = OffsetDateTime::from_unix_timestamp(at)
-                .map_err(|_| ApiError::invalid("invalid_time"))?
-                .to_offset(offset!(+6:30));
-            if at > now || clock::text(local.date()) != date {
+        for (at, night) in [(input.came_at, 0), (input.left_at, NIGHT_ENDS * 60)] {
+            let Some(at) = at else { continue };
+            // A day's work can end in the night after it.
+            let days = [day_of(at)?, day_of(at.saturating_sub(night))?];
+            if at > now || !days.contains(&date) {
                 return Err(ApiError::invalid("invalid_time"));
             }
         }
@@ -699,7 +728,8 @@ pub async fn day(
         .await
 }
 
-/// Every record of one person, with what happened on each day.
+/// Every record of one person, with what happened on each day. A manager sees the days of
+/// their shop, and all days of whoever usually works there.
 pub async fn of_person(
     State(app): State<App>,
     session: Session,
@@ -714,9 +744,11 @@ pub async fn of_person(
                 "SELECT a.id, a.business_date AS date, a.shop_id, s.name AS shop,
                         a.came_at IS NULL AS absent, a.came_at, a.left_at, a.asked_at
                  FROM attendance a JOIN shops s ON s.id = a.shop_id
+                 JOIN people p ON p.id = a.person_id
                  WHERE a.person_id = $1 AND a.business_date BETWEEN $2 AND $3
+                   AND ($4::BIGINT IS NULL OR $4 IN (a.shop_id, p.shop_id))
                  ORDER BY a.business_date DESC",
-                params![person, from, to],
+                params![person, from, to, only_shop(&session)?],
                 object,
             )?;
             let mut events: Vec<Value> = db.query(
@@ -766,7 +798,7 @@ pub async fn summary(
                         COUNT(a.id) FILTER (WHERE a.came_at IS NULL) AS absent,
                         COUNT(a.came_at) FILTER (WHERE a.left_at IS NULL
                             AND a.business_date < $4) AS never_left,
-                        COALESCE(SUM(a.left_at - a.came_at), 0) / 60 AS minutes
+                        COALESCE(SUM(a.left_at - a.came_at), 0)::BIGINT / 60 AS minutes
                  FROM people p
                  LEFT JOIN attendance a ON a.person_id = p.id AND a.business_date BETWEEN $1 AND $2
                  WHERE ($3::BIGINT IS NULL OR p.shop_id = $3) AND (p.active OR a.id IS NOT NULL)

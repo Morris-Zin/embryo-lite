@@ -261,7 +261,11 @@ fn checking_the_bank() -> Router<App> {
             get(bank::accounts).post(bank::add_account),
         )
         .route("/bank-accounts/{id}", put(bank::change_account))
-        .route("/bank-statements", post(bank::add_statement))
+        .route(
+            "/bank-statements",
+            get(bank::statements).post(bank::add_statement),
+        )
+        .route("/bank-statements/{id}/undo", post(bank::undo_statement))
         .route("/bank-days", get(bank::days))
         .route("/bank-day", get(bank::day))
         .route("/receipts/{id}/likely-lines", get(bank::likely))
