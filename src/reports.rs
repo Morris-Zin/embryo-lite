@@ -13,7 +13,7 @@ use crate::auth::Session;
 use crate::cash;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
-use crate::history::{Filter, object};
+use crate::history::{Filter, object, start};
 use crate::money;
 use crate::parties::{optional, required};
 use crate::rights::Right;
@@ -214,7 +214,7 @@ pub async fn profit(
     session.require(Right::SeeProfit)?;
     let only = report_shop(&session, period.shop_id)?;
     app.db
-        .read(move |db| {
+        .report(move |db| {
             let today = clock::text(clock::today());
             let from = checked_date(period.from.as_deref(), today.clone())?;
             let to = checked_date(period.to.as_deref(), today)?;
@@ -263,7 +263,7 @@ pub async fn sales_profit(
     }
     let shop = report_shop(&session, filter.shop_id)?;
     app.db
-        .read(move |db| {
+        .report(move |db| {
             let today = clock::text(clock::today());
             let from = checked_date(filter.from.as_deref(), today.clone())?;
             let from = match shop {
@@ -272,7 +272,8 @@ pub async fn sales_profit(
             };
             let to = checked_date(filter.to.as_deref(), today)?;
             let t = Totals::between(db, shop, &from, &to)?;
-            Ok(Json(json!({
+            let vouchers = earnings(db, shop, &from, &to, filter.before_id)?;
+            let mut report = json!({
                 "from": from,
                 "to": to,
                 "totals": {
@@ -290,8 +291,9 @@ pub async fn sales_profit(
                     "gross_profit_after_returns_cents":
                         t.sales - t.sold_cost - t.returns + t.returned_cost,
                 },
-                "vouchers": earnings(db, shop, &from, &to, filter.before_id)?,
-            })))
+            });
+            report["vouchers"] = Value::Array(vouchers);
+            Ok(Json(report))
         })
         .await
 }
@@ -304,6 +306,7 @@ fn earnings(
     to: &str,
     before: Option<i64>,
 ) -> ApiResult<Vec<Value>> {
+    let (day, before) = start(db, "sales", to.to_owned(), before)?;
     // The newest of each shop first, because that needs no sorting.
     let mut vouchers: Vec<Value> = db.query(
         "SELECT v.id, v.number, v.business_date AS date, v.created_at, v.shop_id, v.shop,
@@ -313,15 +316,14 @@ fn earnings(
                 v.total_cents - v.returned_cents - v.paid_cents AS due_cents
          FROM (SELECT s.*, h.name AS shop FROM shops h CROSS JOIN LATERAL (
                    SELECT * FROM sales
-                   WHERE shop_id = h.id AND business_date BETWEEN $2 AND $3
-                     AND ($4::BIGINT IS NULL OR (business_date, id)
-                          < (SELECT b.business_date, b.id FROM sales b WHERE b.id = $4))
+                   WHERE shop_id = h.id AND business_date >= $2
+                     AND (business_date, id) < ($3, $4)
                    ORDER BY business_date DESC, id DESC LIMIT 100) s
                WHERE $1::BIGINT IS NULL OR h.id = $1
                ORDER BY s.business_date DESC, s.id DESC LIMIT 100) v
          JOIN users u ON u.id = v.user_id LEFT JOIN customers c ON c.id = v.customer_id
          ORDER BY v.business_date DESC, v.id DESC",
-        params![shop, from, to, before],
+        params![shop, from, day, before],
         object,
     )?;
     let ids: Vec<i64> = vouchers.iter().map(|v| number(v, "id")).collect();
@@ -347,7 +349,7 @@ fn earnings(
         let sum = |field| lines.iter().map(|line| number(line, field)).sum::<i64>();
         voucher["cost_cents"] = json!(sum("cost_cents"));
         voucher["gross_profit_cents"] = json!(sum("gross_profit_cents"));
-        voucher["lines"] = json!(lines);
+        voucher["lines"] = Value::Array(lines);
     }
     Ok(vouchers)
 }
@@ -361,7 +363,7 @@ pub async fn debts(State(app): State<App>, session: Session) -> ApiResult<Json<V
     session.require(Right::SeeProfit)?;
     let only = report_shop(&session, None)?;
     app.db
-        .read(move |db| {
+        .report(move |db| {
             let rows: Vec<Value> = db.query(
                 // Added up first, so each customer's name is read once.
                 "SELECT s.customer_id, c.name AS customer, c.phone, s.shop_id, h.name AS shop,

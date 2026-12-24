@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::db::{self, Connection, Row, params};
+use crate::db::{self, Asked, Connection, Row, params};
 use crate::error::{ApiError, ApiResult};
 use crate::layers::{Cost, Held, Layers, scale};
 use crate::money;
@@ -199,11 +199,11 @@ fn last_void(db: &Connection, product: i64) -> ApiResult<Option<i64>> {
 }
 
 /// What the newest goods anywhere cost, ignoring voided purchases.
-pub fn newest(db: &Connection, product: i64) -> ApiResult<Option<Cost>> {
-    Ok(db.query_opt(
-        "SELECT qty, value_cents FROM known_costs WHERE product_id = $1",
-        [product],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+pub fn newest<'a>(db: &'a Connection, products: &[i64]) -> ApiResult<Asked<'a, (i64, Cost)>> {
+    Ok(db.ask(
+        "SELECT product_id, qty, value_cents FROM known_costs WHERE product_id = ANY($1)",
+        params![products],
+        |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))),
     )?)
 }
 
@@ -441,7 +441,8 @@ fn differences(db: &Connection, product: i64, history: &History) -> ApiResult<us
         wrong += usize::from(held.remove(shop).unwrap_or_default() != sums.right);
     }
     wrong += held.len();
-    wrong += usize::from(newest(db, product)? != history.last_in);
+    let latest = newest(db, &[product])?.all()?.pop().map(|(_, cost)| cost);
+    wrong += usize::from(latest != history.last_in);
     let lines: Vec<(i64, i64, Layers)> = db.query(
         "SELECT transfer_id, left_cents, left_layers FROM transfer_lines
          WHERE product_id = $1 AND left_qty > 0",

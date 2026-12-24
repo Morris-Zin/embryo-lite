@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
-use crate::db::{Connection, Params, lock, params};
+use crate::db::{self, Asked, Connection, Params, lock, params};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use serde::Deserialize;
@@ -13,7 +13,7 @@ use crate::clock;
 use crate::costs;
 use crate::error::{ApiError, ApiResult};
 use crate::history::object;
-use crate::layers::scale;
+use crate::layers::{Cost, scale};
 use crate::links::{self, Holder};
 use crate::money;
 use crate::parties::{optional, required};
@@ -107,14 +107,13 @@ fn log_price(
     Ok(())
 }
 
+/// The price of a product at one level.
+type PriceRow = (i64, i64, i64);
+
 /// Every price of some products. Where a packing code has none of its own, it costs as much
 /// as the pieces in it.
-pub fn price_lists(
-    db: &Connection,
-    products: &[i64],
-) -> ApiResult<HashMap<i64, BTreeMap<i64, i64>>> {
-    let mut lists: HashMap<i64, BTreeMap<i64, i64>> = HashMap::with_capacity(products.len());
-    let rows: Vec<(i64, i64, i64)> = db.query(
+pub fn ask_prices<'a>(db: &'a Connection, products: &[i64]) -> ApiResult<Asked<'a, PriceRow>> {
+    Ok(db.ask(
         "SELECT product_id, level, price_cents FROM prices WHERE product_id = ANY($1)
          UNION ALL
          SELECT p.id, r.level, r.price_cents * p.base_units
@@ -123,15 +122,20 @@ pub fn price_lists(
              (SELECT 1 FROM prices own WHERE own.product_id = p.id AND own.level = r.level)",
         params![products],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
-    for (product, level, price) in rows {
+    )?)
+}
+
+/// By product and level.
+pub fn price_lists(asked: Asked<PriceRow>) -> ApiResult<HashMap<i64, BTreeMap<i64, i64>>> {
+    let mut lists: HashMap<i64, BTreeMap<i64, i64>> = HashMap::new();
+    for (product, level, price) in asked.all()? {
         lists.entry(product).or_default().insert(level, price);
     }
     Ok(lists)
 }
 
 pub fn prices(db: &Connection, product: i64) -> ApiResult<BTreeMap<i64, i64>> {
-    Ok(price_lists(db, &[product])?
+    Ok(price_lists(ask_prices(db, &[product])?)?
         .remove(&product)
         .unwrap_or_default())
 }
@@ -376,11 +380,11 @@ pub async fn search(
                 None if query.browses() => browse(db, &session, &query)?,
                 None => similar(db, &catalog, &session, &query.q)?,
             };
-            for product in &mut found {
-                complete(db, &session, product)?;
-                if everywhere {
-                    let id = product["id"].as_i64().unwrap_or_default();
-                    product["stock"] = json!(shops_stock(db, &session, id)?);
+            let holders = complete(db, &session, &mut found)?;
+            if everywhere {
+                let mut stock = shops_stock(db, &session, &holders)?;
+                for product in &mut found {
+                    product["stock"] = json!(stock.remove(&id_of(product)));
                 }
             }
             Ok(Json(json!(found)))
@@ -404,9 +408,8 @@ fn similar(
     if !exact {
         // People who maintain products must be able to find the ones that are off sale.
         let words: Vec<String> = text::words(asked).into_iter().take(8).collect();
-        for id in catalog.find(db, &words, session.may(Right::ChangePrices), SHOWN)? {
-            found.append(&mut list(db, "id = $1", [id])?);
-        }
+        let ids = catalog.find(db, &words, session.may(Right::ChangePrices), SHOWN)?;
+        found = in_order(db, &ids)?;
     }
     for product in &mut found {
         product["exact"] = json!(exact);
@@ -467,12 +470,27 @@ fn named(db: &Connection, ids: &str) -> ApiResult<Vec<Value>> {
     if ids.split(',').count() > MAX_LINES {
         return Err(refused());
     }
-    let mut found = Vec::new();
+    let mut wanted: Vec<i64> = Vec::new();
     for id in ids.split(',') {
-        let id: i64 = id.trim().parse().map_err(|_| refused())?;
-        found.append(&mut list(db, "id = $1", [id])?);
+        let id = id.trim().parse().map_err(|_| refused())?;
+        if !wanted.contains(&id) {
+            wanted.push(id);
+        }
     }
-    Ok(found)
+    in_order(db, &wanted)
+}
+
+/// The products with these numbers, as far as they exist.
+fn in_order(db: &Connection, ids: &[i64]) -> ApiResult<Vec<Value>> {
+    let mut found: HashMap<i64, Value> = list(db, "id = ANY($1)", params![ids])?
+        .into_iter()
+        .map(|product| (id_of(&product), product))
+        .collect();
+    Ok(ids.iter().filter_map(|id| found.remove(id)).collect())
+}
+
+fn id_of(product: &Value) -> i64 {
+    product["id"].as_i64().unwrap_or_default()
 }
 
 pub async fn show(
@@ -482,27 +500,38 @@ pub async fn show(
 ) -> ApiResult<Json<Value>> {
     app.db
         .read(move |db| {
-            let mut product = list(db, "id = $1", [id])?
-                .pop()
-                .ok_or_else(ApiError::not_found)?;
-            complete(db, &session, &mut product)?;
-            Ok(Json(product))
+            let mut found = list(db, "id = $1", [id])?;
+            complete(db, &session, &mut found)?;
+            found.pop().map(Json).ok_or_else(ApiError::not_found)
         })
         .await
 }
 
-/// Adds prices, linked codes and the stock of the caller's shop.
-fn complete(db: &Connection, session: &Session, product: &mut Value) -> ApiResult<()> {
-    let id = product["id"].as_i64().unwrap_or_default();
-    product["prices"] = json!(prices(db, id)?);
-    links::show(db, session.shop().ok(), product)
+/// Adds prices, linked codes and the stock of the caller's shop. Returns who holds the stock
+/// of each product.
+fn complete(
+    db: &Connection,
+    session: &Session,
+    products: &mut [Value],
+) -> ApiResult<HashMap<i64, Holder>> {
+    let ids: Vec<i64> = products.iter().map(id_of).collect();
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let prices = ask_prices(db, &ids)?;
+    let holders = links::show(db, session.shop().ok(), &ids, products)?;
+    let mut prices = price_lists(prices)?;
+    for product in products {
+        product["prices"] = json!(prices.remove(&id_of(product)).unwrap_or_default());
+    }
+    Ok(holders)
 }
 
 fn list(db: &Connection, clause: &str, args: impl Params) -> ApiResult<Vec<Value>> {
     let sql = format!(
         "SELECT id, code, barcode, name, brand, product_group, subgroup, sale_unit,
                 purchase_unit, units_per_purchase_unit, active, photo_url
-         FROM products WHERE {clause} ORDER BY name, id LIMIT {SHOWN}"
+         FROM products WHERE {clause} ORDER BY name, id LIMIT {MAX_LINES}"
     );
     let rows = db.query(&sql, args, |row| {
         Ok(json!({
@@ -530,60 +559,80 @@ pub async fn stock_everywhere(
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     app.db
-        .read(move |db| Ok(Json(json!(shops_stock(db, &session, id)?))))
+        .read(move |db| {
+            let holder = Holder::of(db, id).map_err(|_| ApiError::not_found())?;
+            let mut stock = shops_stock(db, &session, &HashMap::from([(id, holder)]))?;
+            Ok(Json(json!(stock.remove(&id))))
+        })
         .await
 }
 
-fn shops_stock(db: &Connection, session: &Session, id: i64) -> ApiResult<Vec<Value>> {
-    let holder = Holder::of(db, id).map_err(|_| ApiError::not_found())?;
-    let units = holder.units;
-    let mut rows: Vec<Value> = db.query(
-        "SELECT s.id, s.name, COALESCE(k.qty, 0) FROM shops s
-             LEFT JOIN stock k ON k.shop_id = s.id AND k.product_id = $1 ORDER BY s.id",
-        [holder.id],
+/// What every shop the caller may see holds of each product.
+fn shops_stock(
+    db: &Connection,
+    session: &Session,
+    holders: &HashMap<i64, Holder>,
+) -> ApiResult<HashMap<i64, Vec<Value>>> {
+    let mut held_by: Vec<i64> = holders.values().map(|holder| holder.id).collect();
+    held_by.sort_unstable();
+    held_by.dedup();
+    let shops = db.ask("SELECT id, name FROM shops ORDER BY id", (), |row| {
+        Ok((row.get::<i64>(0)?, row.get::<String>(1)?))
+    })?;
+    let held = db.ask(
+        "SELECT product_id, shop_id, qty FROM stock WHERE product_id = ANY($1)",
+        params![held_by],
         |row| {
-            let held: i64 = row.get(2)?;
-            let mut shown = json!({
-                "shop_id": row.get::<i64>(0)?,
-                "shop": row.get::<String>(1)?,
-                "qty": held.div_euclid(units),
-            });
-            if holder.id != id {
-                shown["loose_qty"] = json!(held.rem_euclid(units));
-                shown["base_qty"] = json!(held);
-            }
-            Ok(shown)
+            let place: (i64, i64) = (row.get(0)?, row.get(1)?);
+            Ok((place, row.get::<i64>(2)?))
         },
     )?;
+    let coming = transfers::on_the_way(db, &held_by)?;
+    let costs = match session.may(Right::SeeCosts) {
+        true => Some(costs::newest(db, &held_by)?),
+        false => None,
+    };
+    let mut shops = shops.all()?;
+    let held: HashMap<(i64, i64), i64> = held.all()?.into_iter().collect();
+    let coming: HashMap<(i64, i64), i64> = coming.all()?.into_iter().collect();
+    let costs: Option<HashMap<i64, Cost>> = costs
+        .map(|asked| Ok::<_, db::Error>(asked.all()?.into_iter().collect()))
+        .transpose()?;
     if !session.may(Right::SeeOtherShopsStock) {
         let own = session.shop()?;
-        rows.retain(|row| row["shop_id"] == own);
+        shops.retain(|(id, _)| *id == own);
     }
-    if session.may(Right::SeeCosts) {
-        let newest = costs::newest(db, holder.id)?;
-        let cost = newest.map(|known| scale(known, units)).transpose()?;
-        for row in &mut rows {
-            row["unit_cost_cents"] = json!(cost);
+    let mut stock = HashMap::with_capacity(holders.len());
+    for (&product, holder) in holders {
+        let cost = match &costs {
+            Some(costs) => {
+                let known = costs.get(&holder.id);
+                Some(known.map(|known| scale(*known, holder.units)).transpose()?)
+            }
+            None => None,
+        };
+        let mut rows = Vec::with_capacity(shops.len());
+        for (shop, name) in &shops {
+            let held = held.get(&(holder.id, *shop)).copied().unwrap_or(0);
+            let coming = coming.get(&(holder.id, *shop)).copied().unwrap_or(0);
+            let mut shown = json!({
+                "shop_id": shop,
+                "shop": name,
+                "qty": held.div_euclid(holder.units),
+                "on_the_way_qty": coming / holder.units,
+            });
+            if holder.id != product {
+                shown["loose_qty"] = json!(held.rem_euclid(holder.units));
+                shown["base_qty"] = json!(held);
+            }
+            if let Some(cost) = cost {
+                shown["unit_cost_cents"] = json!(cost);
+            }
+            rows.push(shown);
         }
+        stock.insert(product, rows);
     }
-    let coming = transfers::on_the_way(db, holder.id)?;
-    for row in &mut rows {
-        let shop = row["shop_id"].as_i64().unwrap_or_default();
-        let pieces = coming.get(&shop).copied().unwrap_or(0);
-        row["on_the_way_qty"] = json!(pieces / units);
-    }
-    Ok(rows)
-}
-
-/// How many a shop holds.
-pub fn on_hand(db: &Connection, shop: i64, product: i64) -> ApiResult<i64> {
-    Ok(db
-        .query_opt(
-            "SELECT qty FROM stock WHERE shop_id = $1 AND product_id = $2",
-            [shop, product],
-            |row| row.get(0),
-        )?
-        .unwrap_or(0))
+    Ok(stock)
 }
 
 /// Owner only. What was sold although the computer knew of too little.

@@ -22,7 +22,7 @@ EMBRYO_DB is the address of the PostgreSQL database, such as
 fn main() -> ExitCode {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .max_blocking_threads(16)
+        .max_blocking_threads(20)
         .enable_all()
         .build();
     let result = match runtime {

@@ -2,23 +2,32 @@
 //!
 //! Work runs on plain blocking threads, one connection each. A voucher is one transaction,
 //! and `lock` says what it may not share with others.
+//!
+//! Asking the database costs more than most answers, so statements whose answer nobody needs
+//! at once (`later`) travel together with the next one that does.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::error::Error as StdError;
 use std::fmt;
+use std::future::Future;
+use std::io;
 use std::panic::resume_unwind;
-use std::sync::{Arc, Mutex};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll, Waker};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use postgres::error::SqlState;
-use postgres::fallible_iterator::FallibleIterator;
-use postgres::types::private::BytesMut;
-use postgres::types::{FromSql, IsNull, ToSql, Type, to_sql_checked};
-use postgres::{Client, Config, NoTls, Statement};
+use futures_util::TryStreamExt;
 use time::{Date, macros::date};
+use tokio::runtime::{self, Runtime};
 use tokio::sync::Semaphore;
+use tokio_postgres::error::SqlState;
+use tokio_postgres::types::private::BytesMut;
+use tokio_postgres::types::{FromSql, IsNull, ToSql, Type, to_sql_checked};
+use tokio_postgres::{Client, Config, NoTls, Statement};
 
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
@@ -29,9 +38,14 @@ pub const SCHEMA_VERSION: i64 = 2;
 const WRITERS: usize = 8;
 /// Kept apart from the writers, so that a scan never waits behind vouchers.
 const READERS: usize = 4;
-/// Apart again, because every request, also a sale, looks up who sent it. A few slow reports
-/// can keep all the readers busy.
+/// Apart again, because every request, also a sale, looks up who sent it.
 const LOOKUPS: usize = 2;
+/// And again, because a report can take long.
+const REPORTS: usize = 2;
+/// How long a request waits for a database that is not there.
+const RESTART: Duration = Duration::from_secs(5);
+/// How long a request waits for its turn.
+const PATIENCE: Duration = Duration::from_secs(6);
 /// How often a voucher is tried again after it got in the way of another one.
 const TRIES: usize = 10;
 
@@ -41,11 +55,13 @@ type BoxedError = Box<dyn StdError + Sync + Send>;
 pub enum Error {
     /// A row that had to be there was not.
     NoRow,
-    Database(postgres::Error),
+    /// A value could not be sent, or a connection could not be prepared.
+    Value(BoxedError),
+    Database(tokio_postgres::Error),
 }
 
-impl From<postgres::Error> for Error {
-    fn from(error: postgres::Error) -> Self {
+impl From<tokio_postgres::Error> for Error {
+    fn from(error: tokio_postgres::Error) -> Self {
         Self::Database(error)
     }
 }
@@ -54,6 +70,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Self::NoRow => f.write_str("no row found"),
+            Self::Value(error) => write!(f, "{error}"),
             Self::Database(error) => match error.as_db_error() {
                 Some(told) => write!(f, "{} ({})", told.message(), told.code().code()),
                 None => write!(f, "{error}"),
@@ -102,7 +119,34 @@ impl Error {
     fn state(&self) -> Option<&SqlState> {
         match self {
             Self::Database(error) => error.code(),
-            Self::NoRow => None,
+            Self::NoRow | Self::Value(_) => None,
+        }
+    }
+
+    /// True when the database is starting, stopping or gone, or took too long to answer.
+    /// Nothing is wrong with the request then, and it can be sent again.
+    pub fn is_unavailable(&self) -> bool {
+        let Self::Database(error) = self else {
+            return false;
+        };
+        match error.code() {
+            Some(code) => [
+                SqlState::ADMIN_SHUTDOWN,
+                SqlState::CRASH_SHUTDOWN,
+                SqlState::CANNOT_CONNECT_NOW,
+                SqlState::TOO_MANY_CONNECTIONS,
+                SqlState::QUERY_CANCELED,
+                SqlState::LOCK_NOT_AVAILABLE,
+                SqlState::IDLE_IN_TRANSACTION_SESSION_TIMEOUT,
+            ]
+            .contains(code),
+            // The database refused nothing, so the connection broke or was never made.
+            None => {
+                error.is_closed()
+                    || error
+                        .source()
+                        .is_some_and(|source| source.is::<io::Error>())
+            }
         }
     }
 }
@@ -344,7 +388,7 @@ impl<'a, T: Column> FromSql<'a> for Read<T> {
     }
 }
 
-pub struct Row(postgres::Row);
+pub struct Row(tokio_postgres::Row);
 
 impl Row {
     pub fn get<T: Column>(&self, index: usize) -> Result<T> {
@@ -360,11 +404,61 @@ impl Row {
     }
 }
 
+/// A value that is ready to travel, for statements that are sent now and answered later.
+struct Packed(Option<Vec<u8>>);
+
+impl Packed {
+    fn all(statement: &Statement, values: &impl Params) -> Result<Vec<Self>> {
+        let mut out = BytesMut::new();
+        statement
+            .params()
+            .iter()
+            .zip(values.each())
+            .map(|(ty, value)| {
+                out.clear();
+                match value.send(ty, &mut out).map_err(Error::Value)? {
+                    IsNull::Yes => Ok(Self(None)),
+                    IsNull::No => Ok(Self(Some(out.to_vec()))),
+                }
+            })
+            .collect()
+    }
+}
+
+impl fmt::Debug for Packed {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a value")
+    }
+}
+
+impl ToSql for Packed {
+    fn to_sql(&self, _: &Type, out: &mut BytesMut) -> std::result::Result<IsNull, BoxedError> {
+        Ok(match &self.0 {
+            Some(bytes) => {
+                out.extend_from_slice(bytes);
+                IsNull::No
+            }
+            None => IsNull::Yes,
+        })
+    }
+
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+
+    to_sql_checked!();
+}
+
+type Answer = Pin<Box<dyn Future<Output = std::result::Result<(), tokio_postgres::Error>> + Send>>;
+
 /// One connection, usually inside a transaction.
 pub struct Connection {
-    client: RefCell<Client>,
+    runtime: Runtime,
+    client: Arc<Client>,
     /// Statements the database has already planned, by their text.
     prepared: RefCell<HashMap<Box<str>, Statement>>,
+    /// Statements that are on their way and whose answers nobody has looked at yet.
+    unread: RefCell<VecDeque<Answer>>,
     /// Set once a statement failed. PostgreSQL then throws the transaction away, even if
     /// the program asks to keep it.
     failed: Cell<bool>,
@@ -372,17 +466,51 @@ pub struct Connection {
 
 impl Connection {
     pub fn open(address: &str) -> Result<Self> {
+        Self::open_with(address, "")
+    }
+
+    /// `settings` are PostgreSQL's, such as `-c lock_timeout=5s`.
+    fn open_with(address: &str, settings: &str) -> Result<Self> {
         let mut config: Config = address.parse()?;
         config.application_name("embryo-lite");
         config.connect_timeout(Duration::from_secs(5));
+        if !settings.is_empty() {
+            let given = config.get_options().unwrap_or_default();
+            config.options(format!("{given} {settings}"));
+        }
+        let runtime = runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| Error::Value(error.into()))?;
+        let (client, connection) = runtime.block_on(config.connect(NoTls))?;
+        // It only moves while a statement is waited for, and ends when the client is gone.
+        runtime.spawn(connection);
         Ok(Self {
-            client: RefCell::new(config.connect(NoTls)?),
+            runtime,
+            client: Arc::new(client),
             prepared: RefCell::default(),
+            unread: RefCell::default(),
             failed: Cell::new(false),
         })
     }
 
-    fn note<T>(&self, result: std::result::Result<T, postgres::Error>) -> Result<T> {
+    /// Lets the driver send and receive what it can without waiting.
+    fn turn(&self) {
+        self.runtime.block_on(async {
+            // First it looks at the network, then it deals with what it saw there.
+            for _ in 0..2 {
+                tokio::task::yield_now().await;
+            }
+        });
+    }
+
+    /// Looks whether the database has hung up.
+    fn is_closed(&self) -> bool {
+        self.turn();
+        self.client.is_closed()
+    }
+
+    fn note<T>(&self, result: std::result::Result<T, tokio_postgres::Error>) -> Result<T> {
         if result.is_err() {
             self.failed.set(true);
         }
@@ -393,37 +521,126 @@ impl Connection {
         if let Some(known) = self.prepared.borrow().get(sql) {
             return Ok(known.clone());
         }
-        let statement = self.note(self.client.borrow_mut().prepare(sql))?;
+        self.settle()?;
+        let statement = self.note(self.runtime.block_on(self.client.prepare(sql)))?;
         self.prepared
             .borrow_mut()
             .insert(sql.into(), statement.clone());
         Ok(statement)
     }
 
-    fn rows(&self, sql: &str, values: impl Params) -> Result<Vec<postgres::Row>> {
+    /// Hands a statement to the driver without waiting for its answer.
+    fn send(
+        &self,
+        statement: impl Future<Output = std::result::Result<(), tokio_postgres::Error>> + Send + 'static,
+    ) {
+        let mut answer: Answer = Box::pin(statement);
+        // The driver queues a statement the first time it is polled, so this keeps the order.
+        let ready = answer
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()));
+        self.unread.borrow_mut().push_back(match ready {
+            Poll::Pending => answer,
+            Poll::Ready(result) => Box::pin(std::future::ready(result)),
+        });
+    }
+
+    /// Reads the answers that nobody has looked at yet. The first failure counts, because
+    /// it makes PostgreSQL refuse everything after it.
+    fn settle(&self) -> Result<()> {
+        let unread = std::mem::take(&mut *self.unread.borrow_mut());
+        if unread.is_empty() {
+            return Ok(());
+        }
+        let first = self.runtime.block_on(async {
+            let mut first = Ok(());
+            for answer in unread {
+                first = first.and(answer.await);
+            }
+            first
+        });
+        self.note(first)
+    }
+
+    /// Waits for `answer`, after everything that was sent before it.
+    fn wait<T>(
+        &self,
+        answer: impl Future<Output = std::result::Result<T, tokio_postgres::Error>>,
+    ) -> Result<T> {
+        let mut answer = std::pin::pin!(answer);
+        // Sent first, so that it leaves together with those before it.
+        let ready = answer
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()));
+        let before = self.settle();
+        let result = match ready {
+            Poll::Ready(result) => result,
+            Poll::Pending => self.runtime.block_on(answer),
+        };
+        before?;
+        self.note(result)
+    }
+
+    fn rows(&self, sql: &str, values: impl Params) -> Result<Vec<tokio_postgres::Row>> {
         let statement = self.prepared(sql)?;
         let values: Vec<Sent> = values.each().map(Sent).collect();
-        let values: Vec<&(dyn ToSql + Sync)> = values
-            .iter()
-            .map(|value| value as &(dyn ToSql + Sync))
-            .collect();
-        self.note(self.client.borrow_mut().query(&statement, &values))
+        self.wait(async {
+            let rows = self.client.query_raw(&statement, values.iter()).await?;
+            rows.try_collect().await
+        })
     }
 
     /// Runs a statement and returns how many rows it changed.
     pub fn execute(&self, sql: &str, values: impl Params) -> Result<u64> {
         let statement = self.prepared(sql)?;
         let values: Vec<Sent> = values.each().map(Sent).collect();
-        let values: Vec<&(dyn ToSql + Sync)> = values
-            .iter()
-            .map(|value| value as &(dyn ToSql + Sync))
-            .collect();
-        self.note(self.client.borrow_mut().execute(&statement, &values))
+        self.wait(self.client.execute_raw(&statement, values.iter()))
+    }
+
+    /// Runs a statement whose answer nobody needs. It leaves with the next one, and if it
+    /// fails, the next one or the end of the transaction says so.
+    pub fn later(&self, sql: &str, values: impl Params) -> Result<()> {
+        let statement = self.prepared(sql)?;
+        let values = Packed::all(&statement, &values)?;
+        let client = self.client.clone();
+        self.send(async move { client.execute_raw(&statement, &values).await.map(drop) });
+        Ok(())
+    }
+
+    /// Asks for rows that are only needed after other questions. It leaves with the next
+    /// statement that is waited for.
+    pub fn ask<T>(
+        &self,
+        sql: &str,
+        values: impl Params,
+        read: fn(&Row) -> Result<T>,
+    ) -> Result<Asked<'_, T>> {
+        let statement = self.prepared(sql)?;
+        let values = Packed::all(&statement, &values)?;
+        let client = self.client.clone();
+        let rows = Arc::new(Mutex::new(Vec::new()));
+        let found = rows.clone();
+        self.send(async move {
+            let answer = client.query_raw(&statement, &values).await?;
+            let answer: Vec<_> = answer.try_collect().await?;
+            *found.lock().unwrap_or_else(PoisonError::into_inner) = answer;
+            Ok(())
+        });
+        Ok(Asked {
+            db: self,
+            rows,
+            read,
+        })
     }
 
     /// Runs several statements without values.
     pub fn batch(&self, sql: &str) -> Result<()> {
-        self.note(self.client.borrow_mut().batch_execute(sql))
+        self.wait(self.client.batch_execute(sql))
+    }
+
+    fn batch_later(&self, sql: &'static str) {
+        let client = self.client.clone();
+        self.send(async move { client.batch_execute(sql).await });
     }
 
     pub fn query<T>(
@@ -465,7 +682,11 @@ impl Connection {
 
     /// Numbers for new rows, for when other rows have to name them in the same statement.
     pub fn new_ids(&self, table: &str, count: usize) -> Result<Vec<i64>> {
-        self.query(
+        self.ask_ids(table, count)?.all()
+    }
+
+    pub fn ask_ids(&self, table: &str, count: usize) -> Result<Asked<'_, i64>> {
+        self.ask(
             "SELECT NEXTVAL(PG_GET_SERIAL_SEQUENCE($1, 'id')) FROM GENERATE_SERIES(1, $2)",
             params![table, count as i64],
             |row| row.get(0),
@@ -486,9 +707,9 @@ impl Connection {
     ) -> ApiResult<()> {
         let statement = self.prepared(sql)?;
         let values: Vec<Sent> = values.each().map(Sent).collect();
-        let mut client = self.client.borrow_mut();
-        let mut rows = self.note(client.query_raw(&statement, values.iter()))?;
-        while let Some(row) = self.note(rows.next())? {
+        let rows = self.wait(self.client.query_raw(&statement, values.iter()))?;
+        let mut rows = std::pin::pin!(rows);
+        while let Some(row) = self.note(self.runtime.block_on(rows.try_next()))? {
             read(&Row(row))?;
         }
         Ok(())
@@ -497,32 +718,119 @@ impl Connection {
     /// Runs `work` in one transaction. Any error undoes everything.
     fn transaction<T>(
         &self,
-        begin: &str,
+        unsafe_yet: &AtomicUsize,
         work: impl FnOnce(&Self) -> ApiResult<T>,
     ) -> ApiResult<T> {
-        self.begin(begin)?;
-        self.finish(work)
-    }
-
-    fn begin(&self, begin: &str) -> Result<()> {
+        self.settle()?;
         self.failed.set(false);
-        self.batch(begin)
+        self.batch_later("BEGIN");
+        let undo = Undo(self);
+        let result = work(self).and_then(|done| match self.failed.get() {
+            true => Err(ApiError::internal("a statement failed and was ignored")),
+            false => Ok(done),
+        });
+        let done = match result {
+            Ok(done) => done,
+            Err(error) => {
+                drop(undo);
+                // The refusal can rest on what another voucher has only just saved.
+                self.flush_if(unsafe_yet)?;
+                return Err(error);
+            }
+        };
+        let _saving = Saving::new(unsafe_yet);
+        // After a statement that failed on the way, this undoes everything, and says so.
+        self.batch_later("COMMIT");
+        std::mem::forget(undo);
+        match self.flush() {
+            // The database said no. Any other failure means its answer never came.
+            Err(error) if error.state().is_none() || error.is_unavailable() => {
+                Err(ApiError::outcome_unknown(error))
+            }
+            saved => Ok(saved.map(|()| done)?),
+        }
     }
 
-    /// Runs `work` in the transaction that has begun, and ends it.
-    fn finish<T>(&self, work: impl FnOnce(&Self) -> ApiResult<T>) -> ApiResult<T> {
-        let undo = Undo(self);
-        let result = work(self)?;
-        if self.failed.get() {
-            return Err(ApiError::internal("a statement failed and was ignored"));
+    /// Runs `work` against one consistent snapshot.
+    fn look<T>(
+        &self,
+        unsafe_yet: &AtomicUsize,
+        work: impl FnOnce(&Self) -> ApiResult<T>,
+    ) -> ApiResult<T> {
+        self.settle()?;
+        self.failed.set(false);
+        self.batch_later(SNAPSHOT);
+        // Nothing can be lost, so nobody waits for the end of it.
+        let end = End(self);
+        let result = work(self);
+        drop(end);
+        self.flush_if(unsafe_yet)?;
+        result
+    }
+
+    /// Writes everything that this connection has saved or seen to the disk.
+    ///
+    /// A voucher holds its shop's counter and the stock of its products until it is saved. If
+    /// that included waiting for the disk, everyone behind it would wait too. So `COMMIT` does
+    /// not wait (`synchronous_commit` is off), and this does it right afterwards, when others
+    /// can already go on. Whatever they build on comes earlier in the log, so a crash can only
+    /// lose the newest vouchers together, and no till was told about those.
+    ///
+    /// It has to be the same connection. A crash ends every connection, so if this one still
+    /// answers, nothing it saved or saw was lost before.
+    fn flush(&self) -> Result<()> {
+        // An empty note in the log. Writing it to the disk writes everything before it.
+        self.query_one(
+            "SELECT pg_logical_emit_message(false, '', '', true)::TEXT",
+            (),
+            |_| Ok(()),
+        )
+    }
+
+    /// The same, if anything is not on the disk yet. Without this, someone who only looks
+    /// could be told about a voucher that is lost a moment later.
+    fn flush_if(&self, unsafe_yet: &AtomicUsize) -> Result<()> {
+        match unsafe_yet.load(Ordering::SeqCst) {
+            0 => Ok(()),
+            _ => self.flush(),
         }
-        let saved = self.batch("COMMIT");
-        std::mem::forget(undo);
-        match saved {
-            // The database said no. Any other failure means its answer never came.
-            Err(error) if error.state().is_none() => Err(ApiError::outcome_unknown(error)),
-            saved => Ok(saved.map(|()| result)?),
-        }
+    }
+}
+
+/// Counts a voucher that others may see already, but that may not be on the disk yet.
+struct Saving<'a>(&'a AtomicUsize);
+
+impl<'a> Saving<'a> {
+    fn new(unsafe_yet: &'a AtomicUsize) -> Self {
+        unsafe_yet.fetch_add(1, Ordering::SeqCst);
+        Self(unsafe_yet)
+    }
+}
+
+impl Drop for Saving<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The answer to a question that is on its way.
+#[must_use]
+pub struct Asked<'a, T> {
+    db: &'a Connection,
+    rows: Arc<Mutex<Vec<tokio_postgres::Row>>>,
+    read: fn(&Row) -> Result<T>,
+}
+
+impl<T> Asked<'_, T> {
+    pub fn all(self) -> Result<Vec<T>> {
+        self.db.settle()?;
+        let rows = std::mem::take(&mut *self.rows.lock().unwrap_or_else(PoisonError::into_inner));
+        rows.into_iter().map(|row| (self.read)(&Row(row))).collect()
+    }
+
+    /// The first row, which must be there.
+    pub fn one(self) -> Result<T> {
+        self.all()?.into_iter().next().ok_or(Error::NoRow)
     }
 }
 
@@ -535,33 +843,41 @@ impl Drop for Undo<'_> {
     }
 }
 
+/// Ends a snapshot when it is dropped.
+struct End<'a>(&'a Connection);
+
+impl Drop for End<'_> {
+    fn drop(&mut self) {
+        self.0.batch_later("COMMIT");
+        self.0.turn();
+    }
+}
+
 struct Pool {
     address: Arc<str>,
+    settings: &'static str,
     free: Mutex<Vec<Connection>>,
     turns: Arc<Semaphore>,
 }
 
 impl Pool {
-    fn new(address: &Arc<str>, size: usize) -> Arc<Self> {
+    fn new(address: &Arc<str>, size: usize, settings: &'static str) -> Arc<Self> {
         Arc::new(Self {
             address: address.clone(),
+            settings,
             free: Mutex::default(),
             turns: Arc::new(Semaphore::new(size)),
         })
     }
 
-    /// A connection in a new transaction. One that the database closed, for example because
-    /// it restarted, only shows that when it is used, and the next one is tried.
-    fn take(&self, begin: &str) -> ApiResult<Connection> {
+    /// The connection used last, or a new one if none is free or the database restarted.
+    fn take(&self) -> ApiResult<Connection> {
         loop {
             let free = self.free.lock().map_err(ApiError::internal)?.pop();
-            let Some(connection) = free else {
-                let connection = Connection::open(&self.address)?;
-                connection.begin(begin)?;
-                return Ok(connection);
-            };
-            if connection.begin(begin).is_ok() {
-                return Ok(connection);
+            match free {
+                Some(connection) if connection.is_closed() => {}
+                Some(connection) => return Ok(connection),
+                None => return Ok(Connection::open_with(&self.address, self.settings)?),
             }
         }
     }
@@ -586,6 +902,9 @@ pub struct Db {
     writers: Arc<Pool>,
     readers: Arc<Pool>,
     lookups: Arc<Pool>,
+    reports: Arc<Pool>,
+    /// How many vouchers may not be on the disk yet. One program writes to a database.
+    unsafe_yet: Arc<AtomicUsize>,
 }
 
 impl Db {
@@ -593,9 +912,15 @@ impl Db {
     pub fn open(address: &str) -> Self {
         let address = Arc::from(address);
         Self {
-            writers: Pool::new(&address, WRITERS),
-            readers: Pool::new(&address, READERS),
-            lookups: Pool::new(&address, LOOKUPS),
+            writers: Pool::new(
+                &address,
+                WRITERS,
+                "-c synchronous_commit=off -c statement_timeout=60s",
+            ),
+            readers: Pool::new(&address, READERS, "-c statement_timeout=10s"),
+            lookups: Pool::new(&address, LOOKUPS, "-c statement_timeout=10s"),
+            reports: Pool::new(&address, REPORTS, "-c statement_timeout=60s"),
+            unsafe_yet: Arc::default(),
         }
     }
 
@@ -606,65 +931,92 @@ impl Db {
         T: Send + 'static,
         F: Fn(&Connection) -> ApiResult<T> + Send + 'static,
     {
-        run(self.writers.clone(), "BEGIN", move |connection| {
-            let mut result = connection.finish(&work);
+        let unsafe_yet = self.unsafe_yet.clone();
+        run(self.writers.clone(), move |connection| {
+            let mut result = connection.transaction(&unsafe_yet, &work);
             for _ in 1..TRIES {
                 match result {
                     Err(error) if error.is_clash() => {}
                     result => return result,
                 }
-                result = connection.transaction("BEGIN", &work);
+                result = connection.transaction(&unsafe_yet, &work);
             }
             result
         })
         .await
     }
 
-    /// Runs `work` against one consistent snapshot.
+    /// Runs `work` against one consistent snapshot. For answers a till waits for.
     pub async fn read<T, F>(&self, work: F) -> ApiResult<T>
     where
         T: Send + 'static,
-        F: FnOnce(&Connection) -> ApiResult<T> + Send + 'static,
+        F: Fn(&Connection) -> ApiResult<T> + Send + 'static,
     {
-        run(self.readers.clone(), SNAPSHOT, move |connection| {
-            connection.finish(work)
-        })
-        .await
+        self.look(&self.readers, work).await
     }
 
     /// The same for something small that every request needs.
     pub async fn look_up<T, F>(&self, work: F) -> ApiResult<T>
     where
         T: Send + 'static,
-        F: FnOnce(&Connection) -> ApiResult<T> + Send + 'static,
+        F: Fn(&Connection) -> ApiResult<T> + Send + 'static,
     {
-        run(self.lookups.clone(), SNAPSHOT, move |connection| {
-            connection.finish(work)
+        self.look(&self.lookups, work).await
+    }
+
+    async fn look<T, F>(&self, pool: &Arc<Pool>, work: F) -> ApiResult<T>
+    where
+        T: Send + 'static,
+        F: Fn(&Connection) -> ApiResult<T> + Send + 'static,
+    {
+        let unsafe_yet = self.unsafe_yet.clone();
+        run(pool.clone(), move |connection| {
+            connection.look(&unsafe_yet, &work)
         })
         .await
+    }
+
+    /// The same for reports, which can take long and must not keep a till waiting.
+    pub async fn report<T, F>(&self, work: F) -> ApiResult<T>
+    where
+        T: Send + 'static,
+        F: Fn(&Connection) -> ApiResult<T> + Send + 'static,
+    {
+        self.look(&self.reports, work).await
     }
 }
 
 const SNAPSHOT: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
 
-async fn run<T, F>(pool: Arc<Pool>, begin: &'static str, work: F) -> ApiResult<T>
+async fn run<T, F>(pool: Arc<Pool>, work: F) -> ApiResult<T>
 where
     T: Send + 'static,
-    F: FnOnce(&Connection) -> ApiResult<T> + Send + 'static,
+    F: Fn(&Connection) -> ApiResult<T> + Send + 'static,
 {
-    let turn = pool
-        .turns
-        .clone()
-        .acquire_owned()
+    // Whoever waits longer than this has mostly given up, and working for nobody would make
+    // everyone else wait longer too.
+    let turn = tokio::time::timeout(PATIENCE, pool.turns.clone().acquire_owned())
         .await
+        .map_err(|_| ApiError::busy())?
         .map_err(ApiError::internal)?;
     // The turn moves into the job, so a client that disconnects cannot free it early.
     tokio::task::spawn_blocking(move || {
         let _turn = turn;
-        let connection = pool.take(begin)?;
-        let result = work(&connection);
-        pool.give_back(connection);
-        result
+        let started = Instant::now();
+        loop {
+            let result = pool.take().and_then(|connection| {
+                let result = work(&connection);
+                pool.give_back(connection);
+                result
+            });
+            match result {
+                // The database restarts. Nothing was saved, so this can start again.
+                Err(error) if error.is_unavailable() && started.elapsed() < RESTART => {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                result => return result,
+            }
+        }
     })
     .await
     .map_err(ApiError::internal)?
@@ -685,9 +1037,7 @@ pub mod lock {
 
     /// For vouchers: codes keep their links until this one is saved.
     pub fn keep_links(db: &Connection) -> Result<()> {
-        db.query_one("SELECT pg_advisory_xact_lock_shared($1)", [LINKS], |_| {
-            Ok(())
-        })
+        db.later("SELECT pg_advisory_xact_lock_shared($1)", [LINKS])
     }
 
     /// Waits until no voucher is being saved, and lets none start.
@@ -733,26 +1083,23 @@ pub mod lock {
     /// their order depends on the voucher. Voucher numbers are always taken before.
     pub fn days(db: &Connection, places: &[(i64, &str)]) -> Result<()> {
         let (shops, dates): (Vec<i64>, Vec<&str>) = places.iter().copied().unzip();
-        db.execute(
+        db.later(
             "INSERT INTO day_totals (shop_id, business_date)
              SELECT DISTINCT shop, day::DATE FROM UNNEST($1::BIGINT[], $2::TEXT[]) AS d(shop, day)
              ORDER BY 2, 1
              ON CONFLICT (shop_id, business_date) DO UPDATE SET vouchers = day_totals.vouchers",
             params![shops, dates],
         )
-        .map(drop)
     }
 
     fn all(db: &Connection, numbers: impl IntoIterator<Item = i64>) -> Result<()> {
         let mut numbers: Vec<i64> = numbers.into_iter().collect();
         numbers.sort_unstable();
         numbers.dedup();
-        db.query(
+        db.later(
             "SELECT pg_advisory_xact_lock(id) FROM UNNEST($1::BIGINT[]) id",
             [numbers],
-            |_| Ok(()),
         )
-        .map(drop)
     }
 
     fn exclusive(db: &Connection, number: i64) -> Result<()> {
@@ -773,7 +1120,7 @@ pub fn apart<T: Send>(work: impl FnOnce() -> T + Send) -> T {
 pub fn prepare(address: &str, create: bool) -> std::result::Result<Connection, String> {
     let connection =
         Connection::open(address).map_err(|error| format!("cannot open the database: {error}"))?;
-    let found = connection.transaction("BEGIN", |db| {
+    let found = connection.transaction(&AtomicUsize::new(0), |db| {
         lock::tables(db)?;
         let found = version(db)?;
         if found.is_none() && create {
@@ -810,7 +1157,7 @@ pub fn snapshot<T>(
     connection: &Connection,
     work: impl FnOnce(&Connection) -> ApiResult<T>,
 ) -> ApiResult<T> {
-    connection.transaction(SNAPSHOT, work)
+    connection.look(&AtomicUsize::new(0), work)
 }
 
 #[cfg(test)]

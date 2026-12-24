@@ -14,7 +14,7 @@ use crate::cash;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::guesses::Lookups;
-use crate::history::{Filter, newest_first, object};
+use crate::history::{Filter, object, start};
 use crate::layers::Layers;
 use crate::links::{self, Code, Holder};
 use crate::money;
@@ -24,7 +24,7 @@ use crate::products;
 use crate::rights::Right;
 use crate::stock::{Source, Stock};
 use crate::text;
-use crate::vouchers::{next_number, parse, post_once};
+use crate::vouchers::{ask_numbers, next_number, parse, post_once};
 
 pub const MAX_LINES: usize = 500;
 
@@ -130,7 +130,7 @@ fn post_sale(db: &Connection, session: &Session, input: &NewSale) -> ApiResult<V
     check_lines(&input.lines)?;
     session.require(Right::Sell)?;
     lock::keep_links(db)?;
-    let settings = db.query_one(
+    let settings = db.ask(
         "SELECT (SELECT c.price_level FROM customers c
                  WHERE c.id = $2 AND s.uses_customer_prices),
                 s.default_price_level, s.sell_without_stock
@@ -144,12 +144,13 @@ fn post_sale(db: &Connection, session: &Session, input: &NewSale) -> ApiResult<V
             })
         },
     )?;
+    let products: Vec<i64> = input.lines.iter().map(|line| line.product_id).collect();
+    let prices = products::ask_prices(db, &products)?;
+    let codes = links::codes(db, &products)?;
+    let (settings, price_lists) = (settings.one()?, products::price_lists(prices)?);
     parked::finish(db, session, parked::Kind::Sale, input.parked_id)?;
     let remark = optional(input.remark.as_deref(), 500)?;
 
-    let products: Vec<i64> = input.lines.iter().map(|line| line.product_id).collect();
-    let codes = links::codes(db, &products)?;
-    let price_lists = products::price_lists(db, &products)?;
     let date = clock::text(clock::today());
     let holders: BTreeSet<i64> = codes.values().map(|code| code.holder.id).collect();
     let mut stock = Stock::lock(db, session.user_id, &date, &[shop], holders)?;
@@ -192,17 +193,18 @@ fn post_sale(db: &Connection, session: &Session, input: &NewSale) -> ApiResult<V
         return Err(ApiError::invalid("credit_needs_customer"));
     }
 
-    let ids = db.new_ids("sale_lines", priced.len())?;
-    let number = next_number(db, shop, "S")?;
-    let mut receipts = Vec::with_capacity(parts.len());
-    for (method, amount) in parts {
-        receipts.push((next_number(db, shop, "R")?, method, amount));
-    }
-    let sale = db.insert(
-        "INSERT INTO sales (number, shop_id, customer_id, user_id, business_date, created_at,
+    // From here on the shop's next sale waits, so everything else travels in one go.
+    let ids = db.ask_ids("sale_lines", priced.len())?;
+    let numbers = ask_numbers(db, shop, &[("S", 1), ("R", parts.len())])?;
+    let sale = db.ask_ids("sales", 1)?.one()?;
+    let (ids, mut numbers) = (ids.all()?, numbers.all()?.into_iter());
+    let number = numbers.next().ok_or(db::Error::NoRow)?;
+    db.later(
+        "INSERT INTO sales (id, number, shop_id, customer_id, user_id, business_date, created_at,
                             total_cents, paid_cents, discount_cents, remark)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
         params![
+            sale,
             number,
             shop,
             input.customer_id,
@@ -232,7 +234,7 @@ fn post_sale(db: &Connection, session: &Session, input: &NewSale) -> ApiResult<V
     }
     save_lines(db, sale, &ids, &priced, &shares, &costs)?;
     stock.save()?;
-    for (number, method, amount) in receipts {
+    for (number, (method, amount)) in numbers.zip(parts) {
         record_receipt(db, session, &number, sale, method, amount, &date)?;
     }
     Ok(json!({
@@ -313,7 +315,7 @@ fn save_lines(
     let numbers = |of: fn(&Priced) -> i64| lines.iter().map(of).collect::<Vec<i64>>();
     let maybe = |of: fn(&Priced) -> Option<i64>| lines.iter().map(of).collect::<Vec<_>>();
     let foc: Vec<bool> = lines.iter().map(|line| line.foc).collect();
-    db.execute(
+    db.later(
         "INSERT INTO sale_lines (sale_id, id, product_id, qty, list_price_cents, unit_price_cents,
                                  amount_cents, cost_cents, price_level, discount_cents,
                                  voucher_discount_cents, foc, stock_product_id, units)
@@ -361,7 +363,7 @@ fn record_receipt(
     amount: i64,
     date: &str,
 ) -> ApiResult<()> {
-    db.execute(
+    db.later(
         &RECEIPT,
         params![
             number,
@@ -560,16 +562,15 @@ pub async fn list(
             let from = checked_date(filter.from.as_deref(), today.clone())?
                 .max(session.earliest_visible(db, shop)?);
             let to = checked_date(filter.to.as_deref(), today)?;
-            let route = newest_first(db, "sales", shop, &from, &to)?;
-            let (plus, sorted) = (route.filter, route.order);
+            let (day, before) = start(db, "sales", to, filter.before_id)?;
             let asked = filter.condition(
                 &["s.number", "c.search_text", "c.phone", "s.remark"],
                 Some("s.paid_cents < s.total_cents - s.returned_cents"),
             )?;
             let sql = format!(
-                "{} WHERE s.shop_id{plus} = $1 AND s.business_date{plus} BETWEEN $2 AND $3 AND s.id < $4
-                   AND ($5::BIGINT IS NULL OR s.user_id = $5) AND {asked}
-                 ORDER BY s.id{sorted} DESC LIMIT 100",
+                "{} WHERE s.shop_id = $1 AND s.business_date >= $2
+                   AND (s.business_date, s.id) < ($3, $4) AND ($5::BIGINT IS NULL OR s.user_id = $5) AND {asked}
+                 ORDER BY s.business_date DESC, s.id DESC LIMIT 100",
                 Sale::SELECT
             );
             let rows: Vec<Value> = db
@@ -577,8 +578,8 @@ pub async fn list(
                     params![
                         shop,
                         from,
-                        to,
-                        filter.before_id.unwrap_or(i64::MAX),
+                        day,
+                        before,
                         only_own(&session),
                         filter.typed()
                     ],

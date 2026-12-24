@@ -3,9 +3,9 @@
 use crate::db::{self, Connection, Row, params};
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use postgres::types::Type;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use tokio_postgres::types::Type;
 
 use crate::App;
 use crate::auth::Session;
@@ -141,46 +141,26 @@ fn only_own(session: &Session, kind: &Kind) -> Option<i64> {
     session.only_own(everyones)
 }
 
-/// How the newest vouchers of a list are best found. The answer is the same either way.
-pub struct Route {
-    /// Comes after `shop_id` and `business_date` in a condition.
-    pub filter: &'static str,
-    /// Comes after `id` in the order.
-    pub order: &'static str,
-}
-
-/// Few vouchers are found by shop and day, and then sorted. Sorting a shop's whole past to
-/// show its last 100 gets slower every year, so many are read from the newest one back.
-/// The database cannot know that newer vouchers have later dates, and would guess wrong.
-/// Adding 0 to a column keeps it from using that index.
-pub fn newest_first(
+/// Where a list of vouchers starts: at the newest one of the last day, or after the voucher
+/// `before`. A shop's vouchers are read by day and number, newest first, straight from an
+/// index, so the first hundred cost the same after ten years as on the first day.
+pub fn start(
     db: &Connection,
     table: &str,
-    shop: i64,
-    from: &str,
-    to: &str,
-) -> ApiResult<Route> {
-    const FEW: i64 = 2000;
-    // Going back from today reaches an old day only after everything since.
-    let reaches_today = to >= clock::text(clock::today()).as_str();
-    let many = reaches_today
-        && db.query_one(
-            &format!(
-                "SELECT COUNT(*) FROM (SELECT 1 FROM {table} WHERE shop_id = $1
-                     AND business_date BETWEEN $2 AND $3 LIMIT {FEW})"
-            ),
-            params![shop, from, to],
-            |row| row.get::<i64>(0),
-        )? == FEW;
-    Ok(match many {
-        true => Route {
-            filter: " + 0",
-            order: "",
-        },
-        false => Route {
-            filter: "",
-            order: " + 0",
-        },
+    to: String,
+    before: Option<i64>,
+) -> ApiResult<(String, i64)> {
+    let Some(before) = before else {
+        return Ok((to, i64::MAX));
+    };
+    let day: Option<String> = db.query_opt(
+        &format!("SELECT business_date FROM {table} WHERE id = $1"),
+        [before],
+        |row| row.get(0),
+    )?;
+    Ok(match day {
+        Some(day) if day <= to => (day, before),
+        _ => (to, before),
     })
 }
 
@@ -197,22 +177,21 @@ async fn list(
             let from = checked_date(filter.from.as_deref(), today.clone())?
                 .max(session.earliest_visible(db, shop)?);
             let to = checked_date(filter.to.as_deref(), today)?;
-            let route = newest_first(db, kind.table, shop, &from, &to)?;
-            let (plus, sorted) = (route.filter, route.order);
+            let (day, before) = start(db, kind.table, to, filter.before_id)?;
             let select = kind.select;
             let asked = filter.condition(kind.searched, kind.owed)?;
             let sql = format!(
-                "{select} WHERE v.shop_id{plus} = $1 AND v.business_date{plus} BETWEEN $2 AND $3 AND v.id < $4
-                   AND ($5::BIGINT IS NULL OR v.user_id = $5) AND {asked}
-                 ORDER BY v.id{sorted} DESC LIMIT 100"
+                "{select} WHERE v.shop_id = $1 AND v.business_date >= $2
+                   AND (v.business_date, v.id) < ($3, $4) AND ($5::BIGINT IS NULL OR v.user_id = $5) AND {asked}
+                 ORDER BY v.business_date DESC, v.id DESC LIMIT 100"
             );
             let rows: Vec<Value> = db
                 .query(&sql,
                     params![
                         shop,
                         from,
-                        to,
-                        filter.before_id.unwrap_or(i64::MAX),
+                        day,
+                        before,
                         only_own(&session, kind),
                         filter.typed()
                     ],

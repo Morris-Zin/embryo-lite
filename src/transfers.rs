@@ -4,9 +4,9 @@
 //! until a later count explains it, the sender corrects the voucher, or the owner decides
 //! what happened.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-use crate::db::{Connection, lock, params};
+use crate::db::{Asked, Connection, lock, params};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
@@ -803,16 +803,16 @@ fn events(db: &Connection, transfer: i64) -> ApiResult<Vec<Value>> {
     )?)
 }
 
-/// Quantity of one product on its way to each shop.
-pub fn on_the_way(db: &Connection, product: i64) -> ApiResult<BTreeMap<i64, i64>> {
-    Ok(db
-        .query(
-            "SELECT t.to_shop_id, SUM(l.left_qty) FROM transfer_lines l
-             JOIN transfers t ON t.id = l.transfer_id
-             WHERE l.product_id = $1 AND l.left_qty > 0 GROUP BY t.to_shop_id",
-            [product],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?
-        .into_iter()
-        .collect())
+/// Quantity of some products on its way to each shop, by product and shop.
+pub fn on_the_way<'a>(
+    db: &'a Connection,
+    products: &[i64],
+) -> ApiResult<Asked<'a, ((i64, i64), i64)>> {
+    Ok(db.ask(
+        "SELECT l.product_id, t.to_shop_id, SUM(l.left_qty) FROM transfer_lines l
+         JOIN transfers t ON t.id = l.transfer_id
+         WHERE l.product_id = ANY($1) AND l.left_qty > 0 GROUP BY l.product_id, t.to_shop_id",
+        params![products],
+        |row| Ok(((row.get(0)?, row.get(1)?), row.get(2)?)),
+    )?)
 }

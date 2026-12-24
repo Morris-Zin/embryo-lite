@@ -1,6 +1,6 @@
 //! What every voucher shares: numbering and safe retries.
 
-use crate::db::{Connection, params};
+use crate::db::{Asked, Connection, params};
 use axum::http::HeaderMap;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -11,16 +11,35 @@ use crate::clock;
 use crate::error::{ApiError, ApiResult};
 
 pub fn next_number(db: &Connection, shop: i64, kind: &str) -> ApiResult<String> {
-    let last: i64 = db.query_one(
-        "INSERT INTO counters AS c (shop_id, kind, last) VALUES ($1, $2, 1)
-             ON CONFLICT (shop_id, kind) DO UPDATE SET last = c.last + 1 RETURNING last",
-        params![shop, kind],
+    Ok(ask_numbers(db, shop, &[(kind, 1)])?.one()?)
+}
+
+/// As many numbers of each kind as asked for, in the order of `kinds`. Nobody else in this
+/// shop gets one of these until the voucher is saved, so this comes as late as possible.
+pub fn ask_numbers<'a>(
+    db: &'a Connection,
+    shop: i64,
+    kinds: &[(&str, usize)],
+) -> ApiResult<Asked<'a, String>> {
+    let wanted = kinds.iter().filter(|(_, count)| *count > 0);
+    let (kinds, counts): (Vec<&str>, Vec<i64>) =
+        wanted.map(|(kind, count)| (*kind, *count as i64)).unzip();
+    Ok(db.ask(
+        "WITH wanted AS (
+             SELECT * FROM UNNEST($2::TEXT[], $3::BIGINT[]) WITH ORDINALITY AS w(kind, count, place)
+         ), taken AS (
+             INSERT INTO counters AS c (shop_id, kind, last)
+             SELECT $1, kind, count FROM wanted ORDER BY kind
+             ON CONFLICT (shop_id, kind) DO UPDATE SET last = c.last + excluded.last
+             RETURNING kind, last)
+         SELECT s.code || '-' || w.kind || '-'
+                || LPAD(n::TEXT, GREATEST(6, LENGTH(n::TEXT)), '0')
+         FROM wanted w JOIN taken t ON t.kind = w.kind JOIN shops s ON s.id = $1
+         CROSS JOIN LATERAL GENERATE_SERIES(t.last - w.count + 1, t.last) n
+         ORDER BY w.place, n",
+        params![shop, kinds, counts],
         |row| row.get(0),
-    )?;
-    let code: String = db.query_one("SELECT code FROM shops WHERE id = $1", [shop], |row| {
-        row.get(0)
-    })?;
-    Ok(format!("{code}-{kind}-{last:06}"))
+    )?)
 }
 
 /// Posts a voucher once. The caller sends an `Idempotency-Key`; sending the same
@@ -68,7 +87,7 @@ where
                 .map_err(ApiError::internal);
         }
         let response = work(db, session)?;
-        db.execute(
+        db.later(
             "UPDATE requests SET response = $2 WHERE key = $1",
             params![key, response.to_string()],
         )?;

@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use crate::db::{self, Connection, lock, params};
+use crate::db::{self, Asked, Connection, lock, params};
 use axum::Json;
 use axum::extract::{Path, State};
 use serde::Deserialize;
@@ -39,7 +39,11 @@ pub struct Code {
 
 /// Looks up the products on a voucher. Those that do not exist are missing in the answer.
 pub fn codes(db: &Connection, products: &[i64]) -> ApiResult<HashMap<i64, Code>> {
-    let rows = db.query(
+    Ok(ask_codes(db, products)?.all()?.into_iter().collect())
+}
+
+pub fn ask_codes<'a>(db: &'a Connection, products: &[i64]) -> ApiResult<Asked<'a, (i64, Code)>> {
+    Ok(db.ask(
         "SELECT id, COALESCE(base_product_id, id), base_units, active, units_per_purchase_unit
          FROM products WHERE id = ANY($1)",
         params![products],
@@ -55,8 +59,7 @@ pub fn codes(db: &Connection, products: &[i64]) -> ApiResult<HashMap<i64, Code>>
             };
             Ok((row.get(0)?, code))
         },
-    )?;
-    Ok(rows.into_iter().collect())
+    )?)
 }
 
 impl Holder {
@@ -190,47 +193,89 @@ fn remove(db: &Connection, id: i64) -> ApiResult<()> {
     Ok(())
 }
 
-/// Adds `base`, with its stock in the caller's shop, and `packs` to a product.
-pub fn show(db: &Connection, shop: Option<i64>, product: &mut Value) -> ApiResult<()> {
-    let id = product["id"].as_i64().unwrap_or_default();
-    let holder = Holder::of(db, id)?;
-    let held = shop
-        .map(|shop| products::on_hand(db, shop, holder.id))
-        .transpose()?;
-    // Only full packs. The loose pieces are sold under their own code.
-    product["stock_here"] = json!(held.map(|pieces| pieces.div_euclid(holder.units)));
-    let fields = |row: &db::Row| {
-        Ok(json!({
-            "id": row.get::<i64>(0)?,
-            "code": row.get::<String>(1)?,
-            "name": row.get::<String>(2)?,
-            "sale_unit": row.get::<String>(3)?,
-            "units": row.get::<i64>(4)?,
-        }))
-    };
-    product["base"] = Value::Null;
-    product["own_prices"] = Value::Null;
-    if holder.id != id {
-        let own: Vec<i64> = db.query(
-            "SELECT level FROM prices WHERE product_id = $1 ORDER BY level",
-            [id],
-            |row| row.get(0),
-        )?;
-        product["own_prices"] = json!(own);
-        let mut base = db.query_one(
-            "SELECT id, code, name, sale_unit, $2::BIGINT FROM products WHERE id = $1",
-            [holder.id, holder.units],
-            fields,
-        )?;
-        base["stock_here"] = json!(held);
-        product["base"] = base;
-    }
-    let packs: Vec<Value> = db.query(
-        "SELECT id, code, name, sale_unit, base_units FROM products
-             WHERE base_product_id = $1 ORDER BY base_units, id",
-        [id],
-        fields,
+/// Adds `base`, with its stock in the caller's shop, and `packs` to each product. Returns who
+/// holds the stock of each.
+pub fn show(
+    db: &Connection,
+    shop: Option<i64>,
+    ids: &[i64],
+    products: &mut [Value],
+) -> ApiResult<HashMap<i64, Holder>> {
+    let own = db.ask(
+        "SELECT product_id, level FROM prices WHERE product_id = ANY($1) ORDER BY level",
+        params![ids],
+        |row| Ok((row.get::<i64>(0)?, row.get::<i64>(1)?)),
     )?;
-    product["packs"] = json!(packs);
-    Ok(())
+    let packs = db.ask(
+        "SELECT id, code, name, sale_unit, base_units, base_product_id FROM products
+         WHERE base_product_id = ANY($1) ORDER BY base_units, id",
+        params![ids],
+        |row| Ok((row.get::<i64>(5)?, linked(row, row.get(4)?)?)),
+    )?;
+    let holders: HashMap<i64, Holder> = codes(db, ids)?
+        .into_iter()
+        .map(|(id, code)| (id, code.holder))
+        .collect();
+    let mut own_prices: HashMap<i64, Vec<i64>> = HashMap::new();
+    for (product, level) in own.all()? {
+        own_prices.entry(product).or_default().push(level);
+    }
+    let mut packs_of: HashMap<i64, Vec<Value>> = HashMap::new();
+    for (base, pack) in packs.all()? {
+        packs_of.entry(base).or_default().push(pack);
+    }
+
+    let held_by: Vec<i64> = holders.values().map(|holder| holder.id).collect();
+    let held = db.ask(
+        "SELECT product_id, qty FROM stock WHERE product_id = ANY($1) AND shop_id = $2",
+        params![held_by, shop],
+        |row| Ok((row.get::<i64>(0)?, row.get::<i64>(1)?)),
+    )?;
+    let bases: Vec<i64> = holders
+        .iter()
+        .filter(|(id, holder)| holder.id != **id)
+        .map(|(_, holder)| holder.id)
+        .collect();
+    let bases: HashMap<i64, Value> = match bases.as_slice() {
+        [] => HashMap::new(),
+        bases => db
+            .query(
+                "SELECT id, code, name, sale_unit FROM products WHERE id = ANY($1)",
+                params![bases],
+                |row| Ok((row.get(0)?, linked(row, 1)?)),
+            )?
+            .into_iter()
+            .collect(),
+    };
+    let held: HashMap<i64, i64> = held.all()?.into_iter().collect();
+
+    for product in products {
+        let id = product["id"].as_i64().unwrap_or_default();
+        let holder = *holders
+            .get(&id)
+            .ok_or_else(|| ApiError::unknown_product(id))?;
+        let held = shop.map(|_| held.get(&holder.id).copied().unwrap_or(0));
+        // Only full packs. The loose pieces are sold under their own code.
+        product["stock_here"] = json!(held.map(|pieces| pieces.div_euclid(holder.units)));
+        product["base"] = Value::Null;
+        product["own_prices"] = Value::Null;
+        if let Some(base) = bases.get(&holder.id).filter(|_| holder.id != id) {
+            product["own_prices"] = json!(own_prices.remove(&id).unwrap_or_default());
+            product["base"] = base.clone();
+            product["base"]["units"] = json!(holder.units);
+            product["base"]["stock_here"] = json!(held);
+        }
+        product["packs"] = json!(packs_of.remove(&id).unwrap_or_default());
+    }
+    Ok(holders)
+}
+
+fn linked(row: &db::Row, units: i64) -> db::Result<Value> {
+    Ok(json!({
+        "id": row.get::<i64>(0)?,
+        "code": row.get::<String>(1)?,
+        "name": row.get::<String>(2)?,
+        "sale_unit": row.get::<String>(3)?,
+        "units": units,
+    }))
 }
