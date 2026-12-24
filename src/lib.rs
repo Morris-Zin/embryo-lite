@@ -1,6 +1,7 @@
 pub mod admin;
 mod auth;
 mod broken;
+mod cash;
 mod catalog;
 mod clock;
 mod costs;
@@ -84,6 +85,7 @@ pub fn router(app: App) -> Router {
         .merge(buying())
         .merge(set_aside())
         .merge(money_out_and_reports())
+        .merge(drawer())
         .layer(DefaultBodyLimit::max(256 * 1024))
         .layer(map_response(error::always_json))
         .with_state(app)
@@ -169,6 +171,21 @@ fn buying() -> Router<App> {
             "/supplier-payments/{id}/void",
             post(voids::supplier_payment),
         )
+}
+
+fn drawer() -> Router<App> {
+    Router::new()
+        .route(
+            "/payment-methods",
+            get(cash::methods).post(cash::add_method),
+        )
+        .route("/payment-methods/{id}", put(cash::update_method))
+        .route("/cash-moves", get(cash::cash_moves).post(cash::move_cash))
+        .route("/cash-moves/{id}/void", post(voids::cash_move))
+        .route("/cash-counts", post(cash::count))
+        .route("/cash-counts/accept", post(cash::accept))
+        .route("/cash-day", get(cash::day))
+        .route("/cash-days", get(cash::days))
 }
 
 fn money_out_and_reports() -> Router<App> {

@@ -64,8 +64,10 @@ struct Kind {
 const RETURNS: Kind = Kind {
     table: "sale_returns",
     select: "SELECT v.id, v.number, v.business_date AS date, v.sale_id, v.customer_id,
-        c.name AS customer, v.total_cents, v.refund_cents, u.username AS entered_by
-    FROM sale_returns v JOIN users u ON u.id = v.user_id LEFT JOIN customers c ON c.id = v.customer_id",
+        c.name AS customer, v.total_cents, v.refund_cents,
+        m.name AS refund_method, u.username AS entered_by
+    FROM sale_returns v JOIN users u ON u.id = v.user_id
+        JOIN payment_methods m ON m.id = v.refund_method_id LEFT JOIN customers c ON c.id = v.customer_id",
     searched: &["v.number", "c.search_text", "c.phone"],
     owed: None,
     shows_costs: false,
@@ -74,8 +76,10 @@ const RETURNS: Kind = Kind {
 const RECEIPTS: Kind = Kind {
     table: "receipts",
     select: "SELECT v.id, v.number, v.business_date AS date, v.sale_id,
-        s.number AS sale_number, c.name AS customer, v.amount_cents, v.voided, u.username AS entered_by
-    FROM receipts v JOIN users u ON u.id = v.user_id JOIN sales s ON s.id = v.sale_id LEFT JOIN customers c ON c.id = s.customer_id",
+        s.number AS sale_number, c.name AS customer, v.amount_cents,
+        m.name AS method, v.voided, u.username AS entered_by
+    FROM receipts v JOIN users u ON u.id = v.user_id JOIN payment_methods m ON m.id = v.method_id
+        JOIN sales s ON s.id = v.sale_id LEFT JOIN customers c ON c.id = s.customer_id",
     searched: &["v.number", "s.number", "c.search_text", "c.phone"],
     owed: None,
     shows_costs: false,
@@ -97,9 +101,10 @@ const PURCHASES: Kind = Kind {
 const SUPPLIER_PAYMENTS: Kind = Kind {
     table: "supplier_payments",
     select: "SELECT v.id, v.number, v.business_date AS date, v.purchase_id,
-        b.number AS purchase_number, b.supplier_id, p.name AS supplier, v.amount_cents, v.voided,
+        b.number AS purchase_number, b.supplier_id, p.name AS supplier, v.amount_cents, m.name AS method, v.voided,
         u.username AS entered_by
-    FROM supplier_payments v JOIN users u ON u.id = v.user_id JOIN purchases b ON b.id = v.purchase_id JOIN suppliers p ON p.id = b.supplier_id",
+    FROM supplier_payments v JOIN users u ON u.id = v.user_id JOIN payment_methods m ON m.id = v.method_id
+        JOIN purchases b ON b.id = v.purchase_id JOIN suppliers p ON p.id = b.supplier_id",
     searched: &["v.number", "b.number", "p.search_text", "p.phone"],
     owed: None,
     shows_costs: true,
@@ -108,8 +113,8 @@ const SUPPLIER_PAYMENTS: Kind = Kind {
 const EXPENSES: Kind = Kind {
     table: "expenses",
     select: "SELECT v.id, v.number, v.business_date AS date, v.category, v.note,
-        v.amount_cents, v.voided, u.username AS entered_by
-    FROM expenses v JOIN users u ON u.id = v.user_id",
+        v.amount_cents, m.name AS method, v.voided, u.username AS entered_by
+    FROM expenses v JOIN users u ON u.id = v.user_id JOIN payment_methods m ON m.id = v.method_id",
     searched: &["v.number", "v.category", "v.note"],
     owed: None,
     shows_costs: false,

@@ -3681,9 +3681,9 @@ async fn a_long_past_lists_the_newest_vouchers_of_one_shop_only() {
     // Every third expense is the other shop's. Long enough to be read from the newest back.
     t.sql(&format!(
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3300)
-         INSERT INTO expenses (id, number, shop_id, user_id, business_date, category, amount_cents)
+         INSERT INTO expenses (id, number, shop_id, user_id, business_date, category, amount_cents, method_id)
          SELECT i, 'X-' || i, CASE i % 3 WHEN 0 THEN {} ELSE {} END, 1,
-                DATE '2024-01-01' + i / 10, 'rent', 100 FROM n",
+                DATE '2024-01-01' + i / 10, 'rent', 100, 1 FROM n",
         t.wholesale, t.retail
     ));
     for (path, newest) in [
@@ -3982,4 +3982,357 @@ async fn a_restarted_database_costs_no_request() {
     )
     .await;
     assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn a_sale_is_paid_in_parts_by_different_methods() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 10_000 })).await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    t.refused(
+        "POST",
+        "/payment-methods",
+        &staff,
+        json!({ "name": "Wallet" }),
+        "forbidden",
+    )
+    .await;
+    let mut ids = Vec::new();
+    for name in ["Wallet", "Bank"] {
+        let body = json!({ "name": name });
+        let saved = t.ok("POST", "/payment-methods", &t.owner, body).await;
+        ids.push(saved["id"].clone());
+    }
+    let (wallet, bank) = (&ids[0], &ids[1]);
+    let methods = t.ok("GET", "/payment-methods", &staff, Value::Null).await;
+    assert_eq!(methods[0]["cash"], true);
+    assert_eq!(methods[1]["name"], "Wallet");
+    let cash = &methods[0]["id"];
+
+    let sale = |rest: Value| {
+        let mut body = json!({ "lines": [{ "product_id": pen, "qty": 1 }] });
+        for (name, value) in rest.as_object().unwrap() {
+            body[name] = value.clone();
+        }
+        body
+    };
+    let parts = json!([{ "amount_cents": 4_000 }, { "method_id": wallet, "amount_cents": 6_000 }]);
+    let sold = t
+        .ok("POST", "/sales", &staff, sale(json!({ "payments": parts })))
+        .await;
+    assert_eq!(sold["paid_cents"], 10_000);
+    let detail = format!("/sales/{}", sold["id"]);
+    let detail = t.ok("GET", &detail, &staff, Value::Null).await;
+    let paid: Vec<_> = detail["payments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|part| (part["method"].clone(), part["amount_cents"].clone()))
+        .collect();
+    assert_eq!(
+        paid,
+        [
+            (json!("Cash"), json!(4_000)),
+            (json!("Wallet"), json!(6_000))
+        ]
+    );
+    let receipts = t.ok("GET", "/receipts", &staff, Value::Null).await;
+    assert_eq!(receipts[0]["method"], "Wallet");
+    assert_ne!(receipts[0]["number"], receipts[1]["number"]);
+
+    let whole = |method: &Value| json!([{ "method_id": method, "amount_cents": 10_000 }]);
+    for (rest, code) in [
+        (
+            json!({ "paid_cents": 10_000, "payments": whole(wallet) }),
+            "paid_twice",
+        ),
+        (json!({}), "total_changed"),
+        (
+            json!({ "payments": [{ "method_id": wallet, "amount_cents": 5_000 },
+                                 { "method_id": wallet, "amount_cents": 5_000 }] }),
+            "method_twice",
+        ),
+        (
+            json!({ "payments": [{ "amount_cents": 10_000 }, { "method_id": bank, "amount_cents": 0 }] }),
+            "invalid_amount",
+        ),
+        (
+            json!({ "payments": whole(&json!(999)) }),
+            "unknown_reference",
+        ),
+    ] {
+        t.refused("POST", "/sales", &staff, sale(rest), code).await;
+    }
+
+    // Old vouchers keep the name of a method that is no longer used.
+    let path = format!("/payment-methods/{bank}");
+    let off = json!({ "name": "Bank", "active": false });
+    t.ok("PUT", &path, &t.owner, off).await;
+    let by_bank = sale(json!({ "payments": whole(bank) }));
+    t.refused("POST", "/sales", &staff, by_bank, "unknown_reference")
+        .await;
+    let path = format!("/payment-methods/{cash}");
+    let off = json!({ "name": "Cash", "active": false });
+    t.refused("PUT", &path, &t.owner, off, "cash_is_always_there")
+        .await;
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn staff_count_the_drawer_without_learning_what_it_should_hold() {
+    let t = Shops::open().await;
+    let shop = format!("/shops/{}", t.retail);
+    let mut settings = t.ok("GET", "/shops", &t.owner, Value::Null).await[0].take();
+    settings.as_object_mut().unwrap().remove("id");
+    settings["cash_difference_cents"] = json!(500);
+    settings["opening_cash_cents"] = json!(20_000);
+    t.ok("PUT", &shop, &t.owner, settings).await;
+
+    let pen = t.product("PEN", json!({ "1": 10_000 })).await;
+    let customer = t.party("customers", "09111111").await;
+    let supplier = t.party("suppliers", "09222222").await;
+    let wallet = json!({ "name": "Wallet" });
+    let wallet = t.ok("POST", "/payment-methods", &t.owner, wallet).await["id"].clone();
+    let staff = t.staff("a", &[t.retail], false).await;
+
+    // 40,000 owed of 100,000, and 25,000 of the rest in cash.
+    let sold = json!({
+        "customer_id": customer, "lines": [{ "product_id": pen, "qty": 10 }], "due_cents": 40_000,
+        "payments": [{ "amount_cents": 25_000 }, { "method_id": wallet, "amount_cents": 35_000 }],
+    });
+    let sold = t.ok("POST", "/sales", &staff, sold).await["id"].clone();
+    let debt = format!("/sales/{sold}/receipts");
+    for body in [
+        json!({ "amount_cents": 30_000 }),
+        json!({ "amount_cents": 10_000, "method_id": wallet }),
+    ] {
+        t.ok("POST", &debt, &staff, body).await;
+    }
+    let line = t
+        .ok("GET", &format!("/sales/{sold}"), &staff, Value::Null)
+        .await["lines"][0]["id"]
+        .clone();
+    for body in [
+        json!({ "sale_id": sold, "lines": [{ "sale_line_id": line, "qty": 1 }] }),
+        json!({ "sale_id": sold, "lines": [{ "sale_line_id": line, "qty": 1 }], "refund_method_id": wallet }),
+    ] {
+        t.ok("POST", "/returns", &staff, body).await;
+    }
+    let tea = json!({ "category": "Tea", "amount_cents": 3_000 });
+    let tea = t.ok("POST", "/expenses", &staff, tea).await["id"].clone();
+    let rent = json!({ "category": "Rent", "amount_cents": 9_000, "method_id": wallet });
+    t.ok("POST", "/expenses", &staff, rent).await;
+    // The goods by wallet, their transport in cash.
+    let bought = json!({ "supplier_id": supplier, "freight_cents": 2_000, "method_id": wallet,
+                         "lines": [{ "product_id": pen, "qty": 1, "unit_price_cents": 5_000 }] });
+    t.ok("POST", "/purchases", &staff, bought).await;
+
+    // 20,000 change + 25,000 + 30,000 - 10,000 back - 3,000 tea - 2,000 transport.
+    let right = 60_000;
+    let count = |amount: i64| json!({ "counted_cents": amount });
+    let first = t
+        .ok("POST", "/cash-counts", &staff, count(right - 501))
+        .await;
+    assert_eq!(first["status"], "count_again");
+    assert_eq!(first["tries_left"], 1);
+    assert_eq!(first["counts"][0]["result"], "short");
+    for hidden in ["expected_cents", "difference_cents", "methods"] {
+        assert!(!first.to_string().contains(hidden), "{first}");
+    }
+    let second = t
+        .ok("POST", "/cash-counts", &staff, count(right + 501))
+        .await;
+    assert_eq!(second["status"], "for_owner");
+    assert_eq!(second["counts"][1]["result"], "over");
+    t.refused(
+        "POST",
+        "/cash-counts",
+        &staff,
+        count(right),
+        "waiting_for_owner",
+    )
+    .await;
+
+    let day = format!("/cash-day?shop_id={}", t.retail);
+    let seen = t.ok("GET", &day, &t.owner, Value::Null).await;
+    assert_eq!(seen["expected_cents"], right);
+    assert_eq!(seen["counts"][1]["difference_cents"], 501);
+    let cash = &seen["methods"][0];
+    for (field, amount) in [
+        ("received_cents", 55_000),
+        ("refunded_cents", 10_000),
+        ("expenses_cents", 3_000),
+        ("freight_cents", 2_000),
+        ("paid_to_suppliers_cents", 0),
+        ("total_cents", 40_000),
+    ] {
+        assert_eq!(cash[field], amount, "{field}");
+    }
+    assert_eq!(
+        seen["methods"][1]["total_cents"],
+        35_000 + 10_000 - 10_000 - 9_000 - 5_000
+    );
+
+    let accept = json!({ "shop_id": t.retail, "date": seen["date"], "reason": "Found in the bag" });
+    t.refused(
+        "POST",
+        "/cash-counts/accept",
+        &staff,
+        accept.clone(),
+        "forbidden",
+    )
+    .await;
+    let closed = t
+        .ok("POST", "/cash-counts/accept", &t.owner, accept.clone())
+        .await;
+    assert_eq!(closed["status"], "closed");
+    t.refused(
+        "POST",
+        "/cash-counts/accept",
+        &t.owner,
+        accept.clone(),
+        "already_closed",
+    )
+    .await;
+    t.refused(
+        "POST",
+        "/cash-counts",
+        &staff,
+        count(right),
+        "already_closed",
+    )
+    .await;
+
+    // Undoing a voucher opens the day again, with new tries.
+    let undo = json!({ "reason": "Wrong amount" });
+    t.ok("POST", &format!("/expenses/{tea}/void"), &t.owner, undo)
+        .await;
+    let days = t.ok("GET", "/cash-days", &t.owner, Value::Null).await;
+    assert_eq!(days[0]["status"], "changed");
+    assert_eq!(days[0]["difference_cents"], 501 - 3_000);
+    t.refused(
+        "POST",
+        "/cash-counts/accept",
+        &t.owner,
+        accept,
+        "count_first",
+    )
+    .await;
+    let again = t
+        .ok("POST", "/cash-counts", &staff, count(right + 3_000 - 500))
+        .await;
+    assert_eq!(again["status"], "closed");
+    assert_eq!(again["counts"][2]["result"], "match");
+
+    // So does a customer's payment that never came. Going back brings back the closed day.
+    let receipts = t.ok("GET", "/receipts", &staff, Value::Null).await;
+    let paid = receipts.as_array().unwrap();
+    let paid = paid.iter().find(|row| row["amount_cents"] == 30_000);
+    let undo = format!("/receipts/{}/void", paid.unwrap()["id"]);
+    let reason = json!({ "reason": "Never came" });
+    t.ok("POST", &undo, &t.owner, reason).await;
+    let after = t.ok("GET", "/cash-day", &staff, Value::Null).await;
+    assert_eq!(after["status"], "changed");
+    let paid = json!({ "amount_cents": 30_000 });
+    t.ok("POST", &debt, &staff, paid).await;
+    let after = t.ok("GET", "/cash-day", &staff, Value::Null).await;
+    assert_eq!(after["status"], "closed");
+
+    // Only somebody who may count sees the day, and nobody counts a day that has not come.
+    let tomorrow = json!({ "counted_cents": 0, "date": "2999-01-01" });
+    t.refused("POST", "/cash-counts", &staff, tomorrow, "invalid_date")
+        .await;
+    t.trust("a", t.retail, &["sell"]).await;
+    t.refused("GET", "/cash-day", &staff, Value::Null, "forbidden")
+        .await;
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn cash_that_goes_to_another_shop_leaves_one_drawer_and_joins_the_other() {
+    let t = Shops::open().await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    let other = t.staff("b", &[t.wholesale], false).await;
+    let send = |shop: Value, amount: i64| json!({ "direction": "out", "amount_cents": amount, "other_shop_id": shop });
+    t.refused(
+        "POST",
+        "/cash-moves",
+        &staff,
+        send(json!(t.wholesale), 700),
+        "forbidden",
+    )
+    .await;
+    t.trust("a", t.retail, &["move_cash", "close_day"]).await;
+    t.trust("b", t.wholesale, &["move_cash", "close_day"]).await;
+    for (body, code) in [
+        (send(json!(t.retail), 700), "same_shop"),
+        (send(json!(t.wholesale), 0), "invalid_amount"),
+        (send(json!(999), 700), "unknown_reference"),
+        (
+            json!({ "direction": "in", "amount_cents": 1, "other_shop_id": t.wholesale }),
+            "sender_enters_it",
+        ),
+    ] {
+        t.refused("POST", "/cash-moves", &staff, body, code).await;
+    }
+    let sent = t
+        .ok("POST", "/cash-moves", &staff, send(json!(t.wholesale), 700))
+        .await["id"]
+        .clone();
+    t.ok("POST", "/cash-moves", &staff, send(Value::Null, 200))
+        .await;
+    let change = json!({ "direction": "in", "amount_cents": 1_000 });
+    t.ok("POST", "/cash-moves", &staff, change).await;
+
+    let came = t.ok("GET", "/cash-moves", &other, Value::Null).await;
+    assert_eq!(came.as_array().unwrap().len(), 1);
+    assert_eq!(came[0]["from_shop"], "Shop A");
+    let expected = async |shop: i64| {
+        let day = format!("/cash-day?shop_id={shop}");
+        t.ok("GET", &day, &t.owner, Value::Null).await["expected_cents"].clone()
+    };
+    assert_eq!(expected(t.retail).await, 100);
+    assert_eq!(expected(t.wholesale).await, 700);
+    let counted = json!({ "counted_cents": 700 });
+    let closed = t.ok("POST", "/cash-counts", &other, counted).await;
+    assert_eq!(closed["status"], "closed");
+
+    let undo = json!({ "reason": "Never went" });
+    t.ok("POST", &format!("/cash-moves/{sent}/void"), &t.owner, undo)
+        .await;
+    assert_eq!(expected(t.retail).await, 800);
+    let day = t.ok("GET", "/cash-day", &other, Value::Null).await;
+    assert_eq!(day["status"], "changed");
+    let voids = t.ok("GET", "/voids", &t.owner, Value::Null).await;
+    assert_eq!(voids[0]["kind"], "cash_move");
+}
+
+#[tokio::test]
+async fn a_corrected_purchase_keeps_the_day_its_transport_was_paid() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 10_000 })).await;
+    let supplier = t.party("suppliers", "09222222").await;
+    let buyer = t.staff("a", &[t.retail], false).await;
+    let bought = |freight: i64| {
+        json!({ "supplier_id": supplier, "freight_cents": freight,
+                "lines": [{ "product_id": pen, "qty": 1, "unit_price_cents": 5_000 }] })
+    };
+    let wrong = t.ok("POST", "/purchases", &buyer, bought(900)).await["id"].clone();
+    t.sql(
+        "UPDATE purchases SET business_date = business_date - 1, freight_date = freight_date - 1;
+         UPDATE supplier_payments SET business_date = business_date - 1;
+         UPDATE stock_moves SET business_date = business_date - 1",
+    );
+    let mut right = bought(400);
+    right["replaces_id"] = wrong;
+    right["reason"] = json!("Wrong transport");
+    let owner = t.login("owner", "owner-password", Some(t.retail)).await;
+    t.ok("POST", "/purchases", &owner, right).await;
+    let days: Vec<(i64, i64)> = t.db.query(
+        "SELECT CURRENT_DATE - business_date AS age, -SUM(amount_cents)::BIGINT FROM money_moves
+         GROUP BY 1",
+        |row| (i64::from(row.get::<_, i32>(0)), row.get(1)),
+    );
+    assert_eq!(days.len(), 1, "{days:?}");
+    assert_eq!(days[0].1, 5_400);
 }

@@ -4,9 +4,11 @@ use axum::extract::State;
 use axum::http::HeaderMap;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::LazyLock;
 
 use crate::App;
 use crate::auth::Session;
+use crate::cash;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::layers::Layers;
@@ -35,6 +37,10 @@ struct NewPurchase {
     discount_cents: i64,
     /// Paid to the supplier now. Without it, everything is.
     paid_cents: Option<i64>,
+    /// How the supplier is paid. Left out: in cash.
+    method_id: Option<i64>,
+    /// How the transport is paid. Left out: in cash, or as on the purchase this one replaces.
+    freight_method_id: Option<i64>,
     remark: Option<String>,
     /// The parked voucher that this one finishes.
     parked_id: Option<i64>,
@@ -294,6 +300,19 @@ fn check_correctable(db: &Connection, session: &Session, shop: i64, id: i64) -> 
     }
 }
 
+static PURCHASE: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "INSERT INTO purchases (number, shop_id, supplier_id, user_id, business_date, goods_cents, freight_cents,
+                                discount_cents, remark, freight_method_id, freight_date)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
+                 CASE WHEN $10::BIGINT IS NULL AND $11::BIGINT IS NOT NULL
+                      THEN (SELECT freight_method_id FROM purchases WHERE id = $11)
+                      ELSE {} END,
+                 COALESCE((SELECT freight_date FROM purchases WHERE id = $11), $5)) RETURNING id",
+        cash::method("$10")
+    )
+});
+
 fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> ApiResult<Value> {
     session.require(Right::Purchase)?;
     let shop = session.shop()?;
@@ -319,11 +338,20 @@ fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> Api
     let mut stock = Stock::lock(db, session.user_id, &date, &[shop], coming)?;
     let number = next_number(db, shop, "P")?;
     let id = db.insert(
-        "INSERT INTO purchases (number, shop_id, supplier_id, user_id, business_date, goods_cents, freight_cents,
-                                discount_cents, remark)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id",
-        params![number, shop, input.supplier_id, session.user_id, date, goods, input.freight_cents,
-                input.discount_cents, remark],
+        &PURCHASE,
+        params![
+            number,
+            shop,
+            input.supplier_id,
+            session.user_id,
+            date,
+            goods,
+            input.freight_cents,
+            input.discount_cents,
+            remark,
+            input.freight_method_id,
+            input.replaces_id
+        ],
     )?;
     for line in &lines {
         db.execute(
@@ -371,7 +399,14 @@ fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> Api
             products::set_prices(db, session, line.product, &asked.new_prices)?;
         }
     }
-    let paid = suppliers::pay_new(db, session, id, goods, input.paid_cents, input.replaces_id)?;
+    let paid = suppliers::pay_new(
+        db,
+        session,
+        id,
+        goods,
+        (input.paid_cents, input.method_id),
+        input.replaces_id,
+    )?;
     if let Some(undo) = undo {
         // The right goods are in first, so the wrong ones can go even if some were sold.
         let reason = required(

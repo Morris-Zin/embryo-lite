@@ -7,9 +7,11 @@ use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::LazyLock;
 
 use crate::App;
 use crate::auth::Session;
+use crate::cash;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::history::object;
@@ -27,7 +29,7 @@ pub fn pay_new(
     session: &Session,
     purchase: i64,
     goods: i64,
-    asked: Option<i64>,
+    (asked, method): (Option<i64>, Option<i64>),
     replaces: Option<i64>,
 ) -> ApiResult<i64> {
     let replaced: Option<(i64, i64)> = replaces
@@ -58,7 +60,7 @@ pub fn pay_new(
         missing -= before;
     }
     if missing > 0 {
-        record(db, session, purchase, missing)?;
+        record(db, session, purchase, method, missing)?;
     }
     db.execute(
         "UPDATE purchases SET paid_cents = $2 WHERE id = $1",
@@ -103,13 +105,35 @@ fn more_than_due(due: i64) -> ApiError {
     ApiError::invalid("paid_more_than_due").with(json!({ "due_cents": due }))
 }
 
-fn record(db: &Connection, session: &Session, purchase: i64, amount: i64) -> ApiResult<String> {
+static PAYMENT: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "INSERT INTO supplier_payments (number, shop_id, purchase_id, user_id, business_date,
+                                        amount_cents, method_id)
+         VALUES ($1, $2, $3, $4, $5, $6, {})",
+        cash::method("$7")
+    )
+});
+
+fn record(
+    db: &Connection,
+    session: &Session,
+    purchase: i64,
+    method: Option<i64>,
+    amount: i64,
+) -> ApiResult<String> {
     let shop = session.shop()?;
     let number = next_number(db, shop, "SP")?;
     db.execute(
-        "INSERT INTO supplier_payments (number, shop_id, purchase_id, user_id, business_date, amount_cents)
-         VALUES ($1, $2, $3, $4, $5, $6)",
-        params![number, shop, purchase, session.user_id, clock::text(clock::today()), amount],
+        &PAYMENT,
+        params![
+            number,
+            shop,
+            purchase,
+            session.user_id,
+            clock::text(clock::today()),
+            amount,
+            method
+        ],
     )?;
     Ok(number)
 }
@@ -141,6 +165,8 @@ pub fn owe_again(db: &Connection, payment: i64) -> ApiResult<()> {
 #[serde(deny_unknown_fields)]
 struct NewPayment {
     amount_cents: i64,
+    /// How it was paid. Left out: in cash.
+    method_id: Option<i64>,
 }
 
 pub async fn pay(
@@ -175,7 +201,7 @@ pub async fn pay(
             "UPDATE purchases SET paid_cents = paid_cents + $2 WHERE id = $1",
             [id, amount],
         )?;
-        let number = record(db, session, id, amount)?;
+        let number = record(db, session, id, input.method_id, amount)?;
         Ok(json!({ "number": number, "due_cents": due - amount }))
     })
     .await

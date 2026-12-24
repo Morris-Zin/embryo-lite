@@ -35,6 +35,9 @@ pub struct NewShop {
     sell_without_stock: Option<bool>,
     takes_all_payments: Option<bool>,
     uses_customer_prices: Option<bool>,
+    /// Left out: stays as it is, or 0 for a new shop.
+    cash_difference_cents: Option<i64>,
+    opening_cash_cents: Option<i64>,
 }
 
 /// A shop's settings, checked and with nothing left open.
@@ -47,6 +50,8 @@ struct ShopSettings {
     below_zero: bool,
     all_payments: bool,
     customer_prices: bool,
+    cash_difference: Option<i64>,
+    opening_cash: Option<i64>,
 }
 
 impl NewShop {
@@ -68,6 +73,14 @@ impl NewShop {
             below_zero: self.sell_without_stock.unwrap_or(true),
             all_payments: self.takes_all_payments.unwrap_or(false),
             customer_prices: self.uses_customer_prices.unwrap_or(false),
+            cash_difference: self
+                .cash_difference_cents
+                .map(money::check_cents)
+                .transpose()?,
+            opening_cash: self
+                .opening_cash_cents
+                .map(money::check_cents)
+                .transpose()?,
         })
     }
 }
@@ -105,7 +118,9 @@ pub async fn update_shop(
         let changed = db.execute(
             "UPDATE shops SET code = $2, name = $3, history_days = $4, default_price_level = $5,
                     scan_asks_qty = $6, sell_without_stock = $7, takes_all_payments = $8,
-                    uses_customer_prices = $9
+                    uses_customer_prices = $9,
+                    cash_difference_cents = COALESCE($10, cash_difference_cents),
+                    opening_cash_cents = COALESCE($11, opening_cash_cents)
                  WHERE id = $1",
             params![
                 id,
@@ -116,7 +131,9 @@ pub async fn update_shop(
                 new.asks,
                 new.below_zero,
                 new.all_payments,
-                new.customer_prices
+                new.customer_prices,
+                new.cash_difference,
+                new.opening_cash
             ],
         )?;
         if changed == 0 {
@@ -137,8 +154,9 @@ pub async fn create_shop(
     app.write_as(session, move |db, _| {
         let id = db.insert(
             "INSERT INTO shops (code, name, history_days, default_price_level, scan_asks_qty,
-                                    sell_without_stock, takes_all_payments, uses_customer_prices)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
+                                    sell_without_stock, takes_all_payments, uses_customer_prices,
+                                    cash_difference_cents, opening_cash_cents)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, COALESCE($9, 0), COALESCE($10, 0)) RETURNING id",
             params![
                 new.code,
                 new.name,
@@ -147,7 +165,9 @@ pub async fn create_shop(
                 new.asks,
                 new.below_zero,
                 new.all_payments,
-                new.customer_prices
+                new.customer_prices,
+                new.cash_difference,
+                new.opening_cash
             ],
         )?;
         Ok(Json(json!({ "id": id })))
@@ -161,7 +181,8 @@ pub async fn list_shops(State(app): State<App>, _: Session) -> ApiResult<Json<Va
             let rows: Vec<Value> = db
                 .query(
                     "SELECT id, code, name, history_days, default_price_level, scan_asks_qty, sell_without_stock,
-                            takes_all_payments, uses_customer_prices
+                            takes_all_payments, uses_customer_prices, cash_difference_cents,
+                            opening_cash_cents
                      FROM shops ORDER BY id", (), |row| {
                     Ok(json!({
                         "id": row.get::<i64>(0)?,
@@ -173,6 +194,8 @@ pub async fn list_shops(State(app): State<App>, _: Session) -> ApiResult<Json<Va
                         "sell_without_stock": row.get::<bool>(6)?,
                         "takes_all_payments": row.get::<bool>(7)?,
                         "uses_customer_prices": row.get::<bool>(8)?,
+                        "cash_difference_cents": row.get::<i64>(9)?,
+                        "opening_cash_cents": row.get::<i64>(10)?,
                     }))
                 })?;
             Ok(Json(json!(rows)))

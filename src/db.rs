@@ -23,7 +23,7 @@ use tokio::sync::Semaphore;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// Vouchers saved at the same time. More would only wait for the same disk.
 const WRITERS: usize = 8;
@@ -64,7 +64,11 @@ impl fmt::Display for Error {
 
 impl Error {
     pub fn is_missing_reference(&self) -> bool {
-        self.state() == Some(&SqlState::FOREIGN_KEY_VIOLATION)
+        // A name that is looked up inside a statement gives nothing if it does not exist.
+        matches!(
+            self.state(),
+            Some(&SqlState::FOREIGN_KEY_VIOLATION | &SqlState::NOT_NULL_VIOLATION)
+        )
     }
 
     /// The field that has a value another row already has.
