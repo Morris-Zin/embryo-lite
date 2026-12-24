@@ -25,6 +25,7 @@ use crate::parties::optional;
 use crate::photos::{self, Kind};
 use crate::products;
 use crate::rights::Right;
+use crate::sent;
 use crate::stock::{Source, Stock};
 use crate::text;
 use crate::vouchers::{ask_numbers, next_number, parse, post_once};
@@ -53,11 +54,14 @@ pub struct NewSale {
     pub remark: Option<String>,
     /// The parked voucher that this one finishes.
     pub parked_id: Option<i64>,
-    /// What the customer had ordered. Sold once.
+    /// The order that this sends, or a part of it.
     pub order_id: Option<i64>,
     /// Waiting photos that belong to it.
     #[serde(default)]
     pub photos: Vec<i64>,
+    /// How many sales the order already was when they looked. Left out: none.
+    #[serde(default)]
+    pub seen_sales: i64,
 }
 
 #[derive(Deserialize)]
@@ -164,7 +168,7 @@ pub fn post_sale(
         session.require(Right::Sell)?;
     }
     if let Some(order) = input.order_id {
-        orders::to_sell(db, session, order, input.customer_id)?;
+        orders::to_sell(db, session, order, input.customer_id, input.seen_sales)?;
     }
     lock::keep_links(db)?;
     let settings = db.ask(
@@ -271,7 +275,7 @@ pub fn post_sale(
         costs.push(taken.value());
     }
     if let Some(order) = input.order_id {
-        orders::sold(db, order, sale)?;
+        sent::join(db, order, sale)?;
     }
     save_lines(db, sale, &ids, &priced, &shares, &costs)?;
     stock.save()?;

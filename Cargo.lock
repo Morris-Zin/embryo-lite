@@ -300,7 +300,6 @@ dependencies = [
  "hyper",
  "hyper-util",
  "image",
- "memchr",
  "postgres",
  "serde",
  "serde_json",

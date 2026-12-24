@@ -1,18 +1,50 @@
 /** The order pages that somebody is checking. They stay while other pages of the app are open. */
 import { Failure } from './api.ts'
-import { choose, prepare, ready, toSave, typedOrder, type Choice, type Line, type ReadOrder, type Suggested } from './order.ts'
+import { choose, prepare, ready, toSave, typedOrder, type Choice, type Line, type ReadLine, type ReadOrder, type Suggested } from './order.ts'
 import { session } from './session.svelte.ts'
 
 export type Customer = { id: number; name: string; phone: string }
 
 /** Long enough for a model to read a full page. */
 const READING = 90_000
-/** How many lines are looked up at once. */
-const TOGETHER = 6
+/** How many texts the server takes at once. */
+const AT_ONCE = 100
 /** Refused before the server looks whether it was saved: signed out, not allowed, too slow, too often. */
 const UNSEEN = [401, 403, 408, 429]
 /** Larger than this, a phone sends for long and nothing is read better. */
 const LONGEST_SIDE = 2000
+/** The server keeps no larger photo. */
+const LARGEST = 1_500_000
+
+/** The photo of a page. The server keeps it once, for all the orders on it. */
+export class Page {
+  readonly #photo: Blob
+  #sent: Promise<number> | null = null
+  #failed = 0
+
+  constructor(photo: Blob) {
+    this.#photo = photo
+  }
+
+  /** Its number, or `null` if it could not be sent. The order matters more than its photo. */
+  async id(): Promise<number | null> {
+    // On a line too slow for it, not every order has to wait.
+    if (this.#failed > 1) return null
+    this.#sent ??= session.post<{ id: number }>('/photos', this.#photo).then(({ id }) => id)
+    const sent = this.#sent
+    try {
+      return await sent
+    } catch (error) {
+      // Several can wait for the same one.
+      if (this.#sent === sent) {
+        this.#sent = null
+        this.#failed++
+      }
+      if (!(error instanceof Failure) || error.status === 401 || error.code === 'left') throw error
+      return null
+    }
+  }
+}
 
 export class Order {
   written = $state('')
@@ -22,10 +54,14 @@ export class Order {
   state = $state<'open' | 'sending' | 'sent' | 'saved'>('open')
   number = $state(0)
   readonly #key = crypto.randomUUID()
+  /** What was sent and may be saved. */
+  #body: unknown = null
+  #page: Page | null
 
-  constructor(written: string, lines: Line[]) {
+  constructor(written: string, lines: Line[], page: Page | null = null) {
     this.written = written
     this.lines = lines
+    this.#page = page
   }
 
   get open(): number {
@@ -54,8 +90,11 @@ export class Order {
     if (!this.complete || this.state === 'sending' || this.state === 'saved') return
     const again = this.state === 'sent'
     this.state = 'sending'
+    // The photo takes a while. The order must not go to the shop that somebody changes to meanwhile.
+    const { token } = session
     try {
-      const { id } = await session.post<{ id: number }>('/orders', toSave(this.lines, this.customer, this.written), { key: this.#key })
+      this.#body ??= toSave(this.lines, this.customer, this.written, (await this.#page?.id()) ?? null)
+      const { id } = await session.post<{ id: number }>('/orders', this.#body, { key: this.#key, token })
       this.number = id
       this.state = 'saved'
     } catch (error) {
@@ -64,6 +103,8 @@ export class Order {
       const status = error instanceof Failure ? error.status : 0
       const refused = status >= 400 && status < 500 && !(again && UNSEEN.includes(status))
       this.state = refused ? 'open' : 'sent'
+      if (refused) this.#body = null
+      if (error instanceof Failure && error.code === 'unknown_photo') this.#page = null
       throw error
     }
   }
@@ -125,7 +166,10 @@ class Pages {
     this.busy = true
     try {
       const { orders } = await session.post<{ orders: ReadOrder[] }>('/order-page', photo, { patience: READING })
-      const checked = await check(orders)
+      const page = new Page(photo)
+      const checked = await check(orders, page)
+      // It goes now, so that nobody waits for it when saving.
+      if (orders.length && this.photo === address) page.id().catch(() => {})
       if (this.photo === address) this.orders = checked
     } finally {
       if (this.photo === address) this.busy = false
@@ -134,30 +178,35 @@ class Pages {
 }
 
 /** The products are looked up, so that a person can check the orders. */
-async function check(orders: ReadOrder[]): Promise<Order[]> {
-  const found = await look(orders.flatMap(({ lines }) => lines.map(({ text }) => text)))
+async function check(orders: ReadOrder[], page: Page | null = null): Promise<Order[]> {
+  const found = await look(orders.flatMap(({ lines }) => lines))
   let key = 0
-  return orders.map(({ customer, lines }) => new Order(customer ?? '', lines.map((line) => prepare(key, line, found[key++]!))))
+  return orders.map(({ customer, lines }) => new Order(customer ?? '', lines.map((line) => prepare(key, line, found[key++]!)), page))
 }
 
-/** Likely products for each text. */
-export async function look(texts: string[]): Promise<Choice[][]> {
+/** Likely products for each line. What the reader recognised comes first. */
+export async function look(lines: ReadLine[]): Promise<Choice[][]> {
+  const known = [...new Set(lines.flatMap(({ code }) => (code ? [code] : [])))]
+  const texts = [...lines.map(({ text }) => text), ...known]
   const found: Choice[][] = []
-  let next = 0
-  const work = async () => {
-    while (next < texts.length) {
-      const at = next++
-      try {
-        found[at] = texts[at] ? await find(texts[at]) : []
-      } catch (error) {
-        if (!(error instanceof Failure) || error.status === 401 || error.code === 'left') throw error
-        // The page was read and paid for. The person can still search for this one.
-        found[at] = []
-      }
+  for (let from = 0; from < texts.length; from += AT_ONCE) {
+    const some = texts.slice(from, from + AT_ONCE)
+    try {
+      found.push(...(await session.post<Choice[][]>('/products/likely', { texts: some, most: 5 })))
+    } catch (error) {
+      if (!(error instanceof Failure) || error.status === 401 || error.code === 'left') throw error
+      // The page was read and paid for. The person can still search for these.
+      found.push(...some.map(() => []))
     }
   }
-  await Promise.all(Array.from({ length: TOGETHER }, work))
-  return found
+  return lines.map(({ code }, at) => {
+    const first = code ? found[lines.length + known.indexOf(code)]?.find((choice) => choice.code === code) : undefined
+    const others = found[at]!
+    if (!first) return others
+    // Its points say how well it fits the text, and not its own code.
+    const { exact = false, points = 0 } = others.find(({ id }) => id === first.id) ?? {}
+    return [{ ...first, exact, points }, ...others.filter(({ id }) => id !== first.id)]
+  })
 }
 
 export function find(text: string): Promise<Choice[]> {
@@ -182,8 +231,10 @@ async function smaller(file: File): Promise<Blob> {
     canvas.width = Math.round(image.naturalWidth * scale)
     canvas.height = Math.round(image.naturalHeight * scale)
     canvas.getContext('2d')!.drawImage(image, 0, 0, canvas.width, canvas.height)
-    const photo = await new Promise<Blob | null>((done) => canvas.toBlob(done, 'image/jpeg', 0.85))
-    if (photo) return photo
+    for (const quality of [0.85, 0.7, 0.5]) {
+      const photo = await new Promise<Blob | null>((done) => canvas.toBlob(done, 'image/jpeg', quality))
+      if (photo && photo.size <= LARGEST) return photo
+    }
   } catch {
     // Not a picture, or one that this browser cannot open.
   } finally {

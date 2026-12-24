@@ -50,7 +50,7 @@ pub async fn arrive(
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let input: NewArrival = parse(&body)?;
-    let badge = input.badge.as_deref().map(auth::token_hash);
+    let badge = input.badge.as_deref().map(auth::badge_hash);
     post_once(
         &app,
         session,

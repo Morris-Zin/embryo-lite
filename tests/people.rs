@@ -288,6 +288,10 @@ async fn one_delivery_is_not_bought_twice_and_one_order_not_sold_twice() {
     let refused = ("POST", "/sales", &sold);
     let now = shops.refused(HERE, refused, "already_sold").await;
     assert_eq!(now["sale_id"], first);
+    // Whoever knows of the first sale can send the rest.
+    let mut rest = sold.clone();
+    rest["seen_sales"] = now["seen_sales"].clone();
+    let rest = id(&shops.ok(HERE, "POST", "/sales", &rest).await);
 
     // Joining them afterwards does not take the place of the first one either.
     let path = format!("/arrivals/{}/purchase", ids.other_arrival);
@@ -300,11 +304,16 @@ async fn one_delivery_is_not_bought_twice_and_one_order_not_sold_twice() {
     shops.ok(HERE, "PUT", &path, &other).await;
     let path = format!("/orders/{}", ids.order);
     let order = shops.look(&path).await;
-    let other = json!({ "destination": null, "note": "", "photo": null, "urgent": false,
-                        "sale_id": ids.paid_sale, "version": order["version"] });
-    shops
-        .refused(HERE, ("PUT", &path, &other), "already_sold")
-        .await;
+    let sales = order["sales"].as_array().unwrap().iter().map(id);
+    assert_eq!(sales.collect::<Vec<_>>(), [first, rest]);
+    let join = |sale: i64| {
+        json!({ "destination": null, "note": "", "photo": null, "urgent": false,
+                "sale_ids": [first, rest, sale], "version": order["version"] })
+    };
+    let one = ("PUT", path.as_str(), &join(ids.paid_sale));
+    shops.ok(HERE, one.0, one.1, one.2).await;
+    let other = ("PUT", path.as_str(), &join(ids.credit_sale));
+    shops.refused(HERE, other, "changed_since").await;
     shops.close();
 }
 
@@ -468,17 +477,11 @@ async fn a_window_that_was_open_too_long_undoes_nobodys_change() {
 
     let path = format!("/orders/{}", ids.order);
     let shown = shops.look(&path).await;
-    let order = form(
+    let mut order = form(
         &shown,
-        &[
-            "destination",
-            "note",
-            "photo",
-            "urgent",
-            "sale_id",
-            "version",
-        ],
+        &["destination", "note", "photo", "urgent", "version"],
     );
+    order["sale_ids"] = shown["sales"].as_array().unwrap().iter().map(id).collect();
     let (one, other) = (("urgent", json!(true)), ("note", json!("call first")));
     changed_twice(&mut shops, &path, order, one, other).await;
 

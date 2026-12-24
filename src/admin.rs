@@ -165,7 +165,7 @@ pub async fn create_shop(
             "INSERT INTO shops (code, name, history_days, default_price_level, scan_asks_qty,
                                     sell_without_stock, takes_all_payments, uses_customer_prices,
                                     cash_difference_cents, opening_cash_cents, sells_offline)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, COALESCE($9, 0), COALESCE($10, 0),
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, COALESCE($9::BIGINT, 0), COALESCE($10::BIGINT, 0),
                          COALESCE($11, false)) RETURNING id",
             params![
                 new.code,

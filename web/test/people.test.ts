@@ -217,3 +217,24 @@ it('deletes goods that are too old, also when nobody signs in', async () => {
   await again.copy.open('x')
   expect(again.copy.goods).toBeNull()
 })
+
+it('saves no order in the shop that somebody changes to while its photo is sent', async () => {
+  const { session } = await tab()
+  const { Order, Page } = await import('../src/lib/pages.svelte.ts')
+  const { prepare } = await import('../src/lib/order.ts')
+  await session.signIn('x', 'p')
+  const [photo, slow] = [later(), later()]
+  server = (method, path, token) => (path === '/photos' ? photo.reply : path === '/switch-shop' ? slow.reply : usual(method, path, token))
+  const pen = { id: 7, code: 'P7', name: 'Pen A', sale_unit: 'ခု', purchase_unit: 'ခု', units_per_purchase_unit: 1, active: true, exact: false, points: 1000 }
+  const line = prepare(1, { text: 'Pen A', qty: 2, unit: null, available: null, crossed_out: false }, [pen])
+  const order = new Order('A', [line], new Page(new Blob()))
+  const saving = order.save().catch((error) => error.code)
+  await settle()
+  const change = session.changeShop(2)
+  photo.done(200, { id: 40 })
+  await settle()
+  slow.done(200, { token: 'x2' })
+  await change
+  expect(await saving).toBe('left')
+  expect(calls.some((call) => call.startsWith('POST /orders'))).toBe(false)
+})
