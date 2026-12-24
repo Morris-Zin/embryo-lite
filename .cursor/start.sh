@@ -10,6 +10,6 @@ if ! pg_isready -q -h localhost -U embryo; then
   rm -f "$data/postmaster.pid"
   # Only test data lives here, so it need not survive a power cut.
   pg_ctl -D "$data" -w -l "$HOME/postgres.log" \
-    -o "-c listen_addresses=localhost -c unix_socket_directories=/tmp -c fsync=off" start
+    -o "-c listen_addresses=localhost -c unix_socket_directories='' -c fsync=off" start
 fi
 pg_isready -h localhost -U embryo
