@@ -187,7 +187,7 @@ pub async fn today(
             let shop = session.readable_shop(choice.shop_id)?;
             let day = clock::text(clock::today());
             let t = Totals::between(db, Some(shop), &day, &day)?;
-            Ok(Json(json!({
+            let mut report = json!({
                 "date": day,
                 "shop_id": shop,
                 "vouchers": t.vouchers,
@@ -199,8 +199,12 @@ pub async fn today(
                 "net_received_cents": t.receipts - t.refunds,
                 "due_from_today_cents": t.due,
                 "expenses_cents": t.expenses,
-                "paid_to_suppliers_cents": suppliers::paid(db, shop, &day, &day)?,
-            })))
+            });
+            // On a day with one purchase this is what the goods cost.
+            if session.may(Right::SeeCosts) || session.may(Right::PaySuppliers) {
+                report["paid_to_suppliers_cents"] = json!(suppliers::paid(db, shop, &day, &day)?);
+            }
+            Ok(Json(report))
         })
         .await
 }
