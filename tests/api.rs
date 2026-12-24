@@ -2987,3 +2987,50 @@ async fn returns_before_and_after_a_link_was_removed_share_one_cost() {
     assert_eq!(t.number(value), 29);
     assert_adds_up(&t);
 }
+
+#[tokio::test]
+async fn many_products_come_back_from_one_request() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100 })).await;
+    let ink = t.product("INK", json!({ "1": 200 })).await;
+    let pack = t.product("INK-12", json!({})).await;
+    t.opening(t.retail, ink, 30, 150).await;
+    t.opening(t.wholesale, ink, 7, 150).await;
+    let first = t.login("owner", "owner-password", Some(t.retail)).await;
+    let link = json!({ "base_product_id": ink, "units": 12 });
+    t.ok("PUT", &format!("/products/{pack}/link"), &first, link)
+        .await;
+    let staff = t.staff("a", &[t.retail], false).await;
+
+    for token in [&first, &staff] {
+        let path = format!("/products?ids={pack},999999,{pen},{ink}&stock=all");
+        let found = t.ok("GET", &path, token, Value::Null).await;
+        assert_eq!(found.as_array().unwrap().len(), 3);
+        for (index, id) in [pack, pen, ink].into_iter().enumerate() {
+            let mut one = t
+                .ok("GET", &format!("/products/{id}"), token, Value::Null)
+                .await;
+            let path = format!("/products/{id}/stock");
+            one["stock"] = t.ok("GET", &path, token, Value::Null).await;
+            assert_eq!(found[index], one);
+        }
+    }
+    let ink_here = t.ok("GET", "/products?q=INK&stock=all", &staff, Value::Null);
+    let ink_here = ink_here.await;
+    assert_eq!(ink_here[0]["exact"], true);
+    assert_eq!(ink_here[0]["stock"].as_array().unwrap().len(), 1);
+    let plain = t.ok("GET", "/products?q=INK", &staff, Value::Null).await;
+    assert!(plain[0].get("stock").is_none());
+
+    for (path, code) in [
+        ("/products?ids=1,x".to_owned(), "invalid_ids"),
+        ("/products?ids=".to_owned(), "invalid_ids"),
+        (
+            format!("/products?ids={}", "1,".repeat(500) + "1"),
+            "invalid_ids",
+        ),
+        ("/products?q=INK&stock=here".to_owned(), "invalid_stock"),
+    ] {
+        t.refused("GET", &path, &staff, Value::Null, code).await;
+    }
+}

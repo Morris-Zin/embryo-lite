@@ -161,6 +161,8 @@ A parked voucher holds no stock and has no number. Send its id as `parked_id` wh
 | Route | Body |
 |---|---|
 | `GET /products?q=` | An exact code or barcode comes back alone with `"exact": true`. Otherwise up to 30 similar products |
+| `GET /products?ids=1,2,3` | Up to 500 products by number, in that order. Numbers that do not exist are left out. Good for opening a voucher again |
+| `GET /products?...&stock=all` | Adds `stock` to each product: what `GET /products/{id}/stock` returns |
 | `GET /products/{id}` | One product |
 | `POST /products` | `code`, `barcode`, `name`, `brand`, `group`, `subgroup`, `sale_unit`, `purchase_unit`, `units_per_purchase_unit`, `prices`, `active` |
 | `PUT /products/{id}` | The same fields, all given. `null` empties one. Only `prices` can be left out. Needs `can_change_prices` |

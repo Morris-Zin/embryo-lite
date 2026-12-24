@@ -8,14 +8,16 @@ use serde_json::{Value, json};
 
 use crate::App;
 use crate::auth::Session;
+use crate::catalog::Catalog;
 use crate::clock;
 use crate::costs::{self, Held};
 use crate::error::{ApiError, ApiResult};
 use crate::history::object;
 use crate::links::{self, Holder};
 use crate::money;
-use crate::parties::{Search, optional, required};
+use crate::parties::{optional, required};
 use crate::rights::Right;
+use crate::sales::MAX_LINES;
 use crate::text;
 use crate::transfers;
 use crate::vouchers::{parse, require_all};
@@ -316,7 +318,16 @@ pub async fn change_prices(
     .await
 }
 
+#[derive(Deserialize)]
+pub struct Search {
+    #[serde(default)]
+    q: String,
+    ids: Option<String>,
+    stock: Option<String>,
+}
+
 /// An exact code or barcode wins outright, so a scan never picks a similar product.
+/// `ids` names the products instead. Those that do not exist are left out.
 pub async fn search(
     State(app): State<App>,
     session: Session,
@@ -325,25 +336,61 @@ pub async fn search(
     let catalog = app.catalog.clone();
     app.db
         .read(move |db| {
-            // A scanned product that is off sale is shown as such, never swapped for a similar one.
-            let mut found = list(db, "code = ?1 OR barcode = ?1", [text::code(&query.q)])?;
-            let exact = !found.is_empty();
-            if !exact {
-                // People who maintain products must be able to find the ones that are off sale.
-                let words: Vec<String> = text::words(&query.q).into_iter().take(8).collect();
-                let ids = catalog.find(db, &words, session.may(Right::ChangePrices), SHOWN)?;
-                found.reserve(ids.len());
-                for id in ids {
-                    found.append(&mut list(db, "id = ?1", [id])?);
-                }
-            }
+            let everywhere = match query.stock.as_deref() {
+                None => false,
+                Some("all") => true,
+                Some(_) => return Err(ApiError::invalid("invalid_stock")),
+            };
+            let mut found = match &query.ids {
+                Some(ids) => named(db, ids)?,
+                None => similar(db, &catalog, &session, &query.q)?,
+            };
             for product in &mut found {
-                product["exact"] = json!(exact);
                 complete(db, &session, product)?;
+                if everywhere {
+                    let id = product["id"].as_i64().unwrap_or_default();
+                    product["stock"] = json!(shops_stock(db, &session, id)?);
+                }
             }
             Ok(Json(json!(found)))
         })
         .await
+}
+
+fn similar(
+    db: &Connection,
+    catalog: &Catalog,
+    session: &Session,
+    asked: &str,
+) -> ApiResult<Vec<Value>> {
+    // A scanned product that is off sale is shown as such, never swapped for a similar one.
+    let mut found = list(db, "code = ?1 OR barcode = ?1", [text::code(asked)])?;
+    let exact = !found.is_empty();
+    if !exact {
+        // People who maintain products must be able to find the ones that are off sale.
+        let words: Vec<String> = text::words(asked).into_iter().take(8).collect();
+        for id in catalog.find(db, &words, session.may(Right::ChangePrices), SHOWN)? {
+            found.append(&mut list(db, "id = ?1", [id])?);
+        }
+    }
+    for product in &mut found {
+        product["exact"] = json!(exact);
+    }
+    Ok(found)
+}
+
+/// The products with these numbers, such as `1,2,3`, in the same order.
+fn named(db: &Connection, ids: &str) -> ApiResult<Vec<Value>> {
+    let refused = || ApiError::invalid("invalid_ids");
+    if ids.split(',').count() > MAX_LINES {
+        return Err(refused());
+    }
+    let mut found = Vec::new();
+    for id in ids.split(',') {
+        let id: i64 = id.trim().parse().map_err(|_| refused())?;
+        found.append(&mut list(db, "id = ?1", [id])?);
+    }
+    Ok(found)
 }
 
 pub async fn show(
@@ -403,57 +450,59 @@ pub async fn stock_everywhere(
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     app.db
-        .read(move |db| {
-            let holder = Holder::of(db, id).map_err(|_| ApiError::not_found())?;
-            let units = holder.units;
-            let mut rows: Vec<Value> = db
-                .prepare_cached(
-                    "SELECT s.id, s.name, COALESCE(k.qty, 0) FROM shops s
-                     LEFT JOIN stock k ON k.shop_id = s.id AND k.product_id = ?1 ORDER BY s.id",
-                )?
-                .query_map([holder.id], |row| {
-                    let held: i64 = row.get(2)?;
-                    let mut shown = json!({
-                        "shop_id": row.get::<_, i64>(0)?,
-                        "shop": row.get::<_, String>(1)?,
-                        "qty": held.div_euclid(units),
-                    });
-                    if holder.id != id {
-                        shown["loose_qty"] = json!(held.rem_euclid(units));
-                        shown["base_qty"] = json!(held);
-                    }
-                    Ok(shown)
-                })?
-                .collect::<Result<_, _>>()?;
-            if !session.may(Right::SeeOtherShopsStock) {
-                let own = session.shop()?;
-                rows.retain(|row| row["shop_id"] == own);
-            }
-            if session.may(Right::SeeCosts) {
-                // A shop that holds none gets the latest cost known in any shop.
-                let elsewhere = costs::latest(db, holder.id)?;
-                for row in &mut rows {
-                    let shop = row["shop_id"].as_i64().unwrap_or_default();
-                    let known = match on_hand(db, shop, holder.id)? {
-                        held if held.0 > 0 => Some(held),
-                        _ => elsewhere,
-                    };
-                    let cost = known.map(|known| costs::scale(known, units)).transpose()?;
-                    row["unit_cost_cents"] = json!(cost);
-                }
-            }
-            // Staff are not told, because the receiving shop must count for itself.
-            if session.is_owner() {
-                let coming = transfers::on_the_way(db, holder.id)?;
-                for row in &mut rows {
-                    let shop = row["shop_id"].as_i64().unwrap_or_default();
-                    let pieces = coming.get(&shop).copied().unwrap_or(0);
-                    row["on_the_way_qty"] = json!(pieces / units);
-                }
-            }
-            Ok(Json(json!(rows)))
-        })
+        .read(move |db| Ok(Json(json!(shops_stock(db, &session, id)?))))
         .await
+}
+
+fn shops_stock(db: &Connection, session: &Session, id: i64) -> ApiResult<Vec<Value>> {
+    let holder = Holder::of(db, id).map_err(|_| ApiError::not_found())?;
+    let units = holder.units;
+    let mut rows: Vec<Value> = db
+        .prepare_cached(
+            "SELECT s.id, s.name, COALESCE(k.qty, 0) FROM shops s
+             LEFT JOIN stock k ON k.shop_id = s.id AND k.product_id = ?1 ORDER BY s.id",
+        )?
+        .query_map([holder.id], |row| {
+            let held: i64 = row.get(2)?;
+            let mut shown = json!({
+                "shop_id": row.get::<_, i64>(0)?,
+                "shop": row.get::<_, String>(1)?,
+                "qty": held.div_euclid(units),
+            });
+            if holder.id != id {
+                shown["loose_qty"] = json!(held.rem_euclid(units));
+                shown["base_qty"] = json!(held);
+            }
+            Ok(shown)
+        })?
+        .collect::<Result<_, _>>()?;
+    if !session.may(Right::SeeOtherShopsStock) {
+        let own = session.shop()?;
+        rows.retain(|row| row["shop_id"] == own);
+    }
+    if session.may(Right::SeeCosts) {
+        // A shop that holds none gets the latest cost known in any shop.
+        let elsewhere = costs::latest(db, holder.id)?;
+        for row in &mut rows {
+            let shop = row["shop_id"].as_i64().unwrap_or_default();
+            let known = match on_hand(db, shop, holder.id)? {
+                held if held.0 > 0 => Some(held),
+                _ => elsewhere,
+            };
+            let cost = known.map(|known| costs::scale(known, units)).transpose()?;
+            row["unit_cost_cents"] = json!(cost);
+        }
+    }
+    // Staff are not told, because the receiving shop must count for itself.
+    if session.is_owner() {
+        let coming = transfers::on_the_way(db, holder.id)?;
+        for row in &mut rows {
+            let shop = row["shop_id"].as_i64().unwrap_or_default();
+            let pieces = coming.get(&shop).copied().unwrap_or(0);
+            row["on_the_way_qty"] = json!(pieces / units);
+        }
+    }
+    Ok(rows)
 }
 
 /// Quantity and total cost held by a shop.
