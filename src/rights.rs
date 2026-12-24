@@ -53,6 +53,10 @@ rights! {
     PaySuppliers "can_pay_suppliers" false,
     /// Replace or void anyone's vouchers in their shop from today and the three days before.
     FixRecentVouchers "can_fix_recent_vouchers" false,
+    /// Count the drawer at the end of the day.
+    CloseDay "can_close_day" true,
+    /// Write down cash that went to another shop or the owner, or came from the owner.
+    MoveCash "can_move_cash" false,
 }
 
 /// The rights as database columns, in a fixed order.

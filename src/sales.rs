@@ -6,9 +6,11 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::LazyLock;
 
 use crate::App;
 use crate::auth::Session;
+use crate::cash;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::guesses::Lookups;
@@ -33,8 +35,11 @@ struct NewSale {
     /// Price number for the whole voucher. A line can still name its own.
     price_level: Option<i64>,
     lines: Vec<NewSaleLine>,
-    /// Money taken now.
-    paid_cents: i64,
+    /// Money taken now, all of it in cash.
+    paid_cents: Option<i64>,
+    /// Money taken now, if some of it is not cash.
+    #[serde(default)]
+    payments: Vec<cash::Part>,
     /// What the till says is still owed. If a price changed since the till showed it,
     /// the sale is refused instead of quietly creating a debt.
     #[serde(default)]
@@ -177,7 +182,8 @@ fn post_sale(db: &Connection, session: &Session, input: &NewSale) -> ApiResult<V
     let shares = share_discount(input.discount_cents, &amounts)?;
     let subtotal = money::sum(amounts)?;
     let total = subtotal - input.discount_cents;
-    let paid = money::check_cents(input.paid_cents)?;
+    let parts = cash::parts(input.paid_cents, &input.payments)?;
+    let paid = money::sum(parts.iter().map(|(_, amount)| *amount))?;
     let due = money::check_cents(input.due_cents)?;
     if paid + due != total {
         return Err(ApiError::conflict("total_changed").with(json!({ "total_cents": total })));
@@ -188,10 +194,10 @@ fn post_sale(db: &Connection, session: &Session, input: &NewSale) -> ApiResult<V
 
     let ids = db.new_ids("sale_lines", priced.len())?;
     let number = next_number(db, shop, "S")?;
-    let receipt = match paid {
-        0 => None,
-        _ => Some(next_number(db, shop, "R")?),
-    };
+    let mut receipts = Vec::with_capacity(parts.len());
+    for (method, amount) in parts {
+        receipts.push((next_number(db, shop, "R")?, method, amount));
+    }
     let sale = db.insert(
         "INSERT INTO sales (number, shop_id, customer_id, user_id, business_date, created_at,
                             total_cents, paid_cents, discount_cents, remark)
@@ -226,8 +232,8 @@ fn post_sale(db: &Connection, session: &Session, input: &NewSale) -> ApiResult<V
     }
     save_lines(db, sale, &ids, &priced, &shares, &costs)?;
     stock.save()?;
-    if let Some(receipt) = receipt {
-        record_receipt(db, session, &receipt, sale, paid, &date)?;
+    for (number, method, amount) in receipts {
+        record_receipt(db, session, &number, sale, method, amount, &date)?;
     }
     Ok(json!({
         "id": sale, "number": number, "subtotal_cents": subtotal,
@@ -338,18 +344,34 @@ fn save_lines(
     Ok(())
 }
 
+static RECEIPT: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "INSERT INTO receipts (number, shop_id, sale_id, user_id, business_date, amount_cents, method_id)
+         VALUES ($1, $2, $3, $4, $5, $6, {})",
+        cash::method("$7")
+    )
+});
+
 fn record_receipt(
     db: &Connection,
     session: &Session,
     number: &str,
     sale: i64,
+    method: Option<i64>,
     amount: i64,
     date: &str,
 ) -> ApiResult<()> {
     db.execute(
-        "INSERT INTO receipts (number, shop_id, sale_id, user_id, business_date, amount_cents)
-         VALUES ($1, $2, $3, $4, $5, $6)",
-        params![number, session.shop()?, sale, session.user_id, date, amount],
+        &RECEIPT,
+        params![
+            number,
+            session.shop()?,
+            sale,
+            session.user_id,
+            date,
+            amount,
+            method
+        ],
     )?;
     Ok(())
 }
@@ -684,6 +706,14 @@ fn with_lines(db: &Connection, session: &Session, sale: &Sale) -> ApiResult<Valu
     }
     let mut result = sale.json(session);
     result["lines"] = json!(lines);
+    let payments: Vec<Value> = db.query(
+        "SELECT r.id, r.number, r.business_date AS date, r.method_id, m.name AS method, r.amount_cents
+         FROM receipts r JOIN payment_methods m ON m.id = r.method_id
+         WHERE r.sale_id = $1 AND NOT r.voided ORDER BY r.id",
+        [sale.id],
+        object,
+    )?;
+    result["payments"] = json!(payments);
     Ok(result)
 }
 
@@ -691,6 +721,8 @@ fn with_lines(db: &Connection, session: &Session, sale: &Sale) -> ApiResult<Valu
 #[serde(deny_unknown_fields)]
 struct NewReceipt {
     amount_cents: i64,
+    /// How it was paid. Left out: in cash.
+    method_id: Option<i64>,
 }
 
 pub async fn pay(
@@ -728,7 +760,7 @@ pub async fn pay(
             "UPDATE sales SET paid_cents = paid_cents + $2 WHERE id = $1",
             [id, amount],
         )?;
-        record_receipt(db, session, &number, id, amount, &date)?;
+        record_receipt(db, session, &number, id, input.method_id, amount, &date)?;
         Ok(json!({ "number": number, "due_cents": sale.due() - amount }))
     })
     .await
@@ -741,11 +773,14 @@ enum NewReturn {
     Linked {
         sale_id: i64,
         lines: Vec<LinkedLine>,
+        /// How money is given back. Left out: in cash.
+        refund_method_id: Option<i64>,
     },
     /// Goods without a voucher. The customer and price must be given.
     Unlinked {
         customer_id: i64,
         lines: Vec<UnlinkedLine>,
+        refund_method_id: Option<i64>,
     },
 }
 
@@ -796,12 +831,16 @@ pub async fn give_back(
         "return",
         body,
         move |db, session| match &input {
-            NewReturn::Linked { sale_id, lines } => {
-                post_linked_return(db, session, &lookups, *sale_id, lines)
-            }
-            NewReturn::Unlinked { customer_id, lines } => {
-                post_unlinked_return(db, session, *customer_id, lines)
-            }
+            NewReturn::Linked {
+                sale_id,
+                lines,
+                refund_method_id,
+            } => post_linked_return(db, session, &lookups, *sale_id, lines, *refund_method_id),
+            NewReturn::Unlinked {
+                customer_id,
+                lines,
+                refund_method_id,
+            } => post_unlinked_return(db, session, *customer_id, lines, *refund_method_id),
         },
     )
     .await
@@ -813,6 +852,7 @@ fn post_linked_return(
     lookups: &Lookups,
     sale_id: i64,
     lines: &[LinkedLine],
+    refund_method: Option<i64>,
 ) -> ApiResult<Value> {
     session.require(Right::TakeReturns)?;
     check_lines(lines)?;
@@ -895,7 +935,7 @@ fn post_linked_return(
         sale.customer_id,
         &returned,
         total,
-        refund,
+        (refund, refund_method),
     )
 }
 
@@ -904,6 +944,7 @@ fn post_unlinked_return(
     session: &Session,
     customer: i64,
     lines: &[UnlinkedLine],
+    refund_method: Option<i64>,
 ) -> ApiResult<Value> {
     session.require(Right::TakeOldReturns)?;
     check_lines(lines)?;
@@ -944,8 +985,25 @@ fn post_unlinked_return(
         });
     }
     let total = money::sum(returned.iter().map(|line| line.amount))?;
-    save_return(db, session, None, Some(customer), &returned, total, total)
+    save_return(
+        db,
+        session,
+        None,
+        Some(customer),
+        &returned,
+        total,
+        (total, refund_method),
+    )
 }
+
+static RETURN: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "INSERT INTO sale_returns (number, shop_id, sale_id, customer_id, user_id, business_date,
+                                   total_cents, cost_cents, refund_cents, refund_method_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, {}) RETURNING id",
+        cash::method("$9")
+    )
+});
 
 fn save_return(
     db: &Connection,
@@ -954,7 +1012,7 @@ fn save_return(
     customer: Option<i64>,
     lines: &[ReturnLine],
     total: i64,
-    refund: i64,
+    (refund, refund_method): (i64, Option<i64>),
 ) -> ApiResult<Value> {
     let shop = session.shop()?;
     let date = clock::text(clock::today());
@@ -971,9 +1029,7 @@ fn save_return(
         )?;
     }
     let id = db.insert(
-        "INSERT INTO sale_returns (number, shop_id, sale_id, customer_id, user_id, business_date,
-                                   total_cents, cost_cents, refund_cents)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8) RETURNING id",
+        &RETURN,
         params![
             number,
             shop,
@@ -982,7 +1038,8 @@ fn save_return(
             session.user_id,
             date,
             total,
-            refund
+            refund,
+            refund_method
         ],
     )?;
     let mut costs = Vec::with_capacity(lines.len());

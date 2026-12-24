@@ -32,6 +32,7 @@ enum Kind {
     Expense,
     Receipt,
     SupplierPayment,
+    CashMove,
 }
 
 impl Kind {
@@ -41,6 +42,7 @@ impl Kind {
             Self::Expense => "expense",
             Self::Receipt => "receipt",
             Self::SupplierPayment => "supplier_payment",
+            Self::CashMove => "cash_move",
         }
     }
 
@@ -50,6 +52,7 @@ impl Kind {
             Self::Expense => "expenses",
             Self::Receipt => "receipts",
             Self::SupplierPayment => "supplier_payments",
+            Self::CashMove => "cash_moves",
         }
     }
 }
@@ -102,6 +105,16 @@ pub async fn supplier_payment(
     .await
 }
 
+pub async fn cash_move(
+    app: State<App>,
+    session: Session,
+    id: Path<i64>,
+    headers: HeaderMap,
+    body: Json<Value>,
+) -> ApiResult<Json<Value>> {
+    void(app.0, session, Kind::CashMove, id.0, &headers, body.0).await
+}
+
 /// Trusted staff can fix vouchers from today and the three days before.
 pub fn check_recent(session: &Session, date: &str) -> ApiResult<()> {
     match session.is_owner() || date >= clock::window_start(4).as_str() {
@@ -110,7 +123,8 @@ pub fn check_recent(session: &Session, date: &str) -> ApiResult<()> {
     }
 }
 
-/// A purchase is as old as its oldest payment, because both are undone together.
+/// A purchase is as old as the oldest payment for it or its transport, because all are undone
+/// together.
 pub fn check_recent_purchase(
     db: &Connection,
     session: &Session,
@@ -118,7 +132,10 @@ pub fn check_recent_purchase(
     date: &str,
 ) -> ApiResult<()> {
     let oldest: Option<String> = db.query_one(
-        "SELECT MIN(business_date) FROM supplier_payments WHERE purchase_id = $1 AND NOT voided",
+        "SELECT MIN(paid_on) FROM (
+             SELECT business_date AS paid_on FROM supplier_payments
+             WHERE purchase_id = $1 AND NOT voided
+             UNION ALL SELECT freight_date FROM purchases WHERE id = $1 AND freight_cents > 0) d",
         [id],
         |row| row.get(0),
     )?;
@@ -172,7 +189,9 @@ pub async fn list(
                            UNION ALL SELECT 'receipt', id, number, business_date, shop_id, user_id,
                                   amount_cents FROM receipts
                            UNION ALL SELECT 'supplier_payment', id, number, business_date, shop_id,
-                                  user_id, amount_cents FROM supplier_payments) d
+                                  user_id, amount_cents FROM supplier_payments
+                           UNION ALL SELECT 'cash_move', id, number, business_date, shop_id,
+                                  user_id, amount_cents FROM cash_moves) d
                          ON d.kind = v.kind AND d.id = v.ref_id
                      JOIN users e ON e.id = d.user_id
                      WHERE v.id < $1 AND ($2::BIGINT IS NULL OR d.shop_id = $2)
@@ -245,7 +264,7 @@ fn mark_voided(
         Kind::Purchase => suppliers::forget_payments(db, id)?,
         Kind::Receipt => owe_again(db, id)?,
         Kind::SupplierPayment => suppliers::owe_again(db, id)?,
-        Kind::Expense => {}
+        Kind::Expense | Kind::CashMove => {}
     }
     db.execute(
         "INSERT INTO voids (kind, ref_id, user_id, reason, created_at) VALUES ($1, $2, $3, $4, $5)",

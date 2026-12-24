@@ -6,9 +6,11 @@ use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::LazyLock;
 
 use crate::App;
 use crate::auth::Session;
+use crate::cash;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::history::{Filter, object};
@@ -26,7 +28,18 @@ struct NewExpense {
     #[serde(default)]
     note: String,
     amount_cents: i64,
+    /// How it was paid. Left out: in cash.
+    method_id: Option<i64>,
 }
+
+static EXPENSE: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "INSERT INTO expenses (number, shop_id, user_id, business_date, category, note, amount_cents,
+                               method_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, {}) RETURNING id",
+        cash::method("$8")
+    )
+});
 
 pub async fn add_expense(
     State(app): State<App>,
@@ -35,27 +48,39 @@ pub async fn add_expense(
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let input: NewExpense = parse(&body)?;
-    post_once(&app, session, &headers, "expense", body, move |db, session| {
-        session.require(Right::EnterExpenses)?;
-        lock::keep_links(db)?;
-        let shop = session.shop()?;
-        let category = required(&input.category, "category_required")?;
-        let note = optional(Some(&input.note), 500)?.unwrap_or_default();
-        let amount = money::check_cents(input.amount_cents)?;
-        if amount == 0 {
-            return Err(ApiError::invalid("invalid_amount"));
-        }
-        let number = next_number(db, shop, "E")?;
-        let id = db.insert(
-            "INSERT INTO expenses (number, shop_id, user_id, business_date, category, note, amount_cents)
-             VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
-            params![
-                number, shop, session.user_id, clock::text(clock::today()), category,
-                note, amount
-            ],
-        )?;
-        Ok(json!({ "id": id, "number": number }))
-    })
+    post_once(
+        &app,
+        session,
+        &headers,
+        "expense",
+        body,
+        move |db, session| {
+            session.require(Right::EnterExpenses)?;
+            lock::keep_links(db)?;
+            let shop = session.shop()?;
+            let category = required(&input.category, "category_required")?;
+            let note = optional(Some(&input.note), 500)?.unwrap_or_default();
+            let amount = money::check_cents(input.amount_cents)?;
+            if amount == 0 {
+                return Err(ApiError::invalid("invalid_amount"));
+            }
+            let number = next_number(db, shop, "E")?;
+            let id = db.insert(
+                &EXPENSE,
+                params![
+                    number,
+                    shop,
+                    session.user_id,
+                    clock::text(clock::today()),
+                    category,
+                    note,
+                    amount,
+                    input.method_id
+                ],
+            )?;
+            Ok(json!({ "id": id, "number": number }))
+        },
+    )
     .await
 }
 

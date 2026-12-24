@@ -7,9 +7,11 @@ use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::LazyLock;
 
 use crate::App;
 use crate::auth::Session;
+use crate::cash;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::history::object;
@@ -21,13 +23,13 @@ use crate::vouchers::{next_number, parse, post_once};
 /// Records what was paid when the purchase was entered, and returns it.
 ///
 /// A purchase that takes the place of another one also takes over its payments, because
-/// that money really went out on those days.
+/// that money really went out on those days. A method that is named goes for all of them.
 pub fn pay_new(
     db: &Connection,
     session: &Session,
     purchase: i64,
     goods: i64,
-    asked: Option<i64>,
+    (asked, mut method): (Option<i64>, Option<i64>),
     replaces: Option<i64>,
 ) -> ApiResult<i64> {
     let replaced: Option<(i64, i64)> = replaces
@@ -56,15 +58,51 @@ pub fn pay_new(
         )?;
         db.execute("UPDATE purchases SET paid_cents = 0 WHERE id = $1", [id])?;
         missing -= before;
+        method = pay_differently(db, session, purchase, method)?;
     }
     if missing > 0 {
-        record(db, session, purchase, missing)?;
+        record(db, session, purchase, method, missing)?;
     }
     db.execute(
         "UPDATE purchases SET paid_cents = $2 WHERE id = $1",
         [purchase, paid],
     )?;
     Ok(paid)
+}
+
+/// Corrects how a purchase was paid if a method is named, and returns how the rest is paid:
+/// like the newest payment, if none is named.
+fn pay_differently(
+    db: &Connection,
+    session: &Session,
+    purchase: i64,
+    method: Option<i64>,
+) -> ApiResult<Option<i64>> {
+    let Some(named) = method else {
+        return Ok(db.query_opt(
+            "SELECT method_id FROM supplier_payments WHERE purchase_id = $1 AND NOT voided
+             ORDER BY id DESC LIMIT 1",
+            [purchase],
+            |row| row.get(0),
+        )?);
+    };
+    let others = db.exists(
+        "SELECT 1 FROM supplier_payments
+         WHERE purchase_id = $1 AND NOT voided AND method_id <> $2 AND user_id <> $3",
+        [purchase, named, session.user_id],
+    )?;
+    if others && !session.may(Right::FixRecentVouchers) {
+        session.require(Right::PaySuppliers)?;
+    }
+    db.execute(
+        &format!(
+            "UPDATE supplier_payments SET method_id = {}
+             WHERE purchase_id = $1 AND NOT voided AND method_id <> $2",
+            cash::method("$2")
+        ),
+        [purchase, named],
+    )?;
+    Ok(method)
 }
 
 /// Takes `amount` off the newest payments of a purchase that is being corrected.
@@ -103,13 +141,35 @@ fn more_than_due(due: i64) -> ApiError {
     ApiError::invalid("paid_more_than_due").with(json!({ "due_cents": due }))
 }
 
-fn record(db: &Connection, session: &Session, purchase: i64, amount: i64) -> ApiResult<String> {
+static PAYMENT: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "INSERT INTO supplier_payments (number, shop_id, purchase_id, user_id, business_date,
+                                        amount_cents, method_id)
+         VALUES ($1, $2, $3, $4, $5, $6, {})",
+        cash::method("$7")
+    )
+});
+
+fn record(
+    db: &Connection,
+    session: &Session,
+    purchase: i64,
+    method: Option<i64>,
+    amount: i64,
+) -> ApiResult<String> {
     let shop = session.shop()?;
     let number = next_number(db, shop, "SP")?;
     db.execute(
-        "INSERT INTO supplier_payments (number, shop_id, purchase_id, user_id, business_date, amount_cents)
-         VALUES ($1, $2, $3, $4, $5, $6)",
-        params![number, shop, purchase, session.user_id, clock::text(clock::today()), amount],
+        &PAYMENT,
+        params![
+            number,
+            shop,
+            purchase,
+            session.user_id,
+            clock::text(clock::today()),
+            amount,
+            method
+        ],
     )?;
     Ok(number)
 }
@@ -141,6 +201,8 @@ pub fn owe_again(db: &Connection, payment: i64) -> ApiResult<()> {
 #[serde(deny_unknown_fields)]
 struct NewPayment {
     amount_cents: i64,
+    /// How it was paid. Left out: in cash.
+    method_id: Option<i64>,
 }
 
 pub async fn pay(
@@ -175,7 +237,7 @@ pub async fn pay(
             "UPDATE purchases SET paid_cents = paid_cents + $2 WHERE id = $1",
             [id, amount],
         )?;
-        let number = record(db, session, id, amount)?;
+        let number = record(db, session, id, input.method_id, amount)?;
         Ok(json!({ "number": number, "due_cents": due - amount }))
     })
     .await
