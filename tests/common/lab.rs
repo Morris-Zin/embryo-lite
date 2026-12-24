@@ -553,6 +553,20 @@ impl World {
                 purchase(None, Some(ids.parked_purchase)),
             ),
             post(
+                "buy what arrived",
+                b,
+                "/purchases".into(),
+                json!({ "supplier_id": 1, "paid_cents": 0, "arrival_id": ids.other_arrival,
+                        "lines": [{ "product_id": CUP, "qty": 5, "unit_price_cents": 200 }] }),
+            ),
+            post(
+                "sell an order",
+                b,
+                "/sales".into(),
+                json!({ "customer_id": 1, "paid_cents": 2_000, "order_id": ids.order,
+                        "lines": [{ "product_id": PEN, "qty": 2 }] }),
+            ),
+            post(
                 "replace a purchase",
                 b,
                 "/purchases".into(),
