@@ -2649,6 +2649,69 @@ async fn text_that_looks_the_same_is_found_and_never_doubled() {
 }
 
 #[tokio::test]
+async fn half_remembered_and_short_names_find_the_goods() {
+    let t = Shops::open().await;
+    for (code, name) in [
+        ("RB1", "5 River Bend Math"),
+        ("RB2", "6 River Bend Math"),
+        ("RB3", "6 River Bend Science"),
+    ] {
+        let body = json!({ "code": code, "name": name, "sale_unit": "pcs" });
+        t.ok("POST", "/products", &t.owner, body).await;
+    }
+    let first = async |q: &str| {
+        let path = format!("/products?q={}", q.replace(' ', "%20"));
+        let found = t.ok("GET", &path, &t.owner, Value::Null).await;
+        found[0]["code"].as_str().unwrap_or("nothing").to_owned()
+    };
+    assert_eq!(first("6 rivr math").await, "RB2");
+    assert_eq!(first("hb 6").await, "nothing");
+
+    let short = json!({ "short": " HB ", "means": "River Bend" });
+    let id = t.ok("POST", "/short-names", &t.owner, short.clone()).await["id"].clone();
+    let again = t.refused("POST", "/short-names", &t.owner, short, "already_exists");
+    assert_eq!(again.await["field"], "short");
+    assert_eq!(first("hb 6 science").await, "RB3");
+    let copy = t.ok("GET", "/copy", &t.owner, Value::Null).await;
+    assert_eq!(copy["short_names"], json!([["hb", "River Bend"]]));
+
+    let texts = json!({ "texts": ["hb 6 scence", "", "rb1", "wxyz"], "most": 2 });
+    let found = t.ok("POST", "/products/likely", &t.owner, texts).await;
+    let codes = |list: &Value| -> Vec<Value> {
+        let list = list.as_array().unwrap();
+        list.iter().map(|product| product["code"].clone()).collect()
+    };
+    assert_eq!(codes(&found[0])[0], "RB3");
+    let points = |at: usize| found[0][at]["points"].as_i64().unwrap();
+    assert!(points(0) > 700 && points(0) - points(1) > 100, "{found}");
+    assert_eq!(codes(&found[2]), ["RB1"]);
+    assert_eq!(found[2][0]["points"], 3000);
+    assert_eq!((&found[1], &found[3]), (&json!([]), &json!([])));
+    let many = json!({ "texts": vec!["pen"; 101], "most": 2 });
+    t.refused(
+        "POST",
+        "/products/likely",
+        &t.owner,
+        many,
+        "too_many_at_once",
+    )
+    .await;
+
+    let two = json!({ "short": "h b", "means": "River Bend" });
+    t.refused("POST", "/short-names", &t.owner, two, "short_is_one_word")
+        .await;
+    let long = json!({ "short": "lg", "means": "one two three four five six seven" });
+    t.refused("POST", "/short-names", &t.owner, long, "means_too_long")
+        .await;
+    let listed = t.ok("GET", "/short-names", &t.owner, Value::Null).await;
+    let off = json!({ "short": "hb", "means": "River Bend", "active": false,
+        "version": listed[0]["version"] });
+    let path = format!("/short-names/{id}");
+    t.ok("PUT", &path, &t.owner, off).await;
+    assert_eq!(first("hb 6").await, "nothing");
+}
+
+#[tokio::test]
 async fn an_off_sale_product_can_be_found_and_put_back_by_name() {
     let t = Shops::open().await;
     let body = json!({ "code": "P1", "name": "Soap", "sale_unit": "pcs", "active": false });
@@ -5098,6 +5161,20 @@ async fn stock_corrections_say_why() {
         "forbidden",
     )
     .await;
+}
+
+#[tokio::test]
+async fn a_new_shop_keeps_the_amounts_it_is_given() {
+    let t = Shops::open().await;
+    let shop = json!({ "code": "N1", "name": "New", "opening_cash_cents": 100_000,
+                       "cash_difference_cents": 600_000 });
+    let new = t.ok("POST", "/shops", &t.owner, shop).await["id"].take();
+    let shops = t.ok("GET", "/shops", &t.owner, Value::Null).await;
+    let shop = (shops.as_array().unwrap().iter())
+        .find(|shop| shop["id"] == new)
+        .unwrap();
+    assert_eq!(shop["opening_cash_cents"], 100_000);
+    assert_eq!(shop["cash_difference_cents"], 600_000);
 }
 
 #[tokio::test]

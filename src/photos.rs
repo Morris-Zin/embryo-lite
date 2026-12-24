@@ -73,6 +73,7 @@ pub enum Kind {
     Delivery,
     StockCheck,
     Attendance,
+    LateScan,
     Person,
 }
 
@@ -208,12 +209,25 @@ const RULES: &[Rule] = &[
     ),
     Rule {
         day: "(SELECT a.business_date FROM attendance a WHERE a.id = v.attendance_id)",
+        // They may leave in another shop than the one where they came.
+        other_shop: "(SELECT a.shop_id FROM attendance a WHERE a.id = v.attendance_id)",
         title: "(SELECT p.name FROM people p JOIN attendance a ON a.person_id = p.id
                  WHERE a.id = v.attendance_id)",
         ..work(
             Kind::Attendance,
             "attendance",
             "attendance_events",
+            &[Right::ManagePeople],
+        )
+    },
+    Rule {
+        // The day it arrived here.
+        day: "(to_timestamp(v.created_at) AT TIME ZONE 'Asia/Yangon')::DATE",
+        title: "(SELECT p.name FROM people p WHERE p.id = v.person_id)",
+        ..work(
+            Kind::LateScan,
+            "late_scan",
+            "late_scans",
             &[Right::ManagePeople],
         )
     },
@@ -324,7 +338,7 @@ impl Kind {
             Self::Person => session.require(Right::ManagePeople)?,
             // Whoever scans may not see the list of who came when, but the camera belongs to
             // the scan.
-            Self::Attendance if !session.may(Right::ManagePeople) => {
+            Self::Attendance | Self::LateScan if !session.may(Right::ManagePeople) => {
                 session.require(Right::RecordAttendance)?;
                 let (thing, _, maker) = self.load(db, id)?;
                 let now = thing.day.as_deref() >= Some(&*clock::window_start(2));
@@ -500,7 +514,17 @@ pub async fn add(
         .write_as(session, move |db, session| {
             let id = keep(db, session, id, &picture)?;
             if let Some((kind, of)) = thing {
-                let thing = kind.open_to(db, session, of)?;
+                let mut thing = kind.open_to(db, session, of)?;
+                // A manager may have agreed before the photo came.
+                if kind == Kind::LateScan
+                    && let Some(event) = db.query_one(
+                        "SELECT event_id FROM late_scans WHERE id = $1 FOR UPDATE",
+                        [of],
+                        |row| row.get::<Option<i64>>(0),
+                    )?
+                {
+                    thing = Kind::Attendance.load(db, event)?.0;
+                }
                 link(db, session, &thing, &[id])?;
             }
             Ok(json!({ "id": id, "width": picture.width, "height": picture.height }))
@@ -694,6 +718,23 @@ pub fn replaced(db: &Connection, kind: Kind, old: i64, new: i64) -> ApiResult<()
          WHERE kind = $1 AND of_id = $2 AND removed_at IS NULL ORDER BY id
          ON CONFLICT DO NOTHING",
         params![kind.rule().name, old, new],
+    )?;
+    Ok(())
+}
+
+/// What became something else takes its photos along.
+pub fn moved(db: &Connection, from: (Kind, i64), to: (Kind, i64)) -> ApiResult<()> {
+    let (thing, ..) = to.0.load(db, to.1)?;
+    db.execute(
+        "UPDATE photo_links SET kind = $3, of_id = $4, shop_id = $5
+         WHERE kind = $1 AND of_id = $2",
+        params![
+            from.0.rule().name,
+            from.1,
+            to.0.rule().name,
+            to.1,
+            thing.shop
+        ],
     )?;
     Ok(())
 }

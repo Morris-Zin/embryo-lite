@@ -231,6 +231,9 @@ impl Replaced {
             "products" => {
                 "(SELECT JSONB_AGG(p ORDER BY level) FROM prices p WHERE product_id = t.id)"
             }
+            "orders" => {
+                "(SELECT JSONB_AGG(sale_id ORDER BY sale_id) FROM order_sales WHERE order_id = t.id)"
+            }
             _ => "NULL",
         };
         let sql = format!(

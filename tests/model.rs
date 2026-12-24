@@ -17,8 +17,9 @@ use tower::ServiceExt;
 /// 187 prices a replayed shortage at the booked cost, and counts higher again after miscounted units
 /// were taken back. 8007 sells at the shop's price where the customer's level has none.
 /// 1234 refuses to write off goods that the sender has already sold. 147 and 151 reach rare
-/// returns of broken and of loose goods.
-const SEEDS: [u64; 12] = [
+/// returns of broken and of loose goods. 105 and 114 reach an added payment made like the newest
+/// and goods found good after the cost changed.
+const SEEDS: [u64; 14] = [
     6,
     13,
     42,
@@ -31,6 +32,8 @@ const SEEDS: [u64; 12] = [
     5010,
     8007,
     987_654_321,
+    105,
+    114,
 ];
 const STEPS: usize = 500;
 const FULL_CHECK_EVERY: usize = 80;
@@ -325,15 +328,37 @@ impl Sale {
     }
 }
 
-/// An order, or goods that came in at the door: the server's id, the shop, whom it is from or
-/// for, and the sale or purchase it is joined to.
+/// Goods that came in at the door: the server's id, the shop, whom it is from, and the
+/// purchase it is joined to.
 #[derive(Clone)]
 struct Paper {
     id: i64,
     shop: usize,
-    /// The supplier, or whether the order is by the customer who buys on credit.
+    /// The supplier.
     party: usize,
     voucher: Option<usize>,
+}
+
+#[derive(Clone)]
+struct Order {
+    id: i64,
+    shop: usize,
+    /// Whether it is by the customer who buys on credit. Otherwise it has no customer.
+    customer: bool,
+    lines: Vec<OrderLine>,
+    /// The sales it became, oldest first.
+    sales: Vec<usize>,
+    settled: bool,
+    cancelled: bool,
+}
+
+/// A line of an order, with the stock and pack size its product had when the order was entered.
+#[derive(Clone, Copy)]
+struct OrderLine {
+    product: usize,
+    qty: i64,
+    stock: usize,
+    units: i64,
 }
 
 /// A quantity and its total cost.
@@ -1140,7 +1165,7 @@ struct Model {
     uses_customer_prices: [bool; SHOPS],
     customer_level: Option<usize>,
     broken: Vec<Broken>,
-    orders: Vec<Paper>,
+    orders: Vec<Order>,
     arrivals: Vec<Paper>,
     /// Money taken for sales and paid back for returns. The rest of the money is kept with the
     /// purchases, expenses and cash moves, so that undoing them takes it along.
@@ -1676,6 +1701,80 @@ impl Model {
     /// The code that holds the stock of `code`, and the pieces in one of `code`.
     fn stock_of(&self, code: usize) -> (usize, i64) {
         self.links[code].unwrap_or((code, 1))
+    }
+
+    /// The pieces that each line of an order was sent. What was sent of something fills the
+    /// order's lines of it in their order.
+    fn sent(&self, order: &Order) -> Vec<i64> {
+        let mut pieces = [0; UNITS.len()];
+        for line in order.sales.iter().flat_map(|&v| &self.sales[v].lines) {
+            // The same code always counts as the same, with the order line's pack size.
+            let ordered = order.lines.iter().find(|l| l.product == line.product);
+            let (stock, units) = ordered.map_or((line.stock, line.units), |l| (l.stock, l.units));
+            pieces[stock] += line.qty * units;
+        }
+        order
+            .lines
+            .iter()
+            .map(|line| {
+                let sent = pieces[line.stock].min(line.qty * line.units);
+                pieces[line.stock] -= sent;
+                sent
+            })
+            .collect()
+    }
+
+    /// Whether something of an order's line was ordered or bought again by the customer.
+    fn had_again(&self, index: usize, line: &OrderLine) -> bool {
+        let order = &self.orders[index];
+        let same = |product: usize, stock: usize| product == line.product || stock == line.stock;
+        let ordered = self.orders[index + 1..].iter().any(|later| {
+            later.customer
+                && later.shop == order.shop
+                && !later.cancelled
+                && later.lines.iter().any(|l| same(l.product, l.stock))
+        });
+        let first = order.sales[0];
+        let bought = (first + 1..self.sales.len()).any(|v| {
+            let sale = &self.sales[v];
+            sale.customer == Some(0)
+                && sale.shop == order.shop
+                && !order.sales.contains(&v)
+                && sale.lines.iter().any(|l| same(l.product, l.stock))
+        });
+        ordered || bought
+    }
+
+    /// One to three lines of different codes, often of what is about to be sold: the same
+    /// quantity, more, less, or the same goods in another code.
+    fn some_order_lines(&self, rng: &mut Rng, items: &[Item]) -> Vec<OrderLine> {
+        let mut lines: Vec<OrderLine> = Vec::new();
+        for _ in 0..1 + rng.below(3) {
+            let (mut product, mut qty) = (rng.below(UNITS.len()), 1 + rng.below(5) as i64);
+            if !items.is_empty() && rng.chance(75) {
+                let item = items[rng.index(items.len())];
+                (product, qty) = (
+                    item.product,
+                    (item.qty + rng.pick(&[-1, 0, 0, 1, 4])).max(1),
+                );
+                let stock = self.stock_of(product).0;
+                let mut codes: Vec<usize> = self.packs_of(stock).iter().map(|p| p.0).collect();
+                codes.push(stock);
+                if rng.chance(25) {
+                    product = codes[rng.index(codes.len())];
+                }
+            }
+            if lines.iter().all(|l| l.product != product) {
+                let (stock, units) = self.stock_of(product);
+                lines.push(OrderLine {
+                    product,
+                    qty,
+                    stock,
+                    units,
+                });
+            }
+        }
+        lines
     }
 
     fn packs_of(&self, base: usize) -> Vec<(usize, i64)> {
@@ -4599,67 +4698,442 @@ impl Server {
             Op::Purchase(buying) | Op::Replace(_, _, buying) => (buying.supplier, false),
             _ => return None,
         };
-        if !rng.chance(25) {
+        if !rng.chance(if sale { 35 } else { 25 }) {
             return None;
         }
-        let (list, path, field) = if sale {
-            (&mut model.orders, "/orders", "order_id")
-        } else {
-            (&mut model.arrivals, "/arrivals", "arrival_id")
-        };
         // Both are refused for another customer or supplier, so only fitting ones are named.
-        let old: Vec<usize> = (0..list.len())
-            .filter(|&i| list[i].shop == shop && list[i].party == party)
-            .collect();
-        let found = if !old.is_empty() && rng.chance(50) {
-            old[rng.index(old.len())]
+        // An order without a customer can become anyone's sale.
+        let old: Vec<usize> = if sale {
+            (0..model.orders.len())
+                .filter(|&i| {
+                    let order = &model.orders[i];
+                    order.shop == shop && (!order.customer || party == 1)
+                })
+                .collect()
         } else {
-            let body = match (sale, party) {
-                (false, _) => json!({ "supplier_id": self.suppliers[party] }),
-                (true, 0) => json!({ "destination": "Far", "note": "n" }),
-                (true, _) => json!({ "customer_id": self.customers[0], "note": "n" }),
+            (0..model.arrivals.len())
+                .filter(|&i| model.arrivals[i].shop == shop && model.arrivals[i].party == party)
+                .collect()
+        };
+        // Often one that was sold before, as the rest of an order comes later.
+        let going: Vec<usize> = old
+            .iter()
+            .copied()
+            .filter(|&i| sale && !model.orders[i].sales.is_empty())
+            .collect();
+        let found = if !going.is_empty() && rng.chance(30) {
+            going[rng.index(going.len())]
+        } else if !old.is_empty() && rng.chance(40) {
+            old[rng.index(old.len())]
+        } else if let Op::Sale(items, ..) = op {
+            let lines = if rng.chance(80) {
+                model.some_order_lines(rng, items)
+            } else {
+                Vec::new()
             };
+            let key = format!("{}-door", call.key);
+            self.new_order(model, shop, party == 1, lines, key).await
+        } else {
             let new = Call {
                 method: "POST",
                 shop,
-                path: path.into(),
+                path: "/arrivals".into(),
                 key: format!("{}-door", call.key),
-                body,
+                body: json!({ "supplier_id": self.suppliers[party] }),
                 staff: false,
             };
             let (status, value) = self.post(&new).await;
-            assert_eq!(status, 200, "POST {path}: {value}");
-            list.push(Paper {
+            assert_eq!(status, 200, "POST /arrivals: {value}");
+            model.arrivals.push(Paper {
                 id: value["id"].as_i64().unwrap(),
                 shop,
                 party,
                 voucher: None,
             });
-            list.len() - 1
+            model.arrivals.len() - 1
         };
-        call.body[field] = list[found].id.into();
+        if sale {
+            call.body["order_id"] = model.orders[found].id.into();
+            // Mostly the number of sales as it is, sometimes as an old screen had it.
+            let now = model.orders[found].sales.len();
+            let seen = match now {
+                0 => 0,
+                _ if rng.chance(65) => now,
+                _ => rng.pick(&[0, now - 1, now + 1]),
+            };
+            if seen > 0 || rng.chance(20) {
+                call.body["seen_sales"] = seen.into();
+            }
+        } else {
+            call.body["arrival_id"] = model.arrivals[found].id.into();
+        }
         Some(found)
     }
 
-    /// Every order and arrival is joined to the voucher the model says, or to none.
+    /// Lines for an order, often of what is about to be sold: all of it, more, less, or the
+    /// same goods in another code.
+    async fn new_order(
+        &self,
+        model: &mut Model,
+        shop: usize,
+        customer: bool,
+        lines: Vec<OrderLine>,
+        key: String,
+    ) -> usize {
+        let mut body = if customer {
+            json!({ "customer_id": self.customers[0], "note": "n" })
+        } else {
+            json!({ "destination": "Far", "note": "n" })
+        };
+        if !lines.is_empty() {
+            body["lines"] = lines
+                .iter()
+                .map(|l| json!({ "product_id": self.products[l.product], "qty": l.qty }))
+                .collect();
+        }
+        let new = Call {
+            method: "POST",
+            shop,
+            path: "/orders".into(),
+            key,
+            body,
+            staff: false,
+        };
+        let (status, value) = self.post(&new).await;
+        assert_eq!(status, 200, "POST /orders: {value}");
+        model.orders.push(Order {
+            id: value["id"].as_i64().unwrap(),
+            shop,
+            customer,
+            lines,
+            sales: Vec::new(),
+            settled: false,
+            cancelled: false,
+        });
+        model.orders.len() - 1
+    }
+
+    /// The sales of an order as they are listed.
+    fn sales_of(model: &Model, order: &Order) -> Value {
+        order
+            .sales
+            .iter()
+            .map(|&v| {
+                let sale = &model.sales[v];
+                json!({ "id": sale.id, "number": sale.number, "date": model.today })
+            })
+            .collect()
+    }
+
+    /// Every order is joined to the sales the model says, and every arrival to the purchase.
     async fn check_door(&self, model: &Model) {
         for shop in 0..SHOPS {
-            for (path, list, field) in [
-                ("/orders", &model.orders, "sale_id"),
-                ("/arrivals", &model.arrivals, "purchase_id"),
-            ] {
-                let shown = self.get(shop, path).await;
-                for paper in list.iter().filter(|p| p.shop == shop) {
-                    let rows = shown.as_array().unwrap();
-                    let row = rows.iter().find(|r| r["id"] == paper.id).expect(path);
-                    let voucher = paper.voucher.map(|v| match field {
-                        "sale_id" => model.sales[v].id,
-                        _ => model.purchases[v].id,
-                    });
-                    assert_eq!(row[field], json!(voucher), "{path} {row}");
-                }
+            let shown = self.get(shop, "/orders").await;
+            for order in model.orders.iter().filter(|o| o.shop == shop) {
+                let rows = shown.as_array().unwrap();
+                let row = rows.iter().find(|r| r["id"] == order.id).expect("/orders");
+                assert_eq!(row["sales"], Self::sales_of(model, order), "{row}");
+                assert_eq!(row["settled"], order.settled, "{row}");
+            }
+            let shown = self.get(shop, "/arrivals").await;
+            for paper in model.arrivals.iter().filter(|p| p.shop == shop) {
+                let rows = shown.as_array().unwrap();
+                let row = rows.iter().find(|r| r["id"] == paper.id);
+                let row = row.expect("/arrivals");
+                let voucher = paper.voucher.map(|v| model.purchases[v].id);
+                assert_eq!(row["purchase_id"], json!(voucher), "/arrivals {row}");
             }
         }
+    }
+
+    /// One order, with what of each line was sent.
+    async fn check_order(&self, model: &Model, index: usize, seen: &mut Seen) {
+        let order = &model.orders[index];
+        let shown = self.get(order.shop, &format!("/orders/{}", order.id)).await;
+        assert_eq!(shown["sales"], Self::sales_of(model, order), "{shown}");
+        assert_eq!(shown["settled"], order.settled, "{shown}");
+        let lines: Vec<Value> = order
+            .lines
+            .iter()
+            .zip(model.sent(order))
+            .map(|(line, sent)| {
+                let ordered = line.qty * line.units;
+                let whole = sent % line.units == 0;
+                if !whole {
+                    seen.insert(("part of a pack sent", true));
+                }
+                if !order.sales.is_empty() && sent == ordered {
+                    seen.insert(("order line wholly sent", true));
+                }
+                if sent > 0 && sent < ordered {
+                    seen.insert(("order line partly sent", true));
+                }
+                json!({
+                    "product_id": self.products[line.product],
+                    "code": format!("P{}", line.product),
+                    "name": "Item",
+                    "qty": line.qty,
+                    "unit": "pcs",
+                    "units": line.units,
+                    "sent_pieces": sent,
+                    "missing_pieces": ordered - sent,
+                    "sent_qty": whole.then(|| sent / line.units),
+                    "missing_qty": whole.then(|| (ordered - sent) / line.units),
+                })
+            })
+            .collect();
+        if order.lines.len() > 1 && !order.sales.is_empty() {
+            seen.insert(("order of several lines sold", true));
+        }
+        // An order without lines may leave the field empty.
+        assert_eq!(shown["lines"], json!(lines), "{shown}");
+    }
+
+    /// What the customer ordered in a shop and did not get.
+    async fn check_missed(
+        &self,
+        model: &Model,
+        shop: usize,
+        inactive: Option<usize>,
+        seen: &mut Seen,
+    ) {
+        let mut rows = Vec::new();
+        for (index, order) in model.orders.iter().enumerate().rev() {
+            if !order.customer || order.shop != shop || order.sales.is_empty() {
+                continue;
+            }
+            for (line, sent) in order.lines.iter().zip(model.sent(order)) {
+                let ordered = line.qty * line.units;
+                if sent == ordered {
+                    continue;
+                }
+                if order.cancelled {
+                    seen.insert(("missed of a cancelled order", true));
+                    continue;
+                }
+                if order.settled {
+                    seen.insert(("missed settled", true));
+                    continue;
+                }
+                if model.had_again(index, line) {
+                    seen.insert(("missed had again", true));
+                    continue;
+                }
+                let (product, units) = if sent % line.units == 0 {
+                    (line.product, line.units)
+                } else {
+                    seen.insert(("missed in pieces", true));
+                    (line.stock, 1)
+                };
+                if inactive == Some(product) {
+                    seen.insert(("missed of an inactive product", true));
+                    continue;
+                }
+                seen.insert(("missed", true));
+                rows.push(json!({
+                    "order_id": order.id,
+                    "date": model.today,
+                    "product_id": self.products[product],
+                    "code": format!("P{product}"),
+                    "name": "Item",
+                    "unit": "pcs",
+                    "ordered_qty": ordered / units,
+                    "sent_qty": sent / units,
+                    "missing_qty": (ordered - sent) / units,
+                }));
+            }
+        }
+        let path = format!("/customers/{}/missed", self.customers[0]);
+        let shown = self.get(shop, &path).await;
+        assert_eq!(shown, json!(rows), "missed in shop {shop}");
+    }
+
+    async fn set_active(&self, product: usize, active: bool) {
+        let path = format!("/products?ids={}", self.products[product]);
+        let found = self.get(0, &path).await;
+        let found = &found.as_array().unwrap_or_else(|| panic!("{found}"))[0];
+        let mut body = json!({ "active": active });
+        for field in [
+            "code",
+            "barcode",
+            "name",
+            "brand",
+            "group",
+            "subgroup",
+            "sale_unit",
+            "purchase_unit",
+            "units_per_purchase_unit",
+            "photo_url",
+            "version",
+        ] {
+            body[field] = found[field].clone();
+        }
+        let call = Call {
+            method: "PUT",
+            shop: 0,
+            path: format!("/products/{}", self.products[product]),
+            key: "active-key".into(),
+            body,
+            staff: false,
+        };
+        let (status, value) = self.post(&call).await;
+        assert_eq!(status, 200, "active {active}: {value}");
+    }
+
+    /// Between the other operations, something is done with the orders.
+    async fn with_orders(&self, model: &mut Model, rng: &mut Rng, key: String, seen: &mut Seen) {
+        let shop = rng.below(SHOPS);
+        let open: Vec<usize> = (0..model.orders.len())
+            .filter(|&i| !model.orders[i].cancelled)
+            .collect();
+        let sold: Vec<usize> = open
+            .iter()
+            .copied()
+            .filter(|&i| !model.orders[i].sales.is_empty())
+            .collect();
+        match rng.below(100) {
+            // A later order, which takes what it names off the list of what is missing.
+            0..3 => {
+                let lines = model.some_order_lines(rng, &[]);
+                self.new_order(model, shop, true, lines, key).await;
+            }
+            3..9 if !sold.is_empty() => {
+                let index = sold[rng.index(sold.len())];
+                let settled = !model.orders[index].settled;
+                model.orders[index].settled = settled;
+                let order = &model.orders[index];
+                let call = Call {
+                    method: "POST",
+                    shop: order.shop,
+                    path: format!("/orders/{}/settled", order.id),
+                    key,
+                    body: json!({ "settled": settled }),
+                    staff: false,
+                };
+                let (status, value) = self.post(&call).await;
+                assert_eq!(status, 200, "settled {settled}: {value}");
+                seen.insert((
+                    if settled {
+                        "order settled"
+                    } else {
+                        "order unsettled"
+                    },
+                    true,
+                ));
+                self.check_order(model, index, seen).await;
+                self.check_missed(model, model.orders[index].shop, None, seen)
+                    .await;
+            }
+            9..10 if !open.is_empty() => {
+                let index = open[rng.index(open.len())];
+                let order = &model.orders[index];
+                let call = Call {
+                    method: "POST",
+                    shop: order.shop,
+                    path: format!("/orders/{}/cancel", order.id),
+                    key,
+                    body: json!({ "reason": "r" }),
+                    staff: false,
+                };
+                let (status, value) = self.post(&call).await;
+                assert_eq!(status, 200, "cancel: {value}");
+                model.orders[index].cancelled = true;
+                seen.insert(("order cancelled", true));
+            }
+            10..16 if !open.is_empty() => {
+                let index = open[rng.index(open.len())];
+                self.name_sales(model, rng, index, key, seen).await;
+            }
+            16..18 if !sold.is_empty() => {
+                // A product that is no longer sold is not listed as missing.
+                let index = sold[rng.index(sold.len())];
+                let lines = &model.orders[index].lines;
+                if !lines.is_empty() {
+                    let line = lines[rng.index(lines.len())];
+                    self.set_active(line.product, false).await;
+                    let shop = model.orders[index].shop;
+                    self.check_missed(model, shop, Some(line.product), seen)
+                        .await;
+                    self.set_active(line.product, true).await;
+                }
+            }
+            _ => {}
+        }
+        if !sold.is_empty() && rng.chance(10) {
+            self.check_order(model, sold[rng.index(sold.len())], seen)
+                .await;
+        }
+        self.check_missed(model, shop, None, seen).await;
+    }
+
+    /// The order is given the list of all its sales: one more, or one less.
+    async fn name_sales(
+        &self,
+        model: &mut Model,
+        rng: &mut Rng,
+        index: usize,
+        key: String,
+        seen: &mut Seen,
+    ) {
+        let order = model.orders[index].clone();
+        let mut sales = order.sales.clone();
+        let fitting: Vec<usize> = (0..model.sales.len())
+            .filter(|&v| {
+                let sale = &model.sales[v];
+                sale.shop == order.shop
+                    && !sales.contains(&v)
+                    && sale.customer != Some(1)
+                    && (!order.customer || sale.customer == Some(0))
+            })
+            .collect();
+        if !sales.is_empty() && (fitting.is_empty() || rng.chance(30)) {
+            sales.remove(rng.index(sales.len()));
+        } else if !fitting.is_empty() {
+            sales.push(fitting[rng.index(fitting.len())]);
+            sales.sort_unstable();
+        } else {
+            return;
+        }
+        let other = model
+            .orders
+            .iter()
+            .enumerate()
+            .find(|&(i, o)| i != index && o.sales.iter().any(|v| sales.contains(v)));
+        let path = format!("/orders/{}", order.id);
+        let shown = self.get(order.shop, &path).await;
+        let ids: Vec<i64> = sales.iter().map(|&v| model.sales[v].id).collect();
+        let mut body = json!({ "sale_ids": ids });
+        for field in ["destination", "note", "photo", "urgent", "version"] {
+            body[field] = shown[field].clone();
+        }
+        let call = Call {
+            method: "PUT",
+            shop: order.shop,
+            path,
+            key,
+            body,
+            staff: false,
+        };
+        let got = self.post(&call).await;
+        if let Some((_, other)) = other {
+            let refused = json!({ "error": "sale_of_another_order",
+                "detail": { "order_id": other.id } });
+            assert_eq!(got, (409, refused));
+            seen.insert(("sale_of_another_order", false));
+        } else {
+            assert_eq!(got.0, 200, "sales {ids:?}: {}", got.1);
+            seen.insert((
+                if sales.len() > order.sales.len() {
+                    "sale named on an order"
+                } else {
+                    "sale taken off an order"
+                },
+                true,
+            ));
+            model.orders[index].sales = sales;
+        }
+        self.check_order(model, index, seen).await;
+        self.check_missed(model, order.shop, None, seen).await;
     }
 
     /// The same request with one value as an old screen had it, and the refusal that fits.
@@ -5897,6 +6371,13 @@ impl Server {
 
     async fn check_all(&self, model: &Model) {
         self.check_door(model).await;
+        let mut seen = Seen::new();
+        for index in 0..model.orders.len() {
+            self.check_order(model, index, &mut seen).await;
+        }
+        for shop in 0..SHOPS {
+            self.check_missed(model, shop, None, &mut seen).await;
+        }
         self.check_prices(model).await;
         for (p, id) in self.products.iter().enumerate() {
             for s in 0..SHOPS {
@@ -6437,6 +6918,10 @@ async fn run(seed: u64, seen: &mut Seen) {
             )
             .await;
         }
+        // Its own numbers, so that the other steps do not depend on what is done here.
+        let mut doors = Rng(seed % 1_000_003 * 1_009 + step as u64);
+        let key = format!("orders-{seed}-{step:05}");
+        server.with_orders(&mut model, &mut doors, key, seen).await;
         server.check_stock(&model);
         server.check_debts(&model);
         server.check_payments(&model);
@@ -6496,38 +6981,56 @@ async fn perform(
     let door = server
         .at_the_door(model, shop, &op, &mut call, &mut aside)
         .await;
-    let mut joined = None;
+    let (mut joined, mut sold_order) = (None, None);
     if let Some(i) = door {
         let sale = matches!(op, Op::Sale(..));
-        let paper = if sale {
-            &model.orders[i]
+        // A sale is refused when the order was cancelled, or became another sale meanwhile.
+        // This is told before the other rules of the request.
+        let refused = if sale {
+            let order = &model.orders[i];
+            let was_seen = call.body["seen_sales"].as_u64().unwrap_or(0);
+            if order.cancelled {
+                let got = server.post(&call).await;
+                let code = got.1["error"].as_str().unwrap_or_default();
+                let fits = ["not_open", "unknown_reference", "already_sold"];
+                assert!(
+                    (400..500).contains(&got.0)
+                        && (fits.contains(&code)
+                            || expected.as_ref().is_err_and(|codes| codes.contains(&code))),
+                    "sale of a cancelled order: {got:?}"
+                );
+                seen.insert(("sale of a cancelled order", false));
+                assert_eq!(server.post(&call).await, got, "refused retry");
+                server.check_door(model).await;
+                return;
+            }
+            let newest = order.sales.last().map(|&v| model.sales[v].id);
+            (was_seen != order.sales.len() as u64).then(|| {
+                let detail = json!({ "sale_id": newest, "seen_sales": order.sales.len() });
+                ("already_sold", detail)
+            })
         } else {
-            &model.arrivals[i]
-        };
-        // A correction may name what the purchase it replaces was joined to.
-        let replaced = match op {
-            Op::Replace(index, ..) => Some(index),
-            _ => None,
-        };
-        // A purchase that cannot be replaced at all is told before that.
-        let gone = matches!(op, Op::Replace(..))
-            && expected.as_ref().is_err_and(|codes| {
-                codes.contains(&"not_found")
-                    || codes.contains(&"already_voided")
-                    || codes.contains(&"purchase_has_returns")
-            });
-        let taken = paper.voucher.filter(|&v| Some(v) != replaced && !gone);
-        if let Some(voucher) = taken {
-            // This is told before the other rules of the request.
-            let (code, detail) = if sale {
-                (
-                    "already_sold",
-                    json!({ "sale_id": model.sales[voucher].id }),
-                )
-            } else {
+            // A correction may name what the purchase it replaces was joined to.
+            let replaced = match op {
+                Op::Replace(index, ..) => Some(index),
+                _ => None,
+            };
+            // A purchase that cannot be replaced at all is told before that.
+            let gone = matches!(op, Op::Replace(..))
+                && expected.as_ref().is_err_and(|codes| {
+                    codes.contains(&"not_found")
+                        || codes.contains(&"already_voided")
+                        || codes.contains(&"purchase_has_returns")
+                });
+            let taken = model.arrivals[i]
+                .voucher
+                .filter(|&v| Some(v) != replaced && !gone);
+            taken.map(|voucher| {
                 let id = model.purchases[voucher].id;
                 ("already_entered", json!({ "purchase_id": id }))
-            };
+            })
+        };
+        if let Some((code, detail)) = refused {
             let got = server.post(&call).await;
             assert_eq!(got, (409, json!({ "error": code, "detail": detail })));
             seen.insert((code, false));
@@ -6539,14 +7042,19 @@ async fn perform(
         next = model.clone();
         expected = next.apply(shop, &op);
         if expected.is_ok() {
-            let (list, voucher, name) = if sale {
-                (&mut next.orders, next.sales.len(), "sale of an order")
+            if sale {
+                let voucher = next.sales.len() - 1;
+                next.orders[i].sales.push(voucher);
+                joined = Some(if next.orders[i].sales.len() > 1 {
+                    "another sale of an order"
+                } else {
+                    "sale of an order"
+                });
+                sold_order = Some(i);
             } else {
-                let name = "purchase of an arrival";
-                (&mut next.arrivals, next.purchases.len(), name)
-            };
-            list[i].voucher = Some(voucher - 1);
-            joined = Some(name);
+                next.arrivals[i].voucher = Some(next.purchases.len() - 1);
+                joined = Some("purchase of an arrival");
+            }
         }
     }
     // Now and then someone with an old screen comes first. Not before a request that is already
@@ -6572,6 +7080,10 @@ async fn perform(
             *model = next;
             model.watch_drawers();
             server.learn_ids(model, &op, &body).await;
+            if let Some(i) = sold_order {
+                server.check_order(model, i, seen).await;
+                server.check_missed(model, shop, None, seen).await;
+            }
             if matches!(op, Op::Drawer(..)) {
                 let newest = body["counts"].as_array().and_then(|counts| counts.last());
                 let id = newest.and_then(|count| count["id"].as_i64());
@@ -6903,6 +7415,8 @@ fn the_server_agrees_with_the_reference_model() {
         "purchase_or_product",
         "code_linked_since",
         "already_sold",
+        "sale_of_another_order",
+        "sale of a cancelled order",
         "already_entered",
         "changed_since",
         "due_changed",
@@ -6922,6 +7436,22 @@ fn the_server_agrees_with_the_reference_model() {
     let situations = [
         "old version of what is as sent",
         "sale of an order",
+        "another sale of an order",
+        "sale named on an order",
+        "sale taken off an order",
+        "order of several lines sold",
+        "order line wholly sent",
+        "order line partly sent",
+        "part of a pack sent",
+        "order settled",
+        "order unsettled",
+        "order cancelled",
+        "missed",
+        "missed in pieces",
+        "missed settled",
+        "missed of a cancelled order",
+        "missed had again",
+        "missed of an inactive product",
         "purchase of an arrival",
         "arrival open again after a void",
         "arrival following a replacement",

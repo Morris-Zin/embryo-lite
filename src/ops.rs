@@ -340,6 +340,13 @@ const CHECKS: &[(&str, &str)] = &[
               JOIN receipts r ON r.id = p.receipt_id WHERE p.sale_id = s.id AND NOT r.voided)",
     ),
     (
+        "the sales of an order are miscounted or of another customer or shop",
+        "SELECT COUNT(*) FROM orders o WHERE sales <>
+             (SELECT COUNT(*) FROM order_sales j JOIN sales s ON s.id = j.sale_id
+              WHERE j.order_id = o.id AND s.shop_id = o.shop_id
+                AND (o.customer_id IS NULL OR s.customer_id = o.customer_id))",
+    ),
+    (
         "a payment for several sales is not divided among sales of that customer",
         "SELECT COUNT(*) FROM receipts r WHERE customer_id IS NOT NULL AND amount_cents IS DISTINCT FROM
              (SELECT SUM(p.amount_cents) FROM receipt_shares p JOIN sales s ON s.id = p.sale_id
