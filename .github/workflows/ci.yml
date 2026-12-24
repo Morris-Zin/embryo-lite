@@ -13,47 +13,24 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Everything runs on every change. It is split over machines so that nobody waits for the
+  # sum of it. A new test file lands in `main` by itself.
   test:
+    name: ${{ matrix.part }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    services:
-      postgres:
-        image: postgres:18
-        env:
-          POSTGRES_USER: embryo
-          POSTGRES_HOST_AUTH_METHOD: trust
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd "pg_isready -U embryo" --health-interval 2s --health-timeout 5s --health-retries 30
-    env:
-      EMBRYO_TEST_DB: postgresql://embryo@localhost/postgres
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
-
-  web:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    defaults:
-      run:
-        working-directory: web
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-      - run: npm ci --ignore-scripts
-      - run: npm run check
-      - run: npm test
-      - run: npm run build
-
-  long:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: main
+            run: cargo test --locked -- --exact --skip the_server_agrees_with_the_reference_model
+          - part: model and a killed database
+            run: cargo test --locked --test model --test crash -- --include-ignored
+          - part: broken connections
+            run: cargo test --locked --test faults -- --ignored
+          - part: overlaps
+            run: cargo test --locked --test overlap -- --ignored
     services:
       postgres:
         image: postgres:18
@@ -73,6 +50,25 @@ jobs:
       # Thousands of databases are made and dropped. The test that kills PostgreSQL starts one
       # of its own, which does wait for the disk.
       - run: psql -h localhost -U embryo postgres -c 'ALTER SYSTEM SET fsync = off' -c 'SELECT pg_reload_conf()'
+      - if: matrix.part == 'main'
+        run: cargo fmt --check
+      - if: matrix.part == 'main'
+        run: cargo clippy --all-targets --locked -- -D warnings
       # Another fortieth of the overlaps each time. The log says which.
       - run: echo "OVERLAP_PART=$((GITHUB_RUN_NUMBER % 40 + 1))/40" | tee -a "$GITHUB_ENV"
-      - run: cargo test --locked --no-fail-fast --test faults --test overlap --test crash -- --ignored
+      - run: ${{ matrix.run }}
+
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: npm ci --ignore-scripts
+      - run: npm run check
+      - run: npm test
+      - run: npm run build
