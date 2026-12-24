@@ -16,7 +16,8 @@ use tower::ServiceExt;
 
 /// 187 prices a replayed shortage at the booked cost, and counts higher again after miscounted units
 /// were taken back. 5010 sells at the shop's price where the customer's level has none.
-const SEEDS: [u64; 9] = [6, 13, 42, 187, 521, 1234, 2020, 5010, 987_654_321];
+/// 8007 refuses to write off goods that the sender has already sold.
+const SEEDS: [u64; 10] = [6, 13, 42, 187, 521, 1234, 2020, 5010, 8007, 987_654_321];
 const STEPS: usize = 400;
 const FULL_CHECK_EVERY: usize = 80;
 const SHOPS: usize = 3;
