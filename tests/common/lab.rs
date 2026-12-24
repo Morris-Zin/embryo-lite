@@ -109,6 +109,10 @@ pub struct Ids {
     pub found: i64,
     pub order: i64,
     pub packed: i64,
+    /// Someone is gathering it.
+    pub begun: i64,
+    /// It is on its way with a packed order.
+    pub delivery: i64,
     pub counted_line: i64,
     pub offline_differs: i64,
 }
@@ -399,7 +403,13 @@ impl World {
         let free = day["only_in_bank"].as_array().unwrap();
         ids.free_lines = [id(&free[0]), id(&free[1])];
 
-        for (stages, kept) in [(0, &mut ids.order), (3, &mut ids.packed)] {
+        let mut on_the_way = 0;
+        for (stages, kept) in [
+            (0, &mut ids.order),
+            (3, &mut ids.packed),
+            (3, &mut on_the_way),
+            (0, &mut ids.begun),
+        ] {
             let wanted = json!({ "customer_id": 1, "lines": [{ "product_id": PEN, "qty": 2 }] });
             *kept = id(&setup.ok(b, "POST", "/orders", wanted).await);
             for status in ["ordered", "gathered", "checked"].iter().take(stages) {
@@ -411,6 +421,11 @@ impl World {
                 }
             }
         }
+        let begin = json!({ "status": "ordered", "person_id": 1 });
+        let path = format!("/orders/{}/start", ids.begun);
+        setup.ok(b, "POST", &path, begin).await;
+        let bring = json!({ "order_ids": [on_the_way], "person_id": 1 });
+        ids.delivery = id(&setup.ok(b, "POST", "/deliveries", bring).await);
         let mut counted = json!({ "lines": [{ "product_id": PEN, "qty": 1 }] });
         seen::look_at_shelf(setup.db, 2, &mut counted);
         setup.ok(b, "POST", "/stock-checks", counted).await;
@@ -814,6 +829,49 @@ impl World {
                 format!("/stock-check-lines/{}/accept", ids.counted_line),
                 json!({ "note": "entered twice" }),
             ),
+            post(
+                "finish gathering",
+                b,
+                format!("/orders/{}/finish", ids.begun),
+                json!({ "status": "ordered", "person_id": 1 }),
+            ),
+            post(
+                "hand over an order",
+                b,
+                format!("/orders/{}/collected", ids.packed),
+                Value::Null,
+            ),
+            post(
+                "deliver an order",
+                b,
+                format!("/deliveries/{}/deliver", ids.delivery),
+                json!({ "photos": [] }),
+            ),
+            post(
+                "cancel a delivery",
+                b,
+                format!("/deliveries/{}/cancel", ids.delivery),
+                json!({ "reason": "no car" }),
+            ),
+            post(
+                "cancel owed goods",
+                b,
+                format!("/owed-goods/{}/cancel", ids.owed),
+                json!({ "reason": "not wanted" }),
+            ),
+            post(
+                "cancel an arrival",
+                b,
+                format!("/arrivals/{}/cancel", ids.other_arrival),
+                json!({ "reason": "wrong shop" }),
+            ),
+            Ask {
+                name: "throw a parked sale away",
+                who: b,
+                method: "DELETE",
+                path: format!("/parked/{}", ids.parked),
+                body: Value::Null,
+            },
         ]
     }
 
