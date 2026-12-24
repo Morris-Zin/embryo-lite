@@ -25,6 +25,7 @@ Every error is `{"error": "<code>", "detail": ...}`. Show your own text for each
 | 401 | Not signed in, or access was removed |
 | 403 | Not allowed |
 | 404 | Does not exist, or is outside your shop or history |
+| 408 | `too_slow`: the rest of the request did not arrive within 15 seconds. Send it again with the same key |
 | 405, 413, 415 | A mistake in the app: wrong method, too much data, or not sent as JSON |
 | 409 | Conflicts with current data, such as `not_enough_stock` |
 | 422 | The request itself is wrong |

@@ -51,6 +51,9 @@ impl Catalog {
             return Ok(held);
         }
         let read = Arc::new(Names::read(db, revision)?);
+        // A crash can lose a change that is not on the disk yet and give its revision to
+        // another one. These names would then be kept as if they were the newer ones.
+        db.flush()?;
         // A search that began before the latest change must not put older names back.
         let mut held = self.0.lock().map_err(ApiError::internal)?;
         if held.revision < revision {

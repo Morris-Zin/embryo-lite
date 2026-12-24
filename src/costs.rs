@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::db::{self, Connection, Row, params};
+use crate::db::{self, Asked, Connection, Row, params};
 use crate::error::{ApiError, ApiResult};
 use crate::layers::{Cost, Held, Layers, scale};
 use crate::money;
@@ -190,20 +190,12 @@ impl Move {
     }
 }
 
-fn last_void(db: &Connection, product: i64) -> ApiResult<Option<i64>> {
-    Ok(db.query_one(
-        "SELECT MAX(id) FROM stock_moves WHERE product_id = $1 AND kind = 'void'",
-        [product],
-        |row| row.get(0),
-    )?)
-}
-
 /// What the newest goods anywhere cost, ignoring voided purchases.
-pub fn newest(db: &Connection, product: i64) -> ApiResult<Option<Cost>> {
-    Ok(db.query_opt(
-        "SELECT qty, value_cents FROM known_costs WHERE product_id = $1",
-        [product],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+pub fn newest<'a>(db: &'a Connection, products: &[i64]) -> ApiResult<Asked<'a, (i64, Cost)>> {
+    Ok(db.ask(
+        "SELECT product_id, qty, value_cents FROM known_costs WHERE product_id = ANY($1)",
+        params![products],
+        |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))),
     )?)
 }
 
@@ -232,17 +224,20 @@ fn first_cost(db: &Connection, product: i64, undone: i64, end: i64) -> ApiResult
     )?)
 }
 
-/// Plays the movements that `history` does not have yet.
-fn play(db: &Connection, product: i64, undone: i64, history: &mut History) -> ApiResult<()> {
-    let sql = format!(
-        "SELECT m.id, m.shop_id, m.kind, m.ref_id, m.qty, m.value_cents, {FREE}, {UNDONE},
-                b.id IS NOT NULL, s.id, COALESCE(s.stock_product_id, s.product_id),
-                s.qty * s.units, COALESCE(c.cost_cents, s.cost_cents),
+/// Everything about movements that playing them needs, for those that `which` names. `$2` is
+/// the purchase that is about to be voided.
+fn moves(which: &str) -> String {
+    format!(
+        "SELECT m.id, m.shop_id, m.kind, m.ref_id, m.qty, m.value_cents, {FREE} AS free,
+                {UNDONE} AS undone, b.id IS NOT NULL AS found_good, s.id AS line,
+                COALESCE(s.stock_product_id, s.product_id) AS sold_product,
+                s.qty * s.units AS pieces, COALESCE(c.cost_cents, s.cost_cents) AS booked,
                 CASE WHEN r.id IS NOT NULL THEN s.units * (
                     (SELECT COALESCE(SUM(e.qty), 0) FROM sale_return_lines e
                      WHERE e.sale_line_id = s.id AND e.id < r.id)
                     + (SELECT COALESCE(SUM(e.qty), 0) FROM broken_checks e
-                       WHERE e.return_line_id = r.id AND e.id < b.id)) ELSE 0 END
+                       WHERE e.return_line_id = r.id AND e.id < b.id)) ELSE 0 END AS returned_before,
+                m.product_id
          FROM stock_moves m
          LEFT JOIN broken_checks b ON m.kind = 'count' AND b.id = m.line_id
          LEFT JOIN sale_return_lines r
@@ -250,8 +245,13 @@ fn play(db: &Connection, product: i64, undone: i64, history: &mut History) -> Ap
          LEFT JOIN sale_lines s
              ON s.id = CASE m.kind WHEN 'sale' THEN m.line_id ELSE r.sale_line_id END
          LEFT JOIN right_costs c ON c.sale_line_id = s.id
-         WHERE m.product_id = $1 AND m.id > $3 ORDER BY m.id"
-    );
+         WHERE {which}"
+    )
+}
+
+/// Plays the movements that `history` does not have yet.
+fn play(db: &Connection, product: i64, undone: i64, history: &mut History) -> ApiResult<()> {
+    let sql = format!("{} ORDER BY m.id", moves("m.product_id = $1 AND m.id > $3"));
     let after = history.played;
     db.stream(&sql, [product, undone, after], |row| {
         let step = move_row(row)?;
@@ -399,61 +399,134 @@ fn save_right_costs(db: &Connection, history: &mut History) -> ApiResult<()> {
     Ok(())
 }
 
-/// How many values in the books differ from what the history gives.
-pub fn disagreements(db: &Connection) -> ApiResult<usize> {
-    let products: Vec<i64> = db.query(
-        "SELECT DISTINCT product_id FROM stock_moves ORDER BY 1",
-        (),
-        |row| row.get(0),
-    )?;
-    let mut wrong = 0;
-    for product in products {
-        let mut history = History::default();
-        if let Some(last_void) = last_void(db, product)? {
-            history.last_void = last_void;
-            history.first = first_cost(db, product, 0, last_void)?;
-        }
-        if play(db, product, 0, &mut history).is_err() {
-            // Some voucher does not fit its movements. The other products can still be told.
-            wrong += 1;
-            continue;
-        }
-        wrong += differences(db, product, &history)?;
-    }
-    Ok(wrong)
+/// What the books say, for all products.
+struct Books {
+    /// By product and shop.
+    held: BTreeMap<(i64, i64), Held>,
+    known: HashMap<i64, Cost>,
+    /// Transfer, value and goods of what is on its way, by product.
+    on_the_way: HashMap<i64, Vec<(i64, i64, Layers)>>,
 }
 
-/// How many values in the books of one product differ from its history.
-fn differences(db: &Connection, product: i64, history: &History) -> ApiResult<usize> {
-    let mut wrong = history.changed.len();
-    let mut held: BTreeMap<i64, Held> = db
-        .query(
-            "SELECT shop_id, qty, value_cents, layers FROM stock WHERE product_id = $1",
-            [product],
+impl Books {
+    fn read(db: &Connection) -> ApiResult<Self> {
+        let mut books = Self {
+            held: BTreeMap::new(),
+            known: HashMap::new(),
+            on_the_way: HashMap::new(),
+        };
+        db.stream(
+            "SELECT product_id, shop_id, qty, value_cents, layers FROM stock WHERE qty <> 0",
+            (),
             |row| {
-                let held = Held::stored(row.get(1)?, row.get(2)?, &row.get::<Vec<i64>>(3)?);
-                Ok((row.get(0)?, held))
+                let held = Held::stored(row.get(2)?, row.get(3)?, &row.get::<Vec<i64>>(4)?);
+                books.held.insert((row.get(0)?, row.get(1)?), held);
+                Ok(())
             },
-        )?
-        .into_iter()
-        .collect();
-    for (shop, sums) in &history.shops {
-        wrong += usize::from(held.remove(shop).unwrap_or_default() != sums.right);
+        )?;
+        db.stream(
+            "SELECT product_id, qty, value_cents FROM known_costs",
+            (),
+            |row| {
+                books.known.insert(row.get(0)?, (row.get(1)?, row.get(2)?));
+                Ok(())
+            },
+        )?;
+        db.stream(
+            "SELECT product_id, transfer_id, left_cents, left_layers FROM transfer_lines
+             WHERE left_qty > 0",
+            (),
+            |row| {
+                let left = Layers::from_numbers(&row.get::<Vec<i64>>(3)?);
+                let lines = books.on_the_way.entry(row.get(0)?).or_default();
+                lines.push((row.get(1)?, row.get(2)?, left));
+                Ok(())
+            },
+        )?;
+        Ok(books)
     }
-    wrong += held.len();
-    wrong += usize::from(newest(db, product)? != history.last_in);
-    let lines: Vec<(i64, i64, Layers)> = db.query(
-        "SELECT transfer_id, left_cents, left_layers FROM transfer_lines
-         WHERE product_id = $1 AND left_qty > 0",
-        [product],
-        |row| {
-            let left = Layers::from_numbers(&row.get::<Vec<i64>>(2)?);
-            Ok((row.get(0)?, row.get(1)?, left))
-        },
+
+    /// How many values of one product differ from its history.
+    fn differences(&mut self, product: i64, history: &History) -> usize {
+        let mut wrong = history.changed.len();
+        for (&shop, sums) in &history.shops {
+            let held = self.held.remove(&(product, shop)).unwrap_or_default();
+            wrong += usize::from(held != sums.right);
+        }
+        wrong += usize::from(self.known.get(&product).copied() != history.last_in);
+        for (transfer, value, left) in self.on_the_way.remove(&product).unwrap_or_default() {
+            let right = history.on_the_way.get(&transfer);
+            wrong += usize::from(right != Some(&left) || left.value() != value);
+        }
+        wrong
+    }
+}
+
+/// How many values in the books differ from what the history gives.
+///
+/// All products are played in one pass, because looking up millions of sale lines one by one
+/// takes minutes. So a sale is taken as its movement says. Another check in `ops` compares
+/// every movement with its line.
+pub fn disagreements(db: &Connection) -> ApiResult<usize> {
+    let voids: Vec<(i64, i64)> = db.query(
+        "SELECT product_id, MAX(id) FROM stock_moves WHERE kind = 'void' GROUP BY product_id",
+        (),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    for (transfer, value, left) in lines {
-        let right = history.on_the_way.get(&transfer);
-        wrong += usize::from(right != Some(&left) || left.value() != value);
+    let mut starts: HashMap<i64, History> = HashMap::with_capacity(voids.len());
+    for (product, last_void) in voids {
+        let history = History {
+            last_void,
+            first: first_cost(db, product, 0, last_void)?,
+            ..History::default()
+        };
+        starts.insert(product, history);
     }
+    let mut books = Books::read(db)?;
+
+    // Adding 0 keeps the database from fetching every movement by itself through the index,
+    // which takes very long on a slow disk. Sorting them needs some space there instead.
+    let sql = format!(
+        "SELECT * FROM (
+             SELECT m.id, m.shop_id, m.kind, m.ref_id, m.qty, m.value_cents, false AS free,
+                    false AS undone, false AS found_good, m.line_id AS line,
+                    m.product_id AS sold_product, -m.qty AS pieces,
+                    COALESCE(c.cost_cents, -m.value_cents) AS booked, 0::BIGINT AS returned_before,
+                    m.product_id
+             FROM stock_moves m LEFT JOIN right_costs c ON c.sale_line_id = m.line_id
+             WHERE m.kind = 'sale'
+             UNION ALL {}) m
+         ORDER BY product_id + 0, id",
+        // No purchase is about to be voided.
+        moves("m.kind <> 'sale'").replace("$2", "0")
+    );
+    let mut wrong = 0;
+    // The product that is being played. No history means that one of its vouchers does not fit
+    // its movements. The other products can still be told.
+    let mut playing: Option<(i64, Option<History>)> = None;
+    let mut finish = |played: Option<(i64, Option<History>)>| {
+        wrong += match played {
+            Some((product, Some(history))) => books.differences(product, &history),
+            Some((_, None)) => 1,
+            None => 0,
+        };
+    };
+    db.stream(&sql, (), |row| {
+        let product = row.get(14)?;
+        if playing.as_ref().is_none_or(|(now, _)| *now != product) {
+            let history = starts.remove(&product).unwrap_or_default();
+            finish(playing.replace((product, Some(history))));
+        }
+        if let Some((_, state)) = &mut playing
+            && let Some(history) = state
+        {
+            let step = move_row(row)?;
+            if history.play(product, &step, sold_row(row)?).is_err() {
+                *state = None;
+            }
+        }
+        Ok(())
+    })?;
+    finish(playing);
     Ok(wrong)
 }

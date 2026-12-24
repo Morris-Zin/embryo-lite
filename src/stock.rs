@@ -84,25 +84,31 @@ impl<'a> Stock<'a> {
             };
             stock.known.insert(product, known);
         }
-        let held: Vec<((i64, i64), Held)> = db.query(
+        let held = db.ask(
             "SELECT product_id, shop_id, qty, value_cents, layers FROM stock
              WHERE product_id = ANY($1) AND shop_id = ANY($2)",
             params![products, shops],
             |row| {
                 let held = Held::stored(row.get(2)?, row.get(3)?, &row.get::<Vec<i64>>(4)?);
-                Ok(((row.get(0)?, row.get(1)?), held))
+                Ok(((row.get::<i64>(0)?, row.get::<i64>(1)?), held))
             },
         )?;
-        for (place, held) in held {
-            stock.shelf(place.1, place.0)?.held = held;
-        }
-        let known: Vec<(i64, Cost, bool)> = db.query(
+        let known = db.ask(
             "SELECT product_id, qty, value_cents, certain FROM known_costs
              WHERE product_id = ANY($1)",
             params![products],
-            |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?), row.get(3)?)),
+            |row| {
+                Ok((
+                    row.get::<i64>(0)?,
+                    (row.get(1)?, row.get(2)?),
+                    row.get::<bool>(3)?,
+                ))
+            },
         )?;
-        for (product, latest, certain) in known {
+        for ((product, shop), held) in held.all()? {
+            stock.shelf(shop, product)?.held = held;
+        }
+        for (product, latest, certain) in known.all()? {
             let known = stock.known(product)?;
             (known.latest, known.certain) = (Some(latest), certain);
         }
@@ -238,7 +244,7 @@ impl<'a> Stock<'a> {
         Ok(())
     }
 
-    /// Writes the changes so far.
+    /// Writes the changes so far. A mistake in them shows at the latest when the voucher ends.
     pub fn save(&mut self) -> ApiResult<()> {
         self.save_shelves()?;
         self.save_known()?;
@@ -263,7 +269,7 @@ impl<'a> Stock<'a> {
         if shops.is_empty() {
             return Ok(());
         }
-        self.db.execute(
+        self.db.later(
             "INSERT INTO stock (shop_id, product_id, qty, value_cents, layers)
              SELECT shop, product, qty, value, layers::BIGINT[]
              FROM UNNEST($1::BIGINT[], $2::BIGINT[], $3::BIGINT[], $4::BIGINT[], $5::TEXT[])
@@ -282,10 +288,10 @@ impl<'a> Stock<'a> {
             }
             let Some((qty, value)) = known.latest else {
                 self.db
-                    .execute("DELETE FROM known_costs WHERE product_id = $1", [product])?;
+                    .later("DELETE FROM known_costs WHERE product_id = $1", [product])?;
                 continue;
             };
-            self.db.execute(
+            self.db.later(
                 "INSERT INTO known_costs (product_id, qty, value_cents, certain)
                      VALUES ($1, $2, $3, $4)
                      ON CONFLICT (product_id) DO UPDATE SET qty = excluded.qty,
@@ -304,7 +310,7 @@ impl<'a> Stock<'a> {
         let numbers = |of: fn(&Move) -> i64| moves.iter().map(of).collect::<Vec<i64>>();
         let maybe = |of: fn(&Move) -> Option<i64>| moves.iter().map(of).collect::<Vec<_>>();
         let kinds: Vec<&str> = moves.iter().map(|step| step.source.kind).collect();
-        self.db.execute(
+        self.db.later(
             "INSERT INTO stock_moves (shop_id, product_id, business_date, kind, ref_id, line_id,
                                       qty, value_cents, user_id)
              SELECT m.shop, m.product, $8, m.kind, m.ref, m.line, m.qty, m.value, $9

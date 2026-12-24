@@ -295,9 +295,12 @@ const CHECKS: &[(&str, &str)] = &[
              GROUP BY shop_id, product_id HAVING SUM(q) <> 0 OR SUM(v) <> 0)",
     ),
     (
-        "sale totals do not match their lines",
-        "SELECT COUNT(*) FROM sales s WHERE total_cents <>
-             (SELECT COALESCE(SUM(amount_cents), 0) FROM sale_lines WHERE sale_id = s.id)",
+        "sale totals or discounts do not match their lines",
+        "SELECT COUNT(*) FROM sales s
+             LEFT JOIN (SELECT sale_id, SUM(amount_cents) AS amount, SUM(voucher_discount_cents) AS discount
+                        FROM sale_lines GROUP BY sale_id) l ON l.sale_id = s.id
+         WHERE (s.total_cents, s.discount_cents) IS DISTINCT FROM
+             (COALESCE(l.amount, 0), COALESCE(l.discount, 0))",
     ),
     (
         "sale lines are not quantity times price minus discount",
@@ -310,11 +313,9 @@ const CHECKS: &[(&str, &str)] = &[
              ELSE purchase_qty * unit_price_cents - discount_cents - voucher_discount_cents END",
     ),
     (
-        "voucher discounts do not match their lines",
-        "SELECT (SELECT COUNT(*) FROM sales v WHERE discount_cents <>
-                    (SELECT SUM(voucher_discount_cents) FROM sale_lines WHERE sale_id = v.id))
-              + (SELECT COUNT(*) FROM purchases v WHERE discount_cents <>
-                    (SELECT SUM(voucher_discount_cents) FROM purchase_lines WHERE purchase_id = v.id))",
+        "purchase discounts do not match their lines",
+        "SELECT COUNT(*) FROM purchases v WHERE discount_cents <>
+             (SELECT SUM(voucher_discount_cents) FROM purchase_lines WHERE purchase_id = v.id)",
     ),
     (
         "a packing code holds stock of its own",
@@ -354,8 +355,10 @@ const CHECKS: &[(&str, &str)] = &[
     ),
     (
         "returned quantities do not match returns",
-        "SELECT COUNT(*) FROM sale_lines l WHERE returned_qty <>
-             (SELECT COALESCE(SUM(qty), 0) FROM sale_return_lines WHERE sale_line_id = l.id)",
+        "SELECT COUNT(*) FROM (SELECT id, returned_qty FROM sale_lines WHERE returned_qty <> 0) l
+             FULL JOIN (SELECT sale_line_id, SUM(qty) AS qty FROM sale_return_lines
+                        WHERE sale_line_id IS NOT NULL GROUP BY sale_line_id) r ON r.sale_line_id = l.id
+         WHERE l.returned_qty IS DISTINCT FROM r.qty",
     ),
     (
         "return totals do not match their lines",
@@ -368,11 +371,12 @@ const CHECKS: &[(&str, &str)] = &[
              (SELECT COALESCE(SUM(amount_cents), 0), COALESCE(SUM(freight_cents), 0) FROM purchase_lines WHERE purchase_id = p.id)",
     ),
     (
-        "sales do not match stock movements",
-        "SELECT COUNT(*) FROM sales v WHERE
-             (SELECT ROW(COALESCE(SUM(-qty * units), 0), COALESCE(SUM(-cost_cents), 0)) FROM sale_lines WHERE sale_id = v.id) <>
-             (SELECT ROW(COALESCE(SUM(qty), 0), COALESCE(SUM(value_cents), 0)) FROM stock_moves
-              WHERE kind = 'sale' AND ref_id = v.id)",
+        "sale lines do not match stock movements",
+        "SELECT COUNT(*) FROM sale_lines l
+             FULL JOIN (SELECT line_id, ref_id, product_id, qty, value_cents FROM stock_moves
+                        WHERE kind = 'sale') m ON m.line_id = l.id
+         WHERE (m.ref_id, m.product_id, m.qty, m.value_cents) IS DISTINCT FROM
+             (l.sale_id, COALESCE(l.stock_product_id, l.product_id), -l.qty * l.units, -l.cost_cents)",
     ),
     (
         "returns do not match stock movements",
@@ -445,7 +449,6 @@ const CHECKS: &[(&str, &str)] = &[
     (
         "stock movements without a voucher",
         "SELECT COUNT(*) FROM stock_moves m WHERE CASE kind
-             WHEN 'sale' THEN NOT EXISTS (SELECT 1 FROM sales WHERE id = m.ref_id)
              WHEN 'return' THEN NOT EXISTS (SELECT 1 FROM sale_returns WHERE id = m.ref_id)
              WHEN 'purchase' THEN NOT EXISTS (SELECT 1 FROM purchases WHERE id = m.ref_id)
              WHEN 'void' THEN NOT EXISTS (SELECT 1 FROM purchases WHERE id = m.ref_id AND voided)

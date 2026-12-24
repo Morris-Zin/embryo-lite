@@ -3908,6 +3908,10 @@ async fn goods_are_browsed_and_old_vouchers_are_searched() {
     assert_eq!(codes("group=Paper&after_id=1").await, ["A2", "A3"]);
     assert_eq!(codes("group=Paper&subgroup=Books").await, ["A1"]);
     assert_eq!(codes("brand=Star&q=thing%20b").await, ["B1"]);
+    for number in 0..31 {
+        t.product(&format!("M{number}"), json!({ "1": 100 })).await;
+    }
+    assert_eq!(codes("").await.len(), 30);
 
     let customer = t.party("customers", "09123123").await;
     t.sql("UPDATE shops SET history_days = 1");

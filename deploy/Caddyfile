@@ -1,5 +1,10 @@
 # Replace with your own domain. Caddy gets and renews the HTTPS certificate.
 shop.example.com {
 	encode gzip
-	reverse_proxy 127.0.0.1:8088
+	reverse_proxy 127.0.0.1:8088 {
+		transport http {
+			# Shorter than the 30 seconds after which the server closes an idle connection.
+			keepalive 20s
+		}
+	}
 }

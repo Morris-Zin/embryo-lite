@@ -1,11 +1,8 @@
-use std::future::IntoFuture;
-use std::net::SocketAddr;
 use std::path::Path;
 use std::process::ExitCode;
-use std::time::Duration;
 use std::{env, io};
 
-use embryo_lite::{App, admin, ops, router};
+use embryo_lite::{App, admin, ops, router, serve};
 
 const DATABASE: &str = "postgresql://embryo@localhost/embryo";
 const USAGE: &str = "usage:
@@ -22,7 +19,7 @@ EMBRYO_DB is the address of the PostgreSQL database, such as
 fn main() -> ExitCode {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .max_blocking_threads(16)
+        .max_blocking_threads(20)
         .enable_all()
         .build();
     let result = match runtime {
@@ -47,17 +44,21 @@ async fn run() -> Result<(), String> {
         .collect::<Vec<_>>()
         .as_slice()
     {
-        ["serve"] => serve(App::open_existing(&address)?).await,
-        ["create-owner", username] => {
-            admin::create_owner(&App::open(&address)?, username, &ask_password()?)
-                .await
-                .map_err(|error| error.code.to_owned())
-        }
-        ["reset-password", username] => {
-            admin::reset_password(&App::open_existing(&address)?, username, &ask_password()?)
-                .await
-                .map_err(|error| error.code.to_owned())
-        }
+        ["serve"] => start(App::open_existing(&address)?).await,
+        ["create-owner", username] => admin::create_owner(
+            &App::open(&address)?.for_job(&address),
+            username,
+            &ask_password()?,
+        )
+        .await
+        .map_err(|error| error.code.to_owned()),
+        ["reset-password", username] => admin::reset_password(
+            &App::open_existing(&address)?.for_job(&address),
+            username,
+            &ask_password()?,
+        )
+        .await
+        .map_err(|error| error.code.to_owned()),
         ["import", kind, file] => import(&address, kind, None, file).await,
         ["import", kind, shop, file] => import(&address, kind, Some(shop), file).await,
         ["check"] => {
@@ -83,26 +84,26 @@ fn ask_password() -> Result<String, String> {
 }
 
 async fn import(address: &str, kind: &str, shop: Option<&str>, file: &str) -> Result<(), String> {
-    let count = ops::import(&App::open_existing(address)?, kind, shop, Path::new(file)).await?;
+    let count = ops::import(
+        &App::open_existing(address)?.for_job(address),
+        kind,
+        shop,
+        Path::new(file),
+    )
+    .await?;
     println!("imported {count} rows");
     Ok(())
 }
 
-async fn serve(app: App) -> Result<(), String> {
+async fn start(app: App) -> Result<(), String> {
     let address = env::var("EMBRYO_BIND").unwrap_or_else(|_| "127.0.0.1:8088".to_owned());
     let listener = tokio::net::TcpListener::bind(&address)
         .await
         .map_err(|error| format!("cannot listen on {address}: {error}"))?;
     let bound = listener.local_addr().map_err(|error| error.to_string())?;
     println!("listening on {bound}");
-    let service = router(app).into_make_service_with_connect_info::<SocketAddr>();
-    let server = axum::serve(listener, service).with_graceful_shutdown(stop_signal());
-    tokio::select! {
-        ended = server.into_future() => ended.map_err(|error| error.to_string()),
-        // A client that stalls halfway through a request must not hold up a restart.
-        // A voucher that is being saved still finishes, or is undone as a whole.
-        () = async { stop_signal().await; tokio::time::sleep(Duration::from_secs(5)).await } => Ok(()),
-    }
+    serve::serve(listener, router(app), stop_signal()).await;
+    Ok(())
 }
 
 async fn stop_signal() {
