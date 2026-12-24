@@ -350,8 +350,16 @@ fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> Api
         )?;
     }
     for (line, asked) in lines.iter().zip(&input.lines) {
-        products::set_prices(db, session, line.product, &asked.new_prices)?;
         products::set_prices(db, session, line.holder.id, &asked.base_new_prices)?;
+        if line.holder.id == line.product {
+            products::set_prices(db, session, line.product, &asked.new_prices)?;
+        }
+    }
+    // Packing codes come last, because the prices they lack follow the pieces.
+    for (line, asked) in lines.iter().zip(&input.lines) {
+        if line.holder.id != line.product {
+            products::set_prices(db, session, line.product, &asked.new_prices)?;
+        }
     }
     let paid = suppliers::pay_new(db, session, id, goods, input.paid_cents, input.replaces_id)?;
     if let Some(replaced) = input.replaces_id {

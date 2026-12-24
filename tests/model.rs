@@ -1038,6 +1038,9 @@ impl Model {
         if !lines.iter().all(|line| named.insert(line.0)) {
             return Err(vec!["product_repeated"]);
         }
+        if self.sent_as_packs(index, lines) {
+            return Err(vec!["linked_since"]);
+        }
         let lines = self.in_pieces(lines);
         let from = self.transfers[index].from;
         let mut broken = Vec::new();
@@ -1079,6 +1082,10 @@ impl Model {
                     self.transfers[index].lines[i].added = more;
                 }
                 self.dispatch(index, i, more).unwrap();
+                // Goods the owner once ignored may be the ones the sender adds now.
+                let line = &mut self.transfers[index].lines[i];
+                let beyond = line.counted.unwrap_or(0) - line.received - line.way.0;
+                line.ignored = line.ignored.min(beyond.max(0));
                 self.let_in(index, i);
             } else if more < 0 {
                 self.noted.insert(match counted {
@@ -1090,6 +1097,13 @@ impl Model {
             }
         }
         Ok(json!({}))
+    }
+
+    /// True when a line names a packing code that this transfer carried before it was linked.
+    fn sent_as_packs(&self, index: usize, lines: &[(usize, i64)]) -> bool {
+        lines.iter().any(|&(code, _)| {
+            self.links[code].is_some() && self.transfers[index].line_of(code).is_some()
+        })
     }
 
     /// Lines in pieces of the code that holds the stock, a pack and its piece as one.
@@ -1158,6 +1172,9 @@ impl Model {
         let mut named = BTreeSet::new();
         if !lines.iter().all(|line| named.insert(line.0)) {
             return Err(vec!["product_repeated"]);
+        }
+        if self.sent_as_packs(index, lines) {
+            return Err(vec!["linked_since"]);
         }
         let lines = self.in_pieces(lines);
         let lines = &lines[..];

@@ -6,6 +6,7 @@ use embryo_lite::{App, ops};
 use rusqlite::Connection;
 
 const VERSION_2: &str = include_str!("old/version2.sql");
+const VERSION_9: &str = include_str!("old/version9.sql");
 
 /// A shop that has bought, sold, sent and received goods.
 const HISTORY: &str = "
@@ -89,6 +90,19 @@ fn an_older_database_is_upgraded_and_the_old_one_is_kept() {
     assert_eq!(shape(&old), shape(&new));
     // Opening it again changes nothing.
     drop(App::open(&old).unwrap());
+}
+
+#[test]
+fn goods_that_passed_others_on_the_way_keep_their_cost() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("old.db");
+    let database = Connection::open(&old).unwrap();
+    database.execute_batch(VERSION_9).unwrap();
+    drop(database);
+    drop(App::open(&old).unwrap());
+    assert_eq!(ops::check(&old).unwrap(), Vec::<String>::new());
+    let sent = "SELECT qty || ':' || left_qty || ':' || left_cents FROM transfer_lines";
+    assert_eq!(text(&old, sent), "11:10:100000");
 }
 
 #[test]

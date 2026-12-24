@@ -32,6 +32,8 @@ struct Move {
     free: bool,
     /// The decision that broken goods were fine, which put them into stock.
     found_good: Option<i64>,
+    /// Goes straight into the next movement, past what is still on the way.
+    direct: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -106,6 +108,8 @@ struct History {
     changed: HashMap<i64, i64>,
     /// Goods on the way, by transfer.
     on_the_way: HashMap<i64, Cost>,
+    /// The cost of goods that go straight into the next movement.
+    handed_over: Option<i64>,
     /// The latest goods that came in anywhere, free ones only if there are no others.
     last_in: Option<Cost>,
     last_in_known: bool,
@@ -185,9 +189,13 @@ impl History {
         let cost = shop.held.take(-step.qty, || known)?;
         if step.kind == Kind::Transfer {
             shop.transferred -= cost;
-            let goods = self.on_the_way.entry(step.voucher()?).or_default();
-            goods.0 -= step.qty;
-            goods.1 += cost;
+            if step.direct {
+                self.handed_over = Some(cost);
+            } else {
+                let goods = self.on_the_way.entry(step.voucher()?).or_default();
+                goods.0 -= step.qty;
+                goods.1 += cost;
+            }
         }
         Ok(cost)
     }
@@ -197,13 +205,18 @@ impl History {
         let shop = self.shops.entry(step.shop).or_default();
         let value = match step.kind {
             Kind::Transfer => {
-                let goods = self.on_the_way.entry(step.voucher()?).or_default();
-                if goods.0 < step.qty {
-                    return Err(missing());
-                }
-                let cost = money::share(goods.1, step.qty, goods.0);
-                goods.0 -= step.qty;
-                goods.1 -= cost;
+                let cost = if let Some(cost) = self.handed_over.take() {
+                    cost
+                } else {
+                    let goods = self.on_the_way.entry(step.voucher()?).or_default();
+                    if goods.0 < step.qty {
+                        return Err(missing());
+                    }
+                    let cost = money::share(goods.1, step.qty, goods.0);
+                    goods.0 -= step.qty;
+                    goods.1 -= cost;
+                    cost
+                };
                 shop.transferred += cost;
                 cost
             }
@@ -392,7 +405,8 @@ fn play(
     let mut given_back = given_back.query_map(which, given_back_row)?;
     let mut moves = db.prepare_cached(&format!(
         "SELECT m.id, m.product_id, m.shop_id, m.kind, m.ref_id, m.qty, m.value_cents, {FREE},
-                CASE m.kind WHEN 'count' THEN (SELECT c.id FROM broken_checks c WHERE c.move_id = m.id) END
+                CASE m.kind WHEN 'count' THEN (SELECT c.id FROM broken_checks c WHERE c.move_id = m.id) END,
+                m.kind = 'transfer' AND EXISTS (SELECT 1 FROM direct_moves d WHERE d.move_id = m.id)
          FROM stock_moves m
          WHERE {} AND m.qty <> 0 AND m.kind <> 'void' AND NOT {UNDONE} ORDER BY m.id",
         scope.moves
@@ -463,6 +477,7 @@ fn move_row(row: &Row) -> rusqlite::Result<Move> {
         value: row.get(6)?,
         free: row.get(7)?,
         found_good: row.get(8)?,
+        direct: row.get(9)?,
     })
 }
 

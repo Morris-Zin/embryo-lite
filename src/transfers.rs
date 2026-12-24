@@ -250,6 +250,13 @@ impl Line {
         (self.counted.unwrap_or(0) - self.received - self.ignored).max(0)
     }
 
+    /// Only goods beyond what was sent can be ignored. A lower count, or more goods sent,
+    /// takes that back, so a later higher count is noticed again.
+    fn forget_ignored(&mut self) {
+        let beyond_sent = self.counted.unwrap_or(0) - self.received - self.left;
+        self.ignored = self.ignored.min(beyond_sent.max(0));
+    }
+
     /// Counted goods beyond everything that was sent.
     fn extra(&self) -> i64 {
         (self.claimed() - self.left).max(0)
@@ -345,13 +352,23 @@ struct CountLine {
     qty: i64,
 }
 
-/// Checks counted quantities and turns them into pieces, one line for each piece code.
-fn counted_in_pieces(db: &Connection, lines: &[CountLine]) -> ApiResult<Vec<CountLine>> {
+/// Checks the quantities of a transfer and turns them into pieces, one line for each piece code.
+fn counted_in_pieces(
+    db: &Connection,
+    transfer: i64,
+    lines: &[CountLine],
+) -> ApiResult<Vec<CountLine>> {
     check_lines(lines)?;
     each_product_once(lines.iter().map(|line| line.product_id))?;
     let mut merged: Vec<CountLine> = Vec::with_capacity(lines.len());
     for line in lines {
         let holder = Holder::of(db, line.product_id)?;
+        if holder.id != line.product_id && Line::find(db, transfer, line.product_id)?.is_some() {
+            // Its line is in the packs of before the link. In pieces it would be sent twice.
+            return Err(
+                ApiError::conflict("linked_since").with(json!({ "product_id": line.product_id }))
+            );
+        }
         let qty = check_count(check_count(line.qty)? * holder.units)?;
         match merged.iter_mut().find(|seen| seen.product_id == holder.id) {
             Some(seen) => seen.qty = check_count(seen.qty + qty)?,
@@ -381,7 +398,7 @@ pub async fn count(
             return Err(ApiError::not_found());
         }
         transfer.check_visible(db, session, transfer.to)?;
-        let counted = counted_in_pieces(db, &input.lines)?;
+        let counted = counted_in_pieces(db, id, &input.lines)?;
         let note = optional(Some(&input.note), 500)?.unwrap_or_default();
         let date = clock::text(clock::today());
         let here = Source {
@@ -428,9 +445,7 @@ fn post_count(
         return Err(ApiError::conflict("already_received").with(json!({ "product_id": product })));
     }
     line.counted = Some(input.qty);
-    // A lower count takes back what was ignored, so a later higher one is noticed again.
-    let beyond_sent = (input.qty - line.received - line.left).max(0);
-    line.ignored = line.ignored.min(beyond_sent);
+    line.forget_ignored();
     line.arrive_counted(db, here, product)?;
     line.save(db)?;
     record(db, session, transfer, product, "counted", input.qty, note)
@@ -461,7 +476,7 @@ pub async fn correct(
             check_recent(session, &transfer.date)?;
         }
         let note = optional(Some(&input.note), 500)?.unwrap_or_default();
-        for line in &counted_in_pieces(db, &input.lines)? {
+        for line in &counted_in_pieces(db, id, &input.lines)? {
             post_correction(db, session, &transfer, &date, line, &note)?;
         }
         transfer.touch(db, &date)?;
@@ -491,6 +506,7 @@ fn post_correction(
         let more = input.qty - line.sent;
         if more > 0 {
             line.send(db, moving(transfer.from), product, more)?;
+            line.forget_ignored();
             line.arrive_counted(db, moving(transfer.to), product)?;
         }
     } else {

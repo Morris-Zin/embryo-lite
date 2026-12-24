@@ -3720,3 +3720,57 @@ async fn a_long_past_lists_the_newest_vouchers_of_one_shop_only() {
         assert_eq!(ids, expected, "{path}");
     }
 }
+
+#[tokio::test]
+async fn a_correction_takes_back_ignored_goods_and_knows_old_packs() {
+    let t = Shops::open().await;
+    let book = t.product("BOOK", json!({ "1": 1_000 })).await;
+    let dozen = t.product("DOZEN", json!({ "1": 11_500 })).await;
+    t.opening(t.wholesale, dozen, 100, 600).await;
+    let first = t.login("owner", "owner-password", Some(t.wholesale)).await;
+    let second = t.login("owner", "owner-password", Some(t.retail)).await;
+    let line = |qty: i64| json!({ "lines": [{ "product_id": dozen, "qty": qty }] });
+    let mut send = line(12);
+    send["to_shop_id"] = json!(t.retail);
+    let sent = t.ok("POST", "/transfers", &first, send).await["id"].clone();
+    let [count, settle, correct] =
+        ["count", "settle", "correct"].map(|act| format!("/transfers/{sent}/{act}"));
+    t.ok("POST", &count, &second, line(14)).await;
+    let ignored = json!({ "reason": "checked", "lines": [
+        { "product_id": dozen, "qty": 2, "outcome": "miscounted" }] });
+    t.ok("POST", &settle, &t.owner, ignored).await;
+    let answer = t.ok("POST", &correct, &first, line(14)).await;
+    assert_eq!(answer["lines"][0]["different"], false);
+    assert_eq!(t.stock(dozen, t.retail).await, 14);
+    assert_adds_up(&t);
+
+    // The voucher is in dozens, and the dozen is now twelve books.
+    let link = json!({ "base_product_id": book, "units": 12 });
+    t.ok("PUT", &format!("/products/{dozen}/link"), &first, link)
+        .await;
+    for (path, token) in [(&correct, &first), (&count, &second)] {
+        t.refused("POST", path, token, line(15), "linked_since")
+            .await;
+    }
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn a_dozen_keeps_the_price_typed_beside_a_new_piece_price() {
+    let t = Shops::open().await;
+    let book = t.product("BOOK", json!({ "1": 1_000 })).await;
+    let dozen = t.product("DOZEN", json!({})).await;
+    let supplier = t.party("suppliers", "09222222").await;
+    let first = t.login("owner", "owner-password", Some(t.retail)).await;
+    let link = json!({ "base_product_id": book, "units": 12 });
+    t.ok("PUT", &format!("/products/{dozen}/link"), &first, link)
+        .await;
+    let buy = json!({ "supplier_id": supplier, "lines": [
+        { "product_id": dozen, "qty": 1, "unit_price_cents": 6_000, "new_prices": { "1": 12_000 } },
+        { "product_id": book, "qty": 1, "unit_price_cents": 500, "new_prices": { "1": 1_100 } }] });
+    t.ok("POST", "/purchases", &first, buy).await;
+    let shown = t
+        .ok("GET", &format!("/products/{dozen}"), &first, Value::Null)
+        .await;
+    assert_eq!(shown["prices"], json!({ "1": 12_000 }));
+}

@@ -62,6 +62,7 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `too_many_parked` | 100 vouchers are parked already | |
 | `too_many_lookups` | Within an hour, 30 looks at sales of other people or other shops: by number, by a customer's unpaid sales, or by a refused return or payment | |
 | `invalid_link`, `link_too_deep` | A code linked to itself, or to or from another packing code | |
+| `linked_since` | A transfer counted or corrected under a code that became a packing code after it was sent. Send a new transfer instead | `product_id` |
 | `goods_on_the_way` | A code to be linked is in an unfinished transfer | `product_id` |
 | `all_fields_required` | A change left fields out | `missing` |
 

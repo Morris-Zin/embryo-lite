@@ -19,3 +19,14 @@ CREATE INDEX transfer_events_transfer ON transfer_events(transfer_id);
 UPDATE transfer_lines SET qty = qty + (SELECT COALESCE(SUM(e.qty), 0) FROM transfer_events e
     WHERE e.transfer_id = transfer_lines.transfer_id AND e.product_id = transfer_lines.product_id
       AND e.kind = 'also_sent');
+-- Goods that went straight from the sender to the receiver before version 10, past those
+-- still on the way.
+CREATE TABLE direct_moves (
+    move_id INTEGER PRIMARY KEY REFERENCES stock_moves(id)
+) STRICT;
+INSERT INTO direct_moves
+    SELECT o.id FROM transfer_events e JOIN stock_moves o
+        ON o.kind = 'transfer' AND o.ref_id = e.transfer_id AND o.product_id = e.product_id AND o.qty = -e.qty
+    JOIN stock_moves i ON i.id = (SELECT MIN(id) FROM stock_moves WHERE product_id = o.product_id AND id > o.id)
+    WHERE e.kind = 'also_sent' AND i.kind = 'transfer' AND i.ref_id = o.ref_id AND i.qty = e.qty
+    GROUP BY o.id;

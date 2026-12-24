@@ -392,6 +392,12 @@ CREATE TABLE transfer_events (
 ) STRICT;
 CREATE INDEX transfer_events_transfer ON transfer_events(transfer_id);
 
+-- Goods that went straight from the sender to the receiver before version 10, past those
+-- still on the way.
+CREATE TABLE direct_moves (
+    move_id INTEGER PRIMARY KEY REFERENCES stock_moves(id)
+) STRICT;
+
 CREATE TABLE expenses (
     id INTEGER PRIMARY KEY,
     number TEXT NOT NULL UNIQUE,
