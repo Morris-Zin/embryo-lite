@@ -4485,3 +4485,113 @@ async fn transport_paid_long_ago_is_the_owners_to_undo() {
         .await;
     t.ok("POST", &void, &t.owner, reason).await;
 }
+
+/// Follows `/copy` to its end, as a computer in a shop does.
+async fn fetch_copy(t: &Shops, token: &str, after: &str) -> Value {
+    let path = format!("/copy?after={after}");
+    let answer = t.ok("GET", &path, token, Value::Null).await;
+    assert_eq!(answer["more"], false);
+    answer
+}
+
+/// The copy is read again only every five seconds.
+async fn later() {
+    tokio::time::sleep(std::time::Duration::from_millis(5_100)).await;
+}
+
+#[tokio::test]
+async fn a_shops_copy_holds_what_the_product_pages_show() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100, "2": 90 })).await;
+    let dozen = t.product("PEN12", json!({ "2": 1_000 })).await;
+    let link = json!({ "base_product_id": pen, "units": 12 });
+    t.ok("PUT", &format!("/products/{dozen}/link"), &t.owner, link)
+        .await;
+    t.opening(t.retail, pen, 30, 60).await;
+    t.opening(t.wholesale, pen, 50, 60).await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    let lines = json!([{ "product_id": pen, "qty": 7 }]);
+    let send = json!({ "to_shop_id": t.wholesale, "lines": lines });
+    t.ok("POST", "/transfers", &staff, send).await;
+
+    let copy = fetch_copy(&t, &staff, "").await;
+    assert_eq!(copy["anew"], true);
+    assert_eq!(
+        copy["stock"],
+        json!([[pen, t.retail, 23, 0], [pen, t.wholesale, 50, 7]])
+    );
+    let shown = t
+        .ok(
+            "GET",
+            &format!("/products?ids={pen},{dozen}"),
+            &staff,
+            Value::Null,
+        )
+        .await;
+    for (copied, shown) in copy["products"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(shown.as_array().unwrap())
+    {
+        // Empty fields are left out, and so is the stock, which comes by itself.
+        let mut expected = shown.clone();
+        expected.as_object_mut().unwrap().remove("stock_here");
+        if let Some(base) = expected["base"].as_object_mut() {
+            base.remove("stock_here");
+        }
+        expected
+            .as_object_mut()
+            .unwrap()
+            .retain(|_, value| !value.is_null());
+        let mut copied = copied.clone();
+        assert!(copied["search_text"].take().is_string());
+        copied.as_object_mut().unwrap().remove("search_text");
+        assert_eq!(copied, expected);
+    }
+    // Nobody can work out a cost from it.
+    assert!(!copy.to_string().contains("cost"));
+
+    let sale = json!({ "lines": [{ "product_id": pen, "qty": 3 }], "paid_cents": 300 });
+    t.ok("POST", "/sales", &staff, sale).await;
+    let prices = format!("/products/{pen}/prices");
+    t.ok("PUT", &prices, &t.owner, json!({ "1": 120 })).await;
+    later().await;
+    let news = fetch_copy(&t, &staff, copy["after"].as_str().unwrap()).await;
+    assert_eq!(news["anew"], false);
+    assert_eq!(news["stock"], json!([[pen, t.retail, 20, 0]]));
+    let named: Vec<&Value> = news["products"].as_array().unwrap().iter().collect();
+    // The dozen follows the piece at the level where it has no price of its own.
+    assert_eq!(named.len(), 2);
+    assert_eq!(named[0]["prices"], json!({ "1": 120, "2": 90 }));
+    assert_eq!(named[1]["prices"], json!({ "1": 1_440, "2": 1_000 }));
+    let nothing = fetch_copy(&t, &staff, news["after"].as_str().unwrap()).await;
+    assert_eq!(
+        (&nothing["products"], &nothing["stock"]),
+        (&json!([]), &json!([]))
+    );
+}
+
+#[tokio::test]
+async fn a_copy_holds_only_what_its_reader_may_see() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100 })).await;
+    t.opening(t.retail, pen, 30, 60).await;
+    t.opening(t.wholesale, pen, 50, 60).await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    let all = fetch_copy(&t, &staff, "").await;
+    assert_eq!(all["stock"].as_array().unwrap().len(), 2);
+
+    // Once the right is taken away, the computer is told to throw its copy away.
+    t.trust("a", t.retail, &["sell"]).await;
+    let staff = t.login("a", "staff-password", Some(t.retail)).await;
+    let own = fetch_copy(&t, &staff, all["after"].as_str().unwrap()).await;
+    assert_eq!(own["anew"], true);
+    assert_eq!(own["stock"], json!([[pen, t.retail, 30, 0]]));
+    assert_eq!(own["shops"].as_array().unwrap().len(), 1);
+
+    let (status, _) = t.call("GET", "/copy", "nobody", Value::Null).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    t.refused("GET", "/copy", &t.owner, Value::Null, "choose_a_shop")
+        .await;
+}

@@ -191,6 +191,7 @@ A line can be decided in parts. `left_qty` is what still waits. Both lists take 
 | `GET /products?q=` | An exact code or barcode comes back alone with `"exact": true`. Otherwise up to 30 similar products |
 | `GET /products?ids=1,2,3` | Up to 500 products by number, in that order. Numbers that do not exist are left out. Good for opening a voucher again |
 | `GET /products?group=&subgroup=&brand=&q=` | Products of a group or brand by name, 30 at a time. For the next page, send the last one's `id` as `after_id`. Every filter can be left out |
+| `GET /copy?after=` | For a copy on a shop's computer, to look goods up while the server cannot be reached. See [below](#a-copy-in-the-shop) |
 | `GET /products/choices` | What to choose from: `brands`, `units`, and `groups` with a `name` and its `subgroups` |
 | `GET /products?...&stock=all` | Adds `stock` to each product: what `GET /products/{id}/stock` returns |
 | `GET /products/{id}` | One product |
@@ -211,6 +212,16 @@ Search looks in the name, code and brand. Every word must be there, in any order
 Do not sell a result with `"active": false`: it is off sale. Do not pick a result with `"exact": false` without asking.
 
 `reason` is `opening` for stock held before this system, or `count` for a counting difference. Only `count` changes profit. Added stock needs `unit_cost_cents`. The one in `GET /products/{id}/stock` is a good suggestion: what the newest goods cost in any shop, rounded down, or `null` when none came in yet. The reply is `{"on_hand"}`.
+
+### A copy in the shop
+
+`GET /copy` gives every product with its prices, and the stock, in pages of up to 1,000 changes. Send `after` from the last reply to get only what changed since. While `more` is true, ask again at once. After that, every 15 seconds is plenty: the server looks for changes at most every 5 seconds.
+
+- `anew` true means: throw the old copy away, this is the start of a new one. That happens after a restart of the server, or when the person may see other shops than before.
+- `products` have the fields of `GET /products` without the stock and without empty fields, and `search_text`, which holds the name, code and brand in the spelling that searches use.
+- `stock` has rows of product, shop, quantity and quantity on its way, in the units the stock is held in. A product or shop that is missing has none.
+- `as_of` is when it was read, in seconds since 1970. Show the age beside every figure from a copy.
+- Costs are never in it. Without `can_see_other_shops_stock` it holds the caller's shop only.
 
 ### Linked codes
 

@@ -803,6 +803,17 @@ fn events(db: &Connection, transfer: i64) -> ApiResult<Vec<Value>> {
     )?)
 }
 
+/// Quantity of every product on its way to each shop, by product and shop.
+pub fn all_on_the_way(db: &Connection) -> ApiResult<Asked<'_, ((i64, i64), i64)>> {
+    Ok(db.ask(
+        "SELECT l.product_id, t.to_shop_id, SUM(l.left_qty)::BIGINT FROM transfer_lines l
+         JOIN transfers t ON t.id = l.transfer_id
+         WHERE l.left_qty > 0 GROUP BY l.product_id, t.to_shop_id",
+        (),
+        |row| Ok(((row.get(0)?, row.get(1)?), row.get(2)?)),
+    )?)
+}
+
 /// Quantity of some products on its way to each shop, by product and shop.
 pub fn on_the_way<'a>(
     db: &'a Connection,
