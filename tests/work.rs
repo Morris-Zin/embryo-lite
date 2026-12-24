@@ -514,6 +514,15 @@ async fn the_small_box_is_filled_from_the_drawer_and_pays_small_expenses() {
         ["balance_cents", "put_in_cents", "spent_cents"].map(|name| held[name].as_i64().unwrap())
     };
     assert_eq!(in_box().await, [350_000, 500_000, 150_000]);
+    // Staff see it for the days they see vouchers of, and nobody for a day that has not come.
+    let today = t.get("/me", &t.till_a).await["today"].clone();
+    let path = format!("/box?date={}", today.as_str().unwrap());
+    assert_eq!(t.get(&path, &t.till_a).await["balance_cents"], 350_000);
+    for (who, date) in [(&t.till_a, "2020-01-01"), (&keeper, "2999-01-01")] {
+        let path = format!("/box?date={date}");
+        t.refused("GET", &path, who, Value::Null, "invalid_date")
+            .await;
+    }
 
     // The drawer gave the money away when the box was filled, not when it was spent, and the
     // expenses count as expenses once.
