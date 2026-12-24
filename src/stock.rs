@@ -1,0 +1,330 @@
+//! What each shop holds, and the movements that change it.
+
+use std::collections::BTreeMap;
+
+use serde_json::json;
+
+use crate::costs::{Cost, Held, scale};
+use crate::db::{Connection, lock, params};
+use crate::error::{ApiError, ApiResult};
+use crate::money;
+
+/// What a movement belongs to.
+#[derive(Clone, Copy)]
+pub struct Source {
+    pub shop: i64,
+    pub kind: &'static str,
+    pub ref_id: Option<i64>,
+    /// The sale line, return line or decision about broken goods.
+    pub line: Option<i64>,
+}
+
+struct Shelf {
+    held: Held,
+    changed: bool,
+}
+
+/// What is known about the cost of a product anywhere.
+struct Known {
+    latest: Option<Cost>,
+    /// False when those goods were free or worth nothing, and nothing better is known.
+    certain: bool,
+    changed: bool,
+}
+
+struct Move {
+    source: Source,
+    product: i64,
+    qty: i64,
+    value: i64,
+}
+
+/// Some products in some shops. Nobody else can move these products until the voucher is
+/// saved. Changes are kept here, and `save` writes them in one go.
+pub struct Stock<'a> {
+    db: &'a Connection,
+    user: i64,
+    date: &'a str,
+    /// By product and shop.
+    shelves: BTreeMap<(i64, i64), Shelf>,
+    known: BTreeMap<i64, Known>,
+    moves: Vec<Move>,
+}
+
+impl<'a> Stock<'a> {
+    pub fn lock(
+        db: &'a Connection,
+        user: i64,
+        date: &'a str,
+        shops: &[i64],
+        products: impl IntoIterator<Item = i64>,
+    ) -> ApiResult<Self> {
+        let products: Vec<i64> = products.into_iter().collect();
+        lock::stock(db, products.iter().copied())?;
+        let mut stock = Self {
+            db,
+            user,
+            date,
+            shelves: BTreeMap::new(),
+            known: BTreeMap::new(),
+            moves: Vec::new(),
+        };
+        for &product in &products {
+            for &shop in shops {
+                let shelf = Shelf {
+                    held: Held::default(),
+                    changed: false,
+                };
+                stock.shelves.insert((product, shop), shelf);
+            }
+            let known = Known {
+                latest: None,
+                certain: false,
+                changed: false,
+            };
+            stock.known.insert(product, known);
+        }
+        let held: Vec<((i64, i64), Held)> = db.query(
+            "SELECT product_id, shop_id, qty, value_cents FROM stock
+             WHERE product_id = ANY($1) AND shop_id = ANY($2)",
+            params![products, shops],
+            |row| {
+                let held = Held {
+                    qty: row.get(2)?,
+                    value: row.get(3)?,
+                };
+                Ok(((row.get(0)?, row.get(1)?), held))
+            },
+        )?;
+        for (place, held) in held {
+            stock.shelf(place.1, place.0)?.held = held;
+        }
+        let known: Vec<(i64, Cost, bool)> = db.query(
+            "SELECT product_id, qty, value_cents, certain FROM known_costs
+             WHERE product_id = ANY($1)",
+            params![products],
+            |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?), row.get(3)?)),
+        )?;
+        for (product, latest, certain) in known {
+            let known = stock.known(product)?;
+            (known.latest, known.certain) = (Some(latest), certain);
+        }
+        Ok(stock)
+    }
+
+    fn shelf(&mut self, shop: i64, product: i64) -> ApiResult<&mut Shelf> {
+        self.shelves
+            .get_mut(&(product, shop))
+            .ok_or_else(|| ApiError::internal("this stock is not locked"))
+    }
+
+    fn known(&mut self, product: i64) -> ApiResult<&mut Known> {
+        self.known
+            .get_mut(&product)
+            .ok_or_else(|| ApiError::internal("this product is not locked"))
+    }
+
+    pub fn on_hand(&self, shop: i64, product: i64) -> i64 {
+        self.shelves
+            .get(&(product, shop))
+            .map_or(0, |shelf| shelf.held.qty)
+    }
+
+    /// Cost of `qty` units at this shop's average, or at the latest cost anywhere if none
+    /// are held.
+    pub fn current_cost(&mut self, shop: i64, product: i64, qty: i64) -> ApiResult<i64> {
+        let held = self.shelf(shop, product)?.held;
+        let known = match held.qty > 0 {
+            true => (held.qty, held.value),
+            false => self.known(product)?.latest.ok_or_else(|| {
+                ApiError::invalid("cost_unknown").with(json!({ "product_id": product }))
+            })?,
+        };
+        money::check_cents(scale(known, qty)?)
+    }
+
+    pub fn has_known_cost(&self, product: i64) -> bool {
+        self.known
+            .get(&product)
+            .is_some_and(|known| known.latest.is_some())
+    }
+
+    pub fn put(&mut self, source: Source, product: i64, qty: i64, value: i64) -> ApiResult<()> {
+        self.put_at(source, product, qty, value, true)
+    }
+
+    /// `tells_cost` is false for goods that came free of charge.
+    pub fn put_at(
+        &mut self,
+        source: Source,
+        product: i64,
+        qty: i64,
+        value: i64,
+        tells_cost: bool,
+    ) -> ApiResult<()> {
+        let shelf = self.shelf(source.shop, product)?;
+        let difference = shelf.held.put(qty, value);
+        shelf.changed = true;
+        // Keeps every total far inside 64 bits.
+        if shelf.held.value > money::MAX_STOCK_CENTS {
+            return Err(ApiError::invalid("invalid_amount"));
+        }
+        self.record(source, product, qty, value);
+        if difference != 0 {
+            let source = Source {
+                kind: "correction",
+                line: None,
+                ..source
+            };
+            self.record(source, product, 0, difference);
+        }
+        self.learn(product, (qty, value), tells_cost)
+    }
+
+    /// Remembers what goods that came in cost. Free ones only count while nothing better is
+    /// known.
+    fn learn(&mut self, product: i64, cost: Cost, certain: bool) -> ApiResult<()> {
+        let certain = certain && cost.1 > 0;
+        let known = self.known(product)?;
+        if certain || !known.certain {
+            *known = Known {
+                latest: Some(cost),
+                certain,
+                changed: true,
+            };
+        }
+        Ok(())
+    }
+
+    /// Takes goods out and returns what they cost. Refuses to go below zero.
+    pub fn take(&mut self, source: Source, product: i64, qty: i64) -> ApiResult<i64> {
+        let on_hand = self.on_hand(source.shop, product);
+        if on_hand < qty {
+            return Err(ApiError::conflict("not_enough_stock")
+                .with(json!({ "product_id": product, "on_hand": on_hand })));
+        }
+        self.take_below_zero(source, product, qty)
+    }
+
+    /// The same for goods that are on the shelf although the computer does not know them.
+    pub fn take_below_zero(&mut self, source: Source, product: i64, qty: i64) -> ApiResult<i64> {
+        let known = self.known(product)?.latest;
+        let shelf = self.shelf(source.shop, product)?;
+        let cost = shelf.held.take(qty, || known)?;
+        shelf.changed = true;
+        self.record(source, product, -qty, -cost);
+        Ok(cost)
+    }
+
+    /// Only the movement. `replace` has to follow.
+    pub fn record(&mut self, source: Source, product: i64, qty: i64, value: i64) {
+        self.moves.push(Move {
+            source,
+            product,
+            qty,
+            value,
+        });
+    }
+
+    /// Sets what a shop holds, as worked out from the history.
+    pub fn replace(&mut self, shop: i64, product: i64, held: Held) -> ApiResult<()> {
+        *self.shelf(shop, product)? = Shelf {
+            held,
+            changed: true,
+        };
+        Ok(())
+    }
+
+    /// Sets what is known about the cost of a product, as worked out from the history.
+    pub fn know(&mut self, product: i64, latest: Option<Cost>, certain: bool) -> ApiResult<()> {
+        *self.known(product)? = Known {
+            latest,
+            certain,
+            changed: true,
+        };
+        Ok(())
+    }
+
+    /// Writes the changes so far.
+    pub fn save(&mut self) -> ApiResult<()> {
+        self.save_shelves()?;
+        self.save_known()?;
+        self.save_moves()
+    }
+
+    fn save_shelves(&mut self) -> ApiResult<()> {
+        let (mut shops, mut products) = (Vec::new(), Vec::new());
+        let (mut quantities, mut values) = (Vec::new(), Vec::new());
+        for (&(product, shop), shelf) in &mut self.shelves {
+            if std::mem::take(&mut shelf.changed) {
+                shops.push(shop);
+                products.push(product);
+                quantities.push(shelf.held.qty);
+                values.push(shelf.held.value);
+            }
+        }
+        if shops.is_empty() {
+            return Ok(());
+        }
+        self.db.execute(
+            "INSERT INTO stock (shop_id, product_id, qty, value_cents)
+             SELECT * FROM UNNEST($1::BIGINT[], $2::BIGINT[], $3::BIGINT[], $4::BIGINT[])
+             ON CONFLICT (product_id, shop_id) DO UPDATE SET qty = excluded.qty,
+                 value_cents = excluded.value_cents",
+            params![shops, products, quantities, values],
+        )?;
+        Ok(())
+    }
+
+    fn save_known(&mut self) -> ApiResult<()> {
+        for (&product, known) in &mut self.known {
+            if !std::mem::take(&mut known.changed) {
+                continue;
+            }
+            let Some((qty, value)) = known.latest else {
+                self.db
+                    .execute("DELETE FROM known_costs WHERE product_id = $1", [product])?;
+                continue;
+            };
+            self.db.execute(
+                "INSERT INTO known_costs (product_id, qty, value_cents, certain)
+                     VALUES ($1, $2, $3, $4)
+                     ON CONFLICT (product_id) DO UPDATE SET qty = excluded.qty,
+                         value_cents = excluded.value_cents, certain = excluded.certain",
+                params![product, qty, value, known.certain],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn save_moves(&mut self) -> ApiResult<()> {
+        let moves = std::mem::take(&mut self.moves);
+        if moves.is_empty() {
+            return Ok(());
+        }
+        let numbers = |of: fn(&Move) -> i64| moves.iter().map(of).collect::<Vec<i64>>();
+        let maybe = |of: fn(&Move) -> Option<i64>| moves.iter().map(of).collect::<Vec<_>>();
+        let kinds: Vec<&str> = moves.iter().map(|step| step.source.kind).collect();
+        self.db.execute(
+            "INSERT INTO stock_moves (shop_id, product_id, business_date, kind, ref_id, line_id,
+                                      qty, value_cents, user_id)
+             SELECT m.shop, m.product, $8, m.kind, m.ref, m.line, m.qty, m.value, $9
+             FROM UNNEST($1::BIGINT[], $2::BIGINT[], $3::TEXT[], $4::BIGINT[], $5::BIGINT[],
+                         $6::BIGINT[], $7::BIGINT[]) WITH ORDINALITY
+                 AS m(shop, product, kind, ref, line, qty, value, position)
+             ORDER BY m.position",
+            params![
+                numbers(|step| step.source.shop),
+                numbers(|step| step.product),
+                kinds,
+                maybe(|step| step.source.ref_id),
+                maybe(|step| step.source.line),
+                numbers(|step| step.qty),
+                numbers(|step| step.value),
+                self.date,
+                self.user
+            ],
+        )?;
+        Ok(())
+    }
+}

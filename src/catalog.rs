@@ -5,8 +5,8 @@
 
 use std::sync::{Arc, Mutex};
 
+use crate::db::Connection;
 use memchr::memmem::Finder;
-use rusqlite::Connection;
 
 use crate::error::{ApiError, ApiResult};
 
@@ -41,9 +41,11 @@ impl Catalog {
     }
 
     fn names(&self, db: &Connection) -> ApiResult<Arc<Names>> {
-        let revision = db
-            .prepare_cached("SELECT COALESCE(MAX(revision), 0) FROM products")?
-            .query_row([], |row| row.get(0))?;
+        let revision = db.query_one(
+            "SELECT COALESCE(MAX(revision), 0) FROM products",
+            (),
+            |row| row.get(0),
+        )?;
         let held = self.0.lock().map_err(ApiError::internal)?.clone();
         if held.revision == revision {
             return Ok(held);
@@ -64,19 +66,16 @@ impl Names {
             revision,
             ..Self::default()
         };
-        let mut query =
-            db.prepare_cached("SELECT id, search_text, active FROM products ORDER BY name, id")?;
-        let mut rows = query.query([])?;
-        while let Some(row) = rows.next()? {
-            names
-                .text
-                .push_str(row.get_ref(1)?.as_str().map_err(ApiError::internal)?);
+        let all = "SELECT id, search_text, active FROM products ORDER BY name, id";
+        db.stream(all, (), |row| {
+            names.text.push_str(&row.get::<String>(1)?);
             names.products.push(Entry {
                 id: row.get(0)?,
                 end: names.text.len(),
                 active: row.get(2)?,
             });
-        }
+            Ok(())
+        })?;
         names.text.shrink_to_fit();
         names.products.shrink_to_fit();
         Ok(names)

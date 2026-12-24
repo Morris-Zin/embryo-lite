@@ -1,8 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
+use crate::db::{Connection, Params, lock, params};
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use rusqlite::{Connection, OptionalExtension, Params, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -10,7 +10,7 @@ use crate::App;
 use crate::auth::Session;
 use crate::catalog::Catalog;
 use crate::clock;
-use crate::costs::{self, Held};
+use crate::costs::{self, Cost};
 use crate::error::{ApiError, ApiResult};
 use crate::history::object;
 use crate::links::{self, Holder};
@@ -29,7 +29,7 @@ const SHOWN: usize = 30;
 /// Zero or `null` removes that level, so an empty price can never sell goods for free.
 pub type Prices = BTreeMap<i64, Option<i64>>;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewProduct {
     pub code: String,
@@ -58,6 +58,8 @@ pub fn set_prices(
     if prices.is_empty() {
         return Ok(());
     }
+    // Two changes of one price at the same time would write down the wrong old one.
+    lock::row(db, "products", product)?;
     for (&level, &price) in prices {
         if !(1..=5).contains(&level) {
             return Err(ApiError::invalid("invalid_price_level"));
@@ -70,12 +72,12 @@ pub fn set_prices(
         session.require(Right::ChangePrices)?;
         match price {
             Some(price) => db.execute(
-                "INSERT INTO prices (product_id, level, price_cents) VALUES (?1, ?2, ?3)
-                 ON CONFLICT DO UPDATE SET price_cents = excluded.price_cents",
+                "INSERT INTO prices (product_id, level, price_cents) VALUES ($1, $2, $3)
+                 ON CONFLICT (product_id, level) DO UPDATE SET price_cents = excluded.price_cents",
                 [product, level, money::check_cents(price)?],
             )?,
             None => db.execute(
-                "DELETE FROM prices WHERE product_id = ?1 AND level = ?2",
+                "DELETE FROM prices WHERE product_id = $1 AND level = $2",
                 [product, level],
             )?,
         };
@@ -98,41 +100,43 @@ fn log_price(
 ) -> ApiResult<()> {
     db.execute(
         "INSERT INTO price_changes (product_id, level, old_cents, new_cents, user_id, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+         VALUES ($1, $2, $3, $4, $5, $6)",
         params![product, level, old, new, session.user_id, clock::now()],
     )?;
     Ok(())
 }
 
-/// Every price of a product. Where a packing code has none of its own, it costs as much as
-/// the pieces in it.
-const PRICES: &str = "SELECT level, price FROM (
-    SELECT level, price_cents AS price FROM prices WHERE product_id = ?1
-    UNION ALL
-    SELECT r.level, r.price_cents * p.base_units
-    FROM products p JOIN prices r ON r.product_id = p.base_product_id
-    WHERE p.id = ?1 AND NOT EXISTS
-        (SELECT 1 FROM prices own WHERE own.product_id = p.id AND own.level = r.level))";
-
-pub fn price_at(db: &Connection, product: i64, level: i64) -> ApiResult<Option<i64>> {
-    Ok(db
-        .prepare_cached(&format!("{PRICES} WHERE level = ?2"))?
-        .query_row([product, level], |row| row.get(1))
-        .optional()?)
-}
-
-/// Whether `price` is one of the product's prices.
-pub fn is_listed(db: &Connection, product: i64, price: i64) -> ApiResult<bool> {
-    Ok(db
-        .prepare_cached(&format!("{PRICES} WHERE price = ?2"))?
-        .exists([product, price])?)
+/// Every price of some products. Where a packing code has none of its own, it costs as much
+/// as the pieces in it.
+pub fn price_lists(
+    db: &Connection,
+    products: &[i64],
+) -> ApiResult<HashMap<i64, BTreeMap<i64, i64>>> {
+    let mut lists: HashMap<i64, BTreeMap<i64, i64>> = HashMap::with_capacity(products.len());
+    let rows: Vec<(i64, i64, i64)> = db.query(
+        "SELECT product_id, level, price_cents FROM prices WHERE product_id = ANY($1)
+         UNION ALL
+         SELECT p.id, r.level, r.price_cents * p.base_units
+         FROM products p JOIN prices r ON r.product_id = p.base_product_id
+         WHERE p.id = ANY($1) AND NOT EXISTS
+             (SELECT 1 FROM prices own WHERE own.product_id = p.id AND own.level = r.level)",
+        params![products],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    for (product, level, price) in rows {
+        lists.entry(product).or_default().insert(level, price);
+    }
+    Ok(lists)
 }
 
 pub fn prices(db: &Connection, product: i64) -> ApiResult<BTreeMap<i64, i64>> {
-    Ok(db
-        .prepare_cached(PRICES)?
-        .query_map([product], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<Result<_, _>>()?)
+    Ok(price_lists(db, &[product])?
+        .remove(&product)
+        .unwrap_or_default())
+}
+
+fn price_at(db: &Connection, product: i64, level: i64) -> ApiResult<Option<i64>> {
+    Ok(prices(db, product)?.get(&level).copied())
 }
 
 /// A product's own fields, checked and trimmed.
@@ -194,14 +198,11 @@ fn check(input: NewProduct) -> ApiResult<(Details, Prices)> {
 /// A code must never equal another product's barcode, or one scan would mean two products.
 fn check_scans(db: &Connection, new: &Details, own_id: i64) -> ApiResult<()> {
     let clash: Option<(i64, String)> = db
-        .prepare_cached(
+        .query_opt(
             "SELECT id, name FROM products
-             WHERE id <> ?1 AND (barcode = ?2 OR code = ?3 OR code = ?2 OR barcode = ?3)",
-        )?
-        .query_row(params![own_id, new.code, new.barcode], |row| {
+             WHERE id <> $1 AND (LOWER(barcode) IN (LOWER($2), LOWER($3)) OR LOWER(code) IN (LOWER($2), LOWER($3)))", params![own_id, new.code, new.barcode], |row| {
             Ok((row.get(0)?, row.get(1)?))
-        })
-        .optional()?;
+        })?;
     match clash {
         Some((id, name)) => {
             Err(ApiError::conflict("already_exists")
@@ -213,28 +214,28 @@ fn check_scans(db: &Connection, new: &Details, own_id: i64) -> ApiResult<()> {
 
 pub fn insert(db: &Connection, user: &Session, input: NewProduct) -> ApiResult<i64> {
     let (new, prices) = check(input)?;
+    lock::product_list(db)?;
     check_scans(db, &new, 0)?;
-    db.prepare_cached(
+    let id = db.insert(
         "INSERT INTO products (code, barcode, name, brand, product_group, subgroup,
                                sale_unit, purchase_unit, units_per_purchase_unit, active,
                                search_text, photo_url)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-    )?
-    .execute(params![
-        new.code,
-        new.barcode,
-        new.name,
-        new.brand,
-        new.group,
-        new.subgroup,
-        new.sale_unit,
-        new.purchase_unit,
-        new.factor,
-        new.active,
-        new.search_text(),
-        new.photo_url
-    ])?;
-    let id = db.last_insert_rowid();
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id",
+        params![
+            new.code,
+            new.barcode,
+            new.name,
+            new.brand,
+            new.group,
+            new.subgroup,
+            new.sale_unit,
+            new.purchase_unit,
+            new.factor,
+            new.active,
+            new.search_text(),
+            new.photo_url
+        ],
+    )?;
     set_prices(db, user, id, &prices)?;
     Ok(id)
 }
@@ -245,7 +246,7 @@ pub async fn create(
     Json(input): Json<NewProduct>,
 ) -> ApiResult<Json<Value>> {
     app.write_as(session, move |db, session| {
-        Ok(Json(json!({ "id": insert(db, session, input)? })))
+        Ok(Json(json!({ "id": insert(db, session, input.clone())? })))
     })
     .await
 }
@@ -277,12 +278,13 @@ pub async fn update(
     let (new, prices) = check(parse(&body)?)?;
     app.write_as(session, move |db, session| {
             session.require(Right::ChangePrices)?;
+            lock::product_list(db)?;
             check_scans(db, &new, id)?;
             let changed = db.execute(
-                "UPDATE products SET code = ?2, barcode = ?3, name = ?4, brand = ?5, product_group = ?6,
-                     subgroup = ?7, sale_unit = ?8, purchase_unit = ?9, units_per_purchase_unit = ?10,
-                     active = ?11, search_text = ?12, photo_url = ?13
-                 WHERE id = ?1",
+                "UPDATE products SET code = $2, barcode = $3, name = $4, brand = $5, product_group = $6,
+                     subgroup = $7, sale_unit = $8, purchase_unit = $9, units_per_purchase_unit = $10,
+                     active = $11, search_text = $12, photo_url = $13
+                 WHERE id = $1",
                 params![
                     id, new.code, new.barcode, new.name, new.brand, new.group, new.subgroup,
                     new.sale_unit, new.purchase_unit, new.factor, new.active, new.search_text(),
@@ -306,14 +308,13 @@ pub async fn price_history(
     session.require_owner()?;
     app.db
         .read(move |db| {
-            let rows: Vec<Value> = db
-                .prepare_cached(
-                    "SELECT c.level, c.old_cents, c.new_cents, u.username, c.created_at
+            let rows: Vec<Value> = db.query(
+                "SELECT c.level, c.old_cents, c.new_cents, u.username, c.created_at
                      FROM price_changes c JOIN users u ON u.id = c.user_id
-                     WHERE c.product_id = ?1 ORDER BY c.id DESC LIMIT 100",
-                )?
-                .query_map([id], object)?
-                .collect::<Result<_, _>>()?;
+                     WHERE c.product_id = $1 ORDER BY c.id DESC LIMIT 100",
+                [id],
+                object,
+            )?;
             Ok(Json(json!(rows)))
         })
         .await
@@ -326,8 +327,7 @@ pub async fn change_prices(
     Json(input): Json<Prices>,
 ) -> ApiResult<Json<Value>> {
     app.write_as(session, move |db, session| {
-        db.query_row("SELECT 1 FROM products WHERE id = ?1", [id], |_| Ok(()))
-            .optional()?
+        db.query_opt("SELECT 1 FROM products WHERE id = $1", [id], |_| Ok(()))?
             .ok_or_else(ApiError::not_found)?;
         set_prices(db, session, id, &input)?;
         Ok(Json(json!(prices(db, id)?)))
@@ -381,13 +381,17 @@ fn similar(
     asked: &str,
 ) -> ApiResult<Vec<Value>> {
     // A scanned product that is off sale is shown as such, never swapped for a similar one.
-    let mut found = list(db, "code = ?1 OR barcode = ?1", [text::code(asked)])?;
+    let mut found = list(
+        db,
+        "LOWER(code) = LOWER($1) OR LOWER(barcode) = LOWER($1)",
+        [text::code(asked)],
+    )?;
     let exact = !found.is_empty();
     if !exact {
         // People who maintain products must be able to find the ones that are off sale.
         let words: Vec<String> = text::words(asked).into_iter().take(8).collect();
         for id in catalog.find(db, &words, session.may(Right::ChangePrices), SHOWN)? {
-            found.append(&mut list(db, "id = ?1", [id])?);
+            found.append(&mut list(db, "id = $1", [id])?);
         }
     }
     for product in &mut found {
@@ -405,7 +409,7 @@ fn named(db: &Connection, ids: &str) -> ApiResult<Vec<Value>> {
     let mut found = Vec::new();
     for id in ids.split(',') {
         let id: i64 = id.trim().parse().map_err(|_| refused())?;
-        found.append(&mut list(db, "id = ?1", [id])?);
+        found.append(&mut list(db, "id = $1", [id])?);
     }
     Ok(found)
 }
@@ -417,7 +421,7 @@ pub async fn show(
 ) -> ApiResult<Json<Value>> {
     app.db
         .read(move |db| {
-            let mut product = list(db, "id = ?1", [id])?
+            let mut product = list(db, "id = $1", [id])?
                 .pop()
                 .ok_or_else(ApiError::not_found)?;
             complete(db, &session, &mut product)?;
@@ -439,25 +443,22 @@ fn list(db: &Connection, clause: &str, args: impl Params) -> ApiResult<Vec<Value
                 purchase_unit, units_per_purchase_unit, active, photo_url
          FROM products WHERE {clause} ORDER BY name, id LIMIT {SHOWN}"
     );
-    let rows = db
-        .prepare_cached(&sql)?
-        .query_map(args, |row| {
-            Ok(json!({
-                "id": row.get::<_, i64>(0)?,
-                "code": row.get::<_, String>(1)?,
-                "barcode": row.get::<_, Option<String>>(2)?,
-                "name": row.get::<_, String>(3)?,
-                "brand": row.get::<_, Option<String>>(4)?,
-                "group": row.get::<_, Option<String>>(5)?,
-                "subgroup": row.get::<_, Option<String>>(6)?,
-                "sale_unit": row.get::<_, String>(7)?,
-                "purchase_unit": row.get::<_, String>(8)?,
-                "units_per_purchase_unit": row.get::<_, i64>(9)?,
-                "active": row.get::<_, bool>(10)?,
-                "photo_url": row.get::<_, Option<String>>(11)?,
-            }))
-        })?
-        .collect::<Result<_, _>>()?;
+    let rows = db.query(&sql, args, |row| {
+        Ok(json!({
+            "id": row.get::<i64>(0)?,
+            "code": row.get::<String>(1)?,
+            "barcode": row.get::<Option<String>>(2)?,
+            "name": row.get::<String>(3)?,
+            "brand": row.get::<Option<String>>(4)?,
+            "group": row.get::<Option<String>>(5)?,
+            "subgroup": row.get::<Option<String>>(6)?,
+            "sale_unit": row.get::<String>(7)?,
+            "purchase_unit": row.get::<String>(8)?,
+            "units_per_purchase_unit": row.get::<i64>(9)?,
+            "active": row.get::<bool>(10)?,
+            "photo_url": row.get::<Option<String>>(11)?,
+        }))
+    })?;
     Ok(rows)
 }
 
@@ -475,16 +476,15 @@ pub async fn stock_everywhere(
 fn shops_stock(db: &Connection, session: &Session, id: i64) -> ApiResult<Vec<Value>> {
     let holder = Holder::of(db, id).map_err(|_| ApiError::not_found())?;
     let units = holder.units;
-    let mut rows: Vec<Value> = db
-        .prepare_cached(
-            "SELECT s.id, s.name, COALESCE(k.qty, 0) FROM shops s
-             LEFT JOIN stock k ON k.shop_id = s.id AND k.product_id = ?1 ORDER BY s.id",
-        )?
-        .query_map([holder.id], |row| {
+    let mut rows: Vec<Value> = db.query(
+        "SELECT s.id, s.name, COALESCE(k.qty, 0) FROM shops s
+             LEFT JOIN stock k ON k.shop_id = s.id AND k.product_id = $1 ORDER BY s.id",
+        [holder.id],
+        |row| {
             let held: i64 = row.get(2)?;
             let mut shown = json!({
-                "shop_id": row.get::<_, i64>(0)?,
-                "shop": row.get::<_, String>(1)?,
+                "shop_id": row.get::<i64>(0)?,
+                "shop": row.get::<String>(1)?,
                 "qty": held.div_euclid(units),
             });
             if holder.id != id {
@@ -492,8 +492,8 @@ fn shops_stock(db: &Connection, session: &Session, id: i64) -> ApiResult<Vec<Val
                 shown["base_qty"] = json!(held);
             }
             Ok(shown)
-        })?
-        .collect::<Result<_, _>>()?;
+        },
+    )?;
     if !session.may(Right::SeeOtherShopsStock) {
         let own = session.shop()?;
         rows.retain(|row| row["shop_id"] == own);
@@ -501,12 +501,17 @@ fn shops_stock(db: &Connection, session: &Session, id: i64) -> ApiResult<Vec<Val
     if session.may(Right::SeeCosts) {
         // A shop that holds none gets the latest cost known in any shop.
         let elsewhere = costs::latest(db, holder.id)?;
+        let here: HashMap<i64, Cost> = db
+            .query(
+                "SELECT shop_id, qty, value_cents FROM stock WHERE product_id = $1 AND qty > 0",
+                [holder.id],
+                |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))),
+            )?
+            .into_iter()
+            .collect();
         for row in &mut rows {
             let shop = row["shop_id"].as_i64().unwrap_or_default();
-            let known = match on_hand(db, shop, holder.id)? {
-                held if held.0 > 0 => Some(held),
-                _ => elsewhere,
-            };
+            let known = here.get(&shop).copied().or(elsewhere);
             let cost = known.map(|known| costs::scale(known, units)).transpose()?;
             row["unit_cost_cents"] = json!(cost);
         }
@@ -520,105 +525,15 @@ fn shops_stock(db: &Connection, session: &Session, id: i64) -> ApiResult<Vec<Val
     Ok(rows)
 }
 
-/// Quantity and total cost held by a shop.
-pub fn on_hand(db: &Connection, shop: i64, product: i64) -> ApiResult<(i64, i64)> {
+/// How many a shop holds.
+pub fn on_hand(db: &Connection, shop: i64, product: i64) -> ApiResult<i64> {
     Ok(db
-        .prepare_cached(
-            "SELECT qty, value_cents FROM stock WHERE shop_id = ?1 AND product_id = ?2",
+        .query_opt(
+            "SELECT qty FROM stock WHERE shop_id = $1 AND product_id = $2",
+            [shop, product],
+            |row| row.get(0),
         )?
-        .query_row([shop, product], |row| Ok((row.get(0)?, row.get(1)?)))
-        .optional()?
-        .unwrap_or((0, 0)))
-}
-
-/// What a stock movement belongs to.
-#[derive(Clone, Copy)]
-pub struct Source<'a> {
-    pub shop: i64,
-    pub user: i64,
-    pub date: &'a str,
-    pub kind: &'static str,
-    pub ref_id: Option<i64>,
-}
-
-pub fn stock_in(
-    db: &Connection,
-    source: Source,
-    product: i64,
-    qty: i64,
-    value: i64,
-) -> ApiResult<()> {
-    stock_in_at(db, source, product, qty, value, true)
-}
-
-/// `tells_cost` is false for goods that came free of charge.
-pub fn stock_in_at(
-    db: &Connection,
-    source: Source,
-    product: i64,
-    qty: i64,
-    value: i64,
-    tells_cost: bool,
-) -> ApiResult<()> {
-    let mut held = held(db, source.shop, product)?;
-    let difference = held.put(qty, value);
-    // Keeps every total far inside 64 bits.
-    if held.value > money::MAX_STOCK_CENTS {
-        return Err(ApiError::invalid("invalid_amount"));
-    }
-    save_held(db, source.shop, product, held)?;
-    record_move(db, source, product, qty, value)?;
-    if difference != 0 {
-        let source = Source {
-            kind: "correction",
-            ..source
-        };
-        record_move(db, source, product, 0, difference)?;
-    }
-    costs::learn(db, product, (qty, value), tells_cost)
-}
-
-/// Takes stock at moving average cost and returns that cost. Refuses to go below zero.
-/// The last unit out takes whatever value is left, so rounding never piles up.
-pub fn stock_out(db: &Connection, source: Source, product: i64, qty: i64) -> ApiResult<i64> {
-    let held = held(db, source.shop, product)?;
-    if held.qty < qty {
-        return Err(ApiError::conflict("not_enough_stock")
-            .with(json!({ "product_id": product, "on_hand": held.qty })));
-    }
-    stock_out_below_zero(db, source, product, qty)
-}
-
-/// The same for goods that are on the shelf although the computer does not know them.
-pub fn stock_out_below_zero(
-    db: &Connection,
-    source: Source,
-    product: i64,
-    qty: i64,
-) -> ApiResult<i64> {
-    let mut held = held(db, source.shop, product)?;
-    let known = match held.qty < qty {
-        true => costs::latest(db, product)?,
-        false => None,
-    };
-    let cost = held.take(qty, || known)?;
-    save_held(db, source.shop, product, held)?;
-    record_move(db, source, product, -qty, -cost)?;
-    Ok(cost)
-}
-
-fn held(db: &Connection, shop: i64, product: i64) -> ApiResult<Held> {
-    let (qty, value) = on_hand(db, shop, product)?;
-    Ok(Held { qty, value })
-}
-
-fn save_held(db: &Connection, shop: i64, product: i64, held: Held) -> ApiResult<()> {
-    db.prepare_cached(
-        "INSERT INTO stock (shop_id, product_id, qty, value_cents) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT DO UPDATE SET qty = excluded.qty, value_cents = excluded.value_cents",
-    )?
-    .execute([shop, product, held.qty, held.value])?;
-    Ok(())
+        .unwrap_or(0))
 }
 
 /// Owner only. What was sold although the computer knew of too little.
@@ -626,54 +541,15 @@ pub async fn below_zero(State(app): State<App>, session: Session) -> ApiResult<J
     session.require_owner()?;
     app.db
         .read(|db| {
-            let rows: Vec<Value> = db
-                .prepare_cached(
-                    "SELECT k.shop_id, s.name AS shop, k.product_id, p.code, p.name, k.qty
+            let rows: Vec<Value> = db.query(
+                "SELECT k.shop_id, s.name AS shop, k.product_id, p.code, p.name, k.qty
                      FROM stock k JOIN shops s ON s.id = k.shop_id
                      JOIN products p ON p.id = k.product_id
                      WHERE k.qty < 0 ORDER BY k.shop_id, p.name, p.id LIMIT 1000",
-                )?
-                .query_map([], object)?
-                .collect::<Result<_, _>>()?;
+                (),
+                object,
+            )?;
             Ok(Json(json!(rows)))
         })
         .await
-}
-
-/// Takes out exactly what a purchase brought in, at the cost it was entered with.
-/// `costs::correct` must follow in the same transaction to settle the stock value.
-pub fn undo_stock_in(
-    db: &Connection,
-    source: Source,
-    product: i64,
-    qty: i64,
-    value: i64,
-) -> ApiResult<()> {
-    let (held, _) = on_hand(db, source.shop, product)?;
-    // Where sales may go below zero, the goods may never have been there at all.
-    let may_go_below: bool = db
-        .prepare_cached("SELECT sell_without_stock FROM shops WHERE id = ?1")?
-        .query_row([source.shop], |row| row.get(0))?;
-    if held < qty && !may_go_below {
-        return Err(ApiError::conflict("goods_already_used")
-            .with(json!({ "product_id": product, "on_hand": held, "needed": qty })));
-    }
-    record_move(db, source, product, -qty, -value)
-}
-
-pub fn record_move(
-    db: &Connection,
-    source: Source,
-    product: i64,
-    qty: i64,
-    value: i64,
-) -> ApiResult<()> {
-    db.prepare_cached(
-        "INSERT INTO stock_moves (shop_id, product_id, business_date, kind, ref_id, qty, value_cents, user_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-    )?
-    .execute(params![
-        source.shop, product, source.date, source.kind, source.ref_id, qty, value, source.user
-    ])?;
-    Ok(())
 }

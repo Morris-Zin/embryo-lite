@@ -1,8 +1,9 @@
 //! Lists of past vouchers, all limited to the caller's shop and history.
 
+use crate::db::{self, Connection, Row, params};
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use rusqlite::{Connection, OptionalExtension, Row, params, types::ValueRef};
+use postgres::types::Type;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -33,7 +34,7 @@ const RECEIPTS: &str = "SELECT v.id, v.number, v.business_date AS date, v.sale_i
 const PURCHASES: &str = "SELECT v.id, v.number, v.business_date AS date, v.supplier_id,
         p.name AS supplier, p.phone AS supplier_phone, v.goods_cents + v.discount_cents AS subtotal_cents,
         v.discount_cents, v.goods_cents, v.freight_cents, v.paid_cents,
-        CASE v.voided WHEN 0 THEN v.goods_cents - v.paid_cents ELSE 0 END AS due_cents,
+        CASE WHEN v.voided THEN 0 ELSE v.goods_cents - v.paid_cents END AS due_cents,
         v.voided, v.remark, u.username AS entered_by
     FROM purchases v JOIN suppliers p ON p.id = v.supplier_id JOIN users u ON u.id = v.user_id";
 
@@ -47,29 +48,13 @@ const EXPENSES: &str = "SELECT v.id, v.number, v.business_date AS date, v.catego
     FROM expenses v JOIN users u ON u.id = v.user_id";
 
 /// Turns a row into JSON using its column names.
-pub fn object(row: &Row) -> rusqlite::Result<Value> {
-    let names = row.as_ref().column_names();
-    let mut fields = Map::with_capacity(names.len());
-    for (index, name) in names.into_iter().enumerate() {
-        let value = match row.get_ref(index)? {
-            ValueRef::Null => Value::Null,
-            ValueRef::Integer(number)
-                if matches!(
-                    name,
-                    "voided" | "active" | "different" | "recounted" | "foc" | "broken"
-                ) =>
-            {
-                json!(number != 0)
-            }
-            ValueRef::Integer(number) => json!(number),
-            ValueRef::Text(text) => json!(String::from_utf8_lossy(text)),
-            other => {
-                return Err(rusqlite::Error::InvalidColumnType(
-                    index,
-                    name.into(),
-                    other.data_type(),
-                ));
-            }
+pub fn object(row: &Row) -> db::Result<Value> {
+    let mut fields = Map::new();
+    for (index, (name, ty)) in row.columns().enumerate() {
+        let value = match *ty {
+            Type::BOOL => json!(row.get::<Option<bool>>(index)?),
+            Type::INT4 | Type::INT8 | Type::NUMERIC => json!(row.get::<Option<i64>>(index)?),
+            _ => json!(row.get::<Option<String>>(index)?),
         };
         fields.insert(name.to_owned(), value);
     }
@@ -83,29 +68,47 @@ fn only_own(session: &Session, select: &str) -> Option<i64> {
     session.only_own(everyones)
 }
 
-/// What to write before `shop_id` and `business_date` when listing the newest vouchers.
-/// Usually nothing, and the index on shop and day finds them. A plus sign keeps SQLite from
-/// using that index, so it reads from the newest voucher back. The answer is the same, but
-/// sorting a shop's whole past to show its last 100 vouchers gets slower every year.
+/// How the newest vouchers of a list are best found. The answer is the same either way.
+pub struct Route {
+    /// Comes after `shop_id` and `business_date` in a condition.
+    pub filter: &'static str,
+    /// Comes after `id` in the order.
+    pub order: &'static str,
+}
+
+/// Few vouchers are found by shop and day, and then sorted. Sorting a shop's whole past to
+/// show its last 100 gets slower every year, so many are read from the newest one back.
+/// The database cannot know that newer vouchers have later dates, and would guess wrong.
+/// Adding 0 to a column keeps it from using that index.
 pub fn newest_first(
     db: &Connection,
     table: &str,
     shop: i64,
     from: &str,
     to: &str,
-) -> ApiResult<&'static str> {
+) -> ApiResult<Route> {
     const FEW: i64 = 2000;
     // Going back from today reaches an old day only after everything since.
     let reaches_today = to >= clock::text(clock::today()).as_str();
     let many = reaches_today
-        && db
-            .prepare_cached(&format!(
-                "SELECT COUNT(*) FROM (SELECT 1 FROM {table} WHERE shop_id = ?1
-                     AND business_date BETWEEN ?2 AND ?3 LIMIT {FEW})"
-            ))?
-            .query_row(params![shop, from, to], |row| row.get::<_, i64>(0))?
-            == FEW;
-    Ok(if many { "+" } else { "" })
+        && db.query_one(
+            &format!(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM {table} WHERE shop_id = $1
+                     AND business_date BETWEEN $2 AND $3 LIMIT {FEW})"
+            ),
+            params![shop, from, to],
+            |row| row.get::<i64>(0),
+        )? == FEW;
+    Ok(match many {
+        true => Route {
+            filter: " + 0",
+            order: "",
+        },
+        false => Route {
+            filter: "",
+            order: " + 0",
+        },
+    })
 }
 
 async fn list(
@@ -122,15 +125,15 @@ async fn list(
             let from = checked_date(filter.from.as_deref(), today.clone())?
                 .max(session.earliest_visible(db, shop)?);
             let to = checked_date(filter.to.as_deref(), today)?;
-            let plus = newest_first(db, table, shop, &from, &to)?;
+            let route = newest_first(db, table, shop, &from, &to)?;
+            let (plus, sorted) = (route.filter, route.order);
             let sql = format!(
-                "{select} WHERE {plus}v.shop_id = ?1 AND {plus}v.business_date BETWEEN ?2 AND ?3 AND v.id < ?4
-                   AND (?5 IS NULL OR v.user_id = ?5)
-                 ORDER BY v.id DESC LIMIT 100"
+                "{select} WHERE v.shop_id{plus} = $1 AND v.business_date{plus} BETWEEN $2 AND $3 AND v.id < $4
+                   AND ($5::BIGINT IS NULL OR v.user_id = $5)
+                 ORDER BY v.id{sorted} DESC LIMIT 100"
             );
             let rows: Vec<Value> = db
-                .prepare_cached(&sql)?
-                .query_map(
+                .query(&sql,
                     params![
                         shop,
                         from,
@@ -138,9 +141,7 @@ async fn list(
                         filter.before_id.unwrap_or(i64::MAX),
                         only_own(&session, select)
                     ],
-                    object,
-                )?
-                .collect::<Result<_, _>>()?;
+                    object)?;
             Ok(Json(json!(rows)))
         })
         .await
@@ -195,34 +196,32 @@ fn visible(
     id: i64,
 ) -> ApiResult<Value> {
     let shop: i64 = db
-        .prepare_cached(&format!("SELECT shop_id FROM {table} WHERE id = ?1"))?
-        .query_row([id], |row| row.get(0))
-        .optional()?
+        .query_opt(
+            &format!("SELECT shop_id FROM {table} WHERE id = $1"),
+            [id],
+            |row| row.get(0),
+        )?
         .ok_or_else(ApiError::not_found)?;
     session
         .readable_shop(Some(shop))
         .map_err(|_| ApiError::not_found())?;
-    db.prepare_cached(&format!(
-        "{select} WHERE v.id = ?1 AND v.business_date >= ?2
-           AND (?3 IS NULL OR v.user_id = ?3)"
-    ))?
-    .query_row(
+    db.query_opt(
+        &format!(
+            "{select} WHERE v.id = $1 AND v.business_date >= $2
+           AND ($3::BIGINT IS NULL OR v.user_id = $3)"
+        ),
         params![
             id,
             session.earliest_visible(db, shop)?,
             only_own(session, select)
         ],
         object,
-    )
-    .optional()?
+    )?
     .ok_or_else(ApiError::not_found)
 }
 
 fn lines(db: &Connection, sql: &str, id: i64) -> ApiResult<Value> {
-    let rows: Vec<Value> = db
-        .prepare_cached(sql)?
-        .query_map([id], object)?
-        .collect::<Result<_, _>>()?;
+    let rows: Vec<Value> = db.query(sql, [id], object)?;
     Ok(json!(rows))
 }
 
@@ -246,7 +245,7 @@ pub async fn show_purchase(
                         SUM(l.stock_qty * l.units) OVER same AS pieces,
                         SUM(l.amount_cents + l.freight_cents) OVER same AS landed
                  FROM purchase_lines l JOIN products p ON p.id = l.product_id
-                 WHERE l.purchase_id = ?1
+                 WHERE l.purchase_id = $1
                  WINDOW same AS (PARTITION BY COALESCE(l.stock_product_id, l.product_id))
                  ORDER BY l.id",
                 id,
@@ -281,7 +280,7 @@ pub async fn show_return(
                 "SELECT l.id, l.sale_line_id, l.product_id, p.code, p.name, p.sale_unit AS unit, l.qty, l.amount_cents,
                         l.broken
                  FROM sale_return_lines l JOIN products p ON p.id = l.product_id
-                 WHERE l.return_id = ?1 ORDER BY l.id",
+                 WHERE l.return_id = $1 ORDER BY l.id",
                 id,
             )?;
             Ok(Json(voucher))

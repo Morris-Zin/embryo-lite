@@ -1,6 +1,6 @@
+use crate::db::{Connection, Params, lock, params};
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use rusqlite::{Connection, params, params_from_iter};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
@@ -80,7 +80,7 @@ fn set_price_level(
         return Err(ApiError::invalid("invalid_price_level"));
     }
     let changed = db.execute(
-        "UPDATE customers SET price_level = ?2 WHERE id = ?1 AND price_level IS NOT ?2",
+        "UPDATE customers SET price_level = $2 WHERE id = $1 AND price_level IS DISTINCT FROM $2",
         params![id, level],
     )?;
     if changed > 0 {
@@ -157,7 +157,7 @@ impl Party {
         let matches = find(
             db,
             kind,
-            "phone = ?1 AND id <> ?2",
+            "phone = $1 AND id <> $2",
             params![self.phone, own_id],
         )?;
         if matches.is_empty() {
@@ -169,28 +169,26 @@ impl Party {
 
     pub fn insert(&self, db: &Connection, kind: Kind, allow_duplicate: bool) -> ApiResult<i64> {
         if !allow_duplicate {
+            lock::parties(db)?;
             self.check_new(db, kind, 0)?;
         }
-        db.prepare_cached(&format!(
-            "INSERT INTO {} (name, phone, address, search_text) VALUES (?1, ?2, ?3, ?4)",
-            kind.table()
-        ))?
-        .execute([
-            &self.name,
-            &self.phone,
-            &self.address,
-            &text::search_text([&*self.name]),
-        ])?;
-        Ok(db.last_insert_rowid())
+        Ok(db.insert(
+            &format!(
+                "INSERT INTO {} (name, phone, address, search_text)
+                 VALUES ($1, $2, $3, $4) RETURNING id",
+                kind.table()
+            ),
+            [
+                &self.name,
+                &self.phone,
+                &self.address,
+                &text::search_text([&*self.name]),
+            ],
+        )?)
     }
 }
 
-fn find(
-    db: &Connection,
-    kind: Kind,
-    clause: &str,
-    args: impl rusqlite::Params,
-) -> ApiResult<Vec<Value>> {
+fn find(db: &Connection, kind: Kind, clause: &str, args: impl Params) -> ApiResult<Vec<Value>> {
     let level = match kind {
         Kind::Customers => ", price_level",
         Kind::Suppliers => "",
@@ -199,10 +197,7 @@ fn find(
         "SELECT id, name, phone, address{level} FROM {} WHERE {clause} ORDER BY name, id LIMIT 30",
         kind.table()
     );
-    let rows = db
-        .prepare_cached(&sql)?
-        .query_map(args, object)?
-        .collect::<Result<_, _>>()?;
+    let rows = db.query(&sql, args, object)?;
     Ok(rows)
 }
 
@@ -226,10 +221,10 @@ pub async fn search(
                 let typed = text::latin_digits(&query.q).replace(|c: char| !c.is_ascii_digit(), "");
                 for part in [phone, typed] {
                     args.push(part);
-                    clause += &format!(" OR instr(phone, ?{})", args.len());
+                    clause += &format!(" OR STRPOS(phone, ${}) > 0", args.len());
                 }
             }
-            let rows = find(db, kind, &clause, params_from_iter(args))?;
+            let rows = find(db, kind, &clause, args)?;
             Ok(Json(json!(rows)))
         })
         .await
@@ -248,11 +243,12 @@ pub async fn update(
     app.write_as(session, move |db, session| {
         session.require(kind.right())?;
         if !input.allow_duplicate {
+            lock::parties(db)?;
             party.check_new(db, kind, id)?;
         }
         let changed = db.execute(
             &format!(
-                "UPDATE {} SET name = ?2, phone = ?3, address = ?4, search_text = ?5 WHERE id = ?1",
+                "UPDATE {} SET name = $2, phone = $3, address = $4, search_text = $5 WHERE id = $1",
                 kind.table()
             ),
             params![

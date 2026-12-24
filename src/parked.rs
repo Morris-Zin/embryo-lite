@@ -1,10 +1,10 @@
 //! Unfinished vouchers that someone set aside. They hold no stock, money or number,
 //! and the server never looks inside.
 
+use crate::db::{Connection, params};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
-use rusqlite::{Connection, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -69,19 +69,19 @@ pub async fn create(
     post_once(&app, session, &headers, "parked", body, move |db, session| {
         session.require(input.kind.right())?;
         let shop = session.shop()?;
-        let held: i64 = db.query_row(
-            "SELECT COUNT(*) FROM parked WHERE user_id = ?1 AND shop_id = ?2",
+        let held: i64 = db.query_one(
+            "SELECT COUNT(*) FROM parked WHERE user_id = $1 AND shop_id = $2", 
             [session.user_id, shop],
-            |row| row.get(0),
-        )?;
+            |row| row.get(0))?;
         if held >= MOST {
             return Err(ApiError::conflict("too_many_parked"));
         }
-        db.execute(
-            "INSERT INTO parked (kind, shop_id, user_id, created_at, body) VALUES (?1, ?2, ?3, ?4, ?5)",
+        let id = db.insert(
+            "INSERT INTO parked (kind, shop_id, user_id, created_at, body) VALUES ($1, $2, $3, $4, $5)
+             RETURNING id",
             params![input.kind.name(), shop, session.user_id, clock::now(), input.body.to_string()],
         )?;
-        Ok(json!({ "id": db.last_insert_rowid() }))
+        Ok(json!({ "id": id }))
     })
     .await
 }
@@ -94,16 +94,12 @@ pub async fn list(
 ) -> ApiResult<Json<Value>> {
     app.db
         .read(move |db| {
-            let rows: Vec<(i64, i64, String)> = db
-                .prepare_cached(
-                    "SELECT id, created_at, body FROM parked
-                     WHERE user_id = ?1 AND shop_id = ?2 AND kind = ?3 ORDER BY id",
-                )?
-                .query_map(
-                    params![session.user_id, session.shop()?, filter.kind.name()],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                )?
-                .collect::<Result<_, _>>()?;
+            let rows: Vec<(i64, i64, String)> = db.query(
+                "SELECT id, created_at, body FROM parked
+                     WHERE user_id = $1 AND shop_id = $2 AND kind = $3 ORDER BY id",
+                params![session.user_id, session.shop()?, filter.kind.name()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
             let rows: Vec<Value> = rows
                 .into_iter()
                 .map(|(id, created_at, body)| {
@@ -124,7 +120,7 @@ pub async fn update(
 ) -> ApiResult<Json<Value>> {
     app.write_as(session, move |db, session| {
         let changed = db.execute(
-            "UPDATE parked SET body = ?4 WHERE id = ?1 AND user_id = ?2 AND shop_id = ?3",
+            "UPDATE parked SET body = $4 WHERE id = $1 AND user_id = $2 AND shop_id = $3",
             params![id, session.user_id, session.shop()?, input.body.to_string()],
         )?;
         found(changed, id)
@@ -139,7 +135,7 @@ pub async fn delete(
 ) -> ApiResult<Json<Value>> {
     app.write_as(session, move |db, session| {
         let changed = db.execute(
-            "DELETE FROM parked WHERE id = ?1 AND user_id = ?2 AND shop_id = ?3",
+            "DELETE FROM parked WHERE id = $1 AND user_id = $2 AND shop_id = $3",
             [id, session.user_id, session.shop()?],
         )?;
         found(changed, id)
@@ -147,7 +143,7 @@ pub async fn delete(
     .await
 }
 
-fn found(changed: usize, id: i64) -> ApiResult<Json<Value>> {
+fn found(changed: u64, id: i64) -> ApiResult<Json<Value>> {
     match changed {
         0 => Err(ApiError::not_found()),
         _ => Ok(Json(json!({ "id": id }))),
@@ -160,7 +156,7 @@ pub fn finish(db: &Connection, session: &Session, kind: Kind, id: Option<i64>) -
         return Ok(());
     };
     let changed = db.execute(
-        "DELETE FROM parked WHERE id = ?1 AND user_id = ?2 AND shop_id = ?3 AND kind = ?4",
+        "DELETE FROM parked WHERE id = $1 AND user_id = $2 AND shop_id = $3 AND kind = $4",
         params![id, session.user_id, session.shop()?, kind.name()],
     )?;
     match changed {

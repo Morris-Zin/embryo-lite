@@ -3,19 +3,20 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde::Deserialize;
+use serde_json::Value;
 
 use crate::App;
 use crate::auth::Session;
 use crate::clock;
 use crate::costs;
-use crate::db;
-use crate::error::ApiResult;
+use crate::db::{self, Connection, lock};
+use crate::error::{ApiError, ApiResult};
 use crate::links::{self, Holder};
 use crate::money;
 use crate::parties::{Kind, Party};
-use crate::products::{self, NewProduct, Source};
+use crate::products::{self, NewProduct};
+use crate::stock::{Source, Stock};
 use crate::text;
 
 #[derive(Deserialize)]
@@ -91,24 +92,23 @@ pub async fn import(
 ) -> Result<usize, String> {
     let bytes = std::fs::read(file).map_err(|error| error.to_string())?;
     let (kind, shop) = (kind.to_owned(), shop.map(str::to_owned));
-    let outcome = app
-        .db
+    app.db
         .write(move |db| {
-            // The inner result carries a readable message; the savepoint undoes a bad file.
-            db.execute_batch("SAVEPOINT import")?;
-            let result = import_rows(db, &kind, shop.as_deref(), &bytes);
-            if result.is_err() {
-                db.execute_batch("ROLLBACK TO import")?;
-            }
-            db.execute_batch("RELEASE import")?;
-            Ok(result)
+            // Nobody sells meanwhile, because a file touches many products in any order.
+            lock::change_links(db)?;
+            // The message travels as the detail, so that a bad file undoes everything.
+            import_rows(db, &kind, shop.as_deref(), &bytes)
+                .map_err(|message| ApiError::invalid("import_failed").with(message.into()))
         })
-        .await;
-    outcome.map_err(|error| error.code.to_owned())?
+        .await
+        .map_err(|error| match error.detail {
+            Value::String(message) => message,
+            _ => error.code.to_owned(),
+        })
 }
 
 fn import_rows(
-    db: &Transaction,
+    db: &Connection,
     kind: &str,
     shop: Option<&str>,
     bytes: &[u8],
@@ -131,8 +131,8 @@ fn import_rows(
         "stock" => {
             let code = shop.ok_or("name the shop: import stock <shop code> <file>")?;
             let shop: i64 = db
-                .query_row(
-                    "SELECT id FROM shops WHERE code = ?1",
+                .query_one(
+                    "SELECT id FROM shops WHERE code = $1",
                     [text::code(code).to_uppercase()],
                     |row| row.get(0),
                 )
@@ -170,14 +170,7 @@ struct PackRow {
 }
 
 fn add_link(db: &Connection, owner: &Session, link: &PackRow) -> Result<(), String> {
-    let base: Option<i64> = db
-        .prepare_cached("SELECT id FROM products WHERE code = ?1")
-        .and_then(|mut found| {
-            found
-                .query_row([text::code(&link.pack_of)], |row| row.get(0))
-                .optional()
-        })
-        .map_err(|error| error.to_string())?;
+    let base = product_id(db, &link.pack_of).map_err(|error| error.to_string())?;
     let base = base.ok_or_else(|| {
         format!(
             "{}: there is no product with code {}",
@@ -186,6 +179,14 @@ fn add_link(db: &Connection, owner: &Session, link: &PackRow) -> Result<(), Stri
     })?;
     links::set(db, owner, link.id, base, link.units)
         .map_err(|error| format!("{}: {}", link.code, error.code))
+}
+
+fn product_id(db: &Connection, code: &str) -> db::Result<Option<i64>> {
+    db.query_opt(
+        "SELECT id FROM products WHERE LOWER(code) = LOWER($1)",
+        [text::code(code)],
+        |row| row.get(0),
+    )
 }
 
 fn add_product(
@@ -242,105 +243,56 @@ fn add_party(db: &Connection, kind: Kind, row: &PartyRow) -> Result<(), String> 
 fn add_stock(db: &Connection, owner: &Session, shop: i64, row: &StockRow) -> Result<(), String> {
     let unit = kyat(&row.unit_cost)?;
     let result = || -> ApiResult<()> {
-        let product: Option<i64> = db
-            .prepare_cached("SELECT id FROM products WHERE code = ?1")?
-            .query_row([text::code(&row.code)], |row| row.get(0))
-            .optional()?;
-        let product = product.ok_or_else(|| crate::ApiError::invalid("unknown_product"))?;
+        let product =
+            product_id(db, &row.code)?.ok_or_else(|| ApiError::invalid("unknown_product"))?;
         let holder = Holder::of(db, product)?;
         if holder.id != product {
             // Otherwise a box and its pieces could be entered twice.
-            return Err(crate::ApiError::invalid("enter_stock_in_pieces"));
+            return Err(ApiError::invalid("enter_stock_in_pieces"));
         }
-        let (held, _) = products::on_hand(db, shop, product)?;
-        if held > 0 {
-            return Err(crate::ApiError::conflict("already_has_stock"));
+        let date = clock::text(clock::today());
+        let mut stock = Stock::lock(db, owner.user_id, &date, &[shop], [product])?;
+        if stock.on_hand(shop, product) > 0 {
+            return Err(ApiError::conflict("already_has_stock"));
         }
         let qty = money::check_qty(row.qty)?;
-        let date = clock::text(clock::today());
         let source = Source {
             shop,
-            user: owner.user_id,
-            date: &date,
             kind: "opening",
             ref_id: None,
+            line: None,
         };
-        products::stock_in(db, source, product, qty, money::times(unit, qty)?)
+        stock.put(source, product, qty, money::times(unit, qty)?)?;
+        stock.save()
     };
     result().map_err(|error| format!("{}: {}", row.code, error.code))
 }
 
-/// Writes a complete copy of the live database to a new file.
-pub fn backup(database: &Path, target: &Path) -> Result<(), String> {
-    if target.exists() {
-        return Err(format!("{} already exists", target.display()));
-    }
-    let target = target.to_str().ok_or("the backup path is not valid text")?;
-    let connection = open_existing(database)?;
-    connection
-        .execute("VACUUM INTO ?1", [target])
-        .map_err(|error| error.to_string())?;
-    let copy = open_existing(Path::new(target))?;
-    std::fs::File::open(target)
-        .and_then(|file| file.sync_all())
-        .map_err(|error| error.to_string())?;
-    let problems = problems(&copy).map_err(|error| error.to_string())?;
-    if problems.is_empty() {
-        Ok(())
-    } else {
-        Err(format!("the copy has problems: {}", problems.join("; ")))
-    }
-}
-
 /// Recomputes every total from the vouchers and reports anything that disagrees.
-pub fn check(database: &Path) -> Result<Vec<String>, String> {
-    open_existing(database)
-        .and_then(|connection| problems(&connection).map_err(|error| error.to_string()))
-}
-
-fn open_existing(path: &Path) -> Result<Connection, String> {
-    let connection = open_any_version(path)?;
-    match db::version(&connection)? {
-        db::SCHEMA_VERSION => Ok(connection),
-        other => Err(format!(
-            "{} has version {other}, not {}. Starting the server upgrades it.",
-            path.display(),
-            db::SCHEMA_VERSION
-        )),
-    }
-}
-
-pub fn open_any_version(path: &Path) -> Result<Connection, String> {
-    if !path.exists() {
-        return Err(format!(
-            "there is no database at {}. create-owner makes a new one.",
-            path.display()
-        ));
-    }
-    let connection = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
-    if db::version(&connection)? == 0 {
-        return Err(format!("{} is not a shop database", path.display()));
-    }
-    Ok(connection)
+pub fn check(address: &str) -> Result<Vec<String>, String> {
+    db::apart(|| {
+        let connection = db::prepare(address, false)?;
+        // One moment in time, because people may be selling while this runs.
+        db::snapshot(&connection, problems).map_err(|error| error.code.to_owned())
+    })
 }
 
 const CHECKS: &[(&str, &str)] = &[
     (
         "the cost of transferred goods is not all accounted for",
-        "SELECT COUNT(*) FROM (SELECT product_id, SUM(v) AS total FROM (
+        "SELECT COUNT(*) FROM (SELECT product_id FROM (
                  SELECT product_id, value_cents AS v FROM stock_moves
                  WHERE kind IN ('transfer', 'transfer_correction')
                  UNION ALL SELECT product_id, left_cents FROM transfer_lines)
-             GROUP BY product_id HAVING total <> 0)",
+             GROUP BY product_id HAVING SUM(v) <> 0)",
     ),
     (
         "stock does not match its movements",
         "SELECT COUNT(*) FROM (
-             SELECT shop_id, product_id, SUM(qty) AS q, SUM(value_cents) AS v FROM (
-                 SELECT shop_id, product_id, qty, value_cents FROM stock
+             SELECT shop_id, product_id FROM (
+                 SELECT shop_id, product_id, qty AS q, value_cents AS v FROM stock
                  UNION ALL SELECT shop_id, product_id, -qty, -value_cents FROM stock_moves)
-             GROUP BY shop_id, product_id HAVING q <> 0 OR v <> 0)",
+             GROUP BY shop_id, product_id HAVING SUM(q) <> 0 OR SUM(v) <> 0)",
     ),
     (
         "sale totals do not match their lines",
@@ -349,12 +301,12 @@ const CHECKS: &[(&str, &str)] = &[
     ),
     (
         "sale lines are not quantity times price minus discount",
-        "SELECT COUNT(*) FROM sale_lines WHERE amount_cents <> CASE foc WHEN 1 THEN 0
+        "SELECT COUNT(*) FROM sale_lines WHERE amount_cents <> CASE WHEN foc THEN 0
              ELSE qty * unit_price_cents - discount_cents - voucher_discount_cents END",
     ),
     (
         "purchase lines are not quantity times price minus discount",
-        "SELECT COUNT(*) FROM purchase_lines WHERE amount_cents <> CASE foc WHEN 1 THEN 0
+        "SELECT COUNT(*) FROM purchase_lines WHERE amount_cents <> CASE WHEN foc THEN 0
              ELSE purchase_qty * unit_price_cents - discount_cents - voucher_discount_cents END",
     ),
     (
@@ -374,26 +326,26 @@ const CHECKS: &[(&str, &str)] = &[
     (
         "money received on sales does not match receipts and refunds",
         "SELECT COUNT(*) FROM sales s WHERE paid_cents <>
-             (SELECT COALESCE(SUM(amount_cents), 0) FROM receipts WHERE sale_id = s.id AND voided = 0)
+             (SELECT COALESCE(SUM(amount_cents), 0) FROM receipts WHERE sale_id = s.id AND NOT voided)
              - (SELECT COALESCE(SUM(refund_cents), 0) FROM sale_returns WHERE sale_id = s.id)",
     ),
     (
         "money paid for purchases does not match the payments",
         "SELECT COUNT(*) FROM purchases p WHERE paid_cents <>
-             (SELECT COALESCE(SUM(amount_cents), 0) FROM supplier_payments WHERE purchase_id = p.id AND voided = 0)",
+             (SELECT COALESCE(SUM(amount_cents), 0) FROM supplier_payments WHERE purchase_id = p.id AND NOT voided)",
     ),
     (
         "broken goods do not match what was decided about them",
-        "SELECT COUNT(*) FROM sale_return_lines l WHERE (broken = 0 OR cost_cents = 0) IS NOT 1
-             OR broken_left <> broken * qty -
+        "SELECT COUNT(*) FROM sale_return_lines l WHERE broken AND cost_cents <> 0
+             OR broken_left <> CASE WHEN broken THEN qty ELSE 0 END -
                  (SELECT COALESCE(SUM(qty), 0) FROM broken_checks WHERE return_line_id = l.id)",
     ),
     (
         "goods found good do not match stock movements",
         "SELECT COUNT(*) FROM broken_checks c JOIN sale_return_lines l ON l.id = c.return_line_id
-         LEFT JOIN stock_moves m ON m.id = c.move_id
-         WHERE c.outcome = 'good' AND (m.kind = 'count' AND m.shop_id = c.to_shop_id
-             AND m.qty >= c.qty * l.units AND m.qty % (c.qty * l.units) = 0) IS NOT 1",
+         LEFT JOIN stock_moves m ON m.kind = 'count' AND m.line_id = c.id
+         WHERE c.outcome = 'good' AND (m.shop_id = c.to_shop_id
+             AND m.qty >= c.qty * l.units AND m.qty % (c.qty * l.units) = 0) IS NOT TRUE",
     ),
     (
         "returned amounts do not match returns",
@@ -418,31 +370,31 @@ const CHECKS: &[(&str, &str)] = &[
     (
         "sales do not match stock movements",
         "SELECT COUNT(*) FROM sales v WHERE
-             (SELECT COALESCE(SUM(-qty * units), 0), COALESCE(SUM(-cost_cents), 0) FROM sale_lines WHERE sale_id = v.id) <>
-             (SELECT COALESCE(SUM(qty), 0), COALESCE(SUM(value_cents), 0) FROM stock_moves
+             (SELECT ROW(COALESCE(SUM(-qty * units), 0), COALESCE(SUM(-cost_cents), 0)) FROM sale_lines WHERE sale_id = v.id) <>
+             (SELECT ROW(COALESCE(SUM(qty), 0), COALESCE(SUM(value_cents), 0)) FROM stock_moves
               WHERE kind = 'sale' AND ref_id = v.id)",
     ),
     (
         "returns do not match stock movements",
         "SELECT COUNT(*) FROM sale_returns v WHERE
-             (SELECT COALESCE(SUM(qty * units), 0), COALESCE(SUM(cost_cents), 0) FROM sale_return_lines
-              WHERE return_id = v.id AND broken = 0) <>
-             (SELECT COALESCE(SUM(qty), 0), COALESCE(SUM(value_cents), 0) FROM stock_moves
+             (SELECT ROW(COALESCE(SUM(qty * units), 0), COALESCE(SUM(cost_cents), 0)) FROM sale_return_lines
+              WHERE return_id = v.id AND NOT broken) <>
+             (SELECT ROW(COALESCE(SUM(qty), 0), COALESCE(SUM(value_cents), 0)) FROM stock_moves
               WHERE kind = 'return' AND ref_id = v.id)",
     ),
     (
         "purchases do not match stock movements",
         "SELECT COUNT(*) FROM purchases v WHERE
-             (SELECT COALESCE(SUM(stock_qty * units), 0), COALESCE(SUM(amount_cents + freight_cents), 0) FROM purchase_lines WHERE purchase_id = v.id) <>
-             (SELECT COALESCE(SUM(qty), 0), COALESCE(SUM(value_cents), 0) FROM stock_moves
+             (SELECT ROW(COALESCE(SUM(stock_qty * units), 0), COALESCE(SUM(amount_cents + freight_cents), 0)) FROM purchase_lines WHERE purchase_id = v.id) <>
+             (SELECT ROW(COALESCE(SUM(qty), 0), COALESCE(SUM(value_cents), 0)) FROM stock_moves
               WHERE kind = 'purchase' AND ref_id = v.id)",
     ),
     (
         "voided purchases do not match stock movements",
         "SELECT COUNT(*) FROM purchases v WHERE
-             (SELECT COALESCE(SUM(-stock_qty * units), 0) * v.voided, COALESCE(SUM(-amount_cents - freight_cents), 0) * v.voided
-              FROM purchase_lines WHERE purchase_id = v.id) <>
-             (SELECT COALESCE(SUM(qty), 0), COALESCE(SUM(value_cents), 0) FROM stock_moves
+             (SELECT ROW(COALESCE(SUM(-stock_qty * units), 0), COALESCE(SUM(-amount_cents - freight_cents), 0))
+              FROM purchase_lines WHERE purchase_id = v.id AND v.voided) <>
+             (SELECT ROW(COALESCE(SUM(qty), 0), COALESCE(SUM(value_cents), 0)) FROM stock_moves
               WHERE kind = 'void' AND ref_id = v.id)",
     ),
     (
@@ -471,10 +423,10 @@ const CHECKS: &[(&str, &str)] = &[
     ),
     (
         "transfer counts do not match what was recorded",
-        "SELECT COUNT(*) FROM transfer_lines l WHERE counted_qty IS NOT
+        "SELECT COUNT(*) FROM transfer_lines l WHERE counted_qty IS DISTINCT FROM
              (SELECT qty FROM transfer_events WHERE transfer_id = l.transfer_id
                   AND product_id = l.product_id AND kind = 'counted' ORDER BY id DESC LIMIT 1)
-             OR ignored_qty > MIN(MAX(0, COALESCE(counted_qty, 0) - received_qty),
+             OR ignored_qty > LEAST(GREATEST(0, COALESCE(counted_qty, 0) - received_qty),
                  (SELECT COALESCE(SUM(qty), 0) FROM transfer_events WHERE transfer_id = l.transfer_id
                   AND product_id = l.product_id AND kind = 'miscounted'))",
     ),
@@ -496,9 +448,9 @@ const CHECKS: &[(&str, &str)] = &[
              WHEN 'sale' THEN NOT EXISTS (SELECT 1 FROM sales WHERE id = m.ref_id)
              WHEN 'return' THEN NOT EXISTS (SELECT 1 FROM sale_returns WHERE id = m.ref_id)
              WHEN 'purchase' THEN NOT EXISTS (SELECT 1 FROM purchases WHERE id = m.ref_id)
-             WHEN 'void' THEN NOT EXISTS (SELECT 1 FROM purchases WHERE id = m.ref_id AND voided = 1)
+             WHEN 'void' THEN NOT EXISTS (SELECT 1 FROM purchases WHERE id = m.ref_id AND voided)
              WHEN 'transfer' THEN NOT EXISTS (SELECT 1 FROM transfers WHERE id = m.ref_id)
-             ELSE 0 END",
+             ELSE false END",
     ),
     (
         "daily totals do not match the vouchers",
@@ -512,10 +464,10 @@ const CHECKS: &[(&str, &str)] = &[
                  SELECT shop_id, business_date, 0, 0, 0, total_cents, refund_cents, 0, 0, 0, 0, 0
                      FROM sale_returns
                      UNION ALL
-                 SELECT shop_id, business_date, 0, 0, 0, 0, 0, amount_cents * (1 - voided), 0, 0, 0, 0
+                 SELECT shop_id, business_date, 0, 0, 0, 0, 0, CASE WHEN voided THEN 0 ELSE amount_cents END, 0, 0, 0, 0
                      FROM receipts
                      UNION ALL
-                 SELECT shop_id, business_date, 0, 0, 0, 0, 0, 0, amount_cents * (1 - voided), 0, 0, 0
+                 SELECT shop_id, business_date, 0, 0, 0, 0, 0, 0, CASE WHEN voided THEN 0 ELSE amount_cents END, 0, 0, 0
                      FROM expenses
                      UNION ALL
                  SELECT shop_id, business_date, 0, 0, 0, 0, 0, 0, 0,
@@ -537,29 +489,15 @@ const CHECKS: &[(&str, &str)] = &[
     ),
 ];
 
-fn problems(db: &Connection) -> rusqlite::Result<Vec<String>> {
-    // One moment in time, because people may be selling while this runs.
-    let db = &db.unchecked_transaction()?;
+fn problems(db: &Connection) -> ApiResult<Vec<String>> {
     let mut found = Vec::new();
-    let integrity: String = db.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
-    if integrity != "ok" {
-        found.push(format!("the file is damaged: {integrity}"));
-    }
-    let broken = db
-        .prepare("PRAGMA foreign_key_check")?
-        .query_map([], |_| Ok(()))?
-        .count();
-    if broken > 0 {
-        found.push(format!("{broken} rows point to missing records"));
-    }
     for (message, sql) in CHECKS {
-        let count: i64 = db.query_row(sql, [], |row| row.get(0))?;
+        let count: i64 = db.query_one(sql, (), |row| row.get(0))?;
         if count > 0 {
             found.push(format!("{message} ({count})"));
         }
     }
-    let wrong = costs::disagreements(db)
-        .map_err(|error| rusqlite::Error::InvalidParameterName(error.code.to_owned()))?;
+    let wrong = costs::disagreements(db)?;
     if wrong > 0 {
         found.push(format!(
             "stock values do not follow from their history ({wrong})"

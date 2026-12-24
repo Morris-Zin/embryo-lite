@@ -3,10 +3,10 @@
 use std::collections::BTreeSet;
 use std::iter;
 
+use crate::db::{Connection, Param, lock, params};
 use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
-use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -19,8 +19,8 @@ use crate::guesses::Client;
 use crate::links::Holder;
 use crate::money;
 use crate::parties::required;
-use crate::products::{self, Source};
 use crate::rights::{self, Rights};
+use crate::stock::{Source, Stock};
 use crate::text;
 use crate::vouchers::{parse, post_once, require_all};
 
@@ -90,10 +90,12 @@ pub async fn update_shop(
     }
     let new = input.checked()?;
     app.write_as(session, move |db, _| {
+        // No voucher takes a number meanwhile.
+        lock::change_links(db)?;
         // Old voucher numbers carry the code, so giving it away would repeat them.
-        let in_use: bool = db.query_row(
+        let in_use: bool = db.query_one(
             "SELECT EXISTS (SELECT 1 FROM counters c JOIN shops s ON s.id = c.shop_id
-                                WHERE s.id = ?1 AND s.code <> ?2)",
+                                WHERE s.id = $1 AND s.code <> $2)",
             params![id, new.code],
             |row| row.get(0),
         )?;
@@ -101,10 +103,10 @@ pub async fn update_shop(
             return Err(ApiError::conflict("shop_code_in_use"));
         }
         let changed = db.execute(
-            "UPDATE shops SET code = ?2, name = ?3, history_days = ?4, default_price_level = ?5,
-                    scan_asks_qty = ?6, sell_without_stock = ?7, takes_all_payments = ?8,
-                    uses_customer_prices = ?9
-                 WHERE id = ?1",
+            "UPDATE shops SET code = $2, name = $3, history_days = $4, default_price_level = $5,
+                    scan_asks_qty = $6, sell_without_stock = $7, takes_all_payments = $8,
+                    uses_customer_prices = $9
+                 WHERE id = $1",
             params![
                 id,
                 new.code,
@@ -133,10 +135,10 @@ pub async fn create_shop(
     session.require_owner()?;
     let new = input.checked()?;
     app.write_as(session, move |db, _| {
-        db.execute(
+        let id = db.insert(
             "INSERT INTO shops (code, name, history_days, default_price_level, scan_asks_qty,
                                     sell_without_stock, takes_all_payments, uses_customer_prices)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
             params![
                 new.code,
                 new.name,
@@ -148,7 +150,7 @@ pub async fn create_shop(
                 new.customer_prices
             ],
         )?;
-        Ok(Json(json!({ "id": db.last_insert_rowid() })))
+        Ok(Json(json!({ "id": id })))
     })
     .await
 }
@@ -157,25 +159,22 @@ pub async fn list_shops(State(app): State<App>, _: Session) -> ApiResult<Json<Va
     app.db
         .read(|db| {
             let rows: Vec<Value> = db
-                .prepare_cached(
+                .query(
                     "SELECT id, code, name, history_days, default_price_level, scan_asks_qty, sell_without_stock,
                             takes_all_payments, uses_customer_prices
-                     FROM shops ORDER BY id",
-                )?
-                .query_map([], |row| {
+                     FROM shops ORDER BY id", (), |row| {
                     Ok(json!({
-                        "id": row.get::<_, i64>(0)?,
-                        "code": row.get::<_, String>(1)?,
-                        "name": row.get::<_, String>(2)?,
-                        "history_days": row.get::<_, i64>(3)?,
-                        "default_price_level": row.get::<_, i64>(4)?,
-                        "scan_asks_qty": row.get::<_, bool>(5)?,
-                        "sell_without_stock": row.get::<_, bool>(6)?,
-                        "takes_all_payments": row.get::<_, bool>(7)?,
-                        "uses_customer_prices": row.get::<_, bool>(8)?,
+                        "id": row.get::<i64>(0)?,
+                        "code": row.get::<String>(1)?,
+                        "name": row.get::<String>(2)?,
+                        "history_days": row.get::<i64>(3)?,
+                        "default_price_level": row.get::<i64>(4)?,
+                        "scan_asks_qty": row.get::<bool>(5)?,
+                        "sell_without_stock": row.get::<bool>(6)?,
+                        "takes_all_payments": row.get::<bool>(7)?,
+                        "uses_customer_prices": row.get::<bool>(8)?,
                     }))
-                })?
-                .collect::<Result<_, _>>()?;
+                })?;
             Ok(Json(json!(rows)))
         })
         .await
@@ -201,11 +200,13 @@ fn with_rights<T: DeserializeOwned>(mut body: Value) -> ApiResult<(T, Rights)> {
 fn save_rights(db: &Connection, user: i64, rights: &Rights) -> ApiResult<()> {
     let columns: Vec<String> = rights::names()
         .enumerate()
-        .map(|(index, name)| format!("{name} = ?{}", index + 2))
+        .map(|(index, name)| format!("{name} = ${}", index + 2))
         .collect();
-    let sql = format!("UPDATE users SET {} WHERE id = ?1", columns.join(", "));
-    let values = rights.values().iter().map(|allowed| i64::from(*allowed));
-    db.execute(&sql, params_from_iter(iter::once(user).chain(values)))?;
+    let sql = format!("UPDATE users SET {} WHERE id = $1", columns.join(", "));
+    let values: Vec<&dyn Param> = iter::once(&user as &dyn Param)
+        .chain(rights.values().iter().map(|allowed| allowed as &dyn Param))
+        .collect();
+    db.execute(&sql, &values[..])?;
     Ok(())
 }
 
@@ -220,16 +221,16 @@ pub async fn create_staff(
     let password = input.password;
     let hash = password_job(&app, move || hash_password(&password)).await?;
     app.write_as(session, move |db, _| {
-        db.execute(
-            "INSERT INTO users (username, password_hash, role) VALUES (?1, ?2, 'staff')",
-            [username, hash],
+        let id = db.insert(
+            "INSERT INTO users (username, password_hash, role) VALUES ($1, $2, 'staff')
+             RETURNING id",
+            [&username, &hash],
         )?;
-        let id = db.last_insert_rowid();
         save_rights(db, id, &rights)?;
-        for shop in BTreeSet::from_iter(input.shop_ids) {
+        for shop in input.shop_ids.iter().collect::<BTreeSet<_>>() {
             db.execute(
-                "INSERT INTO user_shops (user_id, shop_id) VALUES (?1, ?2)",
-                [id, shop],
+                "INSERT INTO user_shops (user_id, shop_id) VALUES ($1, $2)",
+                [&id, shop],
             )?;
         }
         Ok(Json(json!({ "id": id })))
@@ -257,7 +258,7 @@ pub async fn update_staff(
     let (input, rights): (StaffUpdate, _) = with_rights(body)?;
     app.write_as(session, move |db, _| {
         let changed = db.execute(
-            "UPDATE users SET active = ?2 WHERE id = ?1 AND role = 'staff'",
+            "UPDATE users SET active = $2 WHERE id = $1 AND role = 'staff'",
             params![input.user_id, input.active],
         )?;
         if changed == 0 {
@@ -265,13 +266,13 @@ pub async fn update_staff(
         }
         save_rights(db, input.user_id, &rights)?;
         if !input.active {
-            db.execute("DELETE FROM sessions WHERE user_id = ?1", [input.user_id])?;
+            db.execute("DELETE FROM sessions WHERE user_id = $1", [input.user_id])?;
         }
-        db.execute("DELETE FROM user_shops WHERE user_id = ?1", [input.user_id])?;
-        for shop in BTreeSet::from_iter(input.shop_ids) {
+        db.execute("DELETE FROM user_shops WHERE user_id = $1", [input.user_id])?;
+        for shop in input.shop_ids.iter().collect::<BTreeSet<_>>() {
             db.execute(
-                "INSERT INTO user_shops (user_id, shop_id) VALUES (?1, ?2)",
-                [input.user_id, shop],
+                "INSERT INTO user_shops (user_id, shop_id) VALUES ($1, $2)",
+                [&input.user_id, shop],
             )?;
         }
         Ok(Json(json!({ "id": input.user_id })))
@@ -284,27 +285,22 @@ pub async fn list_staff(State(app): State<App>, session: Session) -> ApiResult<J
     app.db
         .read(|db| {
             let mut staff: Vec<Value> = db
-                .prepare_cached(&format!(
+                .query(&format!(
                     "SELECT id, username, active, {} FROM users WHERE role = 'staff' ORDER BY username",
                     *rights::COLUMNS
-                ))?
-                .query_map([], |row| {
+                ), (), |row| {
                     let mut person = json!({
-                        "id": row.get::<_, i64>(0)?,
-                        "username": row.get::<_, String>(1)?,
-                        "active": row.get::<_, bool>(2)?,
+                        "id": row.get::<i64>(0)?,
+                        "username": row.get::<String>(1)?,
+                        "active": row.get::<bool>(2)?,
                     });
                     Rights::from_row(row, 3)?.show(&mut person);
                     Ok(person)
-                })?
-                .collect::<Result<_, _>>()?;
+                })?;
             for person in &mut staff {
                 let shops: Vec<i64> = db
-                    .prepare_cached(
-                        "SELECT shop_id FROM user_shops WHERE user_id = ?1 ORDER BY shop_id",
-                    )?
-                    .query_map([person["id"].as_i64()], |row| row.get(0))?
-                    .collect::<Result<_, _>>()?;
+                    .query(
+                        "SELECT shop_id FROM user_shops WHERE user_id = $1 ORDER BY shop_id", [person["id"].as_i64()], |row| row.get(0))?;
                 person["shop_ids"] = json!(shops);
             }
             Ok(Json(json!(staff)))
@@ -337,12 +333,11 @@ pub async fn set_password(
     let (username, stored): (String, String) = app
         .db
         .read(move |db| {
-            db.query_row(
-                "SELECT username, password_hash FROM users WHERE id = ?1",
+            db.query_opt(
+                "SELECT username, password_hash FROM users WHERE id = $1",
                 [user],
                 |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?
+            )?
             .ok_or_else(ApiError::not_found)
         })
         .await?;
@@ -364,10 +359,10 @@ pub async fn set_password(
 
 fn store_password(db: &Connection, user: i64, hash: &str) -> ApiResult<()> {
     db.execute(
-        "UPDATE users SET password_hash = ?2 WHERE id = ?1",
+        "UPDATE users SET password_hash = $2 WHERE id = $1",
         params![user, hash],
     )?;
-    db.execute("DELETE FROM sessions WHERE user_id = ?1", [user])?;
+    db.execute("DELETE FROM sessions WHERE user_id = $1", [user])?;
     Ok(())
 }
 
@@ -380,12 +375,11 @@ pub async fn reset_password(app: &App, username: &str, password: &str) -> ApiRes
     app.db
         .write(move |db| {
             let user = db
-                .query_row(
-                    "SELECT id FROM users WHERE username = ?1",
-                    [username],
+                .query_opt(
+                    "SELECT id FROM users WHERE username = $1",
+                    [&username],
                     |row| row.get(0),
-                )
-                .optional()?
+                )?
                 .ok_or_else(ApiError::not_found)?;
             store_password(db, user, &hash)
         })
@@ -433,29 +427,31 @@ pub async fn adjust_stock(
 
 fn post_adjustment(db: &Connection, session: &Session, input: &Adjustment) -> ApiResult<Value> {
     let date = clock::text(clock::today());
+    lock::keep_links(db)?;
     let source = Source {
         shop: input.shop_id,
-        user: session.user_id,
-        date: &date,
         kind: match input.reason {
             Reason::Opening => "opening",
             Reason::Count => "count",
         },
         ref_id: None,
+        line: None,
     };
     let qty = money::check_qty(input.qty_change.saturating_abs())?;
     let holder = Holder::of(db, input.product_id)?;
     let pieces = holder.pieces(qty)?;
+    let mut stock = Stock::lock(db, session.user_id, &date, &[source.shop], [holder.id])?;
     if input.qty_change > 0 {
         let unit = input
             .unit_cost_cents
             .ok_or_else(|| ApiError::invalid("unit_cost_required"))?;
         let value = money::times(money::check_cents(unit)?, qty)?;
-        products::stock_in(db, source, holder.id, pieces, value)?;
+        stock.put(source, holder.id, pieces, value)?;
     } else {
-        products::stock_out(db, source, holder.id, pieces)?;
+        stock.take(source, holder.id, pieces)?;
     }
-    let (held, _) = products::on_hand(db, input.shop_id, holder.id)?;
+    stock.save()?;
+    let held = stock.on_hand(source.shop, holder.id);
     Ok(json!({ "on_hand": held.div_euclid(holder.units) }))
 }
 
@@ -467,7 +463,7 @@ pub async fn create_owner(app: &App, username: &str, password: &str) -> ApiResul
         .write(move |db| {
             let created = db.execute(
                 "INSERT INTO users (username, password_hash, role)
-                 SELECT ?1, ?2, 'owner' WHERE NOT EXISTS (SELECT 1 FROM users WHERE role = 'owner')",
+                 SELECT $1, $2, 'owner' WHERE NOT EXISTS (SELECT 1 FROM users WHERE role = 'owner')",
                 params![username, hash],
             )?;
             if created == 0 {

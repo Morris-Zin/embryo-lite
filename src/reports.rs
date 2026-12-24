@@ -1,7 +1,7 @@
+use crate::db::{Connection, params};
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
-use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -43,15 +43,15 @@ pub async fn add_expense(
             return Err(ApiError::invalid("invalid_amount"));
         }
         let number = next_number(db, shop, "E")?;
-        db.execute(
+        let id = db.insert(
             "INSERT INTO expenses (number, shop_id, user_id, business_date, category, note, amount_cents)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
             params![
                 number, shop, session.user_id, clock::text(clock::today()), category,
                 note, amount
             ],
         )?;
-        Ok(json!({ "id": db.last_insert_rowid(), "number": number }))
+        Ok(json!({ "id": id, "number": number }))
     })
     .await
 }
@@ -95,28 +95,28 @@ impl Totals {
     /// Both dates are included.
     fn between(db: &Connection, shop: i64, from: &str, to: &str) -> ApiResult<Self> {
         Ok(db
-            .prepare_cached(
+            .query_opt(
                 "SELECT SUM(vouchers), SUM(sales_cents), SUM(due_cents), SUM(returns_cents),
                         SUM(refunds_cents), SUM(receipts_cents), SUM(expenses_cents),
                         SUM(goods_cost_cents), SUM(counts_cents), SUM(corrections_cents)
-                 FROM day_totals WHERE shop_id = ?1 AND business_date BETWEEN ?2 AND ?3
+                 FROM day_totals WHERE shop_id = $1 AND business_date BETWEEN $2 AND $3
                  HAVING COUNT(*) > 0",
+                params![shop, from, to],
+                |row| {
+                    Ok(Self {
+                        vouchers: row.get(0)?,
+                        sales: row.get(1)?,
+                        due: row.get(2)?,
+                        returns: row.get(3)?,
+                        refunds: row.get(4)?,
+                        receipts: row.get(5)?,
+                        expenses: row.get(6)?,
+                        goods_cost: row.get(7)?,
+                        counts: row.get(8)?,
+                        corrections: row.get(9)?,
+                    })
+                },
             )?
-            .query_row(params![shop, from, to], |row| {
-                Ok(Self {
-                    vouchers: row.get(0)?,
-                    sales: row.get(1)?,
-                    due: row.get(2)?,
-                    returns: row.get(3)?,
-                    refunds: row.get(4)?,
-                    receipts: row.get(5)?,
-                    expenses: row.get(6)?,
-                    goods_cost: row.get(7)?,
-                    counts: row.get(8)?,
-                    corrections: row.get(9)?,
-                })
-            })
-            .optional()?
             .unwrap_or_default())
     }
 }
@@ -165,10 +165,11 @@ pub async fn profit(
             let today = clock::text(clock::today());
             let from = checked_date(period.from.as_deref(), today.clone())?;
             let to = checked_date(period.to.as_deref(), today)?;
-            let shops: Vec<(i64, String)> = db
-                .prepare("SELECT id, name FROM shops WHERE ?1 IS NULL OR id = ?1 ORDER BY id")?
-                .query_map([only], |row| Ok((row.get(0)?, row.get(1)?)))?
-                .collect::<Result<_, _>>()?;
+            let shops: Vec<(i64, String)> = db.query(
+                "SELECT id, name FROM shops WHERE $1::BIGINT IS NULL OR id = $1 ORDER BY id",
+                [only],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
             let mut rows = Vec::with_capacity(shops.len());
             for (shop, name) in shops {
                 let t = Totals::between(db, shop, &from, &to)?;
@@ -199,23 +200,22 @@ pub async fn debts(State(app): State<App>, session: Session) -> ApiResult<Json<V
     let only = report_shop(&session, None)?;
     app.db
         .read(move |db| {
-            let rows: Vec<Value> = db
-                .prepare_cached(
-                    // Added up first, so each customer's name is read once.
-                    "SELECT s.customer_id, c.name AS customer, c.phone, s.shop_id, h.name AS shop,
+            let rows: Vec<Value> = db.query(
+                // Added up first, so each customer's name is read once.
+                "SELECT s.customer_id, c.name AS customer, c.phone, s.shop_id, h.name AS shop,
                             s.vouchers, s.oldest, s.due_cents
                      FROM (SELECT customer_id, shop_id, COUNT(*) AS vouchers,
                                   MIN(business_date) AS oldest,
                                   SUM(total_cents - returned_cents - paid_cents) AS due_cents
-                           FROM sales INDEXED BY sales_unpaid
+                           FROM sales
                            WHERE paid_cents < total_cents - returned_cents
-                              AND (?1 IS NULL OR shop_id = ?1)
+                              AND ($1::BIGINT IS NULL OR shop_id = $1)
                            GROUP BY customer_id, shop_id) s
                      JOIN customers c ON c.id = s.customer_id JOIN shops h ON h.id = s.shop_id
                      ORDER BY s.due_cents DESC, s.customer_id, s.shop_id",
-                )?
-                .query_map([only], object)?
-                .collect::<Result<_, _>>()?;
+                [only],
+                object,
+            )?;
             Ok(Json(json!(rows)))
         })
         .await

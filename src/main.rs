@@ -1,26 +1,28 @@
 use std::future::IntoFuture;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 use std::{env, io};
 
 use embryo_lite::{App, admin, ops, router};
 
+const DATABASE: &str = "postgresql://embryo@localhost/embryo";
 const USAGE: &str = "usage:
   embryo-lite serve
   embryo-lite create-owner <username>
   embryo-lite reset-password <username>
   embryo-lite import products|customers|suppliers <file.csv>
   embryo-lite import stock <shop code> <file.csv>
-  embryo-lite backup <new file>
   embryo-lite check
-  embryo-lite upgrade";
+
+EMBRYO_DB is the address of the PostgreSQL database, such as
+  postgresql://embryo@localhost/embryo";
 
 fn main() -> ExitCode {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .max_blocking_threads(6)
+        .max_blocking_threads(16)
         .enable_all()
         .build();
     let result = match runtime {
@@ -37,7 +39,7 @@ fn main() -> ExitCode {
 }
 
 async fn run() -> Result<(), String> {
-    let path = env::var_os("EMBRYO_DB").map_or_else(|| PathBuf::from("embryo.db"), PathBuf::from);
+    let address = env::var("EMBRYO_DB").unwrap_or_else(|_| DATABASE.to_owned());
     let args: Vec<String> = env::args().skip(1).collect();
     match args
         .iter()
@@ -45,28 +47,21 @@ async fn run() -> Result<(), String> {
         .collect::<Vec<_>>()
         .as_slice()
     {
-        ["serve"] => serve(App::open_existing(&path)?).await,
+        ["serve"] => serve(App::open_existing(&address)?).await,
         ["create-owner", username] => {
-            admin::create_owner(&App::open(&path)?, username, &ask_password()?)
+            admin::create_owner(&App::open(&address)?, username, &ask_password()?)
                 .await
                 .map_err(|error| error.code.to_owned())
         }
         ["reset-password", username] => {
-            admin::reset_password(&App::open_existing(&path)?, username, &ask_password()?)
+            admin::reset_password(&App::open_existing(&address)?, username, &ask_password()?)
                 .await
                 .map_err(|error| error.code.to_owned())
         }
-        ["import", kind, file] => import(&path, kind, None, file).await,
-        ["import", kind, shop, file] => import(&path, kind, Some(shop), file).await,
-        ["backup", target] => {
-            ops::backup(&path, Path::new(target))?;
-            println!("saved and checked {target}");
-            Ok(())
-        }
-        // Any start does this. On its own it prepares a restored backup.
-        ["upgrade"] => App::open_existing(&path).map(drop),
+        ["import", kind, file] => import(&address, kind, None, file).await,
+        ["import", kind, shop, file] => import(&address, kind, Some(shop), file).await,
         ["check"] => {
-            let problems = ops::check(&path)?;
+            let problems = ops::check(&address)?;
             if problems.is_empty() {
                 println!("everything adds up");
                 Ok(())
@@ -87,8 +82,8 @@ fn ask_password() -> Result<String, String> {
     Ok(password.trim_end_matches(['\r', '\n']).to_owned())
 }
 
-async fn import(path: &Path, kind: &str, shop: Option<&str>, file: &str) -> Result<(), String> {
-    let count = ops::import(&App::open_existing(path)?, kind, shop, Path::new(file)).await?;
+async fn import(address: &str, kind: &str, shop: Option<&str>, file: &str) -> Result<(), String> {
+    let count = ops::import(&App::open_existing(address)?, kind, shop, Path::new(file)).await?;
     println!("imported {count} rows");
     Ok(())
 }

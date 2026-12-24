@@ -1,0 +1,385 @@
+//! Many tills at once: selling, returning, buying, sending, counting, linking and undoing
+//! the same few products. Whatever order it all happened in, the books must add up.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::Request;
+use common::Database;
+use embryo_lite::{App, admin, ops, router};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+const TILLS: u64 = 12;
+const STEPS: u64 = 150;
+const PRODUCTS: i64 = 6;
+
+/// Small, and the same on every run.
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, sides: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % sides
+    }
+
+    fn number(&mut self, sides: i64) -> i64 {
+        1 + self.roll(sides.unsigned_abs()) as i64
+    }
+
+    fn pick<T: Clone>(&mut self, from: &Mutex<Vec<T>>) -> Option<T> {
+        let from = from.lock().unwrap();
+        let index = self.roll(from.len().max(1) as u64) as usize;
+        from.get(index).cloned()
+    }
+}
+
+/// What the tills have made so far, for the others to change.
+#[derive(Default)]
+struct Made {
+    sales: Mutex<Vec<(usize, i64)>>,
+    purchases: Mutex<Vec<(usize, i64)>>,
+    transfers: Mutex<Vec<(usize, i64)>>,
+    broken: Mutex<Vec<i64>>,
+    /// How often each kind of request worked, and how often it was refused.
+    outcomes: Mutex<BTreeMap<(&'static str, bool), u64>>,
+}
+
+#[derive(Clone)]
+struct Till {
+    app: Router,
+    made: Arc<Made>,
+    /// The owner, signed in to each shop.
+    tokens: Vec<String>,
+}
+
+static NEXT_KEY: AtomicU64 = AtomicU64::new(0);
+
+impl Till {
+    async fn send(&self, token: &str, method: &str, path: &str, key: u64, body: &Value) -> Value {
+        let body = match body {
+            Value::Null => Body::empty(),
+            body => Body::from(body.to_string()),
+        };
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .header("idempotency-key", format!("test-key-{key}"))
+            .body(body)
+            .unwrap();
+        let response = self.app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let answer: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        assert!(
+            !status.is_server_error(),
+            "{method} {path}: {status} {answer}"
+        );
+        answer
+    }
+
+    /// Posts a voucher, now and then twice at the same moment as a nervous person would.
+    async fn post(
+        &self,
+        dice: &mut Dice,
+        what: &'static str,
+        shop: usize,
+        path: &str,
+        body: Value,
+    ) -> Option<Value> {
+        let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
+        let token = &self.tokens[shop];
+        let once = self.send(token, "POST", path, key, &body);
+        let answer = if dice.roll(5) == 0 {
+            let again = self.send(token, "POST", path, key, &body);
+            let (first, second) = tokio::join!(once, again);
+            if first["error"].is_null() && second["error"].is_null() {
+                assert_eq!(first, second, "one key, two vouchers");
+            }
+            match first["error"].is_null() {
+                true => first,
+                false => second,
+            }
+        } else {
+            once.await
+        };
+        let worked = answer["error"].is_null();
+        *self
+            .made
+            .outcomes
+            .lock()
+            .unwrap()
+            .entry((what, worked))
+            .or_default() += 1;
+        worked.then_some(answer)
+    }
+
+    async fn step(&self, dice: &mut Dice) {
+        let shop = dice.roll(self.tokens.len() as u64) as usize;
+        match dice.roll(24) {
+            0..=9 => self.sell(dice, shop).await,
+            10..=12 => self.take_back(dice).await,
+            13..=14 => self.buy(dice, shop, None).await,
+            15 => {
+                let replaced = dice.pick(&self.made.purchases);
+                if let Some((shop, purchase)) = replaced {
+                    self.buy(dice, shop, Some(purchase)).await;
+                }
+            }
+            16 => {
+                if let Some((shop, purchase)) = dice.pick(&self.made.purchases) {
+                    let path = format!("/purchases/{purchase}/void");
+                    let body = json!({ "reason": "wrong" });
+                    self.post(dice, "void", shop, &path, body).await;
+                }
+            }
+            17..=18 => self.send_goods(dice, shop).await,
+            19..=20 => self.count(dice).await,
+            21 => {
+                if let Some(line) = dice.pick(&self.made.broken) {
+                    let path = format!("/broken/{line}/check");
+                    let outcome = ["good", "damaged"][dice.roll(2) as usize];
+                    let body = json!({ "qty": 1, "outcome": outcome });
+                    self.post(dice, "broken", shop, &path, body).await;
+                }
+            }
+            22 => {
+                let body = json!({ "shop_id": shop + 1, "product_id": dice.number(PRODUCTS),
+                    "reason": "count", "qty_change": dice.number(9) - 5,
+                    "unit_cost_cents": dice.number(900) });
+                self.post(dice, "adjustment", shop, "/stock-adjustments", body)
+                    .await;
+            }
+            _ => self.change_a_product(dice).await,
+        }
+    }
+
+    async fn sell(&self, dice: &mut Dice, shop: usize) {
+        let lines: Vec<Value> = (0..dice.number(5))
+            .map(|_| json!({ "product_id": dice.number(PRODUCTS), "qty": dice.number(4), "unit_price_cents": 1_000 }))
+            .collect();
+        let total: i64 = lines
+            .iter()
+            .map(|line| line["qty"].as_i64().unwrap() * 1_000)
+            .sum();
+        let paid = [total, 0, total / 3][dice.roll(3) as usize];
+        let body = json!({ "customer_id": 1, "lines": lines, "paid_cents": paid,
+                           "due_cents": total - paid });
+        if let Some(sale) = self.post(dice, "sale", shop, "/sales", body).await {
+            let id = sale["id"].as_i64().unwrap();
+            self.made.sales.lock().unwrap().push((shop, id));
+        }
+    }
+
+    async fn take_back(&self, dice: &mut Dice) {
+        let Some((shop, sale)) = dice.pick(&self.made.sales) else {
+            return;
+        };
+        if dice.roll(3) == 0 {
+            let body = json!({ "amount_cents": 500 });
+            let path = format!("/sales/{sale}/receipts");
+            self.post(dice, "receipt", shop, &path, body).await;
+            return;
+        }
+        let token = &self.tokens[shop];
+        let shown = self
+            .send(token, "GET", &format!("/sales/{sale}"), 0, &Value::Null)
+            .await;
+        let lines = shown["lines"].as_array().unwrap();
+        let line = &lines[dice.roll(lines.len() as u64) as usize];
+        let broken = dice.roll(3) == 0;
+        let body = json!({ "sale_id": sale,
+            "lines": [{ "sale_line_id": line["id"], "qty": 1, "broken": broken }] });
+        let back = self.post(dice, "return", shop, "/returns", body).await;
+        if let (Some(back), true) = (back, broken) {
+            let path = format!("/returns/{}", back["id"]);
+            let shown = self.send(token, "GET", &path, 0, &Value::Null).await;
+            let id = shown["lines"][0]["id"].as_i64().unwrap();
+            self.made.broken.lock().unwrap().push(id);
+        }
+    }
+
+    async fn buy(&self, dice: &mut Dice, shop: usize, replaced: Option<i64>) {
+        let lines: Vec<Value> = (0..dice.number(3))
+            .map(|_| json!({ "product_id": dice.number(PRODUCTS), "qty": dice.number(30), "unit_price_cents": dice.number(900) }))
+            .collect();
+        let mut body = json!({ "supplier_id": 1, "lines": lines, "freight_cents": dice.roll(100) });
+        if let Some(replaced) = replaced {
+            body["replaces_id"] = json!(replaced);
+            body["reason"] = json!("typed wrong");
+        }
+        let what = if replaced.is_some() {
+            "correction"
+        } else {
+            "purchase"
+        };
+        if let Some(purchase) = self.post(dice, what, shop, "/purchases", body).await {
+            let id = purchase["id"].as_i64().unwrap();
+            self.made.purchases.lock().unwrap().push((shop, id));
+        }
+    }
+
+    async fn send_goods(&self, dice: &mut Dice, shop: usize) {
+        let to = (shop + 1) % self.tokens.len();
+        let first = dice.number(PRODUCTS - 1);
+        let body = json!({ "to_shop_id": to + 1, "lines": [
+            { "product_id": first + 1, "qty": dice.number(5) },
+            { "product_id": first, "qty": dice.number(5) }] });
+        if let Some(sent) = self.post(dice, "transfer", shop, "/transfers", body).await {
+            let id = sent["id"].as_i64().unwrap();
+            self.made.transfers.lock().unwrap().push((shop, id));
+        }
+    }
+
+    /// The receiver counts, or the sender corrects, or the owner settles what is missing.
+    async fn count(&self, dice: &mut Dice) {
+        let Some((from, transfer)) = dice.pick(&self.made.transfers) else {
+            return;
+        };
+        let path = format!("/transfers/{transfer}");
+        let token = &self.tokens[from];
+        let shown = self.send(token, "GET", &path, 0, &Value::Null).await;
+        let lines = shown["lines"].as_array().unwrap();
+        let to = (from + 1) % self.tokens.len();
+        if dice.roll(4) == 0 {
+            let missing: Vec<Value> = lines
+                .iter()
+                .filter(|line| line["missing_qty"].as_i64() > Some(0))
+                .map(|line| {
+                    json!({ "product_id": line["product_id"], "qty": line["missing_qty"],
+                            "outcome": "lost_by_sender" })
+                })
+                .collect();
+            let body = json!({ "reason": "gone", "lines": missing });
+            self.post(dice, "settlement", from, &format!("{path}/settle"), body)
+                .await;
+            return;
+        }
+        let (what, shop, end) = match dice.roll(4) {
+            0 => ("sent more or less", from, "correct"),
+            _ => ("count", to, "count"),
+        };
+        let lines: Vec<Value> = lines
+            .iter()
+            .map(|line| {
+                let sent = line["sent_qty"].as_i64().unwrap();
+                json!({ "product_id": line["product_id"],
+                        "qty": (sent + dice.number(3) - 2).max(0) })
+            })
+            .collect();
+        self.post(
+            dice,
+            what,
+            shop,
+            &format!("{path}/{end}"),
+            json!({ "lines": lines }),
+        )
+        .await;
+    }
+
+    /// The last product becomes a pack of the first, or stands alone again.
+    async fn change_a_product(&self, dice: &mut Dice) {
+        let body = match dice.roll(2) {
+            0 => json!({ "base_product_id": 1, "units": 3 }),
+            _ => Value::Null,
+        };
+        let path = format!("/products/{PRODUCTS}/link");
+        let body = Body::from(body.to_string());
+        let request = Request::put(path)
+            .header("authorization", format!("Bearer {}", self.tokens[0]))
+            .header("content-type", "application/json")
+            .body(body)
+            .unwrap();
+        let response = self.app.clone().oneshot(request).await.unwrap();
+        assert!(!response.status().is_server_error());
+        let prices = json!({ "1": 1_000, "2": dice.number(900) });
+        let path = format!("/products/{}/prices", dice.number(PRODUCTS));
+        self.send(&self.tokens[0], "PUT", &path, 0, &prices).await;
+        let found = self
+            .send(&self.tokens[0], "GET", "/products?q=thing", 0, &Value::Null)
+            .await;
+        assert_eq!(found.as_array().unwrap().len() as i64, PRODUCTS);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whatever_happens_at_once_the_books_add_up() {
+    let db = Database::new();
+    let state = App::open(&db.address).unwrap();
+    admin::create_owner(&state, "owner", "owner-password")
+        .await
+        .unwrap();
+    let mut till = Till {
+        app: router(state),
+        made: Arc::default(),
+        tokens: Vec::new(),
+    };
+    let login = json!({ "username": "owner", "password": "owner-password" });
+    let owner = till.send("", "POST", "/login", 0, &login).await["token"].clone();
+    let owner = owner.as_str().unwrap();
+    for shop in 1..=3 {
+        let body = json!({ "code": format!("S{shop}"), "name": "Shop" });
+        till.send(owner, "POST", "/shops", 0, &body).await;
+    }
+    for product in 1..=PRODUCTS {
+        let body = json!({ "code": format!("P{product}"), "name": format!("Thing {product}"),
+                           "sale_unit": "pcs", "prices": { "1": 1_000 } });
+        till.send(owner, "POST", "/products", 0, &body).await;
+    }
+    for kind in ["customers", "suppliers"] {
+        let body = json!({ "name": "Someone", "phone": "0912345678" });
+        till.send(owner, "POST", &format!("/parties/{kind}"), 0, &body)
+            .await;
+    }
+    for shop in 1..=3 {
+        let mut login = login.clone();
+        login["shop_id"] = json!(shop);
+        let answer = till.send("", "POST", "/login", 0, &login).await;
+        till.tokens
+            .push(answer["token"].as_str().unwrap().to_owned());
+    }
+
+    let work: Vec<_> = (1..=TILLS)
+        .map(|number| {
+            let till = till.clone();
+            tokio::spawn(async move {
+                let mut dice = Dice(number.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                for _ in 0..STEPS {
+                    till.step(&mut dice).await;
+                }
+            })
+        })
+        .collect();
+    for till in work {
+        till.await.unwrap();
+    }
+
+    let outcomes = till.made.outcomes.lock().unwrap().clone();
+    for what in [
+        "sale",
+        "return",
+        "receipt",
+        "purchase",
+        "correction",
+        "void",
+        "transfer",
+        "count",
+        "sent more or less",
+        "settlement",
+        "broken",
+        "adjustment",
+    ] {
+        let worked = outcomes.get(&(what, true)).copied().unwrap_or(0);
+        assert!(worked > 2, "too few to prove anything: {what} {outcomes:?}");
+    }
+    assert_eq!(ops::check(&db.address).unwrap(), Vec::<String>::new());
+}

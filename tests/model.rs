@@ -1,15 +1,17 @@
 //! Random operations against the server, checked against a separate in-memory model.
 //! The model is written from the business rules and shares no code with `src/`.
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::Request;
+use common::Database;
 use embryo_lite::{App, admin, ops, router};
 use serde_json::{Value, json};
-use tempfile::TempDir;
 use tower::ServiceExt;
 
 /// 187 prices a replayed shortage at the booked cost, and counts higher again after miscounted units
@@ -2756,8 +2758,7 @@ struct Call {
 
 struct Server {
     app: Router,
-    dir: TempDir,
-    db: rusqlite::Connection,
+    db: Database,
     /// One owner session per shop.
     tokens: Vec<String>,
     shops: Vec<i64>,
@@ -2822,16 +2823,14 @@ impl Server {
     }
 
     async fn open() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("model.db");
-        let state = App::open(&file).unwrap();
+        let db = Database::new();
+        let state = App::open(&db.address).unwrap();
         admin::create_owner(&state, "owner", "owner-password")
             .await
             .unwrap();
         let mut server = Self {
             app: router(state),
-            db: rusqlite::Connection::open(&file).unwrap(),
-            dir,
+            db,
             tokens: Vec::new(),
             shops: Vec::new(),
             products: Vec::new(),
@@ -3135,18 +3134,14 @@ impl Server {
 
     /// The ids of the payments of a purchase that stand. Equal amounts are interchangeable.
     fn learn_payments(&self, purchase: &mut Purchase) {
-        let mut query = self
-            .db
-            .prepare_cached(
+        let found: Vec<(i64, i64)> = self.db.query(
+            &format!(
                 "SELECT amount_cents, id FROM supplier_payments
-                 WHERE purchase_id = ?1 AND voided = 0 ORDER BY amount_cents, id",
-            )
-            .unwrap();
-        let found: Vec<(i64, i64)> = query
-            .query_map([purchase.id], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
+                 WHERE purchase_id = {} AND NOT voided ORDER BY amount_cents, id",
+                purchase.id
+            ),
+            |row| (row.get(0), row.get(1)),
+        );
         let mut kept: Vec<&mut Payment> =
             purchase.payments.iter_mut().filter(|p| !p.voided).collect();
         kept.sort_by_key(|p| p.amount);
@@ -3164,17 +3159,10 @@ impl Server {
     /// The ids of the broken lines just taken back, which are the newest.
     fn learn_broken(&self, model: &mut Model) {
         let new = model.broken.iter().rev().take_while(|b| b.id == 0).count();
-        let mut query = self
-            .db
-            .prepare_cached(
-                "SELECT id FROM sale_return_lines WHERE broken = 1 ORDER BY id DESC LIMIT ?1",
-            )
-            .unwrap();
-        let ids: Vec<i64> = query
-            .query_map([new as i64], |row| row.get(0))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
+        let ids: Vec<i64> = self.db.query(
+            &format!("SELECT id FROM sale_return_lines WHERE broken ORDER BY id DESC LIMIT {new}"),
+            |row| row.get(0),
+        );
         assert_eq!(ids.len(), new, "broken lines");
         for (entry, id) in model.broken.iter_mut().rev().zip(ids) {
             entry.id = id;
@@ -3183,18 +3171,11 @@ impl Server {
 
     /// Every payment to the supplier that stands: purchase, shop and amount.
     fn check_payments(&self, model: &Model) {
-        let mut query = self
-            .db
-            .prepare_cached(
-                "SELECT purchase_id, shop_id, amount_cents FROM supplier_payments
-                 WHERE voided = 0 ORDER BY 1, 2, 3",
-            )
-            .unwrap();
-        let found: Vec<(i64, i64, i64)> = query
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
+        let found: Vec<(i64, i64, i64)> = self.db.query(
+            "SELECT purchase_id, shop_id, amount_cents FROM supplier_payments
+             WHERE NOT voided ORDER BY 1, 2, 3",
+            |row| (row.get(0), row.get(1), row.get(2)),
+        );
         let mut expected = Vec::new();
         for p in &model.purchases {
             let kept = p.payments.iter().filter(|payment| !payment.voided);
@@ -3278,19 +3259,16 @@ impl Server {
     }
 
     fn check_stock(&self, model: &Model) {
-        let mut query = self
-            .db
-            .prepare_cached(
-                "SELECT qty, value_cents FROM stock WHERE shop_id = ?1 AND product_id = ?2",
-            )
-            .unwrap();
+        let rows: Vec<(i64, i64, i64, i64)> = self.db.query(
+            "SELECT shop_id, product_id, qty, value_cents FROM stock",
+            |row| (row.get(0), row.get(1), row.get(2), row.get(3)),
+        );
         for (s, shop) in model.stock.iter().enumerate() {
             for (p, expected) in shop.iter().enumerate() {
-                let found: (i64, i64) = query
-                    .query_row([self.shops[s], self.products[p]], |row| {
-                        Ok((row.get(0)?, row.get(1)?))
-                    })
-                    .unwrap_or((0, 0));
+                let found = rows
+                    .iter()
+                    .find(|row| (row.0, row.1) == (self.shops[s], self.products[p]))
+                    .map_or((0, 0), |row| (row.2, row.3));
                 assert_eq!(found, *expected, "stock: shop {s} product {p}");
             }
         }
@@ -3428,10 +3406,7 @@ impl Server {
 
     /// The server's own consistency check finds nothing wrong.
     fn check_books(&self) {
-        assert_eq!(
-            ops::check(&self.dir.path().join("model.db")).unwrap(),
-            Vec::<String>::new()
-        );
+        assert_eq!(ops::check(&self.db.address).unwrap(), Vec::<String>::new());
     }
 }
 

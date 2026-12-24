@@ -1,10 +1,10 @@
 //! Undo for purchases, expenses, receipts and payments to suppliers, by the owner or, for a
 //! few days, by trusted staff. Sales are undone with a return.
 
+use crate::db::{Connection, lock, params};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
-use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -15,8 +15,8 @@ use crate::costs;
 use crate::error::{ApiError, ApiResult};
 use crate::history::{Filter, object};
 use crate::parties::required;
-use crate::products::{self, Source};
 use crate::rights::Right;
+use crate::stock::{Source, Stock};
 use crate::suppliers;
 use crate::vouchers::{parse, post_once};
 
@@ -117,8 +117,8 @@ pub fn check_recent_purchase(
     id: i64,
     date: &str,
 ) -> ApiResult<()> {
-    let oldest: Option<String> = db.query_row(
-        "SELECT MIN(business_date) FROM supplier_payments WHERE purchase_id = ?1 AND voided = 0",
+    let oldest: Option<String> = db.query_one(
+        "SELECT MIN(business_date) FROM supplier_payments WHERE purchase_id = $1 AND NOT voided",
         [id],
         |row| row.get(0),
     )?;
@@ -133,15 +133,14 @@ fn check_voidable(db: &Connection, session: &Session, kind: Kind, id: i64) -> Ap
         return Ok(());
     }
     let (shop, date): (i64, String) = db
-        .query_row(
+        .query_opt(
             &format!(
-                "SELECT shop_id, business_date FROM {} WHERE id = ?1",
+                "SELECT shop_id, business_date FROM {} WHERE id = $1",
                 kind.table()
             ),
             [id],
             |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?
+        )?
         .ok_or_else(ApiError::not_found)?;
     if shop != session.shop()? {
         return Err(ApiError::not_found());
@@ -161,9 +160,8 @@ pub async fn list(
     session.require_owner()?;
     app.db
         .read(move |db| {
-            let rows: Vec<Value> = db
-                .prepare_cached(
-                    "SELECT v.id, v.kind, v.ref_id, d.number, d.business_date AS date, d.shop_id,
+            let rows: Vec<Value> = db.query(
+                "SELECT v.id, v.kind, v.ref_id, d.number, d.business_date AS date, d.shop_id,
                             d.amount_cents, e.username AS entered_by, u.username AS voided_by,
                             v.reason, v.created_at AS voided_at
                      FROM voids v JOIN users u ON u.id = v.user_id
@@ -177,14 +175,11 @@ pub async fn list(
                                   user_id, amount_cents FROM supplier_payments) d
                          ON d.kind = v.kind AND d.id = v.ref_id
                      JOIN users e ON e.id = d.user_id
-                     WHERE v.id < ?1 AND (?2 IS NULL OR d.shop_id = ?2)
+                     WHERE v.id < $1 AND ($2::BIGINT IS NULL OR d.shop_id = $2)
                      ORDER BY v.id DESC LIMIT 100",
-                )?
-                .query_map(
-                    params![filter.before_id.unwrap_or(i64::MAX), filter.shop_id],
-                    object,
-                )?
-                .collect::<Result<_, _>>()?;
+                params![filter.before_id.unwrap_or(i64::MAX), filter.shop_id],
+                object,
+            )?;
             Ok(Json(json!(rows)))
         })
         .await
@@ -203,44 +198,54 @@ async fn void(
     let reason = required(&input.reason, "reason_required")?;
     let route = format!("void/{}/{id}", kind.name());
     post_once(&app, session, headers, &route, body, move |db, session| {
+        lock::row(db, kind.table(), id)?;
         check_voidable(db, session, kind, id)?;
-        undo(db, session, kind, id, &reason)?;
+        match kind {
+            Kind::Purchase => {
+                let undo = PurchaseUndo::prepare(db, id)?;
+                lock::keep_links(db)?;
+                lock::stock(db, undo.products())?;
+                undo.finish(db, session, &reason)?;
+            }
+            _ => mark_voided(db, session, kind, id, &reason)?,
+        }
         Ok(json!({ "id": id, "voided": true }))
     })
     .await
 }
 
-pub fn undo_purchase(db: &Connection, session: &Session, id: i64, reason: &str) -> ApiResult<()> {
-    undo(db, session, Kind::Purchase, id, reason)
-}
-
-fn undo(db: &Connection, session: &Session, kind: Kind, id: i64, reason: &str) -> ApiResult<()> {
-    let voided: bool = db
-        .query_row(
-            &format!("SELECT voided FROM {} WHERE id = ?1", kind.table()),
-            [id],
-            |row| row.get(0),
-        )
-        .optional()?
-        .ok_or_else(ApiError::not_found)?;
-    if voided {
-        return Err(ApiError::conflict("already_voided"));
-    }
-    db.execute(
-        &format!("UPDATE {} SET voided = 1 WHERE id = ?1", kind.table()),
+fn mark_voided(
+    db: &Connection,
+    session: &Session,
+    kind: Kind,
+    id: i64,
+    reason: &str,
+) -> ApiResult<()> {
+    let changed = db.execute(
+        &format!(
+            "UPDATE {} SET voided = true WHERE id = $1 AND NOT voided",
+            kind.table()
+        ),
         [id],
     )?;
+    if changed == 0 {
+        let known = db.exists(
+            &format!("SELECT 1 FROM {} WHERE id = $1", kind.table()),
+            [id],
+        )?;
+        return Err(match known {
+            true => ApiError::conflict("already_voided"),
+            false => ApiError::not_found(),
+        });
+    }
     match kind {
-        Kind::Purchase => {
-            suppliers::forget_payments(db, id)?;
-            take_back_goods(db, session, id)?;
-        }
+        Kind::Purchase => suppliers::forget_payments(db, id)?,
         Kind::Receipt => owe_again(db, id)?,
         Kind::SupplierPayment => suppliers::owe_again(db, id)?,
         Kind::Expense => {}
     }
     db.execute(
-        "INSERT INTO voids (kind, ref_id, user_id, reason, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO voids (kind, ref_id, user_id, reason, created_at) VALUES ($1, $2, $3, $4, $5)",
         params![kind.name(), id, session.user_id, reason, clock::now()],
     )?;
     Ok(())
@@ -248,11 +253,15 @@ fn undo(db: &Connection, session: &Session, kind: Kind, id: i64, reason: &str) -
 
 /// Puts the money back on the customer's account.
 fn owe_again(db: &Connection, id: i64) -> ApiResult<()> {
-    let (sale, amount, paid, customer): (i64, i64, i64, Option<i64>) = db.query_row(
-        "SELECT s.id, r.amount_cents, s.paid_cents, s.customer_id
-         FROM receipts r JOIN sales s ON s.id = r.sale_id WHERE r.id = ?1",
+    let sale: i64 = db.query_one("SELECT sale_id FROM receipts WHERE id = $1", [id], |row| {
+        row.get(0)
+    })?;
+    lock::row(db, "sales", sale)?;
+    let (amount, paid, customer): (i64, i64, Option<i64>) = db.query_one(
+        "SELECT r.amount_cents, s.paid_cents, s.customer_id
+         FROM receipts r JOIN sales s ON s.id = r.sale_id WHERE r.id = $1",
         [id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     if customer.is_none() {
         return Err(ApiError::invalid("credit_needs_customer"));
@@ -261,48 +270,97 @@ fn owe_again(db: &Connection, id: i64) -> ApiResult<()> {
         return Err(ApiError::conflict("money_already_refunded"));
     }
     db.execute(
-        "UPDATE sales SET paid_cents = paid_cents - ?2 WHERE id = ?1",
+        "UPDATE sales SET paid_cents = paid_cents - $2 WHERE id = $1",
         [sale, amount],
     )?;
     Ok(())
 }
 
-/// Removes the goods, then corrects every shop's stock value and profit as if the
-/// purchase had never been entered.
-fn take_back_goods(db: &Connection, session: &Session, id: i64) -> ApiResult<()> {
-    let shop: i64 = db.query_row("SELECT shop_id FROM purchases WHERE id = ?1", [id], |row| {
-        row.get(0)
-    })?;
-    let date = clock::text(clock::today());
-    let source = Source {
-        shop,
-        user: session.user_id,
-        date: &date,
-        kind: "void",
-        ref_id: Some(id),
-    };
-    let lines: Vec<(i64, i64, i64)> = db
-        .prepare_cached(
+/// A purchase that is about to be voided. Every shop's stock value and profit end up as if it
+/// had never been entered.
+pub struct PurchaseUndo {
+    id: i64,
+    shop: i64,
+    /// Product, pieces and cost, as the purchase brought them in.
+    goods: Vec<(i64, i64, i64)>,
+    histories: Vec<costs::Undo>,
+}
+
+impl PurchaseUndo {
+    /// Does the slow part. The shops go on selling these products meanwhile.
+    pub fn prepare(db: &Connection, id: i64) -> ApiResult<Self> {
+        let (shop, voided): (i64, bool) = db
+            .query_opt(
+                "SELECT shop_id, voided FROM purchases WHERE id = $1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+            .ok_or_else(ApiError::not_found)?;
+        if voided {
+            return Err(ApiError::conflict("already_voided"));
+        }
+        let goods: Vec<(i64, i64, i64)> = db.query(
             "SELECT COALESCE(stock_product_id, product_id) AS holder, SUM(stock_qty * units),
                     SUM(amount_cents + freight_cents)
-             FROM purchase_lines WHERE purchase_id = ?1 GROUP BY holder",
-        )?
-        .query_map([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-        .collect::<Result<_, _>>()?;
-    for (product, qty, value) in lines {
-        let became_pieces = db
-            .prepare_cached(
-                "SELECT 1 FROM stock_moves m JOIN products p ON p.id = m.product_id
-                 WHERE m.kind = 'purchase' AND m.ref_id = ?1 AND m.product_id = ?2
-                   AND m.id <= p.linked_after_move",
-            )?
-            .exists([id, product])?;
-        if became_pieces {
-            return Err(ApiError::conflict("goods_already_used")
-                .with(json!({ "product_id": product, "on_hand": 0, "needed": qty })));
-        }
-        products::undo_stock_in(db, source, product, qty, value)?;
-        costs::correct(db, source, product)?;
+             FROM purchase_lines WHERE purchase_id = $1 GROUP BY holder ORDER BY holder",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        let histories = goods
+            .iter()
+            .map(|(product, _, _)| costs::Undo::prepare(db, *product, id))
+            .collect::<ApiResult<_>>()?;
+        Ok(Self {
+            id,
+            shop,
+            goods,
+            histories,
+        })
     }
-    Ok(())
+
+    pub fn products(&self) -> impl Iterator<Item = i64> {
+        self.goods.iter().map(|(product, _, _)| *product)
+    }
+
+    /// Voids it. The stock of its products must be locked, with whatever else was locked.
+    pub fn finish(self, db: &Connection, session: &Session, reason: &str) -> ApiResult<()> {
+        mark_voided(db, session, Kind::Purchase, self.id, reason)?;
+        let date = clock::text(clock::today());
+        let user = session.user_id;
+        let mut stock = Stock::lock(db, user, &date, &[self.shop], self.products())?;
+        // Where sales may go below zero, the goods may never have been there at all.
+        let may_go_below: bool = db.query_one(
+            "SELECT sell_without_stock FROM shops WHERE id = $1",
+            [self.shop],
+            |row| row.get(0),
+        )?;
+        let source = Source {
+            shop: self.shop,
+            kind: "void",
+            ref_id: Some(self.id),
+            line: None,
+        };
+        for &(product, qty, value) in &self.goods {
+            let became_pieces = db.exists(
+                "SELECT 1 FROM stock_moves m JOIN products p ON p.id = m.product_id
+                 WHERE m.kind = 'purchase' AND m.ref_id = $1 AND m.product_id = $2
+                   AND m.id <= p.linked_after_move",
+                [self.id, product],
+            )?;
+            let on_hand = match became_pieces {
+                true => 0,
+                false => stock.on_hand(self.shop, product),
+            };
+            if became_pieces || on_hand < qty && !may_go_below {
+                return Err(ApiError::conflict("goods_already_used")
+                    .with(json!({ "product_id": product, "on_hand": on_hand, "needed": qty })));
+            }
+            stock.record(source, product, -qty, -value);
+        }
+        stock.save()?;
+        for history in self.histories {
+            history.finish(db, user, &date)?;
+        }
+        Ok(())
+    }
 }
