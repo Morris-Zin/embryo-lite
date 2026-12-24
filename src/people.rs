@@ -159,7 +159,7 @@ pub async fn new_badge(
 ) -> ApiResult<Json<Value>> {
     session.require(Right::ManagePeople)?;
     let badge = auth::new_token()?;
-    let hash = auth::token_hash(&badge);
+    let hash = auth::badge_hash(&badge);
     app.write_as(session, move |db, session| {
         session.require(Right::ManagePeople)?;
         let changed = db.execute(
@@ -196,22 +196,32 @@ pub async fn use_card(
     if !CARD.contains(&card.chars().count()) {
         return Err(ApiError::invalid("invalid_card"));
     }
-    let hash = auth::token_hash(card);
+    let hash = auth::badge_hash(card);
     app.write_as(session, move |db, session| {
         session.require(Right::ManagePeople)?;
         let taken: Option<i64> = db.query_opt(
-            "SELECT id FROM people WHERE badge_hash = $1 AND id <> $2",
+            "SELECT id FROM people WHERE badge_hash = $1 AND id <> $2 AND active",
             params![hash, id],
             |row| row.get(0),
         )?;
         if taken.is_some() {
             return Err(ApiError::conflict("card_in_use"));
         }
+        let sql = "UPDATE people SET badge_hash = NULL WHERE badge_hash = $1 AND NOT active";
+        db.execute(sql, [&hash])?;
         let changed = db.execute(
             "UPDATE people SET badge_hash = $2
              WHERE id = $1 AND active AND ($3::BIGINT IS NULL OR shop_id = $3)",
             params![id, hash, only_shop(session)?],
-        )?;
+        );
+        // Somebody else was given it at the same moment.
+        if changed
+            .as_ref()
+            .is_err_and(|error| error.repeated_field().is_some())
+        {
+            return Err(ApiError::conflict("card_in_use"));
+        }
+        let changed = changed?;
         if changed == 0 {
             return Err(ApiError::not_found());
         }
@@ -432,7 +442,7 @@ pub async fn look(
 ) -> ApiResult<Json<Value>> {
     session.require(Right::RecordAttendance)?;
     let badge = match (&input.badge, input.person_id) {
-        (Some(badge), None) => Some(auth::token_hash(badge)),
+        (Some(badge), None) => Some(auth::badge_hash(badge)),
         (None, Some(_)) => {
             session.require(Right::ManagePeople)?;
             None
@@ -483,8 +493,19 @@ pub async fn look(
                 (.., Some(_)) => "asked",
                 _ => "here",
             };
+            // They came while the server was away, and no manager has agreed yet.
+            let late: Option<i64> = match came {
+                Some(_) => None,
+                None => db.query_one(
+                    "SELECT MAX(at) FROM late_scans
+                     WHERE person_id = $1 AND NOT leaving AND accepted IS NULL AND at >= $2",
+                    params![person, now - minute * 60 - now % 60],
+                    |row| row.get(0),
+                )?,
+            };
             let hours = working_hours(db, here)?;
             Ok(Json(json!({
+                "late_came": late,
                 "person": { "id": person, "name": name, "photo": photo },
                 "status": status, "shop": shop, "came_at": came, "left_at": left,
                 "asked_at": asked, "now": now,
@@ -503,7 +524,7 @@ pub async fn scan(
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let input: Scan = parse(&body)?;
-    let badge = input.badge.as_deref().map(auth::token_hash);
+    let badge = input.badge.as_deref().map(auth::badge_hash);
     post_once(
         &app,
         session,

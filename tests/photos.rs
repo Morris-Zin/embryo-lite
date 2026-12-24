@@ -547,4 +547,33 @@ async fn faces_are_for_the_door_and_photos_taken_there_for_the_manager() {
     let door = format!("/photos/{door}");
     assert_eq!(shops.status(&shops.owner, "GET", &door).await, 200);
     assert_eq!(shops.status(&shops.colleague, "GET", &door).await, 404);
+
+    // One that comes after the answer belongs to that day too, and one taken off is gone.
+    let second = shops.photo(&shops.clerk, &of, 4).await;
+    let days = setup.ok(&shops.owner, "GET", "/people/1/attendance", Value::Null);
+    let days = days.await;
+    assert_eq!(days[0]["events"][0]["photo"], second);
+    let kinds = "SELECT DISTINCT kind FROM photo_links WHERE kind <> 'person'";
+    let kinds: Vec<String> = shops.db.query(kinds, |row| row.get(0));
+    assert_eq!(kinds, ["attendance"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_leaves_in_another_shop_is_still_seen_by_the_manager_of_that_day() {
+    let shops = Shops::open().await;
+    let setup = shops.setup();
+    let person = json!({ "name": "Someone", "shop_id": 2, "joined": "2020-01-01" });
+    setup.ok(&shops.owner, "POST", "/people", person).await;
+    let card = json!({ "card": "the card of person 1" });
+    setup.ok(&shops.owner, "PUT", "/people/1/badge", card).await;
+    let scan = |action: &str| json!({ "action": action, "badge": "the card of person 1" });
+    let path = "/attendance/scan";
+    setup.ok(&shops.neighbour, "POST", path, scan("come")).await;
+    let left = setup.ok(&shops.clerk, "POST", path, scan("leave")).await;
+    let of = format!("/photos?for=attendance&of={}", left["event_id"]);
+    let photo = shops.photo(&shops.clerk, &of, 1).await;
+    let day = setup.ok(&shops.neighbour, "GET", "/attendance", Value::Null);
+    assert_eq!(day.await["people"][0]["left_photo"], photo);
+    let photo = format!("/photos/{photo}");
+    assert_eq!(shops.status(&shops.neighbour, "GET", &photo).await, 200);
 }

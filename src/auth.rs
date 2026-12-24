@@ -326,6 +326,11 @@ pub fn token_hash(token: &str) -> String {
     hex::encode(Sha256::digest(token))
 }
 
+/// A scanner may add a space or a new line to what a badge says.
+pub fn badge_hash(badge: &str) -> String {
+    token_hash(badge.trim())
+}
+
 pub fn new_token() -> ApiResult<String> {
     Ok(hex::encode(random::<32>()?))
 }

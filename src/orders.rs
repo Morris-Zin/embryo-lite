@@ -409,7 +409,7 @@ pub async fn start(
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let input: Worker = parse(&body)?;
-    let badge = input.badge.as_deref().map(auth::token_hash);
+    let badge = input.badge.as_deref().map(auth::badge_hash);
     let route = format!("order-start-{id}");
     post_once(&app, session, &headers, &route, body, move |db, session| {
         session.require(Right::HandleOrders)?;
@@ -444,7 +444,7 @@ pub async fn finish(
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let input: Worker = parse(&body)?;
-    let badge = input.badge.as_deref().map(auth::token_hash);
+    let badge = input.badge.as_deref().map(auth::badge_hash);
     let route = format!("order-finish-{id}");
     post_once(&app, session, &headers, &route, body, move |db, session| {
         session.require(Right::HandleOrders)?;
@@ -657,7 +657,7 @@ pub async fn send_out(
     if input.order_ids.is_empty() || input.order_ids.len() > MOST {
         return Err(ApiError::invalid("invalid_request"));
     }
-    let badge = input.badge.as_deref().map(auth::token_hash);
+    let badge = input.badge.as_deref().map(auth::badge_hash);
     let note = optional(Some(&input.note), NOTE)?.unwrap_or_default();
     post_once(
         &app,

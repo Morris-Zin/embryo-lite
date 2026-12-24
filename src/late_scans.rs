@@ -15,7 +15,7 @@ use crate::clock;
 use crate::db::{lock, params};
 use crate::error::{ApiError, ApiResult};
 use crate::history::object;
-use crate::people::{Action, day_of, only_shop, record, scanned, tell};
+use crate::people::{Action, Record, day_of, only_shop, record, scanned, tell};
 use crate::photos::{self, Kind};
 use crate::rights::Right;
 use crate::vouchers::{parse, post_once};
@@ -43,7 +43,7 @@ pub async fn add(
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let input: Late = parse(&body)?;
-    let badge = auth::token_hash(&input.badge);
+    let badge = auth::badge_hash(&input.badge);
     post_once(
         &app,
         session,
@@ -136,17 +136,20 @@ pub async fn answer(
         if answered {
             return Err(ApiError::conflict("already_answered"));
         }
+        let mut event = None;
         if input.allow {
-            let event = match leaving {
+            let written = match leaving {
                 false => came(db, session, (person, shop), at)?,
                 true => left(db, session, (person, shop), at)?,
             };
-            photos::passed_on(db, (Kind::LateScan, id), (Kind::Attendance, event))?;
+            photos::moved(db, (Kind::LateScan, id), (Kind::Attendance, written))?;
+            event = Some(written);
         }
         db.execute(
-            "UPDATE late_scans SET accepted = $2, answered_by = $3, answered_at = $4
+            "UPDATE late_scans SET accepted = $2, answered_by = $3, answered_at = $4,
+                                   event_id = $5
              WHERE id = $1",
-            params![id, input.allow, session.user_id, clock::now()],
+            params![id, input.allow, session.user_id, clock::now(), event],
         )?;
         Ok(Json(json!({ "id": id })))
     })
@@ -180,15 +183,21 @@ fn left(
     (person, shop): (i64, i64),
     at: i64,
 ) -> ApiResult<i64> {
-    let day = match record(db, person, &day_of(at)?)? {
-        None => record(db, person, &day_of(at - NIGHT)?)?,
-        day => day,
-    };
-    let Some(day) = day.filter(|day| day.came.is_some_and(|came| came <= at)) else {
+    let there = |day: &Record| day.came.is_some_and(|came| came <= at);
+    let mut day = record(db, person, &day_of(at)?)?.filter(there);
+    // By the time this is answered they may have come again, so that date has a record too.
+    if day.is_none() && day_of(at - NIGHT)? != day_of(at)? {
+        day = record(db, person, &day_of(at - NIGHT)?)?.filter(there);
+    }
+    let Some(day) = day else {
         return Err(ApiError::conflict("not_here"));
     };
     if day.left.is_some() {
         return Err(ApiError::conflict("already_left"));
+    }
+    // They were still there after this, and that request has its own answer.
+    if day.asked.is_some_and(|asked| asked > at) {
+        return Err(ApiError::conflict("asked_later"));
     }
     db.execute(
         "UPDATE attendance SET left_at = $2, asked_at = NULL WHERE id = $1",

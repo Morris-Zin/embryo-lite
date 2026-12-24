@@ -345,9 +345,24 @@ async fn a_card_that_somebody_carries_can_be_their_badge() {
         t.post(SCAN, &t.till_a, come(card)).await["person"]["id"],
         may
     );
+    let spaced = format!("{card} ");
+    let again = t.post(SCAN, &t.till_a, come(&spaced)).await;
+    assert_eq!(again["status"], "already_here");
     t.ok("PUT", &of(may), &t.owner, used(card)).await;
     t.refused("PUT", &of(june), &t.owner, used(card), "card_in_use")
         .await;
+    // Whoever stopped working here does not keep the card.
+    let mut gone = json!({ "name": "May", "shop_id": t.a, "joined": "2020-01-01",
+                           "monthly_pay_cents": null, "active": false });
+    t.ok("PUT", &format!("/people/{may}"), &t.owner, gone.clone())
+        .await;
+    t.ok("PUT", &of(june), &t.owner, used(card)).await;
+    assert_eq!(
+        t.post(SCAN, &t.till_a, come(card)).await["person"]["id"],
+        june
+    );
+    gone["active"] = json!(true);
+    t.ok("PUT", &format!("/people/{may}"), &t.owner, gone).await;
     // Whoever knows a short number could come for somebody else.
     t.refused("PUT", &of(june), &t.owner, used("12345"), "invalid_card")
         .await;
@@ -463,6 +478,83 @@ async fn a_badge_scanned_while_the_server_was_away_counts_once_a_manager_agrees(
         .map(|event| &event["kind"])
         .collect();
     assert_eq!(kinds, ["late_came", "late_left"]);
+}
+
+/// Midnight in the shops, so many days ago.
+fn midnight(days: i64) -> i64 {
+    (now() - january_6(0)).div_euclid(DAY) * DAY + january_6(0) - days * DAY
+}
+
+#[tokio::test]
+async fn a_late_scan_after_midnight_ends_the_evening_before() {
+    let t = Shops::open().await;
+    let (may, badge) = t.person("May", t.a).await;
+    let (evening, morning) = (midnight(3) + 18 * 3_600, midnight(2) + 9 * 3_600);
+    let date = |days: i64| {
+        let days = format!("(CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Yangon')::DATE - {days}");
+        let found =
+            t.db.query(&format!("SELECT ({days})::TEXT"), |row| row.get(0));
+        found.into_iter().next().unwrap()
+    };
+    let (before, after): (String, String) = (date(3), date(2));
+    for (date, came) in [(&before, evening), (&after, morning)] {
+        let body = json!({ "person_id": may, "date": date, "shop_id": t.a, "came_at": came,
+                           "left_at": null, "reason": "forgot" });
+        t.ok("PUT", "/attendance", &t.owner, body).await;
+    }
+    let left = midnight(2) + 3_600;
+    let late = json!({ "action": "leave", "badge": badge, "at": left, "clock_sure": true });
+    let late = id(&t.post("/attendance/late", &t.till_a, late).await);
+    let answer = format!("/attendance/late/{late}/answer");
+    t.post(&answer, &t.owner, json!({ "allow": true })).await;
+    let days = format!("/people/{may}/attendance?from={before}&to={after}");
+    let days = t.get(&days, &t.owner).await;
+    let mut left_at: Vec<&Value> = Vec::new();
+    for day in days.as_array().unwrap() {
+        left_at.push(&day["left_at"]);
+    }
+    left_at.sort_by_key(|at| at.is_null());
+    assert_eq!(left_at, [&json!(left), &Value::Null]);
+}
+
+#[tokio::test]
+async fn a_late_scan_waits_beside_what_happened_since() {
+    let t = Shops::open().await;
+    let (_, badge) = t.person("May", t.a).await;
+    let late = |action: &str, at: i64| json!({ "action": action, "badge": badge, "at": at, "clock_sure": true });
+    let shown = json!({ "badge": badge });
+    // Midnight is no time to run this, but it must not fail then.
+    let at = now().max(midnight(0) + 2) - 1;
+    let came = id(&t
+        .post("/attendance/late", &t.till_a, late("come", at))
+        .await);
+    let looked = t.post("/attendance/look", &t.till_a, shown.clone()).await;
+    assert_eq!(
+        (&looked["status"], &looked["late_came"]),
+        (&json!("none"), &json!(at))
+    );
+    let yes = json!({ "allow": true });
+    t.post(
+        &format!("/attendance/late/{came}/answer"),
+        &t.owner,
+        yes.clone(),
+    )
+    .await;
+    let looked = t.post("/attendance/look", &t.till_a, shown).await;
+    assert_eq!(
+        (&looked["status"], &looked["late_came"]),
+        (&json!("here"), &Value::Null)
+    );
+
+    let left = id(&t
+        .post("/attendance/late", &t.till_a, late("leave", at))
+        .await);
+    t.always_working(t.a).await;
+    t.post(SCAN, &t.till_a, leave(&badge)).await;
+    t.db.run("UPDATE attendance SET asked_at = asked_at + 10");
+    let answer = format!("/attendance/late/{left}/answer");
+    t.refused("POST", &answer, &t.owner, yes, "asked_later")
+        .await;
 }
 
 /// Seconds since 1970 of a time on 6 January 2026 in the shops.

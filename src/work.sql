@@ -82,10 +82,13 @@ CREATE TABLE late_scans (
     accepted BOOLEAN,
     answered_by BIGINT REFERENCES users(id),
     answered_at BIGINT,
+    -- What it became in a day. Photos that arrive later belong there.
+    event_id BIGINT REFERENCES attendance_events(id),
     CHECK ((accepted IS NULL) = (answered_by IS NULL)),
     CHECK ((accepted IS NULL) = (answered_at IS NULL))
 );
 CREATE INDEX late_scans_open ON late_scans(shop_id, at) WHERE accepted IS NULL;
+CREATE INDEX late_scans_person ON late_scans(person_id) WHERE accepted IS NULL;
 
 -- Goods that came in at the door. They move no stock: the purchase or the transfer does.
 CREATE TABLE arrivals (

@@ -70,7 +70,7 @@ pub async fn create(
     }
     // Sorted, so that two checks lock the same people in the same order.
     let badges: BTreeSet<String> = (input.badges.iter())
-        .map(|badge| auth::token_hash(badge))
+        .map(|badge| auth::badge_hash(badge))
         .collect();
     let note = optional(Some(&input.note), NOTE)?.unwrap_or_default();
     let photo = optional(input.photo.as_deref(), PHOTO)?;
