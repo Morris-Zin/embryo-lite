@@ -308,8 +308,16 @@ const CHECKS: &[(&str, &str)] = &[
         "SELECT COUNT(*) FROM sales s
              LEFT JOIN (SELECT sale_id, SUM(amount_cents) AS amount, SUM(voucher_discount_cents) AS discount
                         FROM sale_lines GROUP BY sale_id) l ON l.sale_id = s.id
-         WHERE (s.total_cents, s.discount_cents) IS DISTINCT FROM
+         WHERE NOT s.old_debt AND (s.total_cents, s.discount_cents) IS DISTINCT FROM
              (COALESCE(l.amount, 0), COALESCE(l.discount, 0))",
+    ),
+    (
+        "an old debt has goods, or its total is not what the owner entered and corrected",
+        "SELECT COUNT(*) FROM sales s WHERE old_debt AND (
+             EXISTS (SELECT 1 FROM sale_lines WHERE sale_id = s.id)
+             OR EXISTS (SELECT 1 FROM sale_returns WHERE sale_id = s.id)
+             OR total_cents IS DISTINCT FROM (SELECT SUM(due_cents - due_before_cents)
+                                              FROM old_debt_changes WHERE sale_id = s.id))",
     ),
     (
         "sale lines are not quantity times price minus discount",
@@ -565,7 +573,7 @@ const CHECKS: &[(&str, &str)] = &[
              FULL JOIN (SELECT shop_id, business_date, COUNT(*) AS vouchers, SUM(total_cents) AS sales,
                                SUM(total_cents - paid_cents - credited_cents) AS due,
                                SUM(paid_cents) AS paid, SUM(discount_cents) AS discounts
-                        FROM sales GROUP BY 1, 2) s USING (shop_id, business_date)
+                        FROM sales WHERE NOT old_debt GROUP BY 1, 2) s USING (shop_id, business_date)
              FULL JOIN (SELECT shop_id, business_date, SUM(total_cents) AS returns,
                                SUM(refund_cents) AS refunds
                         FROM sale_returns GROUP BY 1, 2) r USING (shop_id, business_date)

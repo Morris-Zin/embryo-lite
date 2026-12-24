@@ -24,6 +24,7 @@ mod likely;
 mod links;
 mod money;
 mod offline;
+mod old_debts;
 pub mod ops;
 mod orders;
 mod parked;
@@ -321,6 +322,8 @@ fn selling() -> Router<App> {
         .route("/customers/{id}/due", get(debts::due))
         .route("/customers/{id}/receipts", post(debts::pay))
         .route("/customers/{id}/products/{product}", get(debts::bought))
+        .route("/old-debts", get(old_debts::list).post(old_debts::create))
+        .route("/old-debts/{id}/correct", post(old_debts::correct))
         .route("/offline-pass", post(offline::pass))
         .route("/offline-sales", get(offline::list).post(offline::record))
         .route("/offline-sales/{id}/seen", post(offline::seen))

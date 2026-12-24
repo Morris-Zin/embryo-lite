@@ -39,7 +39,7 @@ pub fn look(db: &Database, method: &str, path: &str, body: &mut Value) {
             ));
             add(body, "seen_qty", held);
         }
-        ("POST", ["sales", id, "receipts"]) => {
+        ("POST", ["sales", id, "receipts"] | ["old-debts", id, "correct"]) => {
             let sql = "SELECT total_cents - paid_cents - credited_cents FROM sales WHERE id =";
             add(body, "seen_due_cents", number(format!("{sql} {id}")));
         }

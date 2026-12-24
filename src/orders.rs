@@ -269,7 +269,7 @@ pub async fn change(
                 "SELECT 1 FROM UNNEST($1::BIGINT[]) wanted WHERE NOT EXISTS (
                      SELECT 1 FROM order_sales WHERE order_id = $6 AND sale_id = wanted)
                  AND NOT EXISTS (
-                     SELECT 1 FROM sales WHERE id = wanted AND shop_id = $2
+                     SELECT 1 FROM sales WHERE id = wanted AND shop_id = $2 AND NOT old_debt
                      AND ($3::BIGINT IS NULL OR customer_id = $3)
                      AND ($4::BIGINT IS NULL OR user_id = $4) AND business_date >= $5)",
                 params![
