@@ -1161,3 +1161,353 @@ async fn why_the_owner_undid_a_match_is_kept_when_its_payment_is_undone() {
     let kept = t.get("/bank-matches", &t.owner).await[0]["undone_reason"].clone();
     assert_eq!(kept, "Another customer");
 }
+
+impl Shops {
+    /// An order that `badge` gathered, checked and packed.
+    async fn packed(&self, till: &str, badge: &str) -> i64 {
+        let order = json!({ "destination": "Bus station", "note": "Ten pens" });
+        let order = id(&self.post("/orders", till, order).await);
+        for _ in 0..3 {
+            self.stage(order, till, badge).await;
+        }
+        order
+    }
+
+    async fn stage(&self, order: i64, till: &str, badge: &str) -> Value {
+        let path = format!("/orders/{order}");
+        let status = self.get(&path, till).await["status"].clone();
+        let who = json!({ "status": status, "badge": badge });
+        self.post(&format!("{path}/start"), till, who.clone()).await;
+        self.post(&format!("{path}/finish"), till, who).await["status"].clone()
+    }
+}
+
+#[tokio::test]
+async fn an_order_is_gathered_checked_packed_and_delivered() {
+    let t = Shops::open().await;
+    let customer = t.party("customers", "Customer").await;
+    let pen = t.product("PEN").await;
+    let (may, may_badge) = t.person("May", t.a).await;
+    let (_, june_badge) = t.person("June", t.b).await;
+    let lines = json!([{ "product_id": pen, "qty": 10 }]);
+    for (wrong, code) in [
+        (json!({ "lines": lines }), "customer_or_destination"),
+        (json!({ "customer_id": customer }), "empty_order"),
+        (
+            json!({ "customer_id": customer, "lines": [{ "product_id": pen, "qty": 0 }] }),
+            "invalid_quantity",
+        ),
+        (
+            json!({ "customer_id": customer, "lines": [{ "product_id": 999, "qty": 1 }] }),
+            "unknown_reference",
+        ),
+    ] {
+        t.refused("POST", "/orders", &t.till_a, wrong, code).await;
+    }
+    let calm = json!({ "customer_id": customer, "note": "No hurry" });
+    let calm = id(&t.post("/orders", &t.till_a, calm).await);
+    let order = json!({ "customer_id": customer, "lines": lines, "urgent": true });
+    let order = id(&t.post("/orders", &t.till_a, order).await);
+    let open = t.get("/orders?open=true", &t.till_a).await;
+    assert_eq!([id(&open[0]), id(&open[1])], [order, calm]);
+    assert_eq!(open[0]["lines"], 1);
+    assert_eq!(t.get("/orders?open=true", &t.till_b).await, json!([]));
+
+    // Two people gather. The order moves on when both are done.
+    let path = format!("/orders/{order}");
+    let [start, finish] = ["start", "finish"].map(|step| format!("{path}/{step}"));
+    let [may_, june] =
+        [&may_badge, &june_badge].map(|badge| json!({ "status": "ordered", "badge": badge }));
+    t.refused("POST", &finish, &t.till_a, may_.clone(), "not_started")
+        .await;
+    for who in [&may_, &may_, &june] {
+        let started = t.post(&start, &t.till_a, who.clone()).await;
+        assert_eq!(started["stage"], "gather");
+    }
+    let working = t.get("/orders?open=true", &t.till_a).await[0]["working"].clone();
+    assert_eq!(working, "May, June");
+    let done = t.post(&finish, &t.till_a, may_).await;
+    assert_eq!(done["status"], "ordered");
+    let done = t.post(&finish, &t.till_a, june).await;
+    assert_eq!(done["status"], "gathered");
+
+    // The check finds something missing, so it is gathered again.
+    let back = format!("{path}/back");
+    let missing = json!({ "status": "gathered", "reason": "Two are missing" });
+    let key = new_key();
+    for _ in 0..2 {
+        // Sent again after a lost answer, it goes back once.
+        let (_, answer) = t
+            .send("POST", &back, &t.till_a, &key, missing.clone())
+            .await;
+        assert_eq!(answer["status"], "ordered");
+    }
+    t.refused("POST", &back, &t.till_a, missing, "moved_on")
+        .await;
+    let missing = json!({ "status": "ordered", "reason": "Two are missing" });
+    t.refused("POST", &back, &t.till_a, missing, "nothing_done_yet")
+        .await;
+    for status in ["gathered", "checked", "packed"] {
+        assert_eq!(t.stage(order, &t.till_a, &may_badge).await, status);
+    }
+    for (status, code) in [("packed", "already_packed"), ("checked", "moved_on")] {
+        let again = json!({ "status": status, "badge": may_badge });
+        t.refused("POST", &start, &t.till_a, again, code).await;
+    }
+
+    let brings = json!({ "order_ids": [order], "badge": june_badge });
+    let delivery = id(&t.post("/deliveries", &t.till_a, brings).await);
+    let proof = json!({ "photos": ["photos/1.jpg", "photos/2.jpg"] });
+    let deliver = format!("/deliveries/{delivery}/deliver");
+    t.refused("POST", &deliver, &t.till_b, proof.clone(), "not_found")
+        .await;
+    t.post(&deliver, &t.till_a, proof.clone()).await;
+    t.refused("POST", &deliver, &t.till_a, proof, "not_open")
+        .await;
+    let deliveries = t.get("/deliveries", &t.till_a).await;
+    assert_eq!(deliveries[0]["person"], "June");
+    assert_eq!(
+        deliveries[0]["photos"],
+        json!(["photos/1.jpg", "photos/2.jpg"])
+    );
+    assert_eq!(id(&deliveries[0]["orders"][0]), order);
+
+    // The voucher can come later. Everything else stays as it was delivered.
+    let sale = json!({ "customer_id": customer, "lines": [{ "product_id": pen, "qty": 10 }],
+ "due_cents": 100_000 });
+    let sale = id(&t.post("/sales", &t.till_a, sale).await);
+    let elsewhere = json!({ "customer_id": customer, "lines": [{ "product_id": pen, "qty": 10 }],
+ "due_cents": 100_000 });
+    let elsewhere = id(&t.post("/sales", &t.till_b, elsewhere).await);
+    let change = |note: &str, sale: i64| {
+        json!({ "destination": null, "note": note, "photo": null, "urgent": true,
+                "sale_id": sale })
+    };
+    for (wrong, code) in [
+        (change("", elsewhere), "unknown_reference"),
+        (change("Another", sale), "not_open"),
+    ] {
+        t.refused("PUT", &path, &t.till_a, wrong, code).await;
+    }
+    t.ok("PUT", &path, &t.till_a, change("", sale)).await;
+    let shown = t.get(&path, &t.till_a).await;
+    assert_eq!(shown["status"], "delivered");
+    assert_eq!(shown["sale_id"], sale);
+    assert_eq!(shown["lines"][0]["qty"], 10);
+    let work = shown["work"].as_array().unwrap();
+    let stages: Vec<&str> = work.iter().map(|w| w["stage"].as_str().unwrap()).collect();
+    assert_eq!(
+        stages,
+        ["gather", "gather", "back", "gather", "check", "pack"]
+    );
+    t.refused("GET", &path, &t.till_b, Value::Null, "not_found")
+        .await;
+
+    // An order that was gathered twice is one order.
+    t.refused("GET", "/order-work", &t.till_a, Value::Null, "forbidden")
+        .await;
+    let helped = t.get("/order-work", &t.owner).await["people"].clone();
+    assert_eq!(
+        helped[1],
+        json!({ "person_id": may, "name": "May", "gathered": 1, "checked": 1, "packed": 1 })
+    );
+    // Only the two sales moved stock.
+    let stock = t.get(&format!("/products/{pen}/stock"), &t.owner).await;
+    assert_eq!(stock[0]["qty"], -10);
+}
+
+#[tokio::test]
+async fn an_order_is_on_one_delivery_at_a_time() {
+    let t = Shops::open().await;
+    let (_, badge) = t.person("May", t.a).await;
+    let first = t.packed(&t.till_a, &badge).await;
+    let second = t.packed(&t.till_a, &badge).await;
+    let elsewhere = t.packed(&t.till_b, &badge).await;
+    let early = json!({ "destination": "Market", "note": "Pens" });
+    let early = id(&t.post("/orders", &t.till_a, early).await);
+    let brings = |orders: &[i64]| json!({ "order_ids": orders, "badge": badge });
+    for wrong in [early, elsewhere, 999] {
+        let (_, answer) = t
+            .send(
+                "POST",
+                "/deliveries",
+                &t.till_a,
+                &new_key(),
+                brings(&[first, wrong]),
+            )
+            .await;
+        assert_eq!(answer["error"], "orders_not_ready");
+        assert_eq!(answer["detail"]["order_ids"], json!([wrong]));
+    }
+    // Both want the first order, and only one gets it.
+    let (key_1, key_2) = (new_key(), new_key());
+    let (one, two) = tokio::join!(
+        t.send(
+            "POST",
+            "/deliveries",
+            &t.till_a,
+            &key_1,
+            brings(&[second, first])
+        ),
+        t.send("POST", "/deliveries", &t.till_a, &key_2, brings(&[first])),
+    );
+    let sent: Vec<&Value> = [&one, &two]
+        .into_iter()
+        .filter(|(status, _)| status.is_success())
+        .map(|(_, answer)| answer)
+        .collect();
+    assert_eq!(sent.len(), 1, "{one:?} {two:?}");
+
+    let reason = json!({ "reason": "The road is closed" });
+    let order = format!("/orders/{first}");
+    let back = json!({ "status": "packed", "reason": "The road is closed" });
+    for (step, body) in [("back", back), ("cancel", reason.clone())] {
+        let path = format!("{order}/{step}");
+        t.refused("POST", &path, &t.till_a, body, "on_a_delivery")
+            .await;
+    }
+    let delivery = format!("/deliveries/{}", sent[0]["id"]);
+    let cancel = format!("{delivery}/cancel");
+    t.post(&cancel, &t.till_a, reason.clone()).await;
+    t.refused("POST", &cancel, &t.till_a, reason.clone(), "not_open")
+        .await;
+    let deliver = format!("{delivery}/deliver");
+    t.refused("POST", &deliver, &t.till_a, json!({}), "not_open")
+        .await;
+    // The orders are free again.
+    let again = t
+        .post("/deliveries", &t.till_a, brings(&[first, second]))
+        .await;
+    let deliver = format!("/deliveries/{}/deliver", again["id"]);
+    t.post(&deliver, &t.till_a, json!({})).await;
+    let cancel = format!("{order}/cancel");
+    t.refused("POST", &cancel, &t.till_a, reason.clone(), "not_open")
+        .await;
+
+    // A cancelled order cannot be prepared, and whoever was at it is done.
+    let path = format!("/orders/{early}");
+    let who = json!({ "status": "ordered", "badge": badge });
+    t.post(&format!("{path}/start"), &t.till_a, who.clone())
+        .await;
+    t.post(&format!("{path}/cancel"), &t.till_a, reason).await;
+    t.refused("POST", &format!("{path}/start"), &t.till_a, who, "not_open")
+        .await;
+    let shown = t.get(&path, &t.till_a).await;
+    assert_eq!(shown["status"], "cancelled");
+    assert_ne!(shown["work"][0]["finished_at"], Value::Null);
+    let helped = t.get("/order-work", &t.owner).await["people"][0].clone();
+    assert_eq!(helped["gathered"], 3);
+    // The delivery that was cancelled still tells what was on it.
+    let trips = t.get("/deliveries", &t.till_a).await;
+    let cancelled = trips.as_array().unwrap().iter();
+    let mut cancelled = cancelled.filter(|trip| trip["status"] == "cancelled");
+    assert_eq!(cancelled.next().unwrap()["orders"][0]["came_back"], true);
+}
+
+#[tokio::test]
+async fn orders_that_nobody_took_come_back_and_others_are_collected() {
+    let t = Shops::open().await;
+    let (_, badge) = t.person("May", t.a).await;
+    let first = t.packed(&t.till_a, &badge).await;
+    let second = t.packed(&t.till_a, &badge).await;
+    let brings = json!({ "order_ids": [first, second], "badge": badge });
+    let trip = id(&t.post("/deliveries", &t.till_a, brings).await);
+    let deliver = format!("/deliveries/{trip}/deliver");
+    for (back, code) in [
+        (json!([first, second]), "nothing_delivered"),
+        (json!([999]), "unknown_reference"),
+    ] {
+        let back = json!({ "came_back": back });
+        t.refused("POST", &deliver, &t.till_a, back, code).await;
+    }
+    let collect = format!("/orders/{second}/collected");
+    t.refused("POST", &collect, &t.till_a, Value::Null, "on_a_delivery")
+        .await;
+    let back = json!({ "came_back": [second] });
+    t.post(&deliver, &t.till_a, back).await;
+    let trip = t.get("/deliveries", &t.till_a).await[0].clone();
+    let came_back = [0, 1].map(|index| trip["orders"][index]["came_back"].clone());
+    assert_eq!(came_back, [json!(false), json!(true)]);
+    assert_eq!(t.statuses("/orders?open=true", &t.till_a).await, ["packed"]);
+
+    t.post(&collect, &t.till_a, Value::Null).await;
+    t.refused("POST", &collect, &t.till_a, Value::Null, "not_open")
+        .await;
+    assert!(t.statuses("/orders?open=true", &t.till_a).await.is_empty());
+    let page = "/orders?open=true&before_id=5";
+    t.refused("GET", page, &t.till_a, Value::Null, "invalid_request")
+        .await;
+
+    // Entered long ago and closed today, they are still in today's list.
+    t.db.run("UPDATE orders SET business_date = business_date - 40");
+    let closed = t.statuses("/orders", &t.till_a).await;
+    assert_eq!(closed, ["delivered", "delivered"]);
+    let path = format!("/orders/{first}");
+    t.get(&path, &t.till_a).await;
+    // Once closed long ago, only the owner sees and changes them.
+    t.db.run("UPDATE orders SET closed_on = closed_on - 40");
+    t.refused("GET", &path, &t.till_a, Value::Null, "not_found")
+        .await;
+    let change = json!({ "destination": "Bus station", "note": "Ten pens", "photo": null,
+                         "urgent": false, "sale_id": null });
+    t.refused("PUT", &path, &t.till_a, change.clone(), "not_found")
+        .await;
+    t.ok("PUT", &path, &t.owner, change).await;
+}
+
+#[tokio::test]
+async fn someone_who_left_the_shops_does_not_hold_an_order_up() {
+    let t = Shops::open().await;
+    let (may, badge) = t.person("May", t.a).await;
+    let mut orders = vec![];
+    for _ in 0..2 {
+        let order = json!({ "destination": "Market", "note": "Pens" });
+        let order = id(&t.post("/orders", &t.till_a, order).await);
+        let who = json!({ "status": "ordered", "badge": badge });
+        t.post(&format!("/orders/{order}/start"), &t.till_a, who)
+            .await;
+        orders.push(order);
+    }
+    let gone = json!({ "name": "May", "shop_id": t.a, "joined": "2020-01-01",
+                       "monthly_pay_cents": null, "active": false });
+    t.ok("PUT", &format!("/people/{may}"), &t.owner, gone).await;
+    let finish = format!("/orders/{}/finish", orders[0]);
+    let by_hand = json!({ "status": "ordered", "person_id": may });
+    t.refused("POST", &finish, &t.till_a, by_hand.clone(), "forbidden")
+        .await;
+    let done = t.post(&finish, &t.owner, by_hand).await;
+    assert_eq!(done["status"], "gathered");
+    // Or anyone stops them.
+    let back = format!("/orders/{}/back", orders[1]);
+    let reason = json!({ "status": "ordered", "reason": "May has left" });
+    assert_eq!(t.post(&back, &t.till_a, reason).await["status"], "ordered");
+    let shown = t.get(&format!("/orders/{}", orders[1]), &t.till_a).await;
+    assert_eq!(shown["work"][0]["stopped"], true);
+}
+
+#[tokio::test]
+async fn an_order_names_only_a_voucher_that_its_reader_sees() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN").await;
+    let sale = json!({ "lines": [{ "product_id": pen, "qty": 1 }], "paid_cents": 10_000 });
+    let other = t.staff("other", t.a, &[]).await;
+    let theirs = id(&t.post("/sales", &other, sale.clone()).await);
+    let own = id(&t.post("/sales", &t.till_a, sale).await);
+    let order = json!({ "destination": "Market", "note": "Pens" });
+    let order = id(&t.post("/orders", &t.till_a, order).await);
+    let path = format!("/orders/{order}");
+    let change = |note: &str, sale: i64| {
+        json!({ "destination": "Market", "note": note, "photo": null, "urgent": false,
+                "sale_id": sale })
+    };
+    for (wrong, code) in [
+        (change("Pens", theirs), "unknown_reference"),
+        (change("Pens", 999), "unknown_reference"),
+        (change(" ", own), "empty_order"),
+    ] {
+        t.refused("PUT", &path, &t.till_a, wrong, code).await;
+    }
+    t.ok("PUT", &path, &t.till_a, change("Pens", own)).await;
+    // Someone else can still change the note.
+    t.ok("PUT", &path, &other, change("Blue pens", own)).await;
+}

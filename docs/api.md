@@ -492,6 +492,36 @@ These routes need `can_receive_goods` and move no stock. Everyone in a shop sees
 
 An arrival is `open` until its purchase is entered or its transfer is counted, so an open one means goods that are here but not in stock. If its purchase is corrected, it follows the new one. If the purchase is undone, it is open again.
 
+## Orders and deliveries
+
+What customers ordered, and who prepares and brings it. These routes need `can_handle_orders`. Everyone in a shop sees all its orders. An order moves no stock and is no sale: the goods are sold with a sale voucher, and the order can name it. Lists work as at the door, except that closed orders are found by the day they were delivered, collected or cancelled, and that `open=true` takes no `before_id`. Then urgent and old orders come first, up to 1000.
+
+| Route | Notes |
+|---|---|
+| `GET /orders`, `POST /orders` **key** | `customer_id` or `destination`, or both. `lines` with `product_id` and `qty`, `note`, `photo`, and at least one of these three. `urgent` |
+| `GET /orders/{id}` | With its `lines` and the `work` of everyone who prepared it |
+| `PUT /orders/{id}` | `destination`, `note`, `photo`, `urgent`, `sale_id`. `sale_id` must be a voucher the caller can see. After the delivery only that can change. For other goods, cancel it and enter a new one |
+| `POST /orders/{id}/start` **key**, `/finish` **key** | `status`, the one the order is shown with, and `badge` of who does it, or `person_id` with `can_manage_people`. `photo` when finished |
+| `POST /orders/{id}/back` **key** | `status` and `reason`. One stage back, for example when the check found something missing |
+| `POST /orders/{id}/collected` | The customer came for a packed order. No body |
+| `POST /orders/{id}/cancel` | `reason` |
+| `GET /order-work?from=&to=&shop_id=` | Needs `can_manage_people`. How many orders each person `gathered`, `checked` and `packed` |
+| `GET /deliveries`, `POST /deliveries` **key** | `order_ids`, `note`, and `badge` or `person_id` of who brings them |
+| `POST /deliveries/{id}/deliver` | `photos` as proof, and `came_back` with the `order_ids` that nobody took. They wait for another delivery. If all came back (`nothing_delivered`), cancel the delivery |
+| `POST /deliveries/{id}/cancel` | `reason`. Its orders wait for another delivery |
+
+An order goes from `ordered` to `gathered`, `checked`, `packed` and `delivered`. Several people can start one stage, and it is finished once all of them are. A delivery takes only packed orders of the shop that are on no other delivery. Otherwise the answer is `orders_not_ready` with their `order_ids`. An order on a delivery cannot be changed back or cancelled until the delivery is (`on_a_delivery`).
+
+| Error | Meaning |
+|---|---|
+| `moved_on` | The order has another `status` by now, given in `detail`. Show it again |
+| `not_started` | This person did not start the stage, or is done already |
+| `already_packed` | There is no stage left |
+| `nothing_done_yet` | It cannot go back, because nobody has begun |
+| `not_open` | It was delivered, collected or cancelled |
+
+Someone who starts and never finishes holds the order up. A manager can finish for them, also after they left the shops, or anyone can send the order `back`. Before anything is gathered, that only stops who was at it. Stopped work does not count in `/order-work`.
+
 ## Finding electronic payments at the bank
 
 Compares receipts with bank statements. It never changes a voucher or a total. All routes need `can_check_bank`, and only the owner matches by hand or undoes a match.
@@ -558,6 +588,7 @@ These are for the owner, except `GET /shops`.
 | `can_manage_people` | Off | Seeing who works in their shop and when, answering who asks to leave, and correcting it |
 | `can_record_attendance` | On | Scanning badges |
 | `can_receive_goods` | On | Writing down goods that came in, and goods still owed to customers |
+| `can_handle_orders` | On | Orders, who prepares them, and deliveries |
 | `can_check_bank` | Off | Adding bank statements, and seeing the electronic payments of every shop |
 
 A route whose right is missing answers `forbidden` with the right's name. The owner has all of them, and only the owner sees accounts. Rights left out for a new account take the values above.

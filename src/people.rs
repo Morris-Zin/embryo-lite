@@ -17,7 +17,7 @@ use time::macros::offset;
 use crate::App;
 use crate::auth::{self, Session};
 use crate::clock;
-use crate::db::{Connection, lock, params};
+use crate::db::{Connection, Row, lock, params};
 use crate::error::{ApiError, ApiResult};
 use crate::history::object;
 use crate::money;
@@ -341,6 +341,34 @@ fn tell(
     Ok(())
 }
 
+/// Who a badge belongs to, or whom a manager names without one. The person stays locked, so
+/// that two scans at once wait for each other.
+pub fn scanned(
+    db: &Connection,
+    session: &Session,
+    badge_hash: Option<&str>,
+    person: Option<i64>,
+) -> ApiResult<(i64, String)> {
+    let read = |row: &Row| Ok((row.get(0)?, row.get(1)?));
+    let known = match (badge_hash, person) {
+        (Some(badge), None) => db.query_opt(
+            "SELECT id, name FROM people WHERE badge_hash = $1 AND active FOR NO KEY UPDATE",
+            [badge],
+            read,
+        )?,
+        (None, Some(id)) => {
+            session.require(Right::ManagePeople)?;
+            db.query_opt(
+                "SELECT id, name FROM people WHERE id = $1 AND active FOR NO KEY UPDATE",
+                [id],
+                read,
+            )?
+        }
+        _ => return Err(ApiError::invalid("invalid_request")),
+    };
+    known.ok_or_else(|| ApiError::invalid("unknown_badge"))
+}
+
 /// Somebody comes to work or leaves. Whoever leaves during the shop's working hours asks
 /// first, and has left at the time they asked once a manager agrees.
 pub async fn scan(
@@ -360,25 +388,7 @@ pub async fn scan(
         move |db, session| {
             session.require(Right::RecordAttendance)?;
             let shop = session.shop()?;
-            let known = match (&badge, input.person_id) {
-                (Some(badge), None) => db.query_opt(
-                    "SELECT id, name FROM people WHERE badge_hash = $1 AND active
-                 FOR NO KEY UPDATE",
-                    [badge],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )?,
-                (None, Some(id)) => {
-                    session.require(Right::ManagePeople)?;
-                    db.query_opt(
-                        "SELECT id, name FROM people WHERE id = $1 AND active FOR NO KEY UPDATE",
-                        [id],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )?
-                }
-                _ => return Err(ApiError::invalid("invalid_request")),
-            };
-            let (person, name): (i64, String) =
-                known.ok_or_else(|| ApiError::invalid("unknown_badge"))?;
+            let (person, name) = scanned(db, session, badge.as_deref(), input.person_id)?;
             // The day is read once the person is locked, because midnight can pass meanwhile.
             let now = clock::now();
             let date = clock::text(clock::today());
@@ -684,7 +694,7 @@ pub async fn add_absences(
 
 #[derive(Deserialize)]
 pub struct When {
-    shop_id: Option<i64>,
+    pub shop_id: Option<i64>,
     date: Option<String>,
     from: Option<String>,
     to: Option<String>,
@@ -692,7 +702,7 @@ pub struct When {
 
 impl When {
     /// The days from `from` to `to`, by default this month so far.
-    fn range(&self) -> ApiResult<(String, String)> {
+    pub fn range(&self) -> ApiResult<(String, String)> {
         let today = clock::today();
         let to = checked_date(self.to.as_deref(), clock::text(today))?;
         let from = checked_date(self.from.as_deref(), format!("{}-01", &to[..7]))?;
