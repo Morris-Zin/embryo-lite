@@ -90,10 +90,22 @@ const RECEIPTS: Kind = Kind {
     table: "receipts",
     select: "SELECT v.id, v.number, v.business_date AS date, v.sale_id,
         s.number AS sale_number, c.name AS customer, v.amount_cents,
-        m.name AS method, v.voided, u.username AS entered_by
+        m.name AS method, v.voided, u.username AS entered_by,
+        (SELECT JSON_AGG(JSON_BUILD_OBJECT('sale_id', o.id, 'number', o.number,
+                    'amount_cents', p.amount_cents) ORDER BY o.business_date, o.id)
+         FROM receipt_parts p JOIN sales o ON o.id = p.sale_id WHERE p.receipt_id = v.id) AS sales
     FROM receipts v JOIN users u ON u.id = v.user_id JOIN payment_methods m ON m.id = v.method_id
-        JOIN sales s ON s.id = v.sale_id LEFT JOIN customers c ON c.id = s.customer_id",
-    searched: &["v.number", "s.number", "c.search_text", "c.phone"],
+        LEFT JOIN sales s ON s.id = v.sale_id
+        LEFT JOIN customers c ON c.id = COALESCE(v.customer_id, s.customer_id)",
+    searched: &[
+        "v.number",
+        "s.number",
+        "c.search_text",
+        "c.phone",
+        "CASE WHEN v.sale_id IS NULL THEN
+             (SELECT STRING_AGG(o.number, '/') FROM receipt_shares p JOIN sales o ON o.id = p.sale_id
+              WHERE p.receipt_id = v.id) END",
+    ],
     total: None,
     owed: None,
     shows_costs: false,
@@ -161,6 +173,7 @@ pub fn object(row: &Row) -> db::Result<Value> {
     for (index, (name, ty)) in row.columns().enumerate() {
         let value = match *ty {
             Type::BOOL => json!(row.get::<Option<bool>>(index)?),
+            Type::JSON => row.get::<Option<Value>>(index)?.unwrap_or(Value::Null),
             Type::INT4 | Type::INT8 | Type::NUMERIC => json!(row.get::<Option<i64>>(index)?),
             _ => json!(row.get::<Option<String>>(index)?),
         };
@@ -437,6 +450,15 @@ pub async fn show_return(
                  WHERE l.return_id = $1 ORDER BY l.id",
                 id,
             )?;
+            if session.may(Right::CollectDebts) {
+                voucher["credits"] = lines(
+                    db,
+                    "SELECT s.id AS sale_id, s.number, s.business_date AS date, c.amount_cents
+                     FROM sale_credits c JOIN sales s ON s.id = c.sale_id
+                     WHERE c.return_id = $1 ORDER BY s.business_date, s.id",
+                    id,
+                )?;
+            }
             Ok(Json(voucher))
         })
         .await

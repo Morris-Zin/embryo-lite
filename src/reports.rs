@@ -329,8 +329,8 @@ fn earnings(
         "SELECT v.id, v.number, v.business_date AS date, v.created_at, v.shop_id, v.shop,
                 c.name AS customer, u.username AS entered_by, v.remark,
                 v.total_cents + v.discount_cents AS subtotal_cents, v.discount_cents, v.total_cents,
-                v.returned_cents, v.paid_cents,
-                v.total_cents - v.returned_cents - v.paid_cents AS due_cents
+                v.returned_cents, v.paid_cents, v.credited_cents,
+                v.total_cents - v.paid_cents - v.credited_cents AS due_cents
          FROM (SELECT s.*, h.name AS shop FROM shops h CROSS JOIN LATERAL (
                    SELECT * FROM sales
                    WHERE shop_id = h.id AND business_date >= $2
@@ -387,9 +387,9 @@ pub async fn debts(State(app): State<App>, session: Session) -> ApiResult<Json<V
                             s.vouchers, s.oldest, s.due_cents
                      FROM (SELECT customer_id, shop_id, COUNT(*) AS vouchers,
                                   MIN(business_date) AS oldest,
-                                  SUM(total_cents - returned_cents - paid_cents) AS due_cents
+                                  SUM(total_cents - paid_cents - credited_cents) AS due_cents
                            FROM sales
-                           WHERE paid_cents < total_cents - returned_cents
+                           WHERE paid_cents + credited_cents < total_cents
                               AND ($1::BIGINT IS NULL OR shop_id = $1)
                            GROUP BY customer_id, shop_id) s
                      JOIN customers c ON c.id = s.customer_id JOIN shops h ON h.id = s.shop_id

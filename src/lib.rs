@@ -12,6 +12,7 @@ mod connect;
 mod copies;
 mod costs;
 mod db;
+mod debts;
 mod error;
 mod guesses;
 mod history;
@@ -29,6 +30,7 @@ mod parties;
 mod people;
 pub mod photo_copies;
 mod photos;
+mod price_list;
 mod products;
 #[cfg(kani)]
 mod proofs;
@@ -270,6 +272,14 @@ fn masters() -> Router<App> {
             "/products/{id}/prices",
             get(products::price_history).put(products::change_prices),
         )
+        .route("/price-list", get(price_list::list))
+        .route("/price-list/typed", post(price_list::typed))
+        .route("/price-list/preview", post(price_list::preview))
+        .route("/price-list/changes", post(price_list::change))
+        .route(
+            "/price-list/copies",
+            get(price_list::copies).post(price_list::keep_copy),
+        )
         .route("/products/{id}/link", put(links::update))
         .route("/products/{id}/recent-sales", get(sales::recent_of_product))
         .route("/products/{id}/stock", get(products::stock_everywhere))
@@ -295,7 +305,10 @@ fn selling() -> Router<App> {
         .route("/sales/{id}", get(sales::show))
         .route("/sales/by-number/{number}", get(sales::find_for_return))
         .route("/sales/{id}/receipts", post(sales::pay))
-        .route("/customers/{id}/unpaid", get(sales::unpaid))
+        .route("/customers/{id}/unpaid", get(debts::unpaid))
+        .route("/customers/{id}/due", get(debts::due))
+        .route("/customers/{id}/receipts", post(debts::pay))
+        .route("/customers/{id}/products/{product}", get(debts::bought))
         .route("/offline-pass", post(offline::pass))
         .route("/offline-sales", get(offline::list).post(offline::record))
         .route("/offline-sales/{id}/seen", post(offline::seen))

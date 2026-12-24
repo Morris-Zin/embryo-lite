@@ -604,6 +604,7 @@ fn routes(world: &World) -> Vec<Line> {
     let product_change = json!({ "code": "CUP", "barcode": null, "name": "Cup", "brand": null,
         "group": null, "subgroup": null, "sale_unit": "pcs", "purchase_unit": "pcs",
         "units_per_purchase_unit": 1, "photo_url": null, "active": true });
+    let raise = json!({ "all": true, "levels": [1], "add_cents": 100, "seen": "an old mark" });
     let shop = json!({ "code": "D", "name": "Shop D" });
     let shop_change = json!({ "code": "C", "name": "Shop C", "history_days": 4,
         "default_price_level": 1, "scan_asks_qty": true, "sell_without_stock": false,
@@ -736,6 +737,49 @@ fn routes(world: &World) -> Vec<Line> {
             json!({ "2": 901 }),
         ),
         (
+            "GET",
+            "/price-list",
+            Staff(&["can_change_prices"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/price-list/typed",
+            Staff(&["can_change_prices"]),
+            "",
+            json!({ "prices": [{ "product_id": 1, "level": 4, "seen_cents": null,
+                                 "price_cents": null }] }),
+        ),
+        (
+            "POST",
+            "/price-list/preview",
+            Staff(&["can_change_prices", "can_change_many_prices"]),
+            "",
+            raise.clone(),
+        ),
+        (
+            "POST",
+            "/price-list/changes",
+            Staff(&["can_change_prices", "can_change_many_prices"]),
+            "",
+            raise,
+        ),
+        (
+            "GET",
+            "/price-list/copies",
+            Staff(&["can_change_prices", "can_change_many_prices"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/price-list/copies",
+            Staff(&["can_change_prices", "can_change_many_prices"]),
+            "",
+            json!({ "name": "Before the new year" }),
+        ),
+        (
             "PUT",
             "/products/{id}/link",
             Staff(&["can_change_prices"]),
@@ -850,6 +894,27 @@ fn routes(world: &World) -> Vec<Line> {
             "/customers/{id}/unpaid",
             Staff(&["can_collect_debts"]),
             "/customers/1/unpaid",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/customers/{id}/receipts",
+            Staff(&["can_collect_debts"]),
+            "/customers/1/receipts",
+            json!({ "amount_cents": 1 }),
+        ),
+        (
+            "GET",
+            "/customers/{id}/due",
+            Staff(&["can_take_returns"]),
+            "/customers/1/due",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/customers/{id}/products/{product}",
+            Staff(&["can_take_returns"]),
+            "/customers/1/products/1",
             null.clone(),
         ),
         (
@@ -1635,9 +1700,14 @@ fn questions() -> Vec<(&'static str, String, Value)> {
     ];
     let mut asked = Vec::new();
     for (method, route) in real_routes() {
-        // Looking for a sale by its number, and at what a customer owes, may show a little of
-        // what others sold. tests/api.rs checks how much, and that it is limited.
-        let limited = ["/sales/by-number/{number}", "/customers/{id}/unpaid"];
+        // Looking for a sale by its number, and at what a customer owes or bought, may show a
+        // little of what others sold. tests/api.rs checks how much, and that it is limited.
+        let limited = [
+            "/sales/by-number/{number}",
+            "/customers/{id}/unpaid",
+            "/customers/{id}/due",
+            "/customers/{id}/products/{product}",
+        ];
         if method != "GET" || limited.contains(&route.as_str()) {
             continue;
         }
@@ -1864,6 +1934,8 @@ const WITHOUT_KEY: &[(&str, &str, &str)] = &[
     ("POST", "/parties/{kind}", UNIQUE),
     ("POST", "/payment-methods", UNIQUE),
     ("POST", "/people/{id}/badge", NEWEST),
+    ("POST", "/price-list/preview", NO_RECORD),
+    ("POST", "/price-list/typed", SAME),
     ("POST", "/products", UNIQUE),
     ("POST", "/purchases/preview", NO_RECORD),
     ("POST", "/shops", UNIQUE),
@@ -1907,6 +1979,8 @@ const NOT_IN_THE_LAB: &[(&str, &str, &str)] = &[
     ("POST", "/people", ONE_ROW),
     ("POST", "/parties/{kind}", ONE_ROW),
     ("POST", "/payment-methods", ONE_ROW),
+    ("POST", "/price-list/copies", ONE_ROW),
+    ("POST", "/price-list/preview", NO_RECORD),
     ("POST", "/products", ONE_ROW),
     ("POST", "/shops", ONE_ROW),
     ("POST", "/staff", ONE_ROW),

@@ -135,6 +135,17 @@ async fn one_payment_is_not_written_down_by_two_people() {
     )
     .await;
 
+    let due = shops.look("/customers/2/due").await["due_cents"].clone();
+    let body = json!({ "amount_cents": 700, "seen_due_cents": due });
+    second_must_look_again(
+        &mut shops,
+        ("POST", "/customers/2/receipts"),
+        body,
+        "seen_due_cents",
+        "due_changed",
+    )
+    .await;
+
     let unpaid = shops.look("/suppliers/1/unpaid").await;
     let purchase = unpaid.as_array().unwrap().iter();
     let mut purchase = purchase.filter(|row| row["id"] == ids.debt_purchase);

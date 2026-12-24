@@ -43,6 +43,8 @@ export type Voucher = {
   discount_cents: number
   total_cents: number
   returned_cents: number
+  /** What the customer's returns took off this voucher. */
+  credited_cents: number
   due_cents: number
   cost_cents: number
   gross_profit_cents: number
