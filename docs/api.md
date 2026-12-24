@@ -43,7 +43,7 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `discount_too_large` | A discount above the amount, or on free goods | `product_id`, if it is a line |
 | `product_off_sale` | | `product_id` |
 | `credit_needs_customer` | Money is due but no customer is named | |
-| `paid_more_than_due` | | `due_cents`, unless it is someone else's sale |
+| `paid_more_than_due` | Also for payments to suppliers | `due_cents`, unless it is someone else's sale |
 | `returned_more_than_sold` | | `sale_line_id`, `returnable`, unless it is someone else's sale |
 | `customer_has_unpaid_sales` | A return without its sale, while money is owed | |
 | `cost_unknown` | A return without its sale, of goods that never had a cost | `product_id` |
@@ -55,11 +55,12 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `product_repeated` | One product on two transfer lines | `product_id` |
 | `goods_already_used` | A voided purchase's goods are gone, or their code was linked since | `product_id`, `on_hand`, `needed` |
 | `already_voided` | | |
-| `too_late` | Staff replacing a purchase from an earlier day | |
+| `too_late` | The voucher is too old for this person to replace or void | |
+| `more_than_waiting` | Deciding about more broken goods than are left | `left_qty` |
 | `reason_required` | A void or a replacement without a reason | |
 | `parked_gone` | The parked voucher was already saved or deleted | |
 | `too_many_parked` | 100 vouchers are parked already | |
-| `too_many_lookups` | Within an hour, 30 looks at other people's sales: by number, by a customer's unpaid sales, or by a refused return or payment | |
+| `too_many_lookups` | Within an hour, 30 looks at sales of other people or other shops: by number, by a customer's unpaid sales, or by a refused return or payment | |
 | `invalid_link`, `link_too_deep` | A code linked to itself, or to or from another packing code | |
 | `goods_on_the_way` | A code to be linked is in an unfinished transfer | `product_id` |
 | `price_follows_base` | A price set on a packing code | `product_id` |
@@ -87,7 +88,7 @@ A refused request does not use up its key. A key that was used for different con
 | `POST /sales/{id}/receipts` **key** | `{"amount_cents"}`, for money paid later |
 | `GET /customers/{id}/unpaid` | What this customer still owes this shop |
 | `GET /receipts` | List |
-| `POST /receipts/{id}/void` **key** | Owner. `{"reason"}` |
+| `POST /receipts/{id}/void` **key** | `{"reason"}`. See [Undoing](#undoing-a-voucher) |
 
 ```json
 {
@@ -99,7 +100,7 @@ A refused request does not use up its key. A key that was used for different con
 }
 ```
 
-- The price comes from `price_level` on the line, then on the sale, then the shop's default.
+- The price comes from `price_level` on the line, then on the sale, then the customer where the shop has `uses_customer_prices` and the product has a price at that level, then the shop's default. Send the number the screen shows.
 - A line can carry `unit_price_cents` instead. It must be one of the product's listed prices, unless the person has `can_type_prices`.
 - `paid_cents` plus `due_cents` must equal the total the server calculates. If not, the reply is `total_changed` with the right total. This stops a price change from becoming a debt nobody noticed. Leave out `due_cents` for a fully paid sale.
 - `discount_cents` on a line comes off that line, and on the sale off the whole voucher. `"foc": true` gives a line away: its amount is 0 and it needs no price. Both need `can_discount`.
@@ -111,6 +112,7 @@ A refused request does not use up its key. A key that was used for different con
 - In `GET /sales/{id}`, `due_cents` is what is owed now and `paid_cents` is the money kept after refunds. Each line has an `id`, which returns need, a `returned_qty`, and the product's `group` and `subgroup`.
 - A line's `price_level` is `null` when the price was typed and is not the price of the chosen number, and for sales made before this was recorded.
 - Sales have `sold_by`, the username, or `null` when a return finds someone else's sale, and `customer_phone`, in the list too. Purchases have `supplier_phone`, and `group` and `subgroup` on each line.
+- A shop with `takes_all_payments` can take money for any shop's sales, and its `unpaid` lists them all with `shop_id` and `shop`. The money counts in the shop that took it.
 - `POST /sales/{id}/receipts` returns the receipt's `number` and what is still due.
 
 ### Selling below zero
@@ -143,7 +145,7 @@ A parked voucher holds no stock and has no number. Send its id as `parked_id` wh
 | `GET /sales/by-number/{number}` | Finds the sale printed on a customer's receipt |
 
 ```json
-{ "sale_id": 90, "lines": [{ "sale_line_id": 301, "qty": 1 }] }
+{ "sale_id": 90, "lines": [{ "sale_line_id": 301, "qty": 1 }, { "sale_line_id": 301, "qty": 2, "broken": true }] }
 ```
 
 ```json
@@ -153,8 +155,27 @@ A parked voucher holds no stock and has no number. Send its id as `parked_id` wh
 - Use the first form whenever the sale is known. It uses the original price and refuses more than was sold.
 - Returning `qty` pays back `floor(net * (returned + qty) / sold) - floor(net * returned / sold)`, where `net` is `amount_cents - voucher_discount_cents`.
 - A return first lowers what the customer still owes. `refund_cents` in the reply is the cash to hand back.
+- `broken` works in both forms. See [Broken goods](#broken-goods).
 - `can_take_old_returns` is needed for a sale outside the shop's history, and for the second form.
 - The second form is refused while the customer owes money to the shop.
+
+### Broken goods
+
+The customer gets the usual refund for a line with `broken`, but the goods do not go into stock. The shop that sold them loses what they cost, on that day.
+
+| Route | Body |
+|---|---|
+| `GET /broken` | What still waits, newest first. With `can_check_broken` for every shop or one `shop_id`, otherwise what the caller took back |
+| `POST /broken/{id}/check` **key** | `{"qty", "outcome", "note"}`. Needs `can_check_broken` |
+| `GET /broken/checked` | What was decided, between `from` and `to`. `cost_cents` needs `can_see_costs`. The owner also sees `taken_by` and `checked_by` |
+
+| `outcome` | What happens |
+|---|---|
+| `damaged` | Received and broken. It stays a loss |
+| `good` | Nothing was wrong. It joins the stock of the shop the caller signed in to, and its cost is booked there as a stock count change |
+| `missing` | Owner. It never arrived |
+
+A line can be decided in parts. `left_qty` is what still waits. Both lists take `before_id`.
 
 ## Products
 
@@ -164,7 +185,7 @@ A parked voucher holds no stock and has no number. Send its id as `parked_id` wh
 | `GET /products?ids=1,2,3` | Up to 500 products by number, in that order. Numbers that do not exist are left out. Good for opening a voucher again |
 | `GET /products?...&stock=all` | Adds `stock` to each product: what `GET /products/{id}/stock` returns |
 | `GET /products/{id}` | One product |
-| `POST /products` | `code`, `barcode`, `name`, `brand`, `group`, `subgroup`, `sale_unit`, `purchase_unit`, `units_per_purchase_unit`, `prices`, `active` |
+| `POST /products` | `code`, `barcode`, `name`, `brand`, `group`, `subgroup`, `sale_unit`, `purchase_unit`, `units_per_purchase_unit`, `photo_url`, `prices`, `active` |
 | `PUT /products/{id}` | The same fields, all given. `null` empties one. Only `prices` can be left out. Needs `can_change_prices` |
 | `PUT /products/{id}/prices` | `{"1": 50000, "4": null}`. Only the levels given change. `null` or `0` removes one. Needs `can_change_prices` |
 | `GET /products/{id}/prices` | Owner. Who changed which price, and when |
@@ -173,6 +194,8 @@ A parked voucher holds no stock and has no number. Send its id as `parked_id` wh
 | `POST /stock-adjustments` **key** | Owner. `shop_id`, `product_id`, `reason`, `qty_change`, `unit_cost_cents` |
 
 A product has the fields above plus `id`, `prices` such as `{"1": 50000}`, and `stock_here` for the caller's shop.
+
+`photo_url` is an `https://` address. The server does not store pictures.
 
 Search looks in the name, code and brand. Every word must be there, in any order. Spaces, letter case, and Burmese or Latin digits make no difference. Only people with `can_change_prices` find products that are off sale by name.
 
@@ -197,8 +220,10 @@ Do not sell a result with `"active": false`: it is off sale. Do not pick a resul
 | Route | Body |
 |---|---|
 | `GET /parties/customers?q=` | Searches names, or phones when `q` has no letters |
-| `POST /parties/customers` | `name`, `phone`, `address`, `allow_duplicate` |
-| `PUT /parties/customers/{id}` | `name`, `phone` and `address`, all given |
+| `POST /parties/customers` | `name`, `phone`, `address`, `price_level`, `allow_duplicate` |
+| `PUT /parties/customers/{id}` | `name`, `phone` and `address`, all given. `price_level` stays as it is if left out |
+
+A customer's `price_level` is the price number they usually pay, or `null`. Changing it needs `can_change_prices`. Suppliers have none.
 
 Use `/parties/suppliers` for suppliers. Suppliers need `can_purchase`, and adding or changing customers needs `can_add_customers`. Searches return up to 30. A phone number already on file returns `possible_duplicate` with the matches. Send `"allow_duplicate": true` only after staff have looked at them.
 
@@ -207,9 +232,13 @@ Use `/parties/suppliers` for suppliers. Suppliers need `can_purchase`, and addin
 | Route | Body |
 |---|---|
 | `POST /purchases/preview` | Shows costs beside current prices. Saves nothing |
-| `POST /purchases` **key** | `supplier_id`, `lines`, `discount_cents`, `freight_cents`, `remark`, `parked_id`, `replaces_id` with `reason` |
+| `POST /purchases` **key** | `supplier_id`, `lines`, `discount_cents`, `freight_cents`, `paid_cents`, `remark`, `parked_id`, `replaces_id` with `reason` |
 | `GET /purchases`, `GET /purchases/{id}` | |
-| `POST /purchases/{id}/void` **key** | Owner. `{"reason"}` |
+| `POST /purchases/{id}/void` **key** | `{"reason"}`. See [Undoing](#undoing-a-voucher) |
+| `POST /purchases/{id}/payments` **key** | `{"amount_cents"}`, for money paid later. Needs `can_pay_suppliers` |
+| `GET /suppliers/{id}/unpaid` | The purchases this shop still owes for. Needs `can_pay_suppliers` |
+| `GET /supplier-payments` | List |
+| `POST /supplier-payments/{id}/void` **key** | `{"reason"}` |
 
 ```json
 {
@@ -223,6 +252,7 @@ Use `/parties/suppliers` for suppliers. Suppliers need `can_purchase`, and addin
 ```
 
 - `qty` and `unit_price_cents` are per purchase unit, such as a box. Stock rises by `qty` times `units_per_purchase_unit`.
+- `paid_cents` is what the supplier got now. Left out, the goods are fully paid. The rest shows as `due_cents`. Transport is never owed to the supplier.
 - Transport is shared by stock quantity. To share it by hand, put `freight_cents` on every line. The lines must add up to the voucher's `freight_cents`.
 - `new_prices` changes only the levels it names. Leave it out to keep every price.
 - `discount_cents` and `foc` work as on sales, and need no right. They lower the cost. Paid and free goods of one product come in together at one cost.
@@ -233,9 +263,19 @@ Use `/parties/suppliers` for suppliers. Suppliers need `can_purchase`, and addin
 
 ### Correcting a purchase
 
-Post the right one with `replaces_id` and a `reason`. The server saves it and voids the old one together. With `can_correct_purchases`, staff can replace their own purchase until midnight. After that the answer is `too_late`, and only the owner can.
+Post the right one with `replaces_id` and a `reason`. The server saves it and voids the old one together. With `can_correct_purchases`, staff can replace their own purchase until midnight. After that the answer is `too_late`. With `can_fix_recent_vouchers` they can replace anyone's from today and the three days before. The owner can replace any.
+
+The new purchase takes over the payments, on the days they were made. Left out, `paid_cents` is the same amount, or all of the goods if the old one was fully paid. A larger amount adds a payment today. A smaller one comes off the newest payments, and needs `can_pay_suppliers` if someone else made them.
+
+### Undoing a voucher
+
+Purchases, expenses, receipts and payments to suppliers can be voided. The owner can void any. Someone with `can_fix_recent_vouchers` can void those of their shop from today and the three days before. A purchase counts as old as its oldest payment. A sale is undone with a return.
+
+`GET /voids` shows the owner everything that was undone, newest first: `kind`, `number`, `date`, `amount_cents`, `entered_by`, `voided_by`, `reason` and `voided_at`. It takes `shop_id` and `before_id`.
 
 ### Undoing a wrong purchase
+
+This also voids its payments.
 
 Voiding a purchase works even after some of its goods were sold, returned or sent to another shop. The server works out what every shop's stock and sales would have cost without it. Goods that only the wrong purchase explains then count as sold before they were entered, as in [Selling below zero](#selling-below-zero). The difference is booked today as `cost_corrections_cents`, in the shop that gained or lost it.
 
@@ -283,12 +323,13 @@ For the owner, `GET /products/{id}/stock` also has `on_the_way_qty` per shop.
 |---|---|
 | `POST /expenses` **key** | `category`, `note`, `amount_cents` |
 | `GET /expenses` | |
-| `POST /expenses/{id}/void` **key** | Owner. `{"reason"}` |
+| `POST /expenses/{id}/void` **key** | `{"reason"}` |
 | `GET /reports/today` | Needs `can_see_totals`. Sales, returns, money received and money due for one shop |
 | `GET /reports/profit?from=&to=&shop_id=` | Needs `can_see_profit`. Profit per shop. Staff only get their own |
+| `GET /reports/supplier-debts` | Needs `can_pay_suppliers`. What each shop owes each supplier. Staff only get their own shop |
 | `GET /reports/debts` | Needs `can_see_profit`. Who owes what, to which shop. Staff only get their own |
 
-Today's report has `vouchers`, `sales_cents`, `returns_cents`, `net_sales_cents`, `received_cents`, `refunded_cents`, `net_received_cents`, `due_from_today_cents` and `expenses_cents`. Expenses are not taken off `net_received_cents`, so cash in the drawer is one minus the other if everything was paid in cash.
+Today's report has `vouchers`, `sales_cents`, `returns_cents`, `net_sales_cents`, `received_cents`, `refunded_cents`, `net_received_cents`, `due_from_today_cents` and `expenses_cents`. `paid_to_suppliers_cents` is money that went to suppliers. Neither is taken off `net_received_cents`. If everything was paid in cash, the drawer holds what was received minus both.
 
 The profit report has one row per shop in `shops`:
 
@@ -302,6 +343,7 @@ The profit report has one row per shop in `shops`:
 | `cost_corrections_cents` | Value gained or lost by undoing wrong purchases, and by goods sold before they were entered |
 | `net_profit_cents` | Gross profit, minus expenses, plus the two lines above |
 | `net_received_cents` | Money received minus refunds |
+| `paid_to_suppliers_cents` | Money that went to suppliers. It is not a cost: the goods are |
 
 The debts report has one row per customer and shop, with `vouchers`, `oldest` and `due_cents`.
 
@@ -315,11 +357,11 @@ These are for the owner, except `GET /shops`.
 
 | Route | Body |
 |---|---|
-| `GET /shops`, `POST /shops`, `PUT /shops/{id}` | `code`, `name`, `history_days`, `default_price_level`, `scan_asks_qty`, `sell_without_stock` |
+| `GET /shops`, `POST /shops`, `PUT /shops/{id}` | `code`, `name`, `history_days`, `default_price_level`, `scan_asks_qty`, `sell_without_stock`, `takes_all_payments`, `uses_customer_prices` |
 | `GET /staff`, `POST /staff` | `username`, `password`, `shop_ids`, and the rights below |
 | `PUT /staff` | `user_id`, `shop_ids`, `active`, and all the rights |
 
-`scan_asks_qty` tells the till what a scan does: `true` asks for the quantity, `false` adds one at once. New shops start with `true`, and so does `sell_without_stock`. `PUT` needs every field.
+`scan_asks_qty` tells the till what a scan does: `true` asks for the quantity, `false` adds one at once. New shops start with `true`, and so does `sell_without_stock`. The last two start with `false`. `PUT` needs every field.
 
 `history_days` is how many business days of vouchers staff can see. `1` means today only, and `4` means today and the three days before. A shop's `code` starts its voucher numbers and cannot change after the first one.
 
@@ -339,9 +381,12 @@ These are for the owner, except `GET /shops`.
 | `can_take_old_returns` | Off | Returns without a voucher, or from an older sale |
 | `can_see_all_vouchers` | Off | Vouchers made by others in the shop. Purchases also need `can_see_costs` |
 | `can_see_costs` | Off | What goods cost |
-| `can_see_other_shops_stock` | Off | Stock in every shop |
+| `can_see_other_shops_stock` | On | Stock in every shop |
 | `can_see_totals` | Off | Today's report of their shop |
 | `can_see_profit` | Off | The profit and debts reports of their shop |
+| `can_check_broken` | Off | Seeing the broken goods of every shop and deciding about them |
+| `can_pay_suppliers` | Off | Seeing what their shop owes suppliers, and paying it |
+| `can_fix_recent_vouchers` | Off | Replacing or voiding anyone's vouchers in their shop from today and the three days before. To find them in the lists they also need `can_see_all_vouchers` and `can_see_costs` |
 
 A route whose right is missing answers `forbidden` with the right's name. The owner has all of them, and only the owner sees accounts. Rights left out for a new account take the values above.
 
@@ -349,7 +394,7 @@ Dates always come from the server. Nobody can post or change a voucher for anoth
 
 ## Lists
 
-`GET /sales`, `/receipts`, `/returns`, `/purchases`, `/expenses` and `/transfers` take `from`, `to`, `shop_id` and `before_id`. Without dates they show today. Staff see only what they entered themselves, within the shop's `history_days`, unless they have `can_see_all_vouchers`. They return up to 100 rows, newest first. For the next page, send the last row's `id` as `before_id`.
+`GET /sales`, `/receipts`, `/returns`, `/purchases`, `/supplier-payments`, `/expenses` and `/transfers` take `from`, `to`, `shop_id` and `before_id`. Without dates they show today. Staff see only what they entered themselves, within the shop's `history_days`, unless they have `can_see_all_vouchers`. They return up to 100 rows, newest first. For the next page, send the last row's `id` as `before_id`.
 
 ## CSV files
 
@@ -357,6 +402,6 @@ The first row must hold these exact column names. Columns can be in any order. A
 
 | File | Needed | Optional |
 |---|---|---|
-| products | `code`, `name`, `sale_unit` | `barcode`, `brand`, `group`, `subgroup`, `purchase_unit`, `units_per_purchase_unit`, `price1` to `price5`, or `pack_of` with `pack_units` |
+| products | `code`, `name`, `sale_unit` | `barcode`, `brand`, `group`, `subgroup`, `purchase_unit`, `units_per_purchase_unit`, `photo_url`, `price1` to `price5`, or `pack_of` with `pack_units` |
 | customers, suppliers | `name`, `phone` | `address` |
 | stock | `code`, `qty`, `unit_cost` | |

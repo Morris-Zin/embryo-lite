@@ -1,5 +1,6 @@
 pub mod admin;
 mod auth;
+mod broken;
 mod catalog;
 mod clock;
 mod costs;
@@ -17,6 +18,7 @@ mod purchases;
 mod reports;
 mod rights;
 mod sales;
+mod suppliers;
 mod text;
 mod transfers;
 mod voids;
@@ -133,6 +135,9 @@ fn selling() -> Router<App> {
         .route("/receipts/{id}/void", post(voids::receipt))
         .route("/returns", get(history::returns).post(sales::give_back))
         .route("/returns/{id}", get(history::show_return))
+        .route("/broken", get(broken::waiting))
+        .route("/broken/checked", get(broken::checked))
+        .route("/broken/{id}/check", post(broken::check))
 }
 
 fn set_aside() -> Router<App> {
@@ -150,6 +155,13 @@ fn buying() -> Router<App> {
         .route("/purchases/preview", post(purchases::preview))
         .route("/purchases/{id}", get(history::show_purchase))
         .route("/purchases/{id}/void", post(voids::purchase))
+        .route("/purchases/{id}/payments", post(suppliers::pay))
+        .route("/suppliers/{id}/unpaid", get(suppliers::unpaid))
+        .route("/supplier-payments", get(history::supplier_payments))
+        .route(
+            "/supplier-payments/{id}/void",
+            post(voids::supplier_payment),
+        )
 }
 
 fn money_out_and_reports() -> Router<App> {
@@ -159,7 +171,9 @@ fn money_out_and_reports() -> Router<App> {
             get(history::expenses).post(reports::add_expense),
         )
         .route("/expenses/{id}/void", post(voids::expense))
+        .route("/voids", get(voids::list))
         .route("/reports/today", get(reports::today))
         .route("/reports/profit", get(reports::profit))
         .route("/reports/debts", get(reports::debts))
+        .route("/reports/supplier-debts", get(suppliers::debts))
 }

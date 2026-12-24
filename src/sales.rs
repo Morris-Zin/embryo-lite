@@ -121,9 +121,16 @@ fn post_sale(db: &Connection, session: &Session, input: NewSale) -> ApiResult<Va
     let shop = session.shop()?;
     check_lines(&input.lines)?;
     session.require(Right::Sell)?;
-    let (default_level, below_zero): (i64, bool) = db
-        .prepare_cached("SELECT default_price_level, sell_without_stock FROM shops WHERE id = ?1")?
-        .query_row([shop], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let (customer_level, shop_level, below_zero): (Option<i64>, i64, bool) = db
+        .prepare_cached(
+            "SELECT (SELECT c.price_level FROM customers c
+                     WHERE c.id = ?2 AND s.uses_customer_prices),
+                    s.default_price_level, s.sell_without_stock
+             FROM shops s WHERE s.id = ?1",
+        )?
+        .query_row(params![shop, input.customer_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
     parked::finish(db, session, parked::Kind::Sale, input.parked_id)?;
     let remark = optional(input.remark.as_deref(), 500)?;
 
@@ -146,11 +153,17 @@ fn post_sale(db: &Connection, session: &Session, input: NewSale) -> ApiResult<Va
             return Err(ApiError::conflict("not_enough_stock")
                 .with(json!({ "product_id": product, "on_hand": held.div_euclid(holder.units) })));
         }
-        let level = line
+        let mut level = line
             .price_level
             .or(input.price_level)
-            .unwrap_or(default_level);
-        let list_price = products::price_at(db, product, level)?;
+            .or(customer_level)
+            .unwrap_or(shop_level);
+        let mut list_price = products::price_at(db, product, level)?;
+        if list_price.is_none() && line.price_level.or(input.price_level).is_none() {
+            // Not every product has a price at the customer's level.
+            level = shop_level;
+            list_price = products::price_at(db, product, level)?;
+        }
         // Free goods need no price. One that is known is still shown on the voucher.
         let free = line.foc.then_some(0);
         let unit_price = line
@@ -298,12 +311,13 @@ struct Sale {
     discount: i64,
     remark: Option<String>,
     user_id: i64,
+    shop_id: i64,
 }
 
 impl Sale {
     const SELECT: &str = "SELECT s.id, s.number, s.customer_id, c.name, s.business_date,
                                  s.total_cents, s.returned_cents, s.paid_cents, c.phone, u.username, s.discount_cents,
-                                 s.remark, s.user_id
+                                 s.remark, s.user_id, s.shop_id
                           FROM sales s JOIN users u ON u.id = s.user_id LEFT JOIN customers c ON c.id = s.customer_id";
 
     fn from_row(row: &Row) -> rusqlite::Result<Self> {
@@ -321,6 +335,7 @@ impl Sale {
             discount: row.get(10)?,
             remark: row.get(11)?,
             user_id: row.get(12)?,
+            shop_id: row.get(13)?,
         })
     }
 
@@ -331,6 +346,7 @@ impl Sale {
     /// Whether someone else made it, and the caller may not see such vouchers.
     fn is_closed_to(&self, session: &Session) -> bool {
         only_own(session).is_some_and(|user| user != self.user_id)
+            || session.readable_shop(Some(self.shop_id)).is_err()
     }
 
     /// Refuses, and says why unless someone else's sale could be read from the reason.
@@ -386,6 +402,19 @@ impl Sale {
     /// A sale of the caller's own shop, however old.
     fn own(db: &Connection, session: &Session, id: i64) -> ApiResult<Self> {
         let sql = format!("{} WHERE s.id = ?1 AND s.shop_id = ?2", Self::SELECT);
+        db.prepare_cached(&sql)?
+            .query_row([id, session.shop()?], Self::from_row)
+            .optional()?
+            .ok_or_else(ApiError::not_found)
+    }
+
+    /// A sale that can be paid for in the caller's shop.
+    fn payable(db: &Connection, session: &Session, id: i64) -> ApiResult<Self> {
+        let sql = format!(
+            "{} WHERE s.id = ?1 AND (s.shop_id = ?2
+                 OR (SELECT takes_all_payments FROM shops WHERE id = ?2))",
+            Self::SELECT
+        );
         db.prepare_cached(&sql)?
             .query_row([id, session.shop()?], Self::from_row)
             .optional()?
@@ -553,20 +582,28 @@ pub async fn unpaid(
             let shop = session.shop()?;
             let others: bool = db
                 .prepare_cached(
-                    "SELECT 1 FROM sales WHERE customer_id = ?1 AND shop_id = ?2 AND user_id <> ?3
-                       AND paid_cents < total_cents - returned_cents",
+                    "SELECT 1 FROM sales WHERE customer_id = ?1 AND (user_id <> ?3 OR shop_id <> ?2 AND NOT ?4)
+                       AND paid_cents < total_cents - returned_cents
+                       AND (shop_id = ?2 OR (SELECT takes_all_payments FROM shops WHERE id = ?2))",
                 )?
-                .exists(params![customer, shop, only_own(&session)])?;
+                .exists(params![
+                    customer,
+                    shop,
+                    only_own(&session),
+                    session.is_owner()
+                ])?;
             if others {
                 // Going through all customers would show everyone's credit sales.
                 lookups.count(session.user_id)?;
             }
             let rows: Vec<Value> = db
                 .prepare_cached(
-                    "SELECT id, number, business_date AS date,
-                            total_cents - returned_cents - paid_cents AS due_cents
-                     FROM sales WHERE customer_id = ?1 AND shop_id = ?2
-                       AND paid_cents < total_cents - returned_cents ORDER BY id",
+                    "SELECT s.id, s.number, s.business_date AS date, s.shop_id, h.name AS shop,
+                            s.total_cents - s.returned_cents - s.paid_cents AS due_cents
+                     FROM sales s JOIN shops h ON h.id = s.shop_id
+                     WHERE s.customer_id = ?1 AND s.paid_cents < s.total_cents - s.returned_cents
+                       AND (s.shop_id = ?2 OR (SELECT takes_all_payments FROM shops WHERE id = ?2))
+                     ORDER BY s.id",
                 )?
                 .query_map([customer, shop], object)?
                 .collect::<Result<_, _>>()?;
@@ -627,7 +664,7 @@ pub async fn pay(
     let lookups = app.lookups.clone();
     post_once(&app, session, &headers, &route, body, move |db, session| {
         session.require(Right::CollectDebts)?;
-        let sale = Sale::own(db, session, id)?;
+        let sale = Sale::payable(db, session, id)?;
         if sale.is_closed_to(session) {
             lookups.check(session.user_id)?;
         }
@@ -671,6 +708,9 @@ enum NewReturn {
 struct LinkedLine {
     sale_line_id: i64,
     qty: i64,
+    /// Goes to the broken goods instead of back into stock.
+    #[serde(default)]
+    broken: bool,
 }
 
 #[derive(Deserialize)]
@@ -679,6 +719,8 @@ struct UnlinkedLine {
     product_id: i64,
     qty: i64,
     unit_price_cents: i64,
+    #[serde(default)]
+    broken: bool,
 }
 
 struct ReturnLine {
@@ -690,6 +732,7 @@ struct ReturnLine {
     amount: i64,
     /// Known for goods from a sale. Otherwise worked out as the goods go in.
     cost: Option<i64>,
+    broken: bool,
 }
 
 pub async fn give_back(
@@ -778,6 +821,7 @@ fn post_linked_return(
             },
             amount: part(amount),
             cost: Some(part(cost)),
+            broken: line.broken,
         });
     }
     let total = money::sum(returned.iter().map(|line| line.amount))?;
@@ -839,6 +883,7 @@ fn post_unlinked_return(
             holder,
             amount: money::times(money::check_cents(line.unit_price_cents)?, qty)?,
             cost: None,
+            broken: line.broken,
         });
     }
     let total = money::sum(returned.iter().map(|line| line.amount))?;
@@ -894,16 +939,20 @@ fn save_return(
     let mut costs = Vec::with_capacity(lines.len());
     for line in lines {
         let pieces = line.holder.pieces(line.qty)?;
+        // Broken goods stay part of what the sale cost, so the shop has lost their value.
         let cost = match line.cost {
+            _ if line.broken => 0,
             Some(cost) => cost,
             None => current_cost(db, shop, line.holder.id, pieces)?,
         };
         costs.push(cost);
-        products::stock_in(db, source, line.holder.id, pieces, cost)?;
+        if !line.broken {
+            products::stock_in(db, source, line.holder.id, pieces, cost)?;
+        }
         db.prepare_cached(
             "INSERT INTO sale_return_lines (return_id, sale_line_id, product_id, qty, amount_cents,
-                                            cost_cents, stock_product_id, units)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                                            cost_cents, stock_product_id, units, broken, broken_left)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9 * ?4)",
         )?
         .execute(params![
             id,
@@ -913,7 +962,8 @@ fn save_return(
             line.amount,
             cost,
             line.holder.stored(line.product),
-            line.holder.units
+            line.holder.units,
+            line.broken
         ])?;
     }
     db.execute(

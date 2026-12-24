@@ -1,7 +1,8 @@
-//! Owner-only undo for purchases, expenses and receipts. Sales are undone with a return.
+//! Undo for purchases, expenses, receipts and payments to suppliers, by the owner or, for a
+//! few days, by trusted staff. Sales are undone with a return.
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
@@ -12,8 +13,11 @@ use crate::auth::Session;
 use crate::clock;
 use crate::costs;
 use crate::error::{ApiError, ApiResult};
+use crate::history::{Filter, object};
 use crate::parties::required;
 use crate::products::{self, Source};
+use crate::rights::Right;
+use crate::suppliers;
 use crate::vouchers::{parse, post_once};
 
 #[derive(Deserialize)]
@@ -27,6 +31,7 @@ enum Kind {
     Purchase,
     Expense,
     Receipt,
+    SupplierPayment,
 }
 
 impl Kind {
@@ -35,6 +40,7 @@ impl Kind {
             Self::Purchase => "purchase",
             Self::Expense => "expense",
             Self::Receipt => "receipt",
+            Self::SupplierPayment => "supplier_payment",
         }
     }
 
@@ -43,6 +49,7 @@ impl Kind {
             Self::Purchase => "purchases",
             Self::Expense => "expenses",
             Self::Receipt => "receipts",
+            Self::SupplierPayment => "supplier_payments",
         }
     }
 }
@@ -77,6 +84,112 @@ pub async fn receipt(
     void(app.0, session, Kind::Receipt, id.0, &headers, body.0).await
 }
 
+pub async fn supplier_payment(
+    app: State<App>,
+    session: Session,
+    id: Path<i64>,
+    headers: HeaderMap,
+    body: Json<Value>,
+) -> ApiResult<Json<Value>> {
+    void(
+        app.0,
+        session,
+        Kind::SupplierPayment,
+        id.0,
+        &headers,
+        body.0,
+    )
+    .await
+}
+
+/// Trusted staff can fix vouchers from today and the three days before.
+pub fn check_recent(session: &Session, date: &str) -> ApiResult<()> {
+    match session.is_owner() || date >= clock::window_start(4).as_str() {
+        true => Ok(()),
+        false => Err(ApiError::conflict("too_late")),
+    }
+}
+
+/// A purchase is as old as its oldest payment, because both are undone together.
+pub fn check_recent_purchase(
+    db: &Connection,
+    session: &Session,
+    id: i64,
+    date: &str,
+) -> ApiResult<()> {
+    let oldest: Option<String> = db.query_row(
+        "SELECT MIN(business_date) FROM supplier_payments WHERE purchase_id = ?1 AND voided = 0",
+        [id],
+        |row| row.get(0),
+    )?;
+    check_recent(session, oldest.as_deref().unwrap_or(date))?;
+    check_recent(session, date)
+}
+
+/// The owner can undo a voucher of any shop and day.
+fn check_voidable(db: &Connection, session: &Session, kind: Kind, id: i64) -> ApiResult<()> {
+    session.require(Right::FixRecentVouchers)?;
+    if session.is_owner() {
+        return Ok(());
+    }
+    let (shop, date): (i64, String) = db
+        .query_row(
+            &format!(
+                "SELECT shop_id, business_date FROM {} WHERE id = ?1",
+                kind.table()
+            ),
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(ApiError::not_found)?;
+    if shop != session.shop()? {
+        return Err(ApiError::not_found());
+    }
+    match kind {
+        Kind::Purchase => check_recent_purchase(db, session, id, &date),
+        _ => check_recent(session, &date),
+    }
+}
+
+/// Everything that was undone, newest first, for the owner.
+pub async fn list(
+    State(app): State<App>,
+    session: Session,
+    Query(filter): Query<Filter>,
+) -> ApiResult<Json<Value>> {
+    session.require_owner()?;
+    app.db
+        .read(move |db| {
+            let rows: Vec<Value> = db
+                .prepare_cached(
+                    "SELECT v.id, v.kind, v.ref_id, d.number, d.business_date AS date, d.shop_id,
+                            d.amount_cents, e.username AS entered_by, u.username AS voided_by,
+                            v.reason, v.created_at AS voided_at
+                     FROM voids v JOIN users u ON u.id = v.user_id
+                     JOIN (SELECT 'purchase' AS kind, id, number, business_date, shop_id, user_id,
+                                  goods_cents AS amount_cents FROM purchases
+                           UNION ALL SELECT 'expense', id, number, business_date, shop_id, user_id,
+                                  amount_cents FROM expenses
+                           UNION ALL SELECT 'receipt', id, number, business_date, shop_id, user_id,
+                                  amount_cents FROM receipts
+                           UNION ALL SELECT 'supplier_payment', id, number, business_date, shop_id,
+                                  user_id, amount_cents FROM supplier_payments) d
+                         ON d.kind = v.kind AND d.id = v.ref_id
+                     JOIN users e ON e.id = d.user_id
+                     WHERE v.id < ?1 AND (?2 IS NULL OR d.shop_id = ?2)
+                     ORDER BY v.id DESC LIMIT 100",
+                )?
+                .query_map(
+                    params![filter.before_id.unwrap_or(i64::MAX), filter.shop_id],
+                    object,
+                )?
+                .collect::<Result<_, _>>()?;
+            Ok(Json(json!(rows)))
+        })
+        .await
+}
+
 async fn void(
     app: App,
     session: Session,
@@ -85,11 +198,12 @@ async fn void(
     headers: &HeaderMap,
     body: Value,
 ) -> ApiResult<Json<Value>> {
-    session.require_owner()?;
+    session.require(Right::FixRecentVouchers)?;
     let input: Void = parse(&body)?;
     let reason = required(&input.reason, "reason_required")?;
     let route = format!("void/{}/{id}", kind.name());
     post_once(&app, session, headers, &route, body, move |db, session| {
+        check_voidable(db, session, kind, id)?;
         undo(db, session, kind, id, &reason)?;
         Ok(json!({ "id": id, "voided": true }))
     })
@@ -117,8 +231,12 @@ fn undo(db: &Connection, session: &Session, kind: Kind, id: i64, reason: &str) -
         [id],
     )?;
     match kind {
-        Kind::Purchase => take_back_goods(db, session, id)?,
+        Kind::Purchase => {
+            suppliers::forget_payments(db, id)?;
+            take_back_goods(db, session, id)?;
+        }
         Kind::Receipt => owe_again(db, id)?,
+        Kind::SupplierPayment => suppliers::owe_again(db, id)?,
         Kind::Expense => {}
     }
     db.execute(

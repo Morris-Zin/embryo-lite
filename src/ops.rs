@@ -29,6 +29,7 @@ struct ProductRow {
     subgroup: Option<String>,
     sale_unit: String,
     purchase_unit: Option<String>,
+    photo_url: Option<String>,
     units_per_purchase_unit: Option<i64>,
     price1: Option<String>,
     price2: Option<String>,
@@ -213,6 +214,7 @@ fn add_product(
         subgroup: row.subgroup,
         sale_unit: row.sale_unit,
         purchase_unit: row.purchase_unit,
+        photo_url: row.photo_url,
         units_per_purchase_unit: row.units_per_purchase_unit,
         prices,
         active: None,
@@ -384,6 +386,24 @@ const CHECKS: &[(&str, &str)] = &[
              - (SELECT COALESCE(SUM(refund_cents), 0) FROM sale_returns WHERE sale_id = s.id)",
     ),
     (
+        "money paid for purchases does not match the payments",
+        "SELECT COUNT(*) FROM purchases p WHERE paid_cents <>
+             (SELECT COALESCE(SUM(amount_cents), 0) FROM supplier_payments WHERE purchase_id = p.id AND voided = 0)",
+    ),
+    (
+        "broken goods do not match what was decided about them",
+        "SELECT COUNT(*) FROM sale_return_lines l WHERE (broken = 0 OR cost_cents = 0) IS NOT 1
+             OR broken_left <> broken * qty -
+                 (SELECT COALESCE(SUM(qty), 0) FROM broken_checks WHERE return_line_id = l.id)",
+    ),
+    (
+        "goods found good do not match stock movements",
+        "SELECT COUNT(*) FROM broken_checks c JOIN sale_return_lines l ON l.id = c.return_line_id
+         LEFT JOIN stock_moves m ON m.id = c.move_id
+         WHERE c.outcome = 'good' AND (m.kind = 'count' AND m.shop_id = c.to_shop_id
+             AND m.qty >= c.qty * l.units AND m.qty % (c.qty * l.units) = 0) IS NOT 1",
+    ),
+    (
         "returned amounts do not match returns",
         "SELECT COUNT(*) FROM sales s WHERE returned_cents <>
              (SELECT COALESCE(SUM(total_cents), 0) FROM sale_returns WHERE sale_id = s.id)",
@@ -413,7 +433,8 @@ const CHECKS: &[(&str, &str)] = &[
     (
         "returns do not match stock movements",
         "SELECT COUNT(*) FROM sale_returns v WHERE
-             (SELECT COALESCE(SUM(qty * units), 0), COALESCE(SUM(cost_cents), 0) FROM sale_return_lines WHERE return_id = v.id) <>
+             (SELECT COALESCE(SUM(qty * units), 0), COALESCE(SUM(cost_cents), 0) FROM sale_return_lines
+              WHERE return_id = v.id AND broken = 0) <>
              (SELECT COALESCE(SUM(qty), 0), COALESCE(SUM(value_cents), 0) FROM stock_moves
               WHERE kind = 'return' AND ref_id = v.id)",
     ),

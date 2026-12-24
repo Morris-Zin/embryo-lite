@@ -23,21 +23,28 @@ pub struct Filter {
 }
 
 const RETURNS: &str = "SELECT v.id, v.number, v.business_date AS date, v.sale_id, v.customer_id,
-        c.name AS customer, v.total_cents, v.refund_cents
-    FROM sale_returns v LEFT JOIN customers c ON c.id = v.customer_id";
+        c.name AS customer, v.total_cents, v.refund_cents, u.username AS entered_by
+    FROM sale_returns v JOIN users u ON u.id = v.user_id LEFT JOIN customers c ON c.id = v.customer_id";
 
 const RECEIPTS: &str = "SELECT v.id, v.number, v.business_date AS date, v.sale_id,
-        s.number AS sale_number, c.name AS customer, v.amount_cents, v.voided
-    FROM receipts v JOIN sales s ON s.id = v.sale_id LEFT JOIN customers c ON c.id = s.customer_id";
+        s.number AS sale_number, c.name AS customer, v.amount_cents, v.voided, u.username AS entered_by
+    FROM receipts v JOIN users u ON u.id = v.user_id JOIN sales s ON s.id = v.sale_id LEFT JOIN customers c ON c.id = s.customer_id";
 
 const PURCHASES: &str = "SELECT v.id, v.number, v.business_date AS date, v.supplier_id,
         p.name AS supplier, p.phone AS supplier_phone, v.goods_cents + v.discount_cents AS subtotal_cents,
-        v.discount_cents, v.goods_cents, v.freight_cents, v.voided, v.remark, u.username AS entered_by
+        v.discount_cents, v.goods_cents, v.freight_cents, v.paid_cents,
+        CASE v.voided WHEN 0 THEN v.goods_cents - v.paid_cents ELSE 0 END AS due_cents,
+        v.voided, v.remark, u.username AS entered_by
     FROM purchases v JOIN suppliers p ON p.id = v.supplier_id JOIN users u ON u.id = v.user_id";
 
+const SUPPLIER_PAYMENTS: &str = "SELECT v.id, v.number, v.business_date AS date, v.purchase_id,
+        b.number AS purchase_number, b.supplier_id, p.name AS supplier, v.amount_cents, v.voided,
+        u.username AS entered_by
+    FROM supplier_payments v JOIN users u ON u.id = v.user_id JOIN purchases b ON b.id = v.purchase_id JOIN suppliers p ON p.id = b.supplier_id";
+
 const EXPENSES: &str = "SELECT v.id, v.number, v.business_date AS date, v.category, v.note,
-        v.amount_cents, v.voided
-    FROM expenses v";
+        v.amount_cents, v.voided, u.username AS entered_by
+    FROM expenses v JOIN users u ON u.id = v.user_id";
 
 /// Turns a row into JSON using its column names.
 pub fn object(row: &Row) -> rusqlite::Result<Value> {
@@ -49,7 +56,7 @@ pub fn object(row: &Row) -> rusqlite::Result<Value> {
             ValueRef::Integer(number)
                 if matches!(
                     name,
-                    "voided" | "active" | "different" | "recounted" | "foc"
+                    "voided" | "active" | "different" | "recounted" | "foc" | "broken"
                 ) =>
             {
                 json!(number != 0)
@@ -71,8 +78,8 @@ pub fn object(row: &Row) -> rusqlite::Result<Value> {
 
 /// Whose vouchers this person is limited to. Other people's purchases also show costs.
 fn only_own(session: &Session, select: &str) -> Option<i64> {
-    let everyones =
-        session.may(Right::SeeAllVouchers) && (select != PURCHASES || session.may(Right::SeeCosts));
+    let everyones = session.may(Right::SeeAllVouchers)
+        && (![PURCHASES, SUPPLIER_PAYMENTS].contains(&select) || session.may(Right::SeeCosts));
     session.only_own(everyones)
 }
 
@@ -134,6 +141,14 @@ pub async fn purchases(
     Query(filter): Query<Filter>,
 ) -> ApiResult<Json<Value>> {
     list(app, session, filter, PURCHASES).await
+}
+
+pub async fn supplier_payments(
+    State(app): State<App>,
+    session: Session,
+    Query(filter): Query<Filter>,
+) -> ApiResult<Json<Value>> {
+    list(app, session, filter, SUPPLIER_PAYMENTS).await
 }
 
 pub async fn expenses(
@@ -236,7 +251,8 @@ pub async fn show_return(
             let mut voucher = visible(db, &session, "sale_returns", RETURNS, id)?;
             voucher["lines"] = lines(
                 db,
-                "SELECT l.id, l.sale_line_id, l.product_id, p.code, p.name, p.sale_unit AS unit, l.qty, l.amount_cents
+                "SELECT l.id, l.sale_line_id, l.product_id, p.code, p.name, p.sale_unit AS unit, l.qty, l.amount_cents,
+                        l.broken
                  FROM sale_return_lines l JOIN products p ON p.id = l.product_id
                  WHERE l.return_id = ?1 ORDER BY l.id",
                 id,

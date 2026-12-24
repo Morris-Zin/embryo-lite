@@ -1,12 +1,13 @@
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use rusqlite::{Connection, params, params_from_iter};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
 use crate::App;
 use crate::auth::Session;
 use crate::error::{ApiError, ApiResult};
+use crate::history::object;
 use crate::rights::Right;
 use crate::text;
 use crate::vouchers::{parse, require_all};
@@ -51,6 +52,41 @@ pub struct NewParty {
     /// Set after staff have looked at the matches and still want a new record.
     #[serde(default)]
     allow_duplicate: bool,
+    /// The price level a customer usually pays. Left out, it stays as it is.
+    #[serde(default, deserialize_with = "given")]
+    price_level: Option<Option<i64>>,
+}
+
+/// Tells `null` apart from a field that was left out.
+fn given<'de, D: Deserializer<'de>>(value: D) -> Result<Option<Option<i64>>, D::Error> {
+    Option::deserialize(value).map(Some)
+}
+
+/// Decides what a customer pays, so it takes the same right as changing prices.
+fn set_price_level(
+    db: &Connection,
+    session: &Session,
+    kind: Kind,
+    id: i64,
+    asked: Option<Option<i64>>,
+) -> ApiResult<()> {
+    let Some(level) = asked else {
+        return Ok(());
+    };
+    if matches!(kind, Kind::Suppliers) && level.is_none() {
+        return Ok(());
+    }
+    if matches!(kind, Kind::Suppliers) || level.is_some_and(|level| !(1..=5).contains(&level)) {
+        return Err(ApiError::invalid("invalid_price_level"));
+    }
+    let changed = db.execute(
+        "UPDATE customers SET price_level = ?2 WHERE id = ?1 AND price_level IS NOT ?2",
+        params![id, level],
+    )?;
+    if changed > 0 {
+        session.require(Right::ChangePrices)?;
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -155,20 +191,17 @@ fn find(
     clause: &str,
     args: impl rusqlite::Params,
 ) -> ApiResult<Vec<Value>> {
+    let level = match kind {
+        Kind::Customers => ", price_level",
+        Kind::Suppliers => "",
+    };
     let sql = format!(
-        "SELECT id, name, phone, address FROM {} WHERE {clause} ORDER BY name, id LIMIT 30",
+        "SELECT id, name, phone, address{level} FROM {} WHERE {clause} ORDER BY name, id LIMIT 30",
         kind.table()
     );
     let rows = db
         .prepare_cached(&sql)?
-        .query_map(args, |row| {
-            Ok(json!({
-                "id": row.get::<_, i64>(0)?,
-                "name": row.get::<_, String>(1)?,
-                "phone": row.get::<_, String>(2)?,
-                "address": row.get::<_, String>(3)?,
-            }))
-        })?
+        .query_map(args, object)?
         .collect::<Result<_, _>>()?;
     Ok(rows)
 }
@@ -233,6 +266,7 @@ pub async fn update(
         if changed == 0 {
             return Err(ApiError::not_found());
         }
+        set_price_level(db, session, kind, id, input.price_level)?;
         Ok(Json(json!({ "id": id })))
     })
     .await
@@ -248,9 +282,9 @@ pub async fn create(
     let party = Party::check(&input.name, &input.phone, &input.address)?;
     app.write_as(session, move |db, session| {
         session.require(kind.right())?;
-        Ok(Json(
-            json!({ "id": party.insert(db, kind, input.allow_duplicate)? }),
-        ))
+        let id = party.insert(db, kind, input.allow_duplicate)?;
+        set_price_level(db, session, kind, id, input.price_level)?;
+        Ok(Json(json!({ "id": id })))
     })
     .await
 }

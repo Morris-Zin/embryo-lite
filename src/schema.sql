@@ -8,7 +8,11 @@ CREATE TABLE shops (
     -- 1 asks for the quantity after a scan. 0 adds one to the voucher at once.
     scan_asks_qty INTEGER NOT NULL DEFAULT 1 CHECK (scan_asks_qty IN (0, 1)),
     -- 1 lets a sale take stock below zero. 0 refuses it, so that staff look at the shelf.
-    sell_without_stock INTEGER NOT NULL DEFAULT 1 CHECK (sell_without_stock IN (0, 1))
+    sell_without_stock INTEGER NOT NULL DEFAULT 1 CHECK (sell_without_stock IN (0, 1)),
+    -- 1 lets customers pay here for what they owe any shop.
+    takes_all_payments INTEGER NOT NULL DEFAULT 0 CHECK (takes_all_payments IN (0, 1)),
+    -- 1 starts a sale at the customer's own price level, if they have one.
+    uses_customer_prices INTEGER NOT NULL DEFAULT 0 CHECK (uses_customer_prices IN (0, 1))
 ) STRICT;
 
 CREATE TABLE users (
@@ -38,7 +42,10 @@ CREATE TABLE users (
     can_see_costs INTEGER NOT NULL DEFAULT 0,
     can_see_other_shops_stock INTEGER NOT NULL DEFAULT 0,
     can_see_totals INTEGER NOT NULL DEFAULT 0,
-    can_see_profit INTEGER NOT NULL DEFAULT 0
+    can_see_profit INTEGER NOT NULL DEFAULT 0,
+    can_check_broken INTEGER NOT NULL DEFAULT 0,
+    can_pay_suppliers INTEGER NOT NULL DEFAULT 0,
+    can_fix_recent_vouchers INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
 CREATE TABLE user_shops (
@@ -59,7 +66,8 @@ CREATE TABLE customers (
     name TEXT NOT NULL,
     phone TEXT NOT NULL,
     address TEXT NOT NULL DEFAULT '',
-    search_text TEXT NOT NULL
+    search_text TEXT NOT NULL,
+    price_level INTEGER CHECK (price_level BETWEEN 1 AND 5)
 ) STRICT;
 CREATE INDEX customers_phone ON customers(phone);
 
@@ -95,7 +103,8 @@ CREATE TABLE products (
     linked_after_move INTEGER NOT NULL DEFAULT 0,
     -- Grows with every change to a product. The newest one tells whether the names held in
     -- memory are still right.
-    revision INTEGER NOT NULL DEFAULT 0
+    revision INTEGER NOT NULL DEFAULT 0,
+    photo_url TEXT
 ) STRICT;
 CREATE INDEX products_base ON products(base_product_id) WHERE base_product_id IS NOT NULL;
 
@@ -239,11 +248,31 @@ CREATE TABLE sale_return_lines (
     cost_cents INTEGER NOT NULL,
     -- As on sale lines.
     stock_product_id INTEGER REFERENCES products(id),
-    units INTEGER NOT NULL DEFAULT 1 CHECK (units > 0)
+    units INTEGER NOT NULL DEFAULT 1 CHECK (units > 0),
+    -- Broken goods never go back into stock. The rest wait to be checked.
+    broken INTEGER NOT NULL DEFAULT 0 CHECK (broken IN (0, 1)),
+    broken_left INTEGER NOT NULL DEFAULT 0 CHECK (broken_left >= 0)
 ) STRICT;
 
 CREATE INDEX sale_return_lines_return ON sale_return_lines(return_id);
 CREATE INDEX sale_return_lines_sale_line ON sale_return_lines(sale_line_id);
+CREATE INDEX sale_return_lines_broken ON sale_return_lines(id) WHERE broken_left > 0;
+
+-- What was decided about broken goods.
+CREATE TABLE broken_checks (
+    id INTEGER PRIMARY KEY,
+    return_line_id INTEGER NOT NULL REFERENCES sale_return_lines(id),
+    outcome TEXT NOT NULL CHECK (outcome IN ('damaged', 'good', 'missing')),
+    qty INTEGER NOT NULL CHECK (qty > 0),
+    note TEXT NOT NULL DEFAULT '',
+    -- Whose stock got goods that were not broken after all.
+    to_shop_id INTEGER REFERENCES shops(id),
+    move_id INTEGER UNIQUE REFERENCES stock_moves(id),
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    business_date TEXT NOT NULL,
+    CHECK ((outcome = 'good') = (to_shop_id IS NOT NULL) AND (outcome = 'good') = (move_id IS NOT NULL))
+) STRICT;CREATE INDEX broken_checks_line ON broken_checks(return_line_id);
+CREATE INDEX broken_checks_date ON broken_checks(business_date);
 
 CREATE TABLE receipts (
     id INTEGER PRIMARY KEY,
@@ -270,9 +299,12 @@ CREATE TABLE purchases (
     voided INTEGER NOT NULL DEFAULT 0,
     -- Discount on the whole voucher, already taken off goods_cents.
     discount_cents INTEGER NOT NULL DEFAULT 0 CHECK (discount_cents >= 0),
-    remark TEXT
+    remark TEXT,
+    -- Paid to the supplier. The rest of goods_cents is still owed.
+    paid_cents INTEGER NOT NULL DEFAULT 0 CHECK (paid_cents BETWEEN 0 AND goods_cents)
 ) STRICT;
 CREATE INDEX purchases_shop_date ON purchases(shop_id, business_date);
+CREATE INDEX purchases_unpaid ON purchases(supplier_id, shop_id) WHERE voided = 0 AND paid_cents < goods_cents;
 
 CREATE TABLE purchase_lines (
     id INTEGER PRIMARY KEY,
@@ -291,6 +323,18 @@ CREATE TABLE purchase_lines (
     units INTEGER NOT NULL DEFAULT 1 CHECK (units > 0)
 ) STRICT;
 CREATE INDEX purchase_lines_purchase ON purchase_lines(purchase_id);
+
+CREATE TABLE supplier_payments (
+    id INTEGER PRIMARY KEY,
+    number TEXT NOT NULL UNIQUE,
+    shop_id INTEGER NOT NULL REFERENCES shops(id),
+    purchase_id INTEGER NOT NULL REFERENCES purchases(id),
+    user_id INTEGER NOT NULL REFERENCES users(id),
+    business_date TEXT NOT NULL,
+    amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+    voided INTEGER NOT NULL DEFAULT 0
+) STRICT;CREATE INDEX supplier_payments_purchase ON supplier_payments(purchase_id);
+CREATE INDEX supplier_payments_shop_date ON supplier_payments(shop_id, business_date);
 
 -- Goods sent from one shop to another. They are on the way until the other shop counts them.
 CREATE TABLE transfers (
@@ -363,7 +407,7 @@ CREATE INDEX expenses_shop_date ON expenses(shop_id, business_date);
 -- Who undid what, and why.
 CREATE TABLE voids (
     id INTEGER PRIMARY KEY,
-    kind TEXT NOT NULL CHECK (kind IN ('purchase', 'expense', 'receipt')),
+    kind TEXT NOT NULL CHECK (kind IN ('purchase', 'expense', 'receipt', 'supplier_payment')),
     ref_id INTEGER NOT NULL,
     user_id INTEGER NOT NULL REFERENCES users(id),
     reason TEXT NOT NULL,

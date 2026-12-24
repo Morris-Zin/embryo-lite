@@ -666,6 +666,7 @@ async fn staff_see_only_their_shop_and_their_history() {
         .await;
     assert_eq!(seen.as_array().unwrap().len(), 1);
     // Other shops' stock needs a right.
+    t.trust("a", t.retail, &["sell"]).await;
     assert_eq!(
         t.ok(
             "GET",
@@ -1418,7 +1419,7 @@ async fn setup_mistakes_are_refused_clearly() {
         "PUT",
         &shop,
         &t.owner,
-        json!({ "code": "Z", "name": "Shop A", "history_days": 1, "default_price_level": 1, "scan_asks_qty": true, "sell_without_stock": true }),
+        json!({ "code": "Z", "name": "Shop A", "history_days": 1, "default_price_level": 1, "scan_asks_qty": true, "sell_without_stock": true, "takes_all_payments": false, "uses_customer_prices": false }),
         "shop_code_in_use",
     )
     .await;
@@ -1426,7 +1427,7 @@ async fn setup_mistakes_are_refused_clearly() {
         "PUT",
         &shop,
         &t.owner,
-        json!({ "code": "A", "name": "New name", "history_days": 2, "default_price_level": 1, "scan_asks_qty": false, "sell_without_stock": true }),
+        json!({ "code": "A", "name": "New name", "history_days": 2, "default_price_level": 1, "scan_asks_qty": false, "sell_without_stock": true, "takes_all_payments": false, "uses_customer_prices": false }),
     )
     .await;
     let shops = t.ok("GET", "/shops", &staff, Value::Null).await;
@@ -1457,7 +1458,7 @@ async fn setup_mistakes_are_refused_clearly() {
         "all_fields_required",
     )
     .await;
-    for field in ["brand", "group", "subgroup"] {
+    for field in ["brand", "group", "subgroup", "photo_url"] {
         edit[field] = Value::Null;
     }
     edit["purchase_unit"] = json!("box");
@@ -2376,8 +2377,9 @@ async fn an_off_sale_product_can_be_found_and_put_back_by_name() {
             "all_fields_required",
         )
         .await;
-    assert_eq!(detail["missing"], json!(["active"]));
+    assert_eq!(detail["missing"], json!(["active", "photo_url"]));
     whole["active"] = json!(true);
+    whole["photo_url"] = Value::Null;
     t.ok("PUT", &format!("/products/{id}"), &t.owner, whole)
         .await;
     let found = t.ok("GET", "/products?q=soa", &staff, Value::Null).await;
@@ -2518,7 +2520,7 @@ async fn goods_the_computer_does_not_know_can_be_sold_until_the_owner_says_no() 
     t.refused("POST", "/transfers", &staff, send, "not_enough_stock")
         .await;
     let shop = json!({ "code": "A", "name": "Shop A", "history_days": 1, "default_price_level": 1,
-        "scan_asks_qty": true, "sell_without_stock": false });
+        "scan_asks_qty": true, "sell_without_stock": false, "takes_all_payments": false, "uses_customer_prices": false });
     t.ok("PUT", &format!("/shops/{}", t.retail), &t.owner, shop)
         .await;
     let detail = t
@@ -3018,7 +3020,7 @@ async fn many_products_come_back_from_one_request() {
     let ink_here = t.ok("GET", "/products?q=INK&stock=all", &staff, Value::Null);
     let ink_here = ink_here.await;
     assert_eq!(ink_here[0]["exact"], true);
-    assert_eq!(ink_here[0]["stock"].as_array().unwrap().len(), 1);
+    assert_eq!(ink_here[0]["stock"].as_array().unwrap().len(), 2);
     let plain = t.ok("GET", "/products?q=INK", &staff, Value::Null).await;
     assert!(plain[0].get("stock").is_none());
 
@@ -3033,4 +3035,577 @@ async fn many_products_come_back_from_one_request() {
     ] {
         t.refused("GET", &path, &staff, Value::Null, code).await;
     }
+}
+
+#[tokio::test]
+async fn broken_goods_never_reach_the_shelf_until_someone_finds_them_good() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100 })).await;
+    let customer = t.party("customers", "09111111").await;
+    t.opening(t.retail, pen, 10, 60).await;
+    let ann = t.staff("ann", &[t.retail], false).await;
+    let head = t.staff("head", &[t.wholesale], false).await;
+    let sale = json!({ "customer_id": customer, "lines": [{ "product_id": pen, "qty": 5 }],
+        "paid_cents": 500 });
+    let sold = t.ok("POST", "/sales", &ann, sale).await["id"].clone();
+    let line = |qty: i64, broken: bool| json!({ "sale_line_id": 1, "qty": qty, "broken": broken });
+    let back = json!({ "sale_id": sold, "lines": [line(1, false), line(3, true)] });
+    let back = t.ok("POST", "/returns", &ann, back).await;
+    assert_eq!(back["refund_cents"], 400);
+    assert_eq!(t.stock(pen, t.retail).await, 6);
+    // One sold for 100, and four left the shelf for good at 60 each.
+    assert_eq!(profits(&t).await, [100 - 240, 0]);
+    assert_adds_up(&t);
+    let shown = t
+        .ok(
+            "GET",
+            &format!("/returns/{}", back["id"]),
+            &ann,
+            Value::Null,
+        )
+        .await;
+    assert_eq!(shown["lines"][1]["broken"], true);
+
+    // Ann sees what waits. Only someone with the right decides, and only once.
+    let list = t.ok("GET", "/broken", &ann, Value::Null).await;
+    assert_eq!(list[0]["left_qty"], 3);
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(t.ok("GET", "/broken", &head, Value::Null).await, json!([]));
+    let path = format!("/broken/{}/check", list[0]["id"]);
+    let decide = |qty: i64, outcome: &str| json!({ "qty": qty, "outcome": outcome, "note": "n" });
+    let detail = t
+        .refused("POST", &path, &head, decide(1, "damaged"), "forbidden")
+        .await;
+    assert_eq!(detail["right"], "can_check_broken");
+    t.trust("head", t.wholesale, &["check_broken"]).await;
+    assert_eq!(
+        t.ok("GET", "/broken", &head, Value::Null).await[0]["left_qty"],
+        3
+    );
+    t.ok("POST", &path, &head, decide(1, "damaged")).await;
+    t.refused("POST", &path, &head, decide(1, "missing"), "forbidden")
+        .await;
+    t.ok("POST", &path, &head, decide(1, "good")).await;
+    let detail = t
+        .refused(
+            "POST",
+            &path,
+            &head,
+            decide(2, "damaged"),
+            "more_than_waiting",
+        )
+        .await;
+    assert_eq!(detail["left_qty"], 1);
+    t.ok("POST", &path, &t.owner, decide(1, "missing")).await;
+    assert_eq!(t.stock(pen, t.wholesale).await, 1);
+    assert_eq!(profits(&t).await, [100 - 240, 60]);
+    assert_adds_up(&t);
+    let done = t.ok("GET", "/broken/checked", &head, Value::Null).await;
+    assert_eq!(done.as_array().unwrap().len(), 3);
+    assert!(done[0].get("cost_cents").is_none() && done[0].get("checked_by").is_none());
+    let done = t.ok("GET", "/broken/checked", &t.owner, Value::Null).await;
+    assert_eq!(
+        (&done[2]["cost_cents"], &done[2]["outcome"]),
+        (&json!(60), &json!("damaged"))
+    );
+
+    // The rest of the sale comes back at its own cost, also after broken ones.
+    let rest = json!({ "sale_id": sold, "lines": [line(1, false)] });
+    t.ok("POST", "/returns", &ann, rest).await;
+    assert_eq!(
+        t.number("SELECT value_cents FROM stock WHERE shop_id = 1"),
+        420
+    );
+    // Without a voucher, the shop loses what it paid back.
+    t.trust("ann", t.retail, &["take_old_returns"]).await;
+    let loose = json!({ "customer_id": customer, "lines": [
+        { "product_id": pen, "qty": 1, "unit_price_cents": 90, "broken": true }] });
+    t.ok("POST", "/returns", &ann, loose).await;
+    assert_eq!(profits(&t).await, [-180 - 90, 60]);
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn a_replayed_history_skips_broken_goods() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100 })).await;
+    let supplier = t.party("suppliers", "09222222").await;
+    let first = t.login("owner", "owner-password", Some(t.retail)).await;
+    let buy = |price: i64| {
+        json!({ "supplier_id": supplier,
+        "lines": [{ "product_id": pen, "qty": 7, "unit_price_cents": price }] })
+    };
+    t.ok("POST", "/purchases", &first, buy(10)).await;
+    let wrong = t.ok("POST", "/purchases", &first, buy(1_000)).await["id"].clone();
+    let sale = json!({ "lines": [{ "product_id": pen, "qty": 5 }], "paid_cents": 500 });
+    let sold = t.ok("POST", "/sales", &first, sale).await["id"].clone();
+    let back = json!({ "sale_id": sold, "lines": [
+        { "sale_line_id": 1, "qty": 2, "broken": true }, { "sale_line_id": 1, "qty": 1 }] });
+    t.ok("POST", "/returns", &first, back).await;
+    let void = format!("/purchases/{wrong}/void");
+    t.ok("POST", &void, &t.owner, json!({ "reason": "typo" }))
+        .await;
+    assert_eq!(t.stock(pen, t.retail).await, 3);
+    assert_eq!(t.number("SELECT value_cents FROM stock"), 30);
+    assert_eq!(profits(&t).await, [200 - 40, 0]);
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn what_a_supplier_is_owed_follows_every_payment() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100 })).await;
+    let supplier = t.party("suppliers", "09222222").await;
+    let ann = t.staff("ann", &[t.retail], false).await;
+    let first = t.login("owner", "owner-password", Some(t.retail)).await;
+    let buy = |qty: i64, paid: Value, replaces: Value| {
+        json!({ "supplier_id": supplier, "freight_cents": 70, "paid_cents": paid,
+            "replaces_id": replaces, "reason": "typo",
+            "lines": [{ "product_id": pen, "qty": qty, "unit_price_cents": 50 }] })
+    };
+    let full = t
+        .ok("POST", "/purchases", &ann, buy(2, Value::Null, Value::Null))
+        .await;
+    assert_eq!(
+        (&full["paid_cents"], &full["due_cents"]),
+        (&json!(100), &json!(0))
+    );
+    let detail = t
+        .refused(
+            "POST",
+            "/purchases",
+            &ann,
+            buy(2, json!(101), Value::Null),
+            "paid_more_than_due",
+        )
+        .await;
+    assert_eq!(detail["due_cents"], 100);
+    let part = t
+        .ok("POST", "/purchases", &ann, buy(10, json!(200), Value::Null))
+        .await;
+    assert_eq!(part["due_cents"], 300);
+
+    let unpaid = format!("/suppliers/{supplier}/unpaid");
+    let pay = format!("/purchases/{}/payments", part["id"]);
+    for (method, path) in [
+        ("GET", &*unpaid),
+        ("GET", "/reports/supplier-debts"),
+        ("POST", &*pay),
+    ] {
+        let body = if method == "POST" {
+            json!({ "amount_cents": 1 })
+        } else {
+            Value::Null
+        };
+        let detail = t.refused(method, path, &ann, body, "forbidden").await;
+        assert_eq!(detail["right"], "can_pay_suppliers");
+    }
+    t.trust(
+        "ann",
+        t.retail,
+        &["pay_suppliers", "purchase", "correct_purchases"],
+    )
+    .await;
+    let amount = |cents: i64| json!({ "amount_cents": cents });
+    t.refused("POST", &pay, &ann, amount(301), "paid_more_than_due")
+        .await;
+    assert_eq!(
+        t.ok("POST", &pay, &ann, amount(120)).await["due_cents"],
+        180
+    );
+    assert_eq!(
+        t.ok("GET", &unpaid, &ann, Value::Null).await[0]["due_cents"],
+        180
+    );
+    let debts = t
+        .ok("GET", "/reports/supplier-debts", &t.owner, Value::Null)
+        .await;
+    assert_eq!(
+        (&debts[0]["due_cents"], &debts[0]["vouchers"]),
+        (&json!(180), &json!(1))
+    );
+    let today = t.ok("GET", &t.today(), &t.owner, Value::Null).await;
+    assert_eq!(today["paid_to_suppliers_cents"], 420);
+
+    // Nine came, not ten. What was paid stays paid.
+    let fixed = t
+        .ok(
+            "POST",
+            "/purchases",
+            &ann,
+            buy(9, Value::Null, part["id"].clone()),
+        )
+        .await;
+    assert_eq!(
+        (&fixed["paid_cents"], &fixed["due_cents"]),
+        (&json!(320), &json!(130))
+    );
+    assert_eq!(
+        t.number("SELECT COUNT(*) FROM supplier_payments WHERE voided = 0"),
+        3
+    );
+    let payments = t.ok("GET", "/supplier-payments", &ann, Value::Null).await;
+    assert_eq!(payments[0]["purchase_number"], fixed["number"]);
+    let void = format!("/supplier-payments/{}/void", payments[0]["id"]);
+    let reason = json!({ "reason": "typo" });
+    t.ok("POST", &void, &t.owner, reason.clone()).await;
+    assert_eq!(
+        t.ok("GET", &unpaid, &ann, Value::Null).await[0]["due_cents"],
+        250
+    );
+    assert_adds_up(&t);
+
+    // A smaller amount replaces the payments, and a void forgets them.
+    let less = t
+        .ok(
+            "POST",
+            "/purchases",
+            &first,
+            buy(9, json!(10), fixed["id"].clone()),
+        )
+        .await;
+    assert_eq!(less["due_cents"], 440);
+    let void = format!("/purchases/{}/void", less["id"]);
+    t.ok("POST", &void, &t.owner, reason).await;
+    assert_eq!(t.ok("GET", &unpaid, &ann, Value::Null).await, json!([]));
+    let today = t.ok("GET", &t.today(), &t.owner, Value::Null).await;
+    assert_eq!(today["paid_to_suppliers_cents"], 100);
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn a_trusted_assistant_fixes_the_last_days_only() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100 })).await;
+    let supplier = t.party("suppliers", "09222222").await;
+    let ann = t.staff("ann", &[t.retail], false).await;
+    let kay = t.staff("kay", &[t.retail], false).await;
+    let far = t.staff("far", &[t.wholesale], false).await;
+    let buy = |replaces: Value| {
+        json!({ "supplier_id": supplier, "replaces_id": replaces, "reason": "typo",
+        "lines": [{ "product_id": pen, "qty": 5, "unit_price_cents": 50 }] })
+    };
+    let reason = json!({ "reason": "typo" });
+    let wrong = t.ok("POST", "/purchases", &ann, buy(Value::Null)).await["id"].clone();
+    let other = t.ok("POST", "/purchases", &ann, buy(Value::Null)).await["id"].clone();
+    let tea = json!({ "category": "Tea", "amount_cents": 5 });
+    let tea = t.ok("POST", "/expenses", &ann, tea).await["id"].clone();
+    let void = format!("/purchases/{other}/void");
+    let detail = t
+        .refused("POST", &void, &kay, reason.clone(), "forbidden")
+        .await;
+    assert_eq!(detail["right"], "can_fix_recent_vouchers");
+    t.trust("kay", t.retail, &["purchase", "fix_recent_vouchers"])
+        .await;
+    t.trust("far", t.wholesale, &["purchase", "fix_recent_vouchers"])
+        .await;
+    t.refused("POST", &void, &far, reason.clone(), "not_found")
+        .await;
+    t.refused("POST", "/purchases", &far, buy(wrong.clone()), "not_found")
+        .await;
+
+    for table in ["purchases", "expenses"] {
+        t.sql(&format!(
+            "UPDATE {table} SET business_date = date(business_date, '-4 days')"
+        ));
+    }
+    t.refused("POST", "/purchases", &kay, buy(wrong.clone()), "too_late")
+        .await;
+    let tea = format!("/expenses/{tea}/void");
+    for path in [&void, &tea] {
+        t.refused("POST", path, &kay, reason.clone(), "too_late")
+            .await;
+    }
+    for table in ["purchases", "expenses"] {
+        t.sql(&format!(
+            "UPDATE {table} SET business_date = date(business_date, '+1 day')"
+        ));
+    }
+    t.ok("POST", "/purchases", &kay, buy(wrong)).await;
+    t.ok("POST", &void, &kay, reason.clone()).await;
+    t.ok("POST", &tea, &kay, reason).await;
+    assert_eq!(t.stock(pen, t.retail).await, 5);
+}
+
+#[tokio::test]
+async fn a_debt_can_be_paid_where_the_owner_allows_it() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100 })).await;
+    let customer = t.party("customers", "09111111").await;
+    t.opening(t.retail, pen, 5, 60).await;
+    let ann = t.staff("ann", &[t.retail], false).await;
+    let bob = t.staff("bob", &[t.wholesale], false).await;
+    let sale = json!({ "customer_id": customer, "lines": [{ "product_id": pen, "qty": 3 }],
+        "paid_cents": 0, "due_cents": 300 });
+    let id = t.ok("POST", "/sales", &ann, sale).await["id"].clone();
+    let pay = format!("/sales/{id}/receipts");
+    let unpaid = format!("/customers/{customer}/unpaid");
+    assert_eq!(t.ok("GET", &unpaid, &bob, Value::Null).await, json!([]));
+    t.refused(
+        "POST",
+        &pay,
+        &bob,
+        json!({ "amount_cents": 100 }),
+        "not_found",
+    )
+    .await;
+
+    let shop = json!({ "code": "B", "name": "Shop B", "history_days": 8, "default_price_level": 2,
+        "scan_asks_qty": true, "sell_without_stock": true, "takes_all_payments": true, "uses_customer_prices": false });
+    t.ok("PUT", &format!("/shops/{}", t.wholesale), &t.owner, shop)
+        .await;
+    let owed = t.ok("GET", &unpaid, &bob, Value::Null).await;
+    assert_eq!(
+        (&owed[0]["shop"], &owed[0]["due_cents"]),
+        (&json!("Shop A"), &json!(300))
+    );
+    t.ok("POST", &pay, &bob, json!({ "amount_cents": 100 }))
+        .await;
+    // The money is in shop B, and the debt was in shop A.
+    let profit = t.ok("GET", "/reports/profit", &t.owner, Value::Null).await;
+    assert_eq!(profit["shops"][0]["net_received_cents"], 0);
+    assert_eq!(profit["shops"][1]["net_received_cents"], 100);
+    assert_eq!(
+        t.ok("GET", &unpaid, &ann, Value::Null).await[0]["due_cents"],
+        200
+    );
+    // Seeing or returning the sale is still for its own shop.
+    t.refused(
+        "GET",
+        &format!("/sales/{id}"),
+        &bob,
+        Value::Null,
+        "not_found",
+    )
+    .await;
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn a_product_can_have_a_picture() {
+    let t = Shops::open().await;
+    let new =
+        |url: &str| json!({ "code": "PEN", "name": "Pen", "sale_unit": "pc", "photo_url": url });
+    t.refused(
+        "POST",
+        "/products",
+        &t.owner,
+        new("http://a/b.jpg"),
+        "invalid_photo_url",
+    )
+    .await;
+    t.ok("POST", "/products", &t.owner, new("https://a/b.jpg"))
+        .await;
+    let found = t.ok("GET", "/products?q=PEN", &t.owner, Value::Null).await;
+    assert_eq!(found[0]["photo_url"], "https://a/b.jpg");
+}
+
+#[tokio::test]
+async fn a_customer_can_have_a_usual_price() {
+    let t = Shops::open().await;
+    let pen = t
+        .product("PEN", json!({ "1": 100, "2": 90, "3": 80 }))
+        .await;
+    t.opening(t.retail, pen, 9, 10).await;
+    t.opening(t.wholesale, pen, 9, 10).await;
+    let customer = t.party("customers", "09111111").await;
+    let ann = t.staff("ann", &[t.retail], false).await;
+    let bob = t.staff("bob", &[t.wholesale], false).await;
+    let path = format!("/parties/customers/{customer}");
+    let profile = |level: Value| json!({ "name": "Daw Mya", "phone": "09111111", "address": "", "price_level": level });
+    let detail = t
+        .refused("PUT", &path, &bob, profile(json!(2)), "forbidden")
+        .await;
+    assert_eq!(detail["right"], "can_change_prices");
+    t.refused(
+        "PUT",
+        &path,
+        &t.owner,
+        profile(json!(6)),
+        "invalid_price_level",
+    )
+    .await;
+    t.ok("PUT", &path, &t.owner, profile(json!(2))).await;
+    // Staff can change the rest, with the same number or without it.
+    t.ok("PUT", &path, &bob, profile(json!(2))).await;
+    let plain = json!({ "name": "Daw Mya", "phone": "09111111", "address": "Hpa-An" });
+    t.ok("PUT", &path, &bob, plain).await;
+    let found = t
+        .ok("GET", "/parties/customers?q=mya", &bob, Value::Null)
+        .await;
+    assert_eq!(found[0]["price_level"], 2);
+
+    t.sql("UPDATE shops SET default_price_level = 1");
+    t.sql(&format!(
+        "UPDATE shops SET uses_customer_prices = 1 WHERE id = {}",
+        t.wholesale
+    ));
+    let sale = |level: Value, paid: i64| {
+        json!({ "customer_id": customer, "price_level": level, "paid_cents": paid,
+            "lines": [{ "product_id": pen, "qty": 1 }] })
+    };
+    t.ok("POST", "/sales", &bob, sale(Value::Null, 90)).await;
+    t.ok("POST", "/sales", &bob, sale(json!(3), 80)).await;
+    t.ok("POST", "/sales", &ann, sale(Value::Null, 100)).await;
+    let walk_in = json!({ "paid_cents": 100, "lines": [{ "product_id": pen, "qty": 1 }] });
+    t.ok("POST", "/sales", &bob, walk_in).await;
+    t.ok("PUT", &path, &t.owner, profile(Value::Null)).await;
+    t.ok("POST", "/sales", &bob, sale(Value::Null, 100)).await;
+}
+
+#[tokio::test]
+async fn goods_found_good_follow_a_corrected_purchase() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100 })).await;
+    let supplier = t.party("suppliers", "09222222").await;
+    let first = t.login("owner", "owner-password", Some(t.retail)).await;
+    let second = t.login("owner", "owner-password", Some(t.wholesale)).await;
+    let buy = |price: i64, replaces: Value| {
+        json!({ "supplier_id": supplier, "replaces_id": replaces, "reason": "typo",
+        "lines": [{ "product_id": pen, "qty": 10, "unit_price_cents": price }] })
+    };
+    let wrong = t
+        .ok("POST", "/purchases", &first, buy(6_000, Value::Null))
+        .await["id"]
+        .clone();
+    let sale = json!({ "lines": [{ "product_id": pen, "qty": 5 }], "paid_cents": 500 });
+    let sold = t.ok("POST", "/sales", &first, sale).await["id"].clone();
+    let back =
+        json!({ "sale_id": sold, "lines": [{ "sale_line_id": 1, "qty": 3, "broken": true }] });
+    t.ok("POST", "/returns", &first, back).await;
+    let path = format!(
+        "/broken/{}/check",
+        t.ok("GET", "/broken", &first, Value::Null).await[0]["id"]
+    );
+    for outcome in ["good", "damaged", "good"] {
+        t.ok(
+            "POST",
+            &path,
+            &second,
+            json!({ "qty": 1, "outcome": outcome }),
+        )
+        .await;
+    }
+    assert_eq!(profits(&t).await, [200 - 30_000, 12_000]);
+    t.ok("POST", "/purchases", &first, buy(60, wrong)).await;
+    assert_eq!(profits(&t).await, [200 - 300, 120]);
+    assert_eq!(
+        t.number("SELECT value_cents FROM stock WHERE shop_id = 2"),
+        120
+    );
+    assert_eq!(t.number("SELECT value_cents FROM known_costs"), 600);
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn the_owner_sees_who_undid_what_and_payments_keep_their_day() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100 })).await;
+    let supplier = t.party("suppliers", "09222222").await;
+    let ann = t.staff("ann", &[t.retail], false).await;
+    let kay = t.staff("kay", &[t.retail], false).await;
+    let first = t.login("owner", "owner-password", Some(t.retail)).await;
+    let buy = |qty: i64, paid: Value, replaces: Value| {
+        json!({ "supplier_id": supplier, "paid_cents": paid, "replaces_id": replaces, "reason": "typo",
+        "lines": [{ "product_id": pen, "qty": qty, "unit_price_cents": 50 }] })
+    };
+    // Ann cannot make the owner's payment disappear.
+    let bought = t
+        .ok("POST", "/purchases", &ann, buy(10, json!(0), Value::Null))
+        .await["id"]
+        .clone();
+    let pay = format!("/purchases/{bought}/payments");
+    t.ok("POST", &pay, &first, json!({ "amount_cents": 500 }))
+        .await;
+    let detail = t
+        .refused(
+            "POST",
+            "/purchases",
+            &ann,
+            buy(10, json!(0), bought.clone()),
+            "forbidden",
+        )
+        .await;
+    assert_eq!(detail["right"], "can_pay_suppliers");
+
+    // Nine came, not ten. The payment gets smaller and stays on its day.
+    t.sql("UPDATE supplier_payments SET business_date = '2020-01-01'");
+    let fixed = t
+        .ok("POST", "/purchases", &first, buy(9, Value::Null, bought))
+        .await["id"]
+        .clone();
+    assert_eq!(
+        t.number(
+            "SELECT SUM(amount_cents) FROM supplier_payments WHERE business_date = '2020-01-01'"
+        ),
+        450
+    );
+    assert_adds_up(&t);
+    // Payments that old put the purchase out of an assistant's reach.
+    t.trust("kay", t.retail, &["fix_recent_vouchers", "enter_expenses"])
+        .await;
+    let void = format!("/purchases/{fixed}/void");
+    t.refused("POST", &void, &kay, json!({ "reason": "typo" }), "too_late")
+        .await;
+
+    let tea = json!({ "category": "Tea", "amount_cents": 5 });
+    let tea = t.ok("POST", "/expenses", &ann, tea).await["id"].clone();
+    let void = format!("/expenses/{tea}/void");
+    t.ok("POST", &void, &kay, json!({ "reason": "not ours" }))
+        .await;
+    t.refused("GET", "/voids", &kay, Value::Null, "forbidden")
+        .await;
+    let voids = t.ok("GET", "/voids", &t.owner, Value::Null).await;
+    assert_eq!(voids.as_array().unwrap().len(), 2);
+    for (field, value) in [
+        ("kind", "expense"),
+        ("entered_by", "ann"),
+        ("voided_by", "kay"),
+        ("reason", "not ours"),
+    ] {
+        assert_eq!(voids[0][field], value);
+    }
+}
+
+#[tokio::test]
+async fn debts_of_other_shops_are_counted_as_lookups() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100, "2": 90 })).await;
+    let customer = t.party("customers", "09111111").await;
+    t.opening(t.retail, pen, 5, 60).await;
+    let ann = t.staff("ann", &[t.retail], false).await;
+    let bob = t.staff("bob", &[t.wholesale], false).await;
+    t.trust(
+        "bob",
+        t.wholesale,
+        &["collect_debts", "see_all_vouchers", "sell"],
+    )
+    .await;
+    t.sql("UPDATE shops SET takes_all_payments = 1, uses_customer_prices = 1");
+    let sale = json!({ "customer_id": customer, "lines": [{ "product_id": pen, "qty": 3 }],
+        "paid_cents": 0, "due_cents": 300 });
+    let id = t.ok("POST", "/sales", &ann, sale).await["id"].clone();
+    let pay = format!("/sales/{id}/receipts");
+    let too_much = json!({ "amount_cents": 1_000 });
+    let detail = t
+        .refused("POST", &pay, &bob, too_much, "paid_more_than_due")
+        .await;
+    assert_eq!(detail, Value::Null);
+    let unpaid = format!("/customers/{customer}/unpaid");
+    for _ in 1..30 {
+        t.ok("GET", &unpaid, &bob, Value::Null).await;
+    }
+    t.refused("GET", &unpaid, &bob, Value::Null, "too_many_lookups")
+        .await;
+    let at_shop = t.login("owner", "owner-password", Some(t.retail)).await;
+    for _ in 0..31 {
+        t.ok("GET", &unpaid, &at_shop, Value::Null).await;
+    }
+
+    // A product without the customer's price is sold at the shop's.
+    t.sql("UPDATE customers SET price_level = 5");
+    let sale = json!({ "customer_id": customer, "lines": [{ "product_id": pen, "qty": 1 }],
+        "paid_cents": 100 });
+    t.sql("UPDATE shops SET default_price_level = 1");
+    t.ok("POST", "/sales", &bob, sale).await;
 }

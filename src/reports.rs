@@ -14,6 +14,7 @@ use crate::money;
 use crate::parties::{optional, required};
 use crate::rights::Right;
 use crate::sales::checked_date;
+use crate::suppliers;
 use crate::vouchers::{next_number, parse, post_once};
 
 #[derive(Deserialize)]
@@ -68,7 +69,7 @@ pub struct Period {
 }
 
 /// The owner sees every shop unless they name one. Others only see their own.
-fn report_shop(session: &Session, named: Option<i64>) -> ApiResult<Option<i64>> {
+pub fn report_shop(session: &Session, named: Option<i64>) -> ApiResult<Option<i64>> {
     match session.is_owner() {
         true => Ok(named),
         false => session.readable_shop(named).map(Some),
@@ -145,6 +146,7 @@ pub async fn today(
                 "net_received_cents": t.receipts - t.refunds,
                 "due_from_today_cents": t.due,
                 "expenses_cents": t.expenses,
+                "paid_to_suppliers_cents": suppliers::paid(db, shop, &day, &day)?,
             })))
         })
         .await
@@ -183,6 +185,7 @@ pub async fn profit(
                     "cost_corrections_cents": t.corrections,
                     "net_profit_cents": gross - t.expenses + t.counts + t.corrections,
                     "net_received_cents": t.receipts - t.refunds,
+                    "paid_to_suppliers_cents": suppliers::paid(db, shop, &from, &to)?,
                 }));
             }
             Ok(Json(json!({ "from": from, "to": to, "shops": rows })))

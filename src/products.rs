@@ -40,6 +40,8 @@ pub struct NewProduct {
     pub subgroup: Option<String>,
     pub sale_unit: String,
     pub purchase_unit: Option<String>,
+    /// Where the picture is. The server only keeps the address.
+    pub photo_url: Option<String>,
     pub units_per_purchase_unit: Option<i64>,
     #[serde(default)]
     pub prices: Prices,
@@ -142,6 +144,7 @@ struct Details {
     purchase_unit: String,
     factor: i64,
     active: bool,
+    photo_url: Option<String>,
 }
 
 impl Details {
@@ -161,6 +164,13 @@ fn check(input: NewProduct) -> ApiResult<(Details, Prices)> {
     let purchase_unit = input.purchase_unit.unwrap_or_else(|| sale_unit.clone());
     let purchase_unit = required(&purchase_unit, "unit_required")?;
     let factor = money::check_qty(input.units_per_purchase_unit.unwrap_or(1))?;
+    let photo_url = optional(input.photo_url.as_deref(), 500)?;
+    if photo_url
+        .as_ref()
+        .is_some_and(|url| !url.starts_with("https://"))
+    {
+        return Err(ApiError::invalid("invalid_photo_url"));
+    }
     let details = Details {
         code,
         barcode: optional(input.barcode.as_deref(), 200)?
@@ -173,6 +183,7 @@ fn check(input: NewProduct) -> ApiResult<(Details, Prices)> {
         purchase_unit,
         factor,
         active: input.active.unwrap_or(true),
+        photo_url,
     };
     Ok((details, input.prices))
 }
@@ -203,8 +214,8 @@ pub fn insert(db: &Connection, user: &Session, input: NewProduct) -> ApiResult<i
     db.prepare_cached(
         "INSERT INTO products (code, barcode, name, brand, product_group, subgroup,
                                sale_unit, purchase_unit, units_per_purchase_unit, active,
-                               search_text)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                               search_text, photo_url)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
     )?
     .execute(params![
         new.code,
@@ -217,7 +228,8 @@ pub fn insert(db: &Connection, user: &Session, input: NewProduct) -> ApiResult<i
         new.purchase_unit,
         new.factor,
         new.active,
-        new.search_text()
+        new.search_text(),
+        new.photo_url
     ])?;
     let id = db.last_insert_rowid();
     set_prices(db, user, id, &prices)?;
@@ -256,6 +268,7 @@ pub async fn update(
             "purchase_unit",
             "units_per_purchase_unit",
             "active",
+            "photo_url",
         ],
     )?;
     let (new, prices) = check(parse(&body)?)?;
@@ -265,11 +278,12 @@ pub async fn update(
             let changed = db.execute(
                 "UPDATE products SET code = ?2, barcode = ?3, name = ?4, brand = ?5, product_group = ?6,
                      subgroup = ?7, sale_unit = ?8, purchase_unit = ?9, units_per_purchase_unit = ?10,
-                     active = ?11, search_text = ?12
+                     active = ?11, search_text = ?12, photo_url = ?13
                  WHERE id = ?1",
                 params![
                     id, new.code, new.barcode, new.name, new.brand, new.group, new.subgroup,
-                    new.sale_unit, new.purchase_unit, new.factor, new.active, new.search_text()
+                    new.sale_unit, new.purchase_unit, new.factor, new.active, new.search_text(),
+                    new.photo_url
                 ],
             )?;
             if changed == 0 {
@@ -419,7 +433,7 @@ fn complete(db: &Connection, session: &Session, product: &mut Value) -> ApiResul
 fn list(db: &Connection, clause: &str, args: impl Params) -> ApiResult<Vec<Value>> {
     let sql = format!(
         "SELECT id, code, barcode, name, brand, product_group, subgroup, sale_unit,
-                purchase_unit, units_per_purchase_unit, active
+                purchase_unit, units_per_purchase_unit, active, photo_url
          FROM products WHERE {clause} ORDER BY name, id LIMIT {SHOWN}"
     );
     let rows = db
@@ -437,6 +451,7 @@ fn list(db: &Connection, clause: &str, args: impl Params) -> ApiResult<Vec<Value
                 "purchase_unit": row.get::<_, String>(8)?,
                 "units_per_purchase_unit": row.get::<_, i64>(9)?,
                 "active": row.get::<_, bool>(10)?,
+                "photo_url": row.get::<_, Option<String>>(11)?,
             }))
         })?
         .collect::<Result<_, _>>()?;

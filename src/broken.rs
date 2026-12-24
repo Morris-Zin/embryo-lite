@@ -1,0 +1,243 @@
+//! Goods that customers brought back broken. They never go into stock. They wait on a list
+//! until someone at the head office has them in hand and decides.
+//!
+//! Their cost stays part of the sale, so the shop that sold them loses it on the day they
+//! come back. Goods that turn out fine join a shop's stock as a stock count change.
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::App;
+use crate::auth::Session;
+use crate::clock;
+use crate::costs;
+use crate::error::{ApiError, ApiResult};
+use crate::history::{Filter, object};
+use crate::links::Holder;
+use crate::money;
+use crate::parties::optional;
+use crate::products::{self, Source};
+use crate::rights::Right;
+use crate::sales::{checked_date, current_cost};
+use crate::vouchers::{parse, post_once};
+
+/// Broken goods nobody checked yet, newest first. Staff see those they took back.
+pub async fn waiting(
+    State(app): State<App>,
+    session: Session,
+    Query(filter): Query<Filter>,
+) -> ApiResult<Json<Value>> {
+    let (shop, own) = if session.may(Right::CheckBroken) {
+        (filter.shop_id, None)
+    } else {
+        session.require(Right::TakeReturns)?;
+        (
+            Some(session.readable_shop(filter.shop_id)?),
+            session.only_own(session.may(Right::SeeAllVouchers)),
+        )
+    };
+    app.db
+        .read(move |db| {
+            let rows: Vec<Value> = db
+                .prepare_cached(
+                    "SELECT l.id, r.business_date AS date, r.number AS return_number, r.shop_id,
+                            h.name AS shop, l.product_id, p.code, p.name, p.sale_unit AS unit,
+                            l.qty, l.broken_left AS left_qty
+                     FROM sale_return_lines l JOIN sale_returns r ON r.id = l.return_id
+                     JOIN shops h ON h.id = r.shop_id JOIN products p ON p.id = l.product_id
+                     WHERE l.broken_left > 0 AND (?1 IS NULL OR r.shop_id = ?1)
+                       AND (?2 IS NULL OR r.user_id = ?2) AND l.id < ?3
+                     ORDER BY l.id DESC LIMIT 100",
+                )?
+                .query_map(
+                    params![shop, own, filter.before_id.unwrap_or(i64::MAX)],
+                    object,
+                )?
+                .collect::<Result<_, _>>()?;
+            Ok(Json(json!(rows)))
+        })
+        .await
+}
+
+/// What was decided, newest first. `shop_id` is the shop that sold the goods.
+pub async fn checked(
+    State(app): State<App>,
+    session: Session,
+    Query(filter): Query<Filter>,
+) -> ApiResult<Json<Value>> {
+    session.require(Right::CheckBroken)?;
+    app.db
+        .read(move |db| {
+            let today = clock::text(clock::today());
+            let mut from = checked_date(filter.from.as_deref(), today.clone())?;
+            if !session.is_owner() {
+                from = from.max(session.earliest_visible(db, session.shop()?)?);
+            }
+            let to = checked_date(filter.to.as_deref(), today)?;
+            let mut rows: Vec<Value> = db
+                .prepare_cached(
+                    "SELECT c.id, c.business_date AS date, c.outcome, c.qty, c.note,
+                            r.number AS return_number, r.shop_id, h.name AS shop, l.product_id,
+                            p.code, p.name, p.sale_unit AS unit, c.to_shop_id,
+                            u.username AS checked_by, t.username AS taken_by,
+                            COALESCE(s.right_cost_cents, s.cost_cents) * c.qty / s.qty AS cost_cents
+                     FROM broken_checks c JOIN sale_return_lines l ON l.id = c.return_line_id
+                     JOIN sale_returns r ON r.id = l.return_id JOIN shops h ON h.id = r.shop_id
+                     JOIN products p ON p.id = l.product_id JOIN users u ON u.id = c.user_id
+                     JOIN users t ON t.id = r.user_id
+                     LEFT JOIN sale_lines s ON s.id = l.sale_line_id
+                     WHERE c.business_date BETWEEN ?1 AND ?2 AND (?3 IS NULL OR r.shop_id = ?3)
+                       AND c.id < ?4
+                     ORDER BY c.id DESC LIMIT 100",
+                )?
+                .query_map(
+                    params![
+                        from,
+                        to,
+                        filter.shop_id,
+                        filter.before_id.unwrap_or(i64::MAX)
+                    ],
+                    object,
+                )?
+                .collect::<Result<_, _>>()?;
+            for fields in rows.iter_mut().filter_map(Value::as_object_mut) {
+                if !session.is_owner() {
+                    fields.remove("checked_by");
+                    fields.remove("taken_by");
+                }
+                if !session.may(Right::SeeCosts) {
+                    fields.remove("cost_cents");
+                }
+            }
+            Ok(Json(json!(rows)))
+        })
+        .await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Outcome {
+    /// Received, and really broken.
+    Damaged,
+    /// Received and fine. It joins the stock of the checker's shop.
+    Good,
+    /// Never arrived. Only the owner can say so.
+    Missing,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Check {
+    qty: i64,
+    outcome: Outcome,
+    note: Option<String>,
+}
+
+pub async fn check(
+    State(app): State<App>,
+    session: Session,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let input: Check = parse(&body)?;
+    let route = format!("broken/{id}");
+    post_once(&app, session, &headers, &route, body, move |db, session| {
+        decide(db, session, id, &input)
+    })
+    .await
+}
+
+fn decide(db: &Connection, session: &Session, id: i64, input: &Check) -> ApiResult<Value> {
+    session.require(Right::CheckBroken)?;
+    if input.outcome == Outcome::Missing {
+        session.require_owner()?;
+    }
+    let qty = money::check_qty(input.qty)?;
+    let note = optional(input.note.as_deref(), 500)?.unwrap_or_default();
+    let left: i64 = db
+        .prepare_cached("SELECT broken_left FROM sale_return_lines WHERE id = ?1 AND broken")?
+        .query_row([id], |row| row.get(0))
+        .optional()?
+        .ok_or_else(ApiError::not_found)?;
+    if qty > left {
+        return Err(ApiError::conflict("more_than_waiting").with(json!({ "left_qty": left })));
+    }
+    let date = clock::text(clock::today());
+    let (outcome, to_shop) = match input.outcome {
+        Outcome::Damaged => ("damaged", None),
+        Outcome::Missing => ("missing", None),
+        Outcome::Good => ("good", Some(session.shop()?)),
+    };
+    let moved = match to_shop {
+        Some(shop) => {
+            let source = Source {
+                shop,
+                user: session.user_id,
+                date: &date,
+                kind: "count",
+                ref_id: None,
+            };
+            Some(put_back(db, source, id, qty)?)
+        }
+        None => None,
+    };
+    db.execute(
+        "UPDATE sale_return_lines SET broken_left = broken_left - ?2 WHERE id = ?1",
+        [id, qty],
+    )?;
+    db.execute(
+        "INSERT INTO broken_checks (return_line_id, outcome, qty, note, to_shop_id, move_id, user_id, business_date)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            id,
+            outcome,
+            qty,
+            note,
+            to_shop,
+            moved,
+            session.user_id,
+            date
+        ],
+    )?;
+    Ok(json!({ "id": id, "left_qty": left - qty }))
+}
+
+/// Puts goods into stock at their part of what the sale cost, or like a return without a
+/// voucher if the sale is not known. Returns the movement, which `costs` plays again.
+fn put_back(db: &Connection, source: Source, line: i64, qty: i64) -> ApiResult<i64> {
+    let (from, units, before, sold): (i64, i64, i64, Option<(i64, i64)>) = db
+        .prepare_cached(
+            "SELECT COALESCE(l.stock_product_id, l.product_id), l.units,
+                    l.qty - l.broken_left
+                        + (SELECT COALESCE(SUM(e.qty), 0) FROM sale_return_lines e
+                           WHERE e.sale_line_id = s.id AND e.id < l.id),
+                    s.qty, COALESCE(s.right_cost_cents, s.cost_cents)
+             FROM sale_return_lines l LEFT JOIN sale_lines s ON s.id = l.sale_line_id
+             WHERE l.id = ?1",
+        )?
+        .query_row([line], |row| {
+            let sold: Option<i64> = row.get(3)?;
+            let cost: Option<i64> = row.get(4)?;
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, sold.zip(cost)))
+        })?;
+    // The code may have become a packing code since.
+    let now = Holder::of(db, from)?;
+    let pieces = now.pieces(money::check_qty(qty.saturating_mul(units))?)?;
+    let cost = match sold {
+        // Differences of running totals, so several parts add up to the whole.
+        Some((sold, cost)) => {
+            money::share(cost, before + qty, sold) - money::share(cost, before, sold)
+        }
+        None if costs::latest(db, now.id)?.is_none() => 0,
+        None => current_cost(db, source.shop, now.id, pieces)?,
+    };
+    products::stock_in(db, source, now.id, pieces, cost)?;
+    Ok(db
+        .prepare_cached("SELECT MAX(id) FROM stock_moves WHERE product_id = ?1 AND kind = 'count'")?
+        .query_row([now.id], |row| row.get(0))?)
+}
