@@ -111,6 +111,7 @@ fn accounts() -> Router<App> {
             post(auth::login).layer(DefaultBodyLimit::max(4 * 1024)),
         )
         .route("/logout", post(auth::logout))
+        .route("/switch-shop", post(auth::switch_shop))
         .route("/me", get(auth::me))
         .route("/password", put(admin::set_password))
         .route("/shops", get(admin::list_shops).post(admin::create_shop))
@@ -142,7 +143,14 @@ fn masters() -> Router<App> {
         .route("/products/{id}/recent-sales", get(sales::recent_of_product))
         .route("/products/{id}/stock", get(products::stock_everywhere))
         .route("/stock-below-zero", get(products::below_zero))
-        .route("/stock-adjustments", post(admin::adjust_stock))
+        .route(
+            "/stock-adjustments",
+            get(admin::stock_adjustments).post(admin::adjust_stock),
+        )
+        .route(
+            "/products/{id}/recent-purchases",
+            get(history::recent_purchases),
+        )
         .route("/transfers", get(transfers::list).post(transfers::create))
         .route("/transfers/{id}", get(transfers::show))
         .route("/transfers/{id}/count", post(transfers::count))

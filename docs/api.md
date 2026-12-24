@@ -12,6 +12,7 @@ Requests and replies are JSON. Amounts are whole cents (`150000` is 1,500 kyat).
 |---|---|
 | `GET /health` | Answers `ok`. No sign-in needed |
 | `POST /logout` | Answers 204 with no body |
+| `POST /switch-shop` | `{"shop_id"}`. Goes on in another shop the person may work in, without the password. Answers like `/login`. The old token stops working at once, so sign in again if the answer got lost. The owner can send `null` for no shop |
 | `GET /me` | Who is signed in, their shop and rights, and `today`, the business date |
 | `PUT /password` | `{"current_password", "password"}`. The owner can send `{"user_id", "password"}` for someone else. Signs that person out everywhere, this session included |
 
@@ -195,13 +196,15 @@ A line can be decided in parts. `left_qty` is what still waits. Both lists take 
 | `GET /products/choices` | What to choose from: `brands`, `units`, and `groups` with a `name` and its `subgroups` |
 | `GET /products?...&stock=all` | Adds `stock` to each product: what `GET /products/{id}/stock` returns |
 | `GET /products/{id}` | One product |
+| `GET /products/{id}/recent-purchases` | Needs `can_purchase`. The latest lines of this code, up to 30, from the purchases in this shop that the person also finds in `GET /purchases`. A purchase with a paid and a free line comes twice: `purchase_id`, `number`, `date`, `supplier`, `qty` of `unit`, `stock_qty` of `sale_unit`, `unit_price_cents`, `foc`, and `landed_unit_cost_cents` for one `sale_unit` with transport |
 | `POST /products` | `code`, `barcode`, `name`, `brand`, `group`, `subgroup`, `sale_unit`, `purchase_unit`, `units_per_purchase_unit`, `photo_url`, `prices`, `active` |
 | `PUT /products/{id}` | The same fields, all given. `null` empties one. Only `prices` can be left out. Needs `can_change_prices` |
 | `PUT /products/{id}/prices` | `{"1": 50000, "4": null}`. Only the levels given change. `null` or `0` removes one. Needs `can_change_prices` |
 | `GET /products/{id}/prices` | Owner. Who changed which price, and when |
 | `GET /products/{id}/stock` | Quantity in the caller's shop, and with `can_see_other_shops_stock` in every shop. `unit_cost_cents` needs `can_see_costs`. `on_the_way_qty` is on its way to that shop |
 | `GET /products/{id}/recent-sales?customer_id=` | The latest sales of this product that the caller can see, up to 30 lines. `customer_id` is optional |
-| `POST /stock-adjustments` **key** | Owner. `shop_id`, `product_id`, `reason`, `qty_change`, `unit_cost_cents` |
+| `POST /stock-adjustments` **key** | Owner. `shop_id`, `product_id`, `reason`, `qty_change`, `unit_cost_cents`, `note` |
+| `GET /stock-adjustments` | Owner. What was corrected by hand, with `code`, `name`, `unit`, `entered_by`, `created_at` and `note`. Without `shop_id` in every shop. See [Lists](#lists) |
 
 A product has the fields above plus `id`, `prices` such as `{"1": 50000}`, and `stock_here` for the caller's shop.
 
@@ -239,11 +242,13 @@ Do not sell a result with `"active": false`: it is off sale. Do not pick a resul
 
 | Route | Body |
 |---|---|
-| `GET /parties/customers?q=` | Searches names, or phones when `q` has no letters |
+| `GET /parties/customers?q=` | Searches names, or phones when `q` has no letters. With `can_see_profit` each has `due_cents`, and `owing=true` lists up to 100 who owe something, the most first |
 | `POST /parties/customers` | `name`, `phone`, `address`, `price_level`, `allow_duplicate` |
 | `PUT /parties/customers/{id}` | `name`, `phone` and `address`, all given. `price_level` stays as it is if left out |
 
 A customer's `price_level` is the price number they usually pay, or `null`. Changing it needs `can_change_prices`. Suppliers have none.
+
+`due_cents` is what is still owed to the caller's shop, or to every shop for an owner signed in without one. A shop with `takes_all_payments` also sees only its own here, and finds one customer's debts in all shops with `GET /customers/{id}/unpaid`. For suppliers it needs `can_pay_suppliers`.
 
 Use `/parties/suppliers` for suppliers. Suppliers need `can_purchase`, and adding or changing customers needs `can_add_customers`. Searches return up to 30. A phone number already on file returns `possible_duplicate` with the matches. Send `"allow_duplicate": true` only after staff have looked at them.
 
@@ -253,7 +258,7 @@ Use `/parties/suppliers` for suppliers. Suppliers need `can_purchase`, and addin
 |---|---|
 | `POST /purchases/preview` | Shows costs beside current prices. Saves nothing |
 | `POST /purchases` **key** | `supplier_id`, `lines`, `discount_cents`, `freight_cents`, `paid_cents`, `method_id`, `freight_method_id`, `remark`, `parked_id`, `replaces_id` with `reason` |
-| `GET /purchases`, `GET /purchases/{id}` | |
+| `GET /purchases`, `GET /purchases/{id}` | One purchase has its `lines`, and `payments` with `date`, `method` and `amount_cents`. Both have `freight_method` |
 | `POST /purchases/{id}/void` **key** | `{"reason"}`. See [Undoing](#undoing-a-voucher) |
 | `POST /purchases/{id}/payments` **key** | `amount_cents` and `method_id`, for money paid later. Needs `can_pay_suppliers` |
 | `GET /suppliers/{id}/unpaid` | The purchases this shop still owes for. Needs `can_pay_suppliers` |
@@ -479,7 +484,9 @@ Dates always come from the server. Nobody can post or change a voucher for anoth
 
 `GET /sales`, `/receipts`, `/returns`, `/purchases`, `/supplier-payments`, `/expenses`, `/cash-moves` and `/transfers` take `from`, `to`, `shop_id` and `before_id`. Without dates they show today. Staff see only what they entered themselves, and cash that came from another shop, within the shop's `history_days`, unless they have `can_see_all_vouchers`. They return up to 100 rows, newest first. For the next page, send the last row's `id` as `before_id`.
 
-`q` finds part of the voucher's number, the customer's or supplier's name or phone, or the remark. Expenses are found by category and note, and receipts and supplier payments also by the number of the voucher they paid. Spaces and letter case make no difference. `/transfers` and `/cash-moves` have no `q`. With `unpaid=true`, `/sales` and `/purchases` show only vouchers that still have something owed.
+Sales, returns and purchases have `created_at`, in seconds since 1970, and returns the `sale_number`.
+
+`q` finds part of the voucher's number, the customer's or supplier's name or phone, or the remark. On sales and purchases it also finds the exact total in kyat, such as `41400`. Expenses are found by category and note, and receipts and supplier payments also by the number of the voucher they paid. Spaces and letter case make no difference. `/transfers` and `/cash-moves` have no `q`. With `unpaid=true`, `/sales` and `/purchases` show only vouchers that still have something owed.
 
 ## CSV files
 

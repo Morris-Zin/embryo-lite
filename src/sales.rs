@@ -398,12 +398,13 @@ struct Sale {
     remark: Option<String>,
     user_id: i64,
     shop_id: i64,
+    created_at: i64,
 }
 
 impl Sale {
     const SELECT: &str = "SELECT s.id, s.number, s.customer_id, c.name, s.business_date,
                                  s.total_cents, s.returned_cents, s.paid_cents, c.phone, u.username, s.discount_cents,
-                                 s.remark, s.user_id, s.shop_id
+                                 s.remark, s.user_id, s.shop_id, s.created_at
                           FROM sales s JOIN users u ON u.id = s.user_id LEFT JOIN customers c ON c.id = s.customer_id";
 
     fn from_row(row: &Row) -> db::Result<Self> {
@@ -422,6 +423,7 @@ impl Sale {
             remark: row.get(11)?,
             user_id: row.get(12)?,
             shop_id: row.get(13)?,
+            created_at: row.get(14)?,
         })
     }
 
@@ -455,7 +457,8 @@ impl Sale {
         json!({
             "id": self.id, "number": self.number, "customer_id": self.customer_id,
             "customer": self.customer, "customer_phone": self.customer_phone,
-            "sold_by": sold_by, "remark": self.remark, "date": self.date, "subtotal_cents": self.total + self.discount,
+            "sold_by": sold_by, "remark": self.remark, "date": self.date,
+            "created_at": self.created_at, "subtotal_cents": self.total + self.discount,
             "discount_cents": self.discount, "total_cents": self.total,
             "returned_cents": self.returned, "paid_cents": self.paid, "due_cents": self.due(),
         })
@@ -565,6 +568,7 @@ pub async fn list(
             let (day, before) = start(db, "sales", to, filter.before_id)?;
             let asked = filter.condition(
                 &["s.number", "c.search_text", "c.phone", "s.remark"],
+                Some("s.total_cents"),
                 Some("s.paid_cents < s.total_cents - s.returned_cents"),
             )?;
             let sql = format!(
@@ -1000,8 +1004,8 @@ fn post_unlinked_return(
 static RETURN: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO sale_returns (number, shop_id, sale_id, customer_id, user_id, business_date,
-                                   total_cents, cost_cents, refund_cents, refund_method_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, {}) RETURNING id",
+                                   total_cents, cost_cents, refund_cents, refund_method_id, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, {}, $10) RETURNING id",
         cash::method("$9")
     )
 });
@@ -1040,7 +1044,8 @@ fn save_return(
             date,
             total,
             refund,
-            refund_method
+            refund_method,
+            clock::now()
         ],
     )?;
     let mut costs = Vec::with_capacity(lines.len());
