@@ -106,6 +106,8 @@ pub struct Ids {
     pub other_arrival: i64,
     pub owed: i64,
     pub asked: i64,
+    /// A badge that was scanned while the server was away.
+    pub late: i64,
     pub statement: i64,
     pub free_lines: [i64; 2],
     pub found: i64,
@@ -424,6 +426,9 @@ impl World {
             let scan = json!({ "action": action, "person_id": 1 });
             setup.ok(b, "POST", "/attendance/scan", scan).await;
         }
+        let card = json!({ "card": "the card of person 2" });
+        setup.ok(b, "PUT", "/people/2/badge", card).await;
+        ids.late = id(&setup.ok(b, "POST", "/attendance/late", late_scan()).await);
         ids.asked = id(&setup.ok(b, "GET", "/attendance/waiting", Value::Null).await[0]);
         for (purchase, kept) in [
             (Some(ids.purchase), &mut ids.arrival),
@@ -849,6 +854,23 @@ impl World {
                 format!("/attendance/{}/answer", ids.asked),
                 json!({ "allow": true, "note": "ill" }),
             ),
+            post(
+                "send a badge scanned while the server was away",
+                b,
+                "/attendance/late".into(),
+                late_scan(),
+            ),
+            post(
+                "agree to a badge scanned while the server was away",
+                b,
+                format!("/attendance/late/{}/answer", ids.late),
+                json!({ "allow": true }),
+            ),
+            put(
+                "use another card",
+                "/people/2/badge".into(),
+                json!({ "card": "a new card of person 2" }),
+            ),
             Ask {
                 name: "correct who was here",
                 who: b,
@@ -1134,6 +1156,12 @@ impl World {
 }
 
 /// The names of all rights.
+/// Of somebody who came a minute ago.
+fn late_scan() -> Value {
+    json!({ "action": "come", "badge": "the card of person 2", "at": seconds() - 60,
+            "clock_sure": true })
+}
+
 pub fn rights(db: &Database) -> Vec<String> {
     db.query(
         "SELECT column_name::TEXT FROM information_schema.columns

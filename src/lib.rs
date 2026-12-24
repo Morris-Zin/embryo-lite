@@ -16,6 +16,7 @@ mod debts;
 mod error;
 mod guesses;
 mod history;
+mod late_scans;
 mod layers;
 #[cfg(test)]
 mod layers_every_case;
@@ -410,14 +411,25 @@ fn everyday_work() -> Router<App> {
     Router::new()
         .route("/people", get(people::list).post(people::create))
         .route("/people/{id}", put(people::update))
-        .route("/people/{id}/badge", post(people::new_badge))
+        .route(
+            "/people/{id}/badge",
+            post(people::new_badge).put(people::use_card),
+        )
         .route("/people/{id}/attendance", get(people::of_person))
         .route(
             "/shops/{id}/hours",
             get(people::hours).put(people::set_hours),
         )
         .route("/attendance", get(people::day).put(people::correct))
+        .route("/attendance/today", get(people::today))
+        .route("/attendance/look", post(people::look))
         .route("/attendance/scan", post(people::scan))
+        .route(
+            "/attendance/late",
+            get(late_scans::list).post(late_scans::add),
+        )
+        .route("/attendance/late/{id}/answer", post(late_scans::answer))
+        .route("/attendance/days", get(people::days))
         .route("/attendance/waiting", get(people::waiting))
         .route("/attendance/absences", post(people::add_absences))
         .route("/attendance/summary", get(people::summary))
