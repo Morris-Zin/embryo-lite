@@ -25,6 +25,7 @@ mod people;
 mod products;
 #[cfg(kani)]
 mod proofs;
+mod purchase_returns;
 mod purchases;
 mod reports;
 mod rights;
@@ -204,11 +205,23 @@ fn buying() -> Router<App> {
         .route("/purchases/{id}/void", post(voids::purchase))
         .route("/purchases/{id}/payments", post(suppliers::pay))
         .route("/suppliers/{id}/unpaid", get(suppliers::unpaid))
+        .route("/suppliers/{id}/open-returns", get(suppliers::open_returns))
         .route("/supplier-payments", get(history::supplier_payments))
         .route(
             "/supplier-payments/{id}/void",
             post(voids::supplier_payment),
         )
+        .route(
+            "/purchase-returns",
+            get(purchase_returns::list).post(purchase_returns::create),
+        )
+        .route("/purchase-returns/{id}", get(purchase_returns::show))
+        .route(
+            "/purchase-returns/{id}/receive",
+            post(purchase_returns::receive),
+        )
+        .route("/purchase-returns/{id}/void", post(voids::purchase_return))
+        .route("/supplier-refunds/{id}/void", post(voids::supplier_refund))
 }
 
 fn drawer() -> Router<App> {

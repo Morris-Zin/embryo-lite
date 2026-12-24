@@ -829,6 +829,50 @@ fn routes(world: &World) -> Vec<Line> {
         ),
         ("GET", "/supplier-payments", SignedIn, "", null.clone()),
         (
+            "GET",
+            "/suppliers/{id}/open-returns",
+            Staff(&["can_pay_suppliers"]),
+            "/suppliers/1/open-returns",
+            null.clone(),
+        ),
+        ("GET", "/purchase-returns", SignedIn, "", null.clone()),
+        (
+            "POST",
+            "/purchase-returns",
+            Staff(&["can_purchase"]),
+            "",
+            json!({ "supplier_id": 1,
+                    "lines": [{ "product_id": 1, "qty": 1, "unit_price_cents": 1 }] }),
+        ),
+        (
+            "GET",
+            "/purchase-returns/{id}",
+            SignedIn,
+            path(format!("/purchase-returns/{}", ids.purchase_return)),
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/purchase-returns/{id}/receive",
+            Staff(&["can_pay_suppliers"]),
+            path(format!("/purchase-returns/{}/receive", ids.open_return)),
+            json!({ "amount_cents": 1 }),
+        ),
+        (
+            "POST",
+            "/purchase-returns/{id}/void",
+            Staff(&["can_fix_recent_vouchers"]),
+            path(format!("/purchase-returns/{}/void", ids.purchase_return)),
+            reason.clone(),
+        ),
+        (
+            "POST",
+            "/supplier-refunds/{id}/void",
+            Staff(&["can_fix_recent_vouchers"]),
+            path(format!("/supplier-refunds/{}/void", ids.supplier_refund)),
+            reason.clone(),
+        ),
+        (
             "POST",
             "/supplier-payments/{id}/void",
             Staff(&["can_fix_recent_vouchers"]),
@@ -1428,6 +1472,8 @@ fn attempts() -> Vec<(&'static str, String, Value)> {
         "cash-moves",
         "supplier-payments",
         "purchases",
+        "purchase-returns",
+        "supplier-refunds",
     ] {
         // The first ones belong to the other shop.
         post(format!("/{kind}/1/void"), reason.clone());
@@ -1453,6 +1499,18 @@ fn attempts() -> Vec<(&'static str, String, Value)> {
     post(
         "/sales".into(),
         json!({ "paid_cents": 90_000, "lines": line(1, 90, 1_000) }),
+    );
+    post(
+        "/purchase-returns".into(),
+        json!({ "purchase_id": 1, "lines": [{ "purchase_line_id": 1, "qty": 1 }] }),
+    );
+    post(
+        "/purchase-returns".into(),
+        json!({ "supplier_id": 1, "lines": line(1, 1, 9_000) }),
+    );
+    post(
+        "/purchase-returns/1/receive".into(),
+        json!({ "amount_cents": 999_999 }),
     );
     post(
         "/purchases/preview".into(),

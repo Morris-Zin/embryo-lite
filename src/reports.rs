@@ -137,6 +137,7 @@ struct Totals {
     returned_cost: i64,
     counts: i64,
     corrections: i64,
+    supplier_returns: i64,
 }
 
 impl Totals {
@@ -147,7 +148,8 @@ impl Totals {
                 "SELECT SUM(vouchers), SUM(sales_cents), SUM(due_cents), SUM(paid_cents), SUM(returns_cents),
                         SUM(refunds_cents), SUM(receipts_cents), SUM(expenses_cents),
                         SUM(discounts_cents), SUM(sold_qty), SUM(sold_cost_cents),
-                        SUM(returned_cost_cents), SUM(counts_cents), SUM(corrections_cents)
+                        SUM(returned_cost_cents), SUM(counts_cents), SUM(corrections_cents),
+                        SUM(supplier_returns_cents)
                  FROM day_totals WHERE ($1::BIGINT IS NULL OR shop_id = $1) AND business_date BETWEEN $2 AND $3
                  HAVING COUNT(*) > 0",
                 params![shop, from, to],
@@ -167,6 +169,7 @@ impl Totals {
                         returned_cost: row.get(11)?,
                         counts: row.get(12)?,
                         corrections: row.get(13)?,
+                        supplier_returns: row.get(14)?,
                     })
                 },
             )?
@@ -203,6 +206,8 @@ pub async fn today(
             // On a day with one purchase this is what the goods cost.
             if session.may(Right::SeeCosts) || session.may(Right::PaySuppliers) {
                 report["paid_to_suppliers_cents"] = json!(suppliers::paid(db, shop, &day, &day)?);
+                report["received_from_suppliers_cents"] =
+                    json!(suppliers::refunded(db, shop, &day, &day)?);
             }
             Ok(Json(report))
         })
@@ -242,9 +247,12 @@ pub async fn profit(
                     "expenses_cents": t.expenses,
                     "stock_count_changes_cents": t.counts,
                     "cost_corrections_cents": t.corrections,
-                    "net_profit_cents": gross - t.expenses + t.counts + t.corrections,
+                    "supplier_returns_cents": t.supplier_returns,
+                    "net_profit_cents":
+                        gross - t.expenses + t.counts + t.corrections + t.supplier_returns,
                     "net_received_cents": t.receipts - t.refunds,
                     "paid_to_suppliers_cents": suppliers::paid(db, shop, &from, &to)?,
+                    "received_from_suppliers_cents": suppliers::refunded(db, shop, &from, &to)?,
                 }));
             }
             Ok(Json(json!({ "from": from, "to": to, "shops": rows })))

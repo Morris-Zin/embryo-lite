@@ -25,6 +25,7 @@ struct Move {
     shop: i64,
     kind: Kind,
     ref_id: Option<i64>,
+    line: Option<i64>,
     qty: i64,
     value: i64,
     /// Bought free of charge, so it says nothing about what the goods cost.
@@ -42,6 +43,8 @@ enum Kind {
     Entered,
     /// Broken goods that were fine. They come in like a return.
     FoundGood,
+    /// To a supplier, or back from there because the return was wrong.
+    SupplierReturn,
     Void,
     /// Changes a value, not a quantity. True for the value of goods sent between shops.
     Correction(bool),
@@ -70,6 +73,8 @@ struct History {
     unsaved: Vec<(i64, i64)>,
     /// Goods on the way, by transfer.
     on_the_way: HashMap<i64, Layers>,
+    /// What goods that went back to a supplier cost, by line of the return.
+    sent_back: HashMap<i64, i64>,
     /// The newest goods that someone entered a cost for, or any others while there are none.
     last_in: Option<Cost>,
     last_in_known: bool,
@@ -143,6 +148,9 @@ impl History {
             let goods = self.on_the_way.entry(step.voucher()?).or_default();
             goods.join(&taken);
         }
+        if step.kind == Kind::SupplierReturn {
+            self.sent_back.insert(step.line()?, cost);
+        }
         Ok(cost)
     }
 
@@ -159,6 +167,10 @@ impl History {
                 }
                 shop.right_transfers += arrived.value();
                 arrived
+            }
+            Kind::SupplierReturn => {
+                let cost = self.sent_back.get(&step.line()?);
+                one(*cost.ok_or_else(missing)?)
             }
             Kind::Return | Kind::FoundGood => match sold {
                 // Sold before the code was linked, so the sale is in another history.
@@ -187,6 +199,10 @@ impl Move {
     fn voucher(&self) -> ApiResult<i64> {
         self.ref_id
             .ok_or_else(|| ApiError::internal("a transfer has no voucher"))
+    }
+
+    fn line(&self) -> ApiResult<i64> {
+        self.line.ok_or_else(missing)
     }
 }
 
@@ -237,7 +253,7 @@ fn moves(which: &str) -> String {
                      WHERE e.sale_line_id = s.id AND e.id < r.id)
                     + (SELECT COALESCE(SUM(e.qty), 0) FROM broken_checks e
                        WHERE e.return_line_id = r.id AND e.id < b.id)) ELSE 0 END AS returned_before,
-                m.product_id
+                m.product_id, m.line_id
          FROM stock_moves m
          LEFT JOIN broken_checks b ON m.kind = 'count' AND b.id = m.line_id
          LEFT JOIN sale_return_lines r
@@ -268,6 +284,7 @@ fn move_row(row: &Row) -> db::Result<Move> {
             "sale" => Kind::Sale,
             "return" => Kind::Return,
             "transfer" => Kind::Transfer,
+            "purchase_return" => Kind::SupplierReturn,
             "void" => Kind::Void,
             "correction" => Kind::Correction(false),
             "transfer_correction" => Kind::Correction(true),
@@ -275,6 +292,7 @@ fn move_row(row: &Row) -> db::Result<Move> {
             _ => Kind::Entered,
         },
         ref_id: row.get(3)?,
+        line: row.get(15)?,
         qty: row.get(4)?,
         value: row.get(5)?,
         free: row.get(6)?,
@@ -372,6 +390,15 @@ impl Undo {
         }
         stock.know(product, self.history.last_in, self.history.last_in_known)?;
         stock.save()?;
+        let (lines, costs): (Vec<i64>, Vec<i64>) = self.history.sent_back.iter().unzip();
+        if !lines.is_empty() {
+            db.execute(
+                "UPDATE purchase_return_lines l SET right_cost_cents = c.cost
+                 FROM UNNEST($1::BIGINT[], $2::BIGINT[]) AS c(line, cost)
+                 WHERE l.id = c.line AND l.right_cost_cents <> c.cost",
+                params![lines, costs],
+            )?;
+        }
         for (transfer, left) in &self.history.on_the_way {
             if !left.is_empty() {
                 db.execute(
@@ -406,6 +433,8 @@ struct Books {
     known: HashMap<i64, Cost>,
     /// Transfer, value and goods of what is on its way, by product.
     on_the_way: HashMap<i64, Vec<(i64, i64, Layers)>>,
+    /// The line and right cost of what went back to suppliers, by product.
+    sent_back: HashMap<i64, Vec<(i64, i64)>>,
 }
 
 impl Books {
@@ -414,6 +443,7 @@ impl Books {
             held: BTreeMap::new(),
             known: HashMap::new(),
             on_the_way: HashMap::new(),
+            sent_back: HashMap::new(),
         };
         db.stream(
             "SELECT product_id, shop_id, qty, value_cents, layers FROM stock WHERE qty <> 0",
@@ -443,6 +473,16 @@ impl Books {
                 Ok(())
             },
         )?;
+        db.stream(
+            "SELECT COALESCE(stock_product_id, product_id), id, right_cost_cents
+             FROM purchase_return_lines",
+            (),
+            |row| {
+                let lines = books.sent_back.entry(row.get(0)?).or_default();
+                lines.push((row.get(1)?, row.get(2)?));
+                Ok(())
+            },
+        )?;
         Ok(books)
     }
 
@@ -457,6 +497,9 @@ impl Books {
         for (transfer, value, left) in self.on_the_way.remove(&product).unwrap_or_default() {
             let right = history.on_the_way.get(&transfer);
             wrong += usize::from(right != Some(&left) || left.value() != value);
+        }
+        for (line, cost) in self.sent_back.remove(&product).unwrap_or_default() {
+            wrong += usize::from(history.sent_back.get(&line) != Some(&cost));
         }
         wrong
     }
@@ -492,7 +535,7 @@ pub fn disagreements(db: &Connection) -> ApiResult<usize> {
                     false AS undone, false AS found_good, m.line_id AS line,
                     m.product_id AS sold_product, -m.qty AS pieces,
                     COALESCE(c.cost_cents, -m.value_cents) AS booked, 0::BIGINT AS returned_before,
-                    m.product_id
+                    m.product_id, m.line_id AS move_line
              FROM stock_moves m LEFT JOIN right_costs c ON c.sale_line_id = m.line_id
              WHERE m.kind = 'sale'
              UNION ALL {}) m
