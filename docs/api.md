@@ -273,7 +273,7 @@ Do not sell a result with `"active": false`: it is off sale. Do not pick a resul
 - `products` have the fields of `GET /products` without the stock and without empty fields, and `search_text`, which holds the name, code and brand in the spelling that searches use.
 - `stock` has rows of product, shop, quantity and quantity on its way, in the units the stock is held in. A product or shop that is missing has none.
 - `as_of` is when it was read, in seconds since 1970. Show the age beside every figure from a copy.
-- Costs are never in it. Without `can_see_other_shops_stock` it holds the caller's shop only.
+- Costs are never in it. Without `can_see_other_shops_stock` it holds the caller's shop only. An owner who signed in without a shop gets every shop.
 
 ### Linked codes
 

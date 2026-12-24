@@ -4592,8 +4592,10 @@ async fn a_copy_holds_only_what_its_reader_may_see() {
 
     let (status, _) = t.call("GET", "/copy", "nobody", Value::Null).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    t.refused("GET", "/copy", &t.owner, Value::Null, "choose_a_shop")
-        .await;
+    // The owner without a shop gets the same as one who is signed in to a shop.
+    let without = fetch_copy(&t, &t.owner, "").await;
+    assert_eq!(without["anew"], true);
+    assert_eq!(without["shops"], all["shops"]);
 }
 
 #[tokio::test]

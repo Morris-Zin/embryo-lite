@@ -1,0 +1,219 @@
+import 'fake-indexeddb/auto'
+import { IDBFactory } from 'fake-indexeddb'
+import { beforeEach, expect, it, vi } from 'vitest'
+
+/** One phone: several tabs share what it keeps. */
+let stored: Map<string, string>
+type Reply = [number, unknown] | Promise<[number, unknown]>
+let server: (method: string, path: string, token: string | undefined) => Reply
+let calls: string[]
+
+beforeEach(() => {
+  stored = new Map()
+  calls = []
+  const storage = {
+    getItem: (name: string) => stored.get(name) ?? null,
+    setItem: (name: string, value: string) => (stored.set(name, value), Object.assign(storage, { [name]: value })),
+    removeItem: (name: string) => (stored.delete(name), delete (storage as Record<string, unknown>)[name]),
+  }
+  for (const name of ['getItem', 'setItem', 'removeItem']) Object.defineProperty(storage, name, { enumerable: false })
+  vi.stubGlobal('localStorage', storage)
+  vi.stubGlobal('indexedDB', new IDBFactory())
+  vi.stubGlobal('fetch', async (address: string, init: RequestInit) => {
+    const token = new Headers(init.headers).get('authorization')?.slice(7)
+    calls.push(`${init.method} ${address.slice(4)} ${token ?? ''}`.trim())
+    const [status, body] = await server(init.method!, address.slice(4), token)
+    return new Response(JSON.stringify(body), { status })
+  })
+  server = usual
+})
+
+const me = (token = '') => ({ user_id: token[0] === 'x' ? 1 : 2, username: token[0], owner: false, shop_id: Number(token[1]), can_see_profit: true, today: '2026-12-24' })
+const usual = (_: string, path: string, token?: string): Reply => {
+  if (path === '/login') return [200, { token: 'x1' }]
+  if (path === '/switch-shop') return [200, { token: 'x2' }]
+  if (path === '/me') return [200, me(token)]
+  if (path === '/shops') return [200, [{ id: 1 }, { id: 2 }]]
+  return [200, { of: token, path }]
+}
+/** A tab of its own, with everything the page holds in memory. */
+async function tab() {
+  vi.resetModules()
+  const { session } = await import('../src/lib/session.svelte.ts')
+  const { Live } = await import('../src/lib/live.svelte.ts')
+  const { copy } = await import('../src/lib/copy.svelte.ts')
+  return { session, Live, copy }
+}
+const later = () => {
+  let done!: (reply: [number, unknown]) => void
+  return { reply: new Promise<[number, unknown]>((resolve) => (done = resolve)), done: (...reply: [number, unknown]) => done(reply) }
+}
+const settle = () => new Promise((done) => setTimeout(done, 20))
+const seen = () => [...stored.keys()].filter((name) => name.startsWith('seen:'))
+
+it('shows no late answer under another question', async () => {
+  const { session, Live } = await tab()
+  await session.signIn('x', 'p')
+  const slow = later()
+  server = (method, path, token) => (path === '/month' ? slow.reply : usual(method, path, token))
+  const live = new Live<{ path: string }>()
+  live.open('/today')
+  await settle()
+  live.open('/month')
+  live.open('/today')
+  slow.done(200, { path: '/month' })
+  await settle()
+  expect([live.value?.path, live.loading]).toEqual(['/today', false])
+})
+
+it('stays signed out when somebody leaves while the shop changes', async () => {
+  const { session } = await tab()
+  await session.signIn('x', 'p')
+  const slow = later()
+  server = (method, path, token) => (path === '/me' && token === 'x2' ? slow.reply : usual(method, path, token))
+  const change = session.changeShop(2).catch((error) => error.code)
+  await settle()
+  session.signOut()
+  slow.done(200, me('x2'))
+  expect(await change).toBe('left')
+  expect([session.token, stored.has('who'), seen()]).toEqual([null, false, []])
+  expect(calls).toContain('POST /logout x2')
+})
+
+it('does not take the end of the old token for the end of the session', async () => {
+  const { session } = await tab()
+  await session.signIn('x', 'p')
+  const [slow, old] = [later(), later()]
+  server = (method, path, token) => (path === '/switch-shop' ? slow.reply : path === '/old' ? old.reply : usual(method, path, token))
+  const asked = session.get('/old').catch((error) => error.code)
+  await settle()
+  const change = session.changeShop(2)
+  const during = session.get<{ of: string }>('/during')
+  old.done(401, { error: 'unauthorized' })
+  await settle()
+  slow.done(200, { token: 'x2' })
+  await change
+  expect([await asked, (await during).of, session.token, session.ended]).toEqual(['left', 'x2', 'x2', false])
+})
+
+it('wipes every figure when rights change, but not when only the day does', async () => {
+  const { session, Live } = await tab()
+  await session.signIn('x', 'p')
+  new Live().open('/reports/debts')
+  await settle()
+  server = (method, path, token) => (path === '/me' ? [200, { ...me(token), today: '2026-12-25' }] : usual(method, path, token))
+  await session.refresh()
+  expect(seen().length).toBe(2)
+  server = (method, path, token) => (path === '/me' ? [200, { ...me(token), can_see_profit: false }] : usual(method, path, token))
+  await session.refresh()
+  expect([seen(), session.me?.can_see_profit]).toEqual([[], false])
+})
+
+it('lets an old tab neither end nor read the session of another one', async () => {
+  const old = await tab()
+  await old.session.signIn('x', 'p')
+  server = (method, path, token) => (path === '/login' ? [200, { token: 'y2' }] : token === 'x1' ? [401, { error: 'unauthorized' }] : usual(method, path, token))
+  const other = await tab()
+  other.session.signOut()
+  await other.session.signIn('y', 'p')
+  await old.session.get('/reports/debts').catch(() => {})
+  expect(JSON.parse(stored.get('who')!).token).toBe('y2')
+  expect([old.session.token, other.session.token]).toEqual(['y2', 'y2'])
+  expect(seen().every((name) => name.startsWith('seen:2-2-'))).toBe(true)
+})
+
+// The copy of the goods.
+type Page = { after: string; more: boolean; anew: boolean; as_of: number; products: unknown[]; stock: number[][] }
+const now = Math.floor(Date.now() / 1000)
+const page = (after: string, ids: number[], more = {}): Page => ({
+  after, more: false, anew: false, as_of: now, products: ids.map((id) => ({ id, name: `n${id}`, code: `c${id}`, active: true, prices: {}, search_text: `n${id}` })), stock: ids.map((id) => [id, 1, id, 0]), ...more,
+})
+const from = (...pages: (Page | Error)[]) => {
+  const asked: string[] = []
+  const get = async <T>(path: string) => {
+    asked.push(decodeURIComponent(path.split('after=')[1]!))
+    const next = pages.shift()
+    if (!next || next instanceof Error) throw next ?? new Error('asked too often')
+    return next as T
+  }
+  return { get, asked }
+}
+
+it('goes on with a first copy that was interrupted', async () => {
+  const first = await tab()
+  await first.copy.open('x')
+  await expect(first.copy.update(from(page('1', [1], { anew: true, more: true }), new Error('gone')).get, true)).rejects.toThrow('gone')
+  expect([first.copy.goods, first.copy.failed]).toEqual([null, true])
+  const second = await tab()
+  await second.copy.open('x')
+  expect(second.copy.goods).toBeNull()
+  const { get, asked } = from(page('2', [2]))
+  await second.copy.update(get, true)
+  expect([asked, second.copy.goods?.size, second.copy.failed]).toEqual([['1'], 2, false])
+})
+
+it('keeps the goods of two people in two tabs apart', async () => {
+  const x = await tab()
+  await x.copy.open('x')
+  await x.copy.update(from(page('x1', [1, 2, 3], { anew: true })).get, true)
+  const y = await tab()
+  await y.copy.open('y')
+  await y.copy.update(from(page('y1', [1], { anew: true })).get, true)
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 6_000)
+  await x.copy.update(from(page('x2', [4])).get, true)
+  vi.restoreAllMocks()
+  expect(x.copy.goods?.size).toBe(4)
+  const again = await tab()
+  await again.copy.open('y')
+  expect(again.copy.goods?.size).toBe(1)
+  const other = await tab()
+  await other.copy.open('x')
+  expect(other.copy.goods).toBeNull()
+})
+
+it('leaves an older but whole copy when the phone is full', async () => {
+  const { copy } = await tab()
+  await copy.open('x')
+  await copy.update(from(page('1', [1, 2], { anew: true })).get, true)
+  const put = vi.spyOn((await import('fake-indexeddb')).IDBObjectStore.prototype, 'put').mockImplementationOnce(() => {
+    throw new DOMException('full', 'QuotaExceededError')
+  })
+  let time = Date.now()
+  vi.spyOn(Date, 'now').mockImplementation(() => (time += 6_000))
+  await copy.update(from(page('2', [3])).get, true)
+  await copy.update(from(page('3', [4])).get, true)
+  put.mockRestore()
+  vi.restoreAllMocks()
+  expect(copy.goods?.size).toBe(4)
+  const again = await tab()
+  await again.copy.open('x')
+  const { get, asked } = from(page('3', [3, 4]))
+  await again.copy.update(get, true)
+  expect([asked, again.copy.goods?.size]).toEqual([['1'], 4])
+})
+
+it('keeps the old list until a new one is complete, and starts none on a slow line', async () => {
+  const { copy } = await tab()
+  await copy.open('x')
+  await copy.update(from(page('1', [1, 2], { anew: true })).get, true)
+  let time = Date.now()
+  vi.spyOn(Date, 'now').mockImplementation(() => (time += 6_000))
+  await copy.update(from(page('n1', [7], { anew: true, more: true }), new Error('gone')).get, true).catch(() => {})
+  expect(copy.goods?.size).toBe(2)
+  const { get, asked } = from(page('n1', [7], { anew: true, more: true }), page('n2', [8]))
+  await copy.update(get, true)
+  expect([asked, copy.goods?.size, copy.goods?.find('n1', false, 9)]).toEqual([['1', 'n1'], 2, []])
+  await copy.update(from(page('m1', [9], { anew: true, more: true })).get, false)
+  expect([copy.goods, copy.started]).toEqual([null, false])
+  vi.restoreAllMocks()
+})
+
+it('deletes goods that are too old, also when nobody signs in', async () => {
+  const { copy } = await tab()
+  await copy.open('x')
+  await copy.update(from(page('1', [1], { anew: true, as_of: now - 8 * 86_400 })).get, true)
+  const again = await tab()
+  await again.copy.expire()
+  await again.copy.open('x')
+  expect(again.copy.goods).toBeNull()
+})
