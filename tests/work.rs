@@ -1862,6 +1862,32 @@ async fn an_order_names_only_a_voucher_that_its_reader_sees() {
 }
 
 #[tokio::test]
+async fn an_old_window_never_swaps_the_voucher_of_an_order() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN").await;
+    let sale = json!({ "lines": [{ "product_id": pen, "qty": 1 }], "paid_cents": 10_000 });
+    let first = id(&t.post("/sales", &t.till_a, sale.clone()).await);
+    let second = id(&t.post("/sales", &t.till_a, sale).await);
+    let order = json!({ "destination": "Market", "note": "Pens" });
+    let order = id(&t.post("/orders", &t.till_a, order).await);
+    let path = format!("/orders/{order}");
+    let seen = t.get(&path, &t.till_a).await["version"].clone();
+    let change = |sale: i64| {
+        json!({ "destination": "Market", "note": "Pens", "photo": null, "urgent": false,
+                "sale_ids": [sale], "version": seen })
+    };
+    t.ok("PUT", &path, &t.till_a, change(first)).await;
+    // A colleague still looks at the order without a voucher.
+    t.refused("PUT", &path, &t.till_a, change(second), "changed_since")
+        .await;
+    // Sent again after a lost answer, it is what they wanted.
+    t.ok("PUT", &path, &t.till_a, change(first)).await;
+    let shown = t.get(&path, &t.till_a).await;
+    assert_eq!(shown["sales"].as_array().unwrap().len(), 1);
+    assert_eq!(shown["sales"][0]["id"], first);
+}
+
+#[tokio::test]
 async fn what_an_order_left_out_is_shown_until_it_is_ordered_again() {
     let t = Shops::open().await;
     let [pen, cup, bag, dozen] = [
