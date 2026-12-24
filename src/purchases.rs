@@ -417,6 +417,9 @@ fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> Api
         (input.paid_cents, input.method_id),
         input.replaces_id,
     )?;
+    if let Some(replaced) = input.replaces_id {
+        crate::arrivals::purchase_replaced(db, replaced, id)?;
+    }
     if let Some(undo) = undo {
         // The right goods are in first, so the wrong ones can go even if some were sold.
         let reason = required(
@@ -427,10 +430,6 @@ fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> Api
     }
     for supplier in concerned {
         suppliers::settle(db, supplier, shop, Some(id))?;
-    }
-    if let Some(replaced) = input.replaces_id {
-        // After the purchases, because entering an arrival takes one of those first.
-        crate::arrivals::purchase_replaced(db, replaced, id)?;
     }
     let credited: i64 = db.query_one(
         "SELECT credited_cents FROM purchases WHERE id = $1",

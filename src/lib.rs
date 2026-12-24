@@ -13,6 +13,8 @@ mod error;
 mod guesses;
 mod history;
 mod layers;
+#[cfg(test)]
+mod layers_every_case;
 mod links;
 mod money;
 pub mod ops;
@@ -21,6 +23,8 @@ mod parked;
 mod parties;
 mod people;
 mod products;
+#[cfg(kani)]
+mod proofs;
 mod purchase_returns;
 mod purchases;
 mod reports;

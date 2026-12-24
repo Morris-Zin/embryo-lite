@@ -202,7 +202,15 @@ pub async fn entered(
     app.write_as(session, move |db, session| {
         session.require(Right::Purchase)?;
         if let Some(purchase) = input.purchase_id {
-            // It may be corrected right now. A correction takes the purchase first, too.
+            // It may be corrected right now. A correction takes the supplier first, then the
+            // purchase, then the arrival, and then it can change others of that supplier.
+            let known = db.query_opt(
+                "SELECT supplier_id FROM purchases WHERE id = $1",
+                [purchase],
+                |row| row.get(0),
+            )?;
+            let supplier: i64 = known.ok_or_else(|| ApiError::invalid("unknown_reference"))?;
+            lock::suppliers(db, &[supplier])?;
             lock::row(db, "purchases", purchase)?;
         }
         let shop = in_shop(db, session, "arrivals", id)?;
