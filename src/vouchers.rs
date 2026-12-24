@@ -1,6 +1,6 @@
 //! What every voucher shares: numbering and safe retries.
 
-use crate::db::{Asked, Connection, params};
+use crate::db::{Asked, Connection, lock, params};
 use axum::Json;
 use axum::extract::{FromRequest, Request};
 use axum::http::HeaderMap;
@@ -174,9 +174,28 @@ pub struct Replaced {
     stale: Option<Value>,
 }
 
+/// A price is part of a product, and a packing code can get its price from the piece code. A
+/// sum, because each part only ever grows.
+pub const PRODUCT_VERSION: &str = "(products.version
+     + COALESCE((SELECT MAX(c.id) FROM price_changes c WHERE c.product_id = products.id), 0)
+     + COALESCE((SELECT MAX(c.id) FROM price_changes c
+                 WHERE c.product_id = products.base_product_id), 0))";
+
 impl Replaced {
     pub fn lock(db: &Connection, table: &'static str, id: i64, seen: i64) -> ApiResult<Self> {
-        let sql = format!("SELECT version FROM {table} WHERE id = $1 FOR NO KEY UPDATE");
+        let shown = match table {
+            "products" => {
+                // Its prices can come from the piece code, so those stay as they are too.
+                let base = "SELECT base_product_id FROM products WHERE id = $1";
+                if let Some(Some(base)) = db.query_opt(base, [id], |row| row.get(0))? {
+                    lock::row(db, table, base)?;
+                }
+                PRODUCT_VERSION
+            }
+            _ => "version",
+        };
+        lock::row(db, table, id)?;
+        let sql = format!("SELECT {shown} FROM {table} WHERE id = $1");
         let version = db
             .query_opt(&sql, [id], |row| row.get(0))?
             .ok_or_else(ApiError::not_found)?;
