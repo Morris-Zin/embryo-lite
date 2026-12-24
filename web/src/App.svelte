@@ -1,0 +1,78 @@
+<script lang="ts">
+  import { copy } from './lib/copy.svelte.ts'
+  import { whileSeen } from './lib/live.svelte.ts'
+  import { place } from './lib/place.svelte.ts'
+  import { session } from './lib/session.svelte.ts'
+  import Goods from './pages/Goods.svelte'
+  import Person from './pages/Person.svelte'
+  import Reports from './pages/Reports.svelte'
+  import SignIn from './pages/SignIn.svelte'
+  import Today from './pages/Today.svelte'
+
+  const TODAY = { id: 'today', name: 'ယနေ့' }
+  const GOODS = { id: 'goods', name: 'ကုန်ပစ္စည်း' }
+  const REPORTS = { id: 'reports', name: 'အစီရင်ခံစာ' }
+
+  const pages = $derived([
+    ...(session.me?.can_see_totals || session.me?.can_see_profit ? [TODAY] : []),
+    GOODS,
+    ...(session.me?.can_see_profit ? [REPORTS] : []),
+  ])
+  const page = $derived(pages.find(({ id }) => id === place.page) ?? pages[0]!)
+  let menu = $state(false)
+  // Another person or shop starts with fresh pages.
+  const person = $derived(session.me ? session.person : '')
+
+  $effect(() => {
+    if (!person) return
+    // The page on the screen asks first. Then rights are read again, in case they changed.
+    const timer = setTimeout(() => {
+      void session.refresh().catch(() => {})
+      void copy.open(person).then(fetchGoods)
+    }, 300)
+    const stop = whileSeen(() => void session.refresh().catch(() => {}), 5 * 60_000)
+    return () => {
+      clearTimeout(timer)
+      stop()
+    }
+  })
+
+  /** The whole list is large, so it waits for good internet or for somebody to ask for it. */
+  function fetchGoods(): void {
+    const line = (navigator as { connection?: { saveData?: boolean; effectiveType?: string } }).connection
+    const good = !line || (!line.saveData && (line.effectiveType ?? '4g') === '4g')
+    if (copy.started || good) void copy.update((path) => session.get(path)).catch(() => {})
+  }
+</script>
+
+{#if session.me}
+  <header>
+    <h1>{page.name}</h1>
+    <button class="who" aria-expanded={menu} onclick={() => (menu = !menu)}>
+      {session.shop?.name ?? session.me.username}
+      <svg viewBox="0 0 12 8" width="12" height="8" aria-hidden="true"><path d="m1 1.5 5 5 5-5" /></svg>
+    </button>
+  </header>
+  {#if menu}<Person close={() => (menu = false)} />{/if}
+  {#key JSON.stringify(session.me)}
+    <main>
+      {#if page.id === 'today'}<Today />{:else if page.id === 'goods'}<Goods />{:else}<Reports />{/if}
+    </main>
+  {/key}
+  {#if pages.length > 1}
+    <nav>
+      {#each pages as { id, name } (id)}
+        <a href="#{id}" aria-current={page.id === id ? 'page' : undefined} onclick={() => (menu = false)}>
+          <svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true">
+            {#if id === 'today'}<path d="M4 20V10m5.3 10V4m5.4 16v-8M20 20V7" />
+            {:else if id === 'goods'}<path d="m4 8 8-4 8 4v8l-8 4-8-4zm0 0 8 4 8-4m-8 4v8" />
+            {:else}<path d="M6 3h9l4 4v14H6zM9.5 11h6m-6 4h6" />{/if}
+          </svg>
+          {name}
+        </a>
+      {/each}
+    </nav>
+  {/if}
+{:else}
+  <SignIn />
+{/if}
