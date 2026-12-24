@@ -15,13 +15,14 @@ use common::lab::{Ask, Setup, difference, send};
 use embryo_lite::{App, admin, ops, router};
 use serde_json::json;
 
-const STEPS: usize = 90;
+const STEPS: usize = 130;
 const SHOPS: u64 = 3;
 const CODES: u64 = 3;
 /// What cannot change any more once the day is over. Money received, spent and owed can: a
 /// receipt that never existed is undone where it was entered.
 const SETTLED: &str = "business_date, shop_id, vouchers, sales_cents, returns_cents, \
-                       sold_cost_cents, returned_cost_cents, counts_cents, corrections_cents";
+                       sold_cost_cents, returned_cost_cents, counts_cents, corrections_cents, \
+                       supplier_returns_cents";
 
 /// Small and repeatable (xorshift).
 struct Dice(u64);
@@ -63,8 +64,12 @@ impl Shops {
         }
         let link = json!({ "base_product_id": 1, "units": 3 });
         setup.ok(&owner, "PUT", "/products/3/link", link).await;
-        for kind in ["customers", "suppliers"] {
-            let body = json!({ "name": "Someone", "phone": "0912345678" });
+        for (kind, name, phone) in [
+            ("customers", "Someone", "0912345678"),
+            ("suppliers", "Someone", "0912345678"),
+            ("suppliers", "Another", "0987654321"),
+        ] {
+            let body = json!({ "name": name, "phone": phone });
             setup
                 .ok(&owner, "POST", &format!("/parties/{kind}"), body)
                 .await;
@@ -119,6 +124,10 @@ impl Shops {
                 sums.join(", ")
             ),
             "SELECT 'stock', * FROM stock".to_owned(),
+            "SELECT 'went back', id, shop_id, total_cents, received_cents, credited_cents, voided
+             FROM purchase_returns"
+                .to_owned(),
+            "SELECT 'owed', id, paid_cents, credited_cents, goods_cents FROM purchases".to_owned(),
             "SELECT 'sale', id, shop_id, total_cents, returned_cents, paid_cents FROM sales"
                 .to_owned(),
             "SELECT 'purchase', id, shop_id, voided FROM purchases".to_owned(),
@@ -172,13 +181,67 @@ fn next(dice: &mut Dice, shops: &Shops) -> Ask {
         ));
         shop.first().map_or(who, |shop| *shop as usize - 1)
     };
+    let bought_line = choose("SELECT id FROM purchase_lines");
+    let bought_in = choose(&format!(
+        "SELECT purchase_id FROM purchase_lines WHERE id = {bought_line}"
+    ));
+    let went_back = choose("SELECT id FROM purchase_returns WHERE NOT voided");
+    let open_return = choose(
+        "SELECT id FROM purchase_returns
+         WHERE NOT voided AND received_cents + credited_cents < total_cents",
+    );
+    let refund = choose("SELECT id FROM supplier_refunds WHERE NOT voided");
+    let unpaid = choose(
+        "SELECT id FROM purchases WHERE NOT voided AND paid_cents + credited_cents < goods_cents",
+    );
+    let supplier = 1 + dice.below(2);
+    let received = dice.below(2) * cost;
     let line = json!([{ "product_id": product, "qty": qty }]);
     let bought = |replaces: Option<i64>, paid: Option<i64>| {
-        json!({ "supplier_id": 1, "freight_cents": cost % 5, "paid_cents": paid,
+        json!({ "supplier_id": supplier, "freight_cents": cost % 5, "paid_cents": paid,
                 "replaces_id": replaces, "reason": replaces.map(|_| "typed wrong"),
                 "lines": [{ "product_id": product, "qty": qty, "unit_price_cents": cost }] })
     };
-    let (name, who, path, body) = match dice.below(20) {
+    let (name, who, path, body) = match dice.below(36) {
+        20..=22 => (
+            "send back by purchase",
+            of("purchases", bought_in),
+            "/purchase-returns".to_owned(),
+            json!({ "purchase_id": bought_in, "received_cents": received,
+                    "lines": [{ "purchase_line_id": bought_line, "qty": 1 + qty / 2,
+                                "unit_price_cents": (qty % 2 == 0).then_some(cost) }] }),
+        ),
+        23..=25 => (
+            "send back",
+            who,
+            "/purchase-returns".to_owned(),
+            json!({ "supplier_id": supplier, "received_cents": received,
+                    "lines": [{ "product_id": product, "qty": qty, "unit_price_cents": cost }] }),
+        ),
+        26..=27 => (
+            "receive money",
+            of("purchase_returns", open_return),
+            format!("/purchase-returns/{open_return}/receive"),
+            json!({ "amount_cents": cost / 2 }),
+        ),
+        28..=29 => (
+            "void a return",
+            of("purchase_returns", went_back),
+            format!("/purchase-returns/{went_back}/void"),
+            json!({ "reason": "typed wrong" }),
+        ),
+        30..=31 => (
+            "void a refund",
+            of("supplier_refunds", refund),
+            format!("/supplier-refunds/{refund}/void"),
+            json!({ "reason": "typed wrong" }),
+        ),
+        32..=33 => (
+            "pay a supplier",
+            of("purchases", unpaid),
+            format!("/purchases/{unpaid}/payments"),
+            json!({ "amount_cents": cost / 2 }),
+        ),
         0..=5 => {
             let paid = dice.below(2) * qty * price;
             let body = json!({ "customer_id": 1, "paid_cents": paid,
@@ -220,7 +283,7 @@ fn next(dice: &mut Dice, shops: &Shops) -> Ask {
             format!("/transfers/{transfer}/count"),
             json!({ "lines": line }),
         ),
-        17 => (
+        17 | 34..=35 => (
             "correct a transfer",
             of_transfer("shop_id"),
             format!("/transfers/{transfer}/correct"),
@@ -338,5 +401,5 @@ fn a_night_between_two_vouchers_changes_no_cost_and_no_old_day() {
     println!("{} vouchers", worked.len());
     assert!(worked.len() as u64 > seeds * STEPS as u64 / 3);
     let kinds: std::collections::BTreeSet<&str> = worked.into_iter().collect();
-    assert_eq!(kinds.len(), 11, "only {kinds:?}");
+    assert_eq!(kinds.len(), 17, "only {kinds:?}");
 }
