@@ -86,7 +86,7 @@ async fn a_broken_connection_never_loses_doubles_or_halves_a_voucher() {
     world.close();
     let (next, cuts) = (AtomicUsize::new(0), AtomicUsize::new(0));
     std::thread::scope(|scope| {
-        for _ in 0..4 {
+        for _ in 0..common::lab::at_a_time() {
             scope.spawn(|| {
                 while let Some(ask) = changes.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let made = cut_everywhere(&world, ask);

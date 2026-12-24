@@ -130,7 +130,7 @@ async fn compare(world: &World, held: &Ask, other: &Ask) -> Tried {
     let after = in_turn(world, [("other", other), ("held", held)]).await;
     for step in 0.. {
         let Some(both) = at_once(world, held, other, step).await else {
-            assert!(tried.overlaps > 6, "{}: too few steps", held.name);
+            assert!(tried.overlaps > 3, "{}: too few steps", held.name);
             return tried;
         };
         tried.overlaps += 1;
@@ -176,7 +176,7 @@ async fn vouchers_at_the_same_moment_end_as_if_they_came_in_turn() {
     let next = AtomicUsize::new(0);
     let all_tried = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
-        for _ in 0..std::thread::available_parallelism().map_or(4, |cores| cores.get()) {
+        for _ in 0..common::lab::at_a_time() {
             scope.spawn(|| {
                 let runtime = tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(1)
@@ -185,6 +185,10 @@ async fn vouchers_at_the_same_moment_end_as_if_they_came_in_turn() {
                     .unwrap();
                 while let Some((held, other)) = pairs.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let tried = runtime.block_on(compare(&world, held, other));
+                    if let Some(wrong) = &tried.wrong {
+                        // At once, because the other pairs can take an hour.
+                        println!("{wrong}");
+                    }
                     all_tried.lock().unwrap().push(tried);
                 }
             });

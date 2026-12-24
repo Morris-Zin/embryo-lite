@@ -1,12 +1,13 @@
 //! Made-up shops in which every kind of voucher can be posted, and a gate between the server
 //! and its database that can stop or cut a voucher at every step it takes.
 
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -802,14 +803,36 @@ impl Copy {
     }
 }
 
+/// Copies that are being dropped.
+static LEAVING: Mutex<VecDeque<JoinHandle<()>>> = Mutex::new(VecDeque::new());
+
+impl Drop for World {
+    fn drop(&mut self) {
+        for one in LEAVING.lock().unwrap().drain(..) {
+            let _ = one.join();
+        }
+    }
+}
+
 impl Drop for Copy {
     fn drop(&mut self) {
         self.app = None;
         self.gate.close();
         let sql = format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.name);
         let server = self.server.take();
-        // On another thread to the end, because a client cannot stop inside an async test.
-        let _ = apart(|| server.map(|mut server| server.batch_execute(&sql)));
+        // Dropping takes longer than most of what is tried, so nobody waits for it. On another
+        // thread to the end, because a client cannot stop inside an async test.
+        let dropped = thread::spawn(move || {
+            server.map(|mut server| server.batch_execute(&sql));
+        });
+        let mut leaving = LEAVING.lock().unwrap();
+        leaving.push_back(dropped);
+        let late = match leaving.len() > 60 {
+            true => leaving.pop_front(),
+            false => None,
+        };
+        drop(leaving);
+        late.map(|late| late.join());
     }
 }
 
@@ -852,7 +875,8 @@ const LEFT_OUT: &[&str] = &[
     "response",
 ];
 
-fn content(client: &mut Client) -> String {
+/// Asks for every table. Working it out takes longer than most answers.
+fn whole_book(client: &mut Client) -> String {
     let columns = client
         .query(
             "SELECT c.table_name::TEXT, c.column_name::TEXT FROM information_schema.columns c
@@ -887,12 +911,17 @@ fn content(client: &mut Client) -> String {
             )
         })
         .collect();
-    let sql = format!(
+    format!(
         "SELECT t, r FROM ({}) x ORDER BY t, r",
         parts.join(" UNION ALL ")
-    );
+    )
+}
+
+fn content(client: &mut Client) -> String {
+    static SQL: OnceLock<String> = OnceLock::new();
+    let sql = SQL.get_or_init(|| whole_book(client));
     let mut text = String::new();
-    for row in client.query(&sql, &[]).unwrap() {
+    for row in client.query(sql, &[]).unwrap() {
         writeln!(
             text,
             "{} {}",
@@ -1240,4 +1269,10 @@ pub async fn until(what: &str, mut done: impl FnMut() -> bool) {
         assert!(began.elapsed() < STUCK, "stuck: {what}");
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
+}
+
+/// How many copies of the shops are tried side by side. Each one mostly waits, so that is
+/// more than there are cores.
+pub fn at_a_time() -> usize {
+    3 * std::thread::available_parallelism().map_or(4, |cores| cores.get())
 }
