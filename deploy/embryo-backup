@@ -1,16 +1,21 @@
 #!/bin/sh
 # Makes one backup, keeps the newest 14, and copies them to a second place
-# when EMBRYO_COPY_TO names one, such as "offsite:shop-backups".
+# when EMBRYO_COPY_TO names one, such as "offsite:shop-backups". Photos never change, so
+# each is written once, as a file beside the backups.
 set -eu
 folder="${1:?give the backup folder}"
 mkdir -p "$folder"
 name="$folder/embryo-$(date -u +%Y%m%dT%H%M%SZ).dump"
 rm -f "${folder:?}"/*.part
-pg_dump --format=custom --file="$name.part" "$EMBRYO_DB"
+pg_dump --format=custom --exclude-table-data=photo_files --file="$name.part" "$EMBRYO_DB"
 # A file that cannot be read to its end is no backup.
 pg_restore --file=/dev/null "$name.part"
 sync "$name.part"
 mv "$name.part" "$name"
+# After the database, so that every photo the backup names is there.
+# Trouble with one photo must not stop the rest of this, but it is told at the end.
+photos=0
+embryo-lite save-photos "$folder/photos" || photos=$?
 find "$folder" -maxdepth 1 -name 'embryo-*.dump' | sort -r | tail -n +15 | while read -r old; do
     rm -- "${old:?}"
 done
@@ -18,7 +23,10 @@ if [ -n "${EMBRYO_COPY_TO:-}" ]; then
     # The whole folder, so a night when the network failed is caught up on the next one.
     # rclone compares checksums after each upload and fails if they differ.
     rclone copy --immutable --include 'embryo-*.dump' "$folder" "$EMBRYO_COPY_TO"
+    rclone copy --immutable --include '*.jpg' "$folder/photos" "$EMBRYO_COPY_TO/photos"
     echo "copied to $EMBRYO_COPY_TO"
 else
     echo "only on this machine: set EMBRYO_COPY_TO to keep a second copy"
 fi
+[ "$photos" -eq 0 ] || echo "not every photo is in the backup, see above" >&2
+exit "$photos"

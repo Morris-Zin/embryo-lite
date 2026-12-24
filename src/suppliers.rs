@@ -16,6 +16,7 @@ use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::history::object;
 use crate::money;
+use crate::photos::{self, Kind};
 use crate::reports::report_shop;
 use crate::rights::Right;
 use crate::vouchers::{next_number, parse, post_once, still};
@@ -205,6 +206,9 @@ struct NewPayment {
     seen_due_cents: i64,
     /// How it was paid. Left out: in cash.
     method_id: Option<i64>,
+    /// Waiting photos that belong to it.
+    #[serde(default)]
+    photos: Vec<i64>,
 }
 
 pub async fn pay(
@@ -242,6 +246,7 @@ pub async fn pay(
             [id, amount],
         )?;
         let number = record(db, session, id, input.method_id, amount)?;
+        photos::attach_to_number(db, session, Kind::SupplierPayment, &number, &input.photos)?;
         Ok(json!({ "number": number, "due_cents": due - amount }))
     })
     .await

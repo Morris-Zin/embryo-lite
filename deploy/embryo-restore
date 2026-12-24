@@ -2,7 +2,7 @@
 # Puts a backup in place of the live database. The live one is renamed, never deleted.
 # The backup is loaded and checked beside it first, so the server only stops for the swap.
 set -eu
-backup="${1:?give the backup file}"
+backup=$(readlink -f -- "${1:?give the backup file}")
 stamp=$(date -u +%Y%m%dt%H%M%S)
 new="embryo_restore_$stamp"
 old="embryo_before_$stamp"
@@ -15,6 +15,11 @@ as postgres createdb --owner embryo --template template0 --encoding UTF8 \
 trap 'as postgres dropdb "$new"; echo "nothing was changed" >&2' EXIT
 as embryo pg_restore --exit-on-error --no-owner --dbname "$new" < "$backup"
 as embryo env EMBRYO_DB="postgresql:///$new?host=/var/run/postgresql" /usr/local/bin/embryo-lite check
+# The backup only names the photos. They lie beside it as files. A missing one is no reason to
+# keep the shops waiting.
+as embryo env EMBRYO_DB="postgresql:///$new?host=/var/run/postgresql" \
+    /usr/local/bin/embryo-lite restore-photos "$(dirname "$backup")/photos" ||
+    photos="Not all photos are back, see above. The server works without them."
 
 # Whatever happens to the swap, the server starts again.
 trap 'systemctl start embryo-lite.service' EXIT
@@ -28,3 +33,4 @@ ALTER DATABASE $new RENAME TO embryo;
 COMMIT;
 SQL
 echo "restored $backup; the database it replaced is now called $old"
+[ -z "${photos:-}" ] || echo "$photos" >&2
