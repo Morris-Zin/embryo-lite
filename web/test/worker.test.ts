@@ -61,6 +61,13 @@ it('changes to the other server, stays there, and never goes back to an older re
   expect(await (await get('/api/me')).json()).toEqual({ name: 'a' })
 })
 
+it('passes on that a server is busy, and takes an address with a slash', async () => {
+  servers = { [A]: () => Response.json({ error: 'busy' }, { status: 503 }) }
+  const reply = await worker.fetch(new Request('https://web.example.com/api/me'), { SERVERS: `${A}/` })
+  expect([reply.status, await reply.json()]).toEqual([503, { error: 'busy' }])
+  expect(asked).toEqual([`GET ${A}/me`])
+})
+
 it('does not take a refusal or a fault for a server that is gone', async () => {
   for (const status of [401, 403, 409, 429, 500]) {
     servers = { [A]: () => Response.json({ error: 'x' }, { status }), [B]: main(9, 'b') }

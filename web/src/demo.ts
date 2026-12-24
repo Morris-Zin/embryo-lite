@@ -99,7 +99,7 @@ function reply(all: Recorded, address: string, token: string, body: { username?:
         const end = voucher.ago ? start + 11 * 3600 : Math.max(start + 3600, now())
         return { ...voucher, date, created_at: Math.floor(start + voucher.part * (end - start)) }
       })
-      return [200, { totals: { vouchers, total_cents: sum('net_sales_cents'), due_cents: sum('net_sales_cents') - sum('net_received_cents'), returns_cents: 0, gross_profit_after_returns_cents: sum('gross_profit_cents') }, vouchers: page }]
+      return [200, { from, totals: { vouchers, total_cents: sum('net_sales_cents'), due_cents: sum('net_sales_cents') - sum('net_received_cents'), returns_cents: 0, gross_profit_after_returns_cents: sum('gross_profit_cents') }, vouchers: page }]
     }
     default:
       return no(404, 'not_found')

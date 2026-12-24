@@ -87,6 +87,8 @@ class Copy {
   goods = $state.raw<Goods | null>(null)
   as_of = $state(0)
   busy = $state(false)
+  /** Whether the last attempt to bring it up to date did not work. */
+  failed = $state(false)
   #mark: Mark | null = null
   /** What there is so far, which is not shown before it is complete. */
   #held: Goods | null = null
@@ -95,6 +97,8 @@ class Copy {
   /** Grows when somebody leaves, so that work begun for them stops. */
   #turn = 0
   #next = 0
+  /** Whether this tab still writes. What is stored always belongs to the mark beside it. */
+  #keeps = true
 
   /** Reads what the phone kept of this person's goods. */
   async open(person: string): Promise<void> {
@@ -105,7 +109,7 @@ class Copy {
     try {
       const mark = await read<Mark | undefined>('marks', (store) => store.get('copy'))
       if (turn !== this.#turn || !mark) return
-      if (mark.person !== person || Date.now() / 1000 - mark.as_of > TOO_OLD) return await this.#clear()
+      if (mark.person !== person || tooOld(mark)) return await this.#clear()
       const goods = new Goods()
       const [products, stock] = await Promise.all([
         read<Copied[]>('products', (store) => store.getAll()),
@@ -128,43 +132,76 @@ class Copy {
     return this.goods !== null
   }
 
-  /** Fetches what changed. The first time that is everything. */
-  async update(get: Get): Promise<void> {
+  /**
+   * Fetches what changed. The first time that is everything, and also after the server was
+   * restarted. That is large, so then it only goes on when `whole` allows it.
+   */
+  async update(get: Get, whole: boolean): Promise<void> {
     if (this.busy || Date.now() < this.#next) return
     this.busy = true
     const turn = this.#turn
+    /** A new list is built beside the old one, which stays in use until the new one is complete. */
+    let anew: Page[] | null = null
     try {
       for (;;) {
-        const page = await get<Page>(`/copy?after=${encodeURIComponent(this.#mark?.after ?? '')}`)
+        const after = anew?.at(-1)?.after ?? this.#mark?.after ?? ''
+        const page = await get<Page>(`/copy?after=${encodeURIComponent(after)}`)
         if (turn !== this.#turn) return
-        if (page.anew) await this.#clear()
-        const mark = { after: page.after, as_of: page.as_of, person: this.#person, complete: !page.more }
-        await this.#save(page, mark)
-        if (turn !== this.#turn) return await this.#clear()
-        this.#mark = mark
-        this.#held ??= new Goods()
-        this.#held.take(page.products, page.stock)
+        if (page.anew && this.goods && !whole) {
+          // The server searches from now on, until somebody asks for the list.
+          this.goods = null
+          this.#held = null
+          this.#mark = null
+          return
+        }
+        if (page.anew && this.goods) anew = []
+        if (anew) {
+          anew.push(page)
+          if (page.more) continue
+          const all = {
+            ...page,
+            anew: true,
+            products: anew.flatMap(({ products }) => products),
+            stock: anew.flatMap(({ stock }) => stock),
+          }
+          await this.#take(all, turn)
+          break
+        }
+        await this.#take(page, turn)
+        if (turn !== this.#turn) return
         if (!page.more) break
       }
+      if (turn !== this.#turn) return
       this.goods = this.#held
       this.as_of = this.#mark?.as_of ?? 0
+      this.failed = false
       // The server looks for changes at most this often.
       this.#next = Date.now() + 5_000
+    } catch (error) {
+      if (turn === this.#turn) this.failed = true
+      throw error
     } finally {
       if (turn === this.#turn) this.busy = false
     }
   }
 
-  async #save(page: Page, mark: Mark): Promise<void> {
-    try {
-      await write((store) => {
-        for (const product of page.products) store('products').put(product, product.id)
-        for (const row of page.stock) store('stock').put({ row }, `${row[0]}-${row[1]}`)
-        store('marks').put(mark, 'copy')
-      })
-    } catch {
-      // It then lives only as long as the page.
+  async #take(page: Page, turn: number): Promise<void> {
+    const before = this.#mark
+    const mark = { after: page.after, as_of: page.as_of, person: this.#person, complete: !page.more }
+    if (this.#keeps) {
+      try {
+        const kept = await save(page, mark, before, () => turn === this.#turn)
+        if (turn !== this.#turn) return
+        this.#keeps = kept
+      } catch {
+        // The phone is full. What is stored still fits its mark, so it is only older.
+        if (turn !== this.#turn) return
+        this.#keeps = false
+      }
     }
+    if (page.anew || !this.#held) this.#held = new Goods()
+    this.#mark = mark
+    this.#held.take(page.products, page.stock)
   }
 
   async #clear(): Promise<void> {
@@ -180,6 +217,16 @@ class Copy {
     }
   }
 
+  /** Deletes goods that nobody came back for. */
+  async expire(): Promise<void> {
+    try {
+      const mark = await read<Mark | undefined>('marks', (store) => store.get('copy'))
+      if (!this.#opened && mark && tooOld(mark)) await this.#clear()
+    } catch {
+      // Nothing was kept.
+    }
+  }
+
   /** Puts the goods out of sight. The same person finds them again after signing in. */
   close(): void {
     this.#turn++
@@ -188,8 +235,10 @@ class Copy {
     this.#mark = null
     this.#held = null
     this.#next = 0
+    this.#keeps = true
     this.goods = null
     this.busy = false
+    this.failed = false
   }
 
   async wipe(): Promise<void> {
@@ -197,6 +246,8 @@ class Copy {
     await this.#clear()
   }
 }
+
+const tooOld = (mark: Mark) => Date.now() / 1000 - mark.as_of > TOO_OLD
 
 const STORES = ['products', 'stock', 'marks'] as const
 type StoreName = (typeof STORES)[number]
@@ -230,6 +281,34 @@ async function write(work: (store: (name: StoreName) => IDBObjectStore) => void)
     all.oncomplete = () => resolve()
     all.onabort = () => reject(all.error)
     work((name) => all.objectStore(name))
+  })
+}
+
+/**
+ * Stores a page together with its mark, or nothing. `false` if another tab has written meanwhile:
+ * changes only fit what they are changes of.
+ */
+async function save(page: Page, mark: Mark, before: Mark | null, wanted: () => boolean): Promise<boolean> {
+  const all = (await database()).transaction(STORES, 'readwrite')
+  return new Promise((resolve, reject) => {
+    let fits = true
+    all.oncomplete = () => resolve(fits)
+    all.onabort = () => reject(all.error)
+    const marks = all.objectStore('marks')
+    const asked = marks.get('copy')
+    asked.onsuccess = () => {
+      const stored = asked.result as Mark | undefined
+      fits = wanted() && (page.anew || (stored?.person === mark.person && stored.after === before?.after))
+      if (!fits) return
+      const [products, stock] = [all.objectStore('products'), all.objectStore('stock')]
+      if (page.anew) {
+        products.clear()
+        stock.clear()
+      }
+      for (const product of page.products) products.put(product, product.id)
+      for (const row of page.stock) stock.put({ row }, `${row[0]}-${row[1]}`)
+      marks.put(mark, 'copy')
+    }
   })
 }
 

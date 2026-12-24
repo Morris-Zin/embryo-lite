@@ -14,13 +14,20 @@ export class Live<T> {
   loading = $state(false)
   problem = $state('')
   #path = ''
+  /** What the answer is kept under: other people on this phone must not find it. */
+  #key = ''
   #turn = 0
 
   /** Asks a question. The same one again only fetches. */
   open(path: string): void {
-    if (path !== this.#path) {
+    const key = `${session.person} ${path}`
+    if (key !== this.#key) {
       this.#path = path
-      const kept = recall(path)
+      this.#key = key
+      // An answer to the question before must not be shown under this one.
+      this.#turn++
+      this.loading = false
+      const kept = recall(key)
       this.value = kept ? (kept.value as T) : null
       this.at = kept?.at ?? 0
       this.problem = ''
@@ -32,19 +39,20 @@ export class Live<T> {
   async fetch(): Promise<void> {
     const path = this.#path
     if (!path) return
+    const key = this.#key
     const turn = ++this.#turn
     this.loading = true
     try {
       const value = await session.get<T>(path)
       const at = now()
-      keep(path, value, at)
+      keep(key, value, at)
       if (turn !== this.#turn) return
       this.value = value
       this.at = at
       this.problem = ''
     } catch (error) {
       const refused = error instanceof Failure && error.status >= 400 && error.status < 500
-      if (refused) forget(path)
+      if (refused) forget(key)
       if (turn !== this.#turn) return
       // Figures somebody may no longer see must not stay on the screen.
       if (refused) this.value = null

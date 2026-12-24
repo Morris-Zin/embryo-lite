@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { dayAgo, period, PERIODS, type Days } from '../lib/show.ts'
+  import { day, dayAgo, period, PERIODS, type Days } from '../lib/show.ts'
 
   let { choose }: { choose: (days: Days) => void } = $props()
   const OWN = PERIODS.length
@@ -25,5 +25,8 @@
   {#if chosen === OWN}
     <input type="date" bind:value={days.from} max={dayAgo(0)} onchange={type} aria-label="မှ" />
     <input type="date" bind:value={days.to} max={dayAgo(0)} onchange={type} aria-label="အထိ" />
+  {:else}
+    <!-- The page can stay open past midnight, and then "today" is not today. -->
+    <small>{day(days.from)}{days.from === days.to ? '' : ` - ${day(days.to)}`}</small>
   {/if}
 </div>

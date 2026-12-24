@@ -49,6 +49,8 @@ export type Voucher = {
   lines: Line[]
 }
 export type Vouchers = {
+  /** Later than asked for when the person may not look back that far. */
+  from: string
   totals: { vouchers: number; total_cents: number; due_cents: number; returns_cents: number; gross_profit_after_returns_cents: number }
   vouchers: Voucher[]
 }

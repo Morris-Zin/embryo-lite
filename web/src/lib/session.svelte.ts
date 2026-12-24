@@ -44,6 +44,8 @@ function write(name: string, value: string | null): void {
 
 class Session {
   #saved = $state.raw<Saved | null>(saved())
+  /** Settles when a change of shop that is under way has ended. */
+  #changing: Promise<unknown> | null = null
   /** Why the sign-in page is shown, if the server ended the session. */
   ended = $state(false)
 
@@ -81,6 +83,15 @@ class Session {
     write(WHO, next && JSON.stringify(next))
   }
 
+  /** Follows what another tab did: all of them show the same person. */
+  follow(): void {
+    const next = saved()
+    if (next?.token === this.token) return
+    const person = this.person
+    this.#saved = next
+    if (this.person !== person) copy.close()
+  }
+
   async signIn(username: string, password: string): Promise<void> {
     let allowed: number[] | null = null
     let reply: { token: string }
@@ -92,62 +103,79 @@ class Session {
       allowed = (error.detail as { shop_ids: number[] }).shop_ids
       reply = await ask('POST', '/login', null, { username, password, shop_id: allowed[0] })
     }
-    await this.#enter(reply.token, allowed)
+    await this.#enter(reply.token, allowed, null)
     write(NAME, username)
   }
 
-  async #enter(token: string, allowed: number[] | null): Promise<void> {
-    // Asked together, because each trip costs more than the answer. Who may not see the first
-    // page's figures is refused, and gets another page.
-    const path = profitOf(dayAgo(0))
-    const [me, shops, profit] = await Promise.all([
-      ask<Me>('GET', '/me', token),
-      ask<Shop[]>('GET', '/shops', token),
-      ask('GET', path, token).catch(() => null),
-    ])
-    forgetAll()
-    if (profit) keep(path, profit, now())
-    copy.close()
-    this.ended = false
-    this.#set({ token, me, shops, allowed })
+  /** Begins with a new token, unless the person `before` it left meanwhile. */
+  async #enter(token: string, allowed: number[] | null, before: string | null): Promise<void> {
+    try {
+      // Asked together, because each trip costs more than the answer. Who may not see the first
+      // page's figures is refused, and gets another page.
+      const path = profitOf(dayAgo(0))
+      const [me, shops, profit] = await Promise.all([
+        ask<Me>('GET', '/me', token).then(lasting),
+        ask<Shop[]>('GET', '/shops', token),
+        ask('GET', path, token).catch(() => null),
+      ])
+      if (this.token !== before) throw new Failure('left')
+      forgetAll()
+      copy.close()
+      this.ended = false
+      this.#set({ token, me, shops, allowed })
+      if (profit) keep(`${this.person} ${path}`, profit, now())
+    } catch (error) {
+      this.#end(token)
+      throw error
+    }
   }
 
   /** Rights can change while someone is signed in. */
   async refresh(): Promise<void> {
     const before = this.#saved
     if (!before) return
-    const [me, shops] = await Promise.all([this.get<Me>('/me'), this.get<Shop[]>('/shops')])
+    const [me, shops] = await Promise.all([this.get<Me>('/me').then(lasting), this.get<Shop[]>('/shops')])
     if (this.#saved !== before) return
-    const same = JSON.stringify([me, shops]) === JSON.stringify([before.me, before.shops])
-    if (!same) this.#set({ ...before, me, shops })
+    const changed = JSON.stringify(me) !== JSON.stringify(before.me)
+    // Some of the figures may not be this person's to see any more.
+    if (changed) forgetAll()
+    if (changed || JSON.stringify(shops) !== JSON.stringify(before.shops)) this.#set({ ...before, me, shops })
   }
 
   async changeShop(shop_id: number): Promise<void> {
     const before = this.#saved
-    if (!before) return
-    const reply = await this.#send<{ token: string }>('POST', '/switch-shop', { shop_id })
-    await this.#enter(reply.token, before.allowed)
-  }
-
-  get<T>(path: string): Promise<T> {
-    return this.#send('GET', path)
+    if (!before || this.#changing) return
+    const change = async () => {
+      const reply = await ask<{ token: string }>('POST', '/switch-shop', before.token, { shop_id })
+      await this.#enter(reply.token, before.allowed, before.token)
+    }
+    const changing = change()
+    // The old token stops working before the new one is here. Until then nothing else is asked.
+    this.#changing = changing.catch(() => {})
+    try {
+      await changing
+    } catch (error) {
+      if (error instanceof Failure && error.status === 401) this.#expire(before.token)
+      throw error
+    } finally {
+      this.#changing = null
+    }
   }
 
   /** An answer for someone who has left meanwhile is thrown away. */
-  async #send<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
+  async get<T>(path: string): Promise<T> {
+    await this.#changing
     const token = this.token
     if (!token) throw new Failure('unauthorized', 401)
     try {
-      const answer = await ask<T>(method, path, token, body)
-      if (this.token !== token) throw new Failure('left', 401)
+      const answer = await ask<T>('GET', path, token)
+      if (this.token !== token) throw new Failure('left')
       return answer
     } catch (error) {
-      if (error instanceof Failure && error.status === 401 && this.token === token) {
-        // The goods stay for when this person signs in again, which is every day.
-        this.#leave()
-        copy.close()
-        this.ended = true
-      }
+      if (!(error instanceof Failure) || error.status !== 401) throw error
+      await this.#changing
+      if (this.token !== token) throw new Failure('left')
+      this.#expire(token)
       throw error
     }
   }
@@ -156,8 +184,24 @@ class Session {
     const token = this.token
     this.#leave()
     void copy.wipe()
-    // Without internet the server ends it by itself after some hours.
-    if (token) void ask('POST', '/logout', token).catch(() => {})
+    if (token) this.#end(token)
+  }
+
+  /** Without internet the server ends it by itself after some hours. */
+  #end(token: string): void {
+    void ask('POST', '/logout', token).catch(() => {})
+  }
+
+  /** The server does not know this token any more. */
+  #expire(token: string): void {
+    if (this.token !== token) return
+    // Another tab can have gone on with a new one.
+    if (saved()?.token !== token) this.follow()
+    if (this.token !== token) return
+    // The goods stay for when this person signs in again, which is every day.
+    this.#leave()
+    copy.close()
+    this.ended = true
   }
 
   #leave(): void {
@@ -166,4 +210,15 @@ class Session {
   }
 }
 
+/** The date in it is of the moment, and nothing about the person. */
+function lasting(me: Me & { today?: string }): Me {
+  const { today: _, ...rest } = me
+  return rest
+}
+
 export const session = new Session()
+
+if (typeof addEventListener !== 'undefined') {
+  addEventListener('storage', (event) => (event.key === WHO || event.key === null) && session.follow())
+  addEventListener('pageshow', (event) => event.persisted && session.follow())
+}

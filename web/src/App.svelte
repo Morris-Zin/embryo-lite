@@ -1,5 +1,6 @@
 <script lang="ts">
   import { copy } from './lib/copy.svelte.ts'
+  import { goodLine } from './lib/line.ts'
   import { whileSeen } from './lib/live.svelte.ts'
   import { place } from './lib/place.svelte.ts'
   import { session } from './lib/session.svelte.ts'
@@ -24,7 +25,7 @@
   const person = $derived(session.me ? session.person : '')
 
   $effect(() => {
-    if (!person) return
+    if (!person) return void copy.expire()
     // The page on the screen asks first. Then rights are read again, in case they changed.
     const timer = setTimeout(() => {
       void session.refresh().catch(() => {})
@@ -39,9 +40,7 @@
 
   /** The whole list is large, so it waits for good internet or for somebody to ask for it. */
   function fetchGoods(): void {
-    const line = (navigator as { connection?: { saveData?: boolean; effectiveType?: string } }).connection
-    const good = !line || (!line.saveData && (line.effectiveType ?? '4g') === '4g')
-    if (copy.started || good) void copy.update((path) => session.get(path)).catch(() => {})
+    if (copy.started || goodLine()) void copy.update((path) => session.get(path), goodLine()).catch(() => {})
   }
 </script>
 

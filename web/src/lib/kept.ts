@@ -7,18 +7,18 @@ const MOST = 24
 
 export type Kept = { at: number; value: unknown }
 
-export function recall(path: string): Kept | null {
+export function recall(key: string): Kept | null {
   try {
-    const text = localStorage.getItem(PREFIX + path)
+    const text = localStorage.getItem(PREFIX + key)
     return text ? (JSON.parse(text) as Kept) : null
   } catch {
     return null
   }
 }
 
-export function keep(path: string, value: unknown, at: number): void {
+export function keep(key: string, value: unknown, at: number): void {
   try {
-    localStorage.setItem(PREFIX + path, JSON.stringify({ at, value }))
+    localStorage.setItem(PREFIX + key, JSON.stringify({ at, value }))
     const all = names()
     if (all.length > MOST) {
       const old = all.map((name) => ({ name, at: recall(name.slice(PREFIX.length))?.at ?? 0 }))
@@ -31,9 +31,9 @@ export function keep(path: string, value: unknown, at: number): void {
   }
 }
 
-export function forget(path: string): void {
+export function forget(key: string): void {
   try {
-    localStorage.removeItem(PREFIX + path)
+    localStorage.removeItem(PREFIX + key)
   } catch {
     // Nothing is kept then.
   }

@@ -6,7 +6,7 @@ It is written in Svelte and served by a small Cloudflare Worker, which also pass
 
 ## What makes it fast
 
-- The whole app is one file of about 34 KB, so it opens in one trip. Afterwards it opens from the phone itself.
+- The whole app is one file of about 35 KB, so it opens in one trip. Afterwards it opens from the phone itself.
 - Every page shows the last figures at once, with their time, and replaces them when the new ones arrive.
 - The goods are copied to the phone (`GET /copy`), and searching happens there. This is done by itself on good internet, and on a slow line when somebody asks for it. Until then the server searches.
 - What a page needs is asked for together, never one after the other.
@@ -25,7 +25,8 @@ Measured with 20,000 products in Chromium with a processor four times slower tha
 ## What stays on the phone
 
 - Figures are wiped when somebody signs out, when the server ends the session, and when a right is taken away.
-- The goods, their prices and stock are wiped when somebody signs out, when another person or shop signs in, and after seven days without the server. When a session merely ends, which happens every day, they are kept out of sight for the same person. They are not encrypted, and never hold costs.
+- The goods, their prices and stock are wiped when somebody signs out, when another person or shop signs in, and when the app is opened after seven days without the server. When a session merely ends, which happens every day, they are kept out of sight for the same person. They are not encrypted, and never hold costs.
+- All open tabs show the same person.
 - What a person may see is decided by the server alone. The app only hides pages that would be refused.
 
 ## Try it

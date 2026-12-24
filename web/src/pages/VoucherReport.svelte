@@ -63,6 +63,7 @@
   </div>
 {/if}
 {#if first}
+  {#if first.from > days.from}<p class="note">{day(first.from)} မှစ၍သာ ကြည့်ခွင့် ရှိသည်</p>{/if}
   <dl class="total">
     <div><dt>ဘောက်ချာ</dt><dd>{count(first.totals.vouchers)}</dd></div>
     <div><dt>သင့်ငွေ</dt><dd>{money(first.totals.total_cents)}</dd></div>

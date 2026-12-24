@@ -1,9 +1,10 @@
 <script lang="ts">
+  import { calendar } from '../lib/calendar.svelte.ts'
   import type { Live } from '../lib/live.svelte.ts'
   import { clock, dayAgo, day } from '../lib/show.ts'
 
   let { live }: { live: Live<unknown> } = $props()
-  const old = $derived(live.at > 0 && dayAgo(0, live.at) !== dayAgo(0))
+  const old = $derived(live.at > 0 && dayAgo(0, live.at) !== calendar.today)
   const time = $derived(`${old ? `${day(dayAgo(0, live.at))} ` : ''}${clock(live.at)}`)
 </script>
 

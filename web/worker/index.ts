@@ -15,6 +15,8 @@ export interface Env {
 const POSTS = new Set(['/login', '/logout', '/switch-shop'])
 /** After this the other server is asked. */
 const PATIENCE = 8_000
+/** Nobody else can be asked. The app itself waits a little longer than this. */
+const ALONE = 22_000
 /** How long to wait for a server to say whether it is the main one. */
 const HEALTH = 2_000
 
@@ -31,7 +33,7 @@ export default {
     const from = request.headers.get('origin')
     if (from && from !== url.origin) return told(403, 'forbidden')
 
-    const servers = env.SERVERS.split(',').map((server) => server.trim()).filter(Boolean)
+    const servers = env.SERVERS.split(',').map((server) => server.trim().replace(/\/+$/, '')).filter(Boolean)
     const headers = new Headers()
     for (const name of ['authorization', 'content-type', 'accept-encoding']) {
       const value = request.headers.get(name)
@@ -43,7 +45,7 @@ export default {
     }
     const body = request.method === 'POST' ? await request.arrayBuffer() : undefined
     const ask = (server: string) =>
-      within(PATIENCE, (signal) => fetch(server + path + url.search, { method: request.method, headers, body, signal, redirect: 'manual' }))
+      within(servers.length > 1 ? PATIENCE : ALONE, (signal) => fetch(server + path + url.search, { method: request.method, headers, body, signal, redirect: 'manual' }))
 
     const first = servers.includes(usual.server) ? usual.server : servers[0]
     if (!first) return told(503, 'no_answer')
@@ -52,7 +54,8 @@ export default {
       const main = await findMain(servers)
       if (main) reply = await ask(main)
     }
-    if (!reply || !answered(reply)) return told(503, 'no_answer')
+    // A server that says it is busy is passed on, so that the app does not blame the internet.
+    if (!reply || reply.status === 502) return told(503, 'no_answer')
     const passed = new Response(reply.body, reply)
     passed.headers.set('cache-control', 'no-store')
     return passed

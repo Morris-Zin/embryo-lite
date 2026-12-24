@@ -25,7 +25,8 @@
 
   const shops = $derived(profit.value?.shops ?? [])
   const all = $derived(profit.value && allShops(shops))
-  const past = $derived(before.value && allShops(before.value.shops))
+  // What was fetched while that day was going on is not the whole day.
+  const past = $derived(before.value && dayAgo(0, before.at) >= date && allShops(before.value.shops))
   // The answer of another day can be left when midnight passes without internet.
   const own = $derived(today.value?.date === date ? today.value : null)
 </script>

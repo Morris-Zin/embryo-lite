@@ -1,10 +1,12 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import { problem } from '../lib/api.ts'
+  import { calendar } from '../lib/calendar.svelte.ts'
   import { copy, type Found, type InShop, type Product } from '../lib/copy.svelte.ts'
+  import { goodLine } from '../lib/line.ts'
   import { whileSeen } from '../lib/live.svelte.ts'
   import { session } from '../lib/session.svelte.ts'
-  import { clock, count, money } from '../lib/show.ts'
+  import { clock, count, day, dayAgo, money } from '../lib/show.ts'
 
   const MOST = 30
   type FromServer = Product & { stock: { shop_id: number; qty: number; on_the_way_qty: number }[] }
@@ -29,7 +31,7 @@
   const found = $derived(kept ?? (typed && asked ? asked.found : null))
   const waiting = $derived(!kept && typed !== '' && asked?.query !== typed && !told)
 
-  const update = () => copy.update((path) => session.get(path))
+  const update = (whole: boolean) => copy.update((path) => session.get(path), whole)
 
   // Without the whole list on the phone, the server searches.
   $effect(() => {
@@ -53,7 +55,7 @@
   })
 
   onMount(() => {
-    const fresh = () => void (copy.started && update().catch(() => {}))
+    const fresh = () => void (copy.started && update(goodLine()).catch(() => {}))
     fresh()
     return whileSeen(fresh, 15_000)
   })
@@ -61,12 +63,13 @@
   async function fetchAll(): Promise<void> {
     told = ''
     try {
-      await update()
+      await update(true)
     } catch (error) {
       told = problem(error)
     }
   }
 
+  const copied = $derived(dayAgo(0, copy.as_of))
   const sum = (stock: InShop[]) => stock.reduce((sum, shop) => sum + shop.qty, 0)
   const shopName = (id: number) => session.shops.find((shop) => shop.id === id)?.name ?? ''
 </script>
@@ -119,7 +122,8 @@
 
 <p class="note" role="status">
   {#if copy.goods}
-    ကုန်ပစ္စည်း {count(copy.goods.size)} မျိုး၊ {clock(copy.as_of)} အထိ
+    ကုန်ပစ္စည်း {count(copy.goods.size)} မျိုး၊ {copied === calendar.today ? '' : `${day(copied)} `}{clock(copy.as_of)} အထိ
+    {#if copy.failed}<br /><span class="bad">အသစ် မယူနိုင်သေးပါ။ အင်တာနက်ကို စစ်ပါ</span>{/if}
   {:else if copy.busy}
     ကုန်စာရင်းကို ဖုန်းသို့ ကူးနေသည်…
   {:else}
