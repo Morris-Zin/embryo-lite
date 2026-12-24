@@ -727,6 +727,14 @@ fn routes(world: &World) -> Vec<Line> {
             "/offline-sales/1/seen",
             null.clone(),
         ),
+        ("GET", "/offline-missing", Owner, "", null.clone()),
+        (
+            "POST",
+            "/offline-missing/{pass_id}/seen",
+            Owner,
+            "/offline-missing/1/seen",
+            null.clone(),
+        ),
         ("GET", "/receipts", SignedIn, "", null.clone()),
         (
             "POST",

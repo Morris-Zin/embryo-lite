@@ -178,6 +178,11 @@ fn selling() -> Router<App> {
         .route("/offline-pass", post(offline::pass))
         .route("/offline-sales", get(offline::list).post(offline::record))
         .route("/offline-sales/{id}/seen", post(offline::seen))
+        .route("/offline-missing", get(offline::missing))
+        .route(
+            "/offline-missing/{pass_id}/seen",
+            post(offline::missing_seen),
+        )
         .route("/receipts", get(history::receipts))
         .route("/receipts/{id}/void", post(voids::receipt))
         .route("/returns", get(history::returns).post(sales::give_back))

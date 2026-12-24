@@ -145,12 +145,15 @@ The owner allows this for each shop with `sells_offline`, which is off at first.
 | `POST /offline-sales` **key** | With the pass's `token` instead of the session's: `place`, `sold_at`, `customer_id`, `lines`, `discount_cents`, `paid_cents`, `remark`, `parked_id`. Returns `id`, `number`, `offline_number` and `total_cents` |
 | `GET /offline-sales?shop_id=&open=true` | Owner. What came in this way, with `differences`. Up to 100, newest first. For more, send the last `sale_id` as `before_id` |
 | `POST /offline-sales/{id}/seen` | Owner. Takes the sale with this `sale_id` off the open ones |
+| `GET /offline-missing` | Owner. Slips that never came, though later ones of the same pass did: `pass_id`, `number`, `first`, `last`, `shop`, `sold_by` and `date`. Up to 100 |
+| `POST /offline-missing/{pass_id}/seen` | Owner. Takes the gaps of this pass off that list. A new gap shows again |
 
 A pass records the sales of one person on one day in one shop. It opens nothing else, works however late they arrive, and needs nobody to be signed in. So the computer sends them itself as soon as the server answers, oldest first.
 
 - The slip shows the pass's `number`, a dash and `place`, which counts the sales of the pass from 1: `A-T57-3`. The usual `number` comes with the reply. Searching sales finds both, and a sale's `offline_number` keeps the first.
 - Write the sale and its key to the disk before printing the slip, and delete it only after a reply with status 200.
-- When `POST /sales` gave no answer, the same sale can be made offline with the same key. It is then saved once, whichever of the two arrived, and the reply says under which number.
+- When `POST /sales` gave no answer, the same sale can be made offline with the same key. It is then saved once, whichever of the two arrived, and the reply says under which number. If the goods, prices, discounts, customer or way of paying are not the same, both are saved, and `sent_twice` tells the owner.
+- A line can say how many `units` a packing had when it was sold. The stock goes down by today's number.
 - Every line names its `price_level` and the `unit_price_cents` the customer paid. `paid_cents` is the whole total.
 - `sold_at` is the time by the computer's clock, in seconds since 1970. `now` in the pass tells how far that clock is off. The sale counts for the pass's `date`, whatever `sold_at` says. A time before the pass was given out, after that day or after now is moved to the nearest one that can be true. `told_at` keeps what was sent.
 - The goods are gone and the money is in the drawer, so none of what follows is refused. It goes into `differences` for the owner. Only a request that makes no sense is refused, such as an amount that does not add up. Keep such a sale and show it.
@@ -163,6 +166,9 @@ A pass records the sales of one person on one day in one shop. It opens nothing 
 | `shelf_counted` | These goods were counted or corrected after the sale and before it arrived, so the count did not know of it |
 | `drawer_counted` | The day's drawer was counted before it arrived. The day opens again |
 | `not_allowed` | The person may no longer sell, give discounts or sign in |
+| `late` | It arrived after the day it counts for |
+| `units` | The packing held `told_units` pieces when it was sold, and `units` were taken off the stock |
+| `sent_twice` | The same key came with `other_sale_id` (`other_number`) too, and that sale is different. One of the two may not have taken place |
 | `clock` | The computer's clock was more than ten minutes away from any time that can be true |
 
 ### Parking an unfinished voucher

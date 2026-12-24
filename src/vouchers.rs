@@ -66,7 +66,7 @@ where
 /// A voucher as it was sent, to recognise it when it is sent again.
 pub struct Sent {
     pub key: String,
-    fingerprint: String,
+    pub fingerprint: String,
 }
 
 impl Sent {

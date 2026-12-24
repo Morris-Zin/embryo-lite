@@ -262,7 +262,7 @@ async fn a_sale_keeps_its_time_its_price_and_the_number_on_its_slip() {
     assert_eq!(t.number(today), before);
 
     let row = t.newest().await;
-    assert_eq!(kinds(&row), ["off_sale", "price"]);
+    assert_eq!(kinds(&row), ["late", "off_sale", "price"]);
     let price = row["differences"].as_array().unwrap();
     let price = price.iter().find(|one| one["kind"] == "price").unwrap();
     assert_eq!(price["paid_cents"], 1_000);
@@ -405,6 +405,109 @@ async fn a_sale_that_was_tried_online_first_is_not_there_twice() {
     t.books_are_right();
 }
 
+/// The first attempt got no answer, and then the customer did something else.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sale_that_changed_after_the_first_attempt_is_written_down_too() {
+    let t = Lab::open().await;
+    let pass = t.pass(CLERK).await;
+    let clerk = t.token(CLERK).to_owned();
+    let line = |product: i64, qty: i64| json!([{ "product_id": product, "qty": qty, "price_level": 1, "unit_price_cents": 1_000 }]);
+    let attempts = [
+        json!({ "customer_id": 1, "due_cents": 1_000, "paid_cents": 0, "lines": line(PEN, 1) }),
+        json!({ "customer_id": 1, "due_cents": 400, "paid_cents": 600, "lines": line(PEN, 1) }),
+        json!({ "payments": [{ "method_id": 2, "amount_cents": 1_000 }], "lines": line(PEN, 1) }),
+        json!({ "paid_cents": 1_000, "lines": line(CUP, 1) }),
+        json!({ "paid_cents": 2_000, "lines": line(PEN, 2) }),
+        json!({ "paid_cents": 1_000, "customer_id": 1, "lines": line(PEN, 1) }),
+    ];
+    let cash = "SELECT COALESCE(SUM(amount_cents), 0)::BIGINT FROM receipts WHERE method_id = 1";
+    let sales = "SELECT COUNT(*) FROM sales";
+    for (place, usual) in (1..).zip(attempts) {
+        let key = format!("changed-{place}");
+        let first = ask(&t.app, &clerk, &key, ("POST", "/sales"), usual).await;
+        assert!(first.worked(), "{first:?}");
+        let before = (t.number(cash), t.number(sales));
+        let slip = pens(place, 1);
+        for _ in 0..2 {
+            let call = ("POST", "/offline-sales");
+            let second = ask(&t.app, &pass.token, &key, call, slip.clone()).await;
+            assert!(second.worked(), "{second:?}");
+            assert_ne!(second.body["id"], first.body["id"]);
+        }
+        assert_eq!(
+            (t.number(cash), t.number(sales)),
+            (before.0 + 1_000, before.1 + 1)
+        );
+        let row = t.newest().await;
+        assert_eq!(kinds(&row), ["sent_twice"]);
+        assert_eq!(row["differences"][0]["other_sale_id"], first.body["id"]);
+        assert_eq!(row["differences"][0]["other_number"], first.body["number"]);
+        assert_eq!(row["open"], true);
+    }
+    t.books_are_right();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_owner_hears_of_late_missing_and_repacked_sales() {
+    let t = Lab::open().await;
+    let owner = OWNER_IN[0];
+    let pass = t.pass(CLERK).await;
+    let boxes = |place: i64, units: i64| {
+        json!({ "place": place, "sold_at": now(), "paid_cents": 9_000, "lines": [
+            { "product_id": PEN_BOX, "qty": 1, "price_level": 1, "unit_price_cents": 9_000,
+              "units": units }] })
+    };
+    let units = "SELECT units FROM sale_lines ORDER BY id DESC LIMIT 1";
+    t.record(&pass, boxes(1, 7)).await;
+    let now_units = t.number(units);
+    let row = t.newest().await;
+    assert!(kinds(&row).contains(&"units"), "{row}");
+    let all = row["differences"].as_array().unwrap();
+    let repacked = all.iter().find(|one| one["kind"] == "units").unwrap();
+    assert_eq!(repacked["told_units"], 7);
+    assert_eq!(repacked["units"], now_units);
+    t.record(&pass, boxes(2, now_units)).await;
+    assert!(!kinds(&t.newest().await).contains(&"units"));
+
+    // Slips 3, 4 and 6 never came.
+    assert_eq!(t.get(owner, "/offline-missing").await, json!([]));
+    t.record(&pass, pens(5, 1)).await;
+    t.record(&pass, pens(7, 1)).await;
+    let gaps = |rows: &Value| -> Vec<(i64, i64)> {
+        let rows = rows.as_array().unwrap().iter();
+        rows.map(|row| {
+            (
+                row["first"].as_i64().unwrap(),
+                row["last"].as_i64().unwrap(),
+            )
+        })
+        .collect()
+    };
+    let missing = t.get(owner, "/offline-missing").await;
+    assert_eq!(gaps(&missing), [(3, 4), (6, 6)]);
+    assert_eq!(missing[0]["number"], json!(pass.number));
+    t.record(&pass, pens(4, 1)).await;
+    let missing = t.get(owner, "/offline-missing").await;
+    assert_eq!(gaps(&missing), [(3, 3), (6, 6)]);
+    let path = format!("/offline-missing/{}/seen", missing[0]["pass_id"]);
+    t.ok(owner, "POST", &path, Value::Null).await;
+    assert_eq!(t.get(owner, "/offline-missing").await, json!([]));
+    t.record(&pass, pens(i64::MAX, 1)).await;
+    let missing = t.get(owner, "/offline-missing").await;
+    assert_eq!(gaps(&missing), [(8, i64::MAX - 1)]);
+
+    // Written into an earlier day, whoever says so and whatever the time is said to be.
+    let old = t.pass(CLERK).await;
+    t.days_ago(&old, 200);
+    let mut sale = pens(1, 1);
+    sale["sold_at"] = json!(now() - 200 * DAY);
+    t.record(&old, sale).await;
+    let row = t.newest().await;
+    assert!(kinds(&row).contains(&"late"), "{row}");
+    assert_eq!(row["open"], true);
+    t.books_are_right();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn goods_that_are_gone_are_never_refused() {
     let t = Lab::open().await;
@@ -473,7 +576,11 @@ async fn a_wrong_clock_neither_moves_a_sale_nor_stops_it() {
         let sold = row["sold_at"].as_i64().unwrap();
         assert!((given..given + DAY).contains(&sold), "{told}: {row}");
         assert_eq!(row["told_at"], json!(told));
-        let expected: &[&str] = if place == 2 { &[] } else { &["clock"] };
+        let expected: &[&str] = if place == 2 {
+            &["late"]
+        } else {
+            &["clock", "late"]
+        };
         assert_eq!(kinds(&row), expected, "{told}");
     }
     assert_eq!(t.number(days), 2);
