@@ -29,6 +29,7 @@ mod parties;
 mod people;
 pub mod photo_copies;
 mod photos;
+mod price_list;
 mod products;
 #[cfg(kani)]
 mod proofs;
@@ -269,6 +270,14 @@ fn masters() -> Router<App> {
         .route(
             "/products/{id}/prices",
             get(products::price_history).put(products::change_prices),
+        )
+        .route("/price-list", get(price_list::list))
+        .route("/price-list/typed", post(price_list::typed))
+        .route("/price-list/preview", post(price_list::preview))
+        .route("/price-list/changes", post(price_list::change))
+        .route(
+            "/price-list/copies",
+            get(price_list::copies).post(price_list::keep_copy),
         )
         .route("/products/{id}/link", put(links::update))
         .route("/products/{id}/recent-sales", get(sales::recent_of_product))

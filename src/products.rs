@@ -381,7 +381,7 @@ pub async fn search(
             };
             let mut found = match &query.ids {
                 Some(ids) => named(db, ids)?,
-                None if query.browses() => browse(db, &session, &query)?,
+                None if query.browses() => browse(db, &session, &query, SHOWN)?,
                 None => similar(db, &catalog, &session, &query.q)?,
             };
             let holders = complete(db, &session, &mut found)?;
@@ -432,7 +432,12 @@ fn similar(
 }
 
 /// Products of a group or brand by name, after the one with the id `after_id`.
-fn browse(db: &Connection, session: &Session, query: &Search) -> ApiResult<Vec<Value>> {
+pub fn browse(
+    db: &Connection,
+    session: &Session,
+    query: &Search,
+    limit: usize,
+) -> ApiResult<Vec<Value>> {
     list(
         db,
         "($1::TEXT IS NULL OR product_group = $1) AND ($2::TEXT IS NULL OR subgroup = $2)
@@ -447,7 +452,7 @@ fn browse(db: &Connection, session: &Session, query: &Search) -> ApiResult<Vec<V
             query.after_id,
             text::words(&query.q)
         ],
-        SHOWN,
+        limit,
     )
 }
 
@@ -480,7 +485,7 @@ pub async fn choices(State(app): State<App>, _: Session) -> ApiResult<Json<Value
 }
 
 /// The products with these numbers, such as `1,2,3`, in the same order.
-fn named(db: &Connection, ids: &str) -> ApiResult<Vec<Value>> {
+pub fn named(db: &Connection, ids: &str) -> ApiResult<Vec<Value>> {
     let refused = || ApiError::invalid("invalid_ids");
     if ids.split(',').count() > MAX_LINES {
         return Err(refused());
