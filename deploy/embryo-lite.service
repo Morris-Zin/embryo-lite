@@ -20,6 +20,8 @@ Restart=always
 RestartSec=1
 TimeoutStopSec=15
 MemoryMax=512M
+# Every connection is an open file. The usual limit of 1024 lets stuck clients lock out tills.
+LimitNOFILE=8192
 
 NoNewPrivileges=true
 PrivateDevices=true

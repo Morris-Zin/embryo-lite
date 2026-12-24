@@ -20,18 +20,19 @@ mod purchases;
 mod reports;
 mod rights;
 mod sales;
+pub mod serve;
 mod stock;
 mod suppliers;
 mod text;
 mod transfers;
+mod unflushed;
 mod voids;
 mod vouchers;
 
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::DefaultBodyLimit;
-use axum::middleware::map_response;
+use axum::middleware::{from_fn, map_response};
 use axum::routing::{get, post, put};
 use tokio::sync::Semaphore;
 
@@ -62,6 +63,12 @@ impl App {
         Self::over(address)
     }
 
+    /// For a command that runs beside the server. See `Db::for_job`.
+    pub fn for_job(mut self, address: &str) -> Self {
+        self.db = db::Db::for_job(address);
+        self
+    }
+
     fn over(address: &str) -> Result<Self, String> {
         let decoy =
             auth::hash_password("no account has this").map_err(|error| error.code.to_owned())?;
@@ -86,7 +93,7 @@ pub fn router(app: App) -> Router {
         .merge(set_aside())
         .merge(money_out_and_reports())
         .merge(drawer())
-        .layer(DefaultBodyLimit::max(256 * 1024))
+        .layer(from_fn(serve::whole_request))
         .layer(map_response(error::always_json))
         .with_state(app)
 }

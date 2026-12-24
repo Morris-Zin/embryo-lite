@@ -403,6 +403,7 @@ fn similar(
         db,
         "LOWER(code) = LOWER($1) OR LOWER(barcode) = LOWER($1)",
         [text::code(asked)],
+        SHOWN,
     )?;
     let exact = !found.is_empty();
     if !exact {
@@ -433,6 +434,7 @@ fn browse(db: &Connection, session: &Session, query: &Search) -> ApiResult<Vec<V
             query.after_id,
             text::words(&query.q)
         ],
+        SHOWN,
     )
 }
 
@@ -482,7 +484,7 @@ fn named(db: &Connection, ids: &str) -> ApiResult<Vec<Value>> {
 
 /// The products with these numbers, as far as they exist.
 fn in_order(db: &Connection, ids: &[i64]) -> ApiResult<Vec<Value>> {
-    let mut found: HashMap<i64, Value> = list(db, "id = ANY($1)", params![ids])?
+    let mut found: HashMap<i64, Value> = list(db, "id = ANY($1)", params![ids], ids.len())?
         .into_iter()
         .map(|product| (id_of(&product), product))
         .collect();
@@ -500,7 +502,7 @@ pub async fn show(
 ) -> ApiResult<Json<Value>> {
     app.db
         .read(move |db| {
-            let mut found = list(db, "id = $1", [id])?;
+            let mut found = list(db, "id = $1", [id], 1)?;
             complete(db, &session, &mut found)?;
             found.pop().map(Json).ok_or_else(ApiError::not_found)
         })
@@ -527,11 +529,11 @@ fn complete(
     Ok(holders)
 }
 
-fn list(db: &Connection, clause: &str, args: impl Params) -> ApiResult<Vec<Value>> {
+fn list(db: &Connection, clause: &str, args: impl Params, limit: usize) -> ApiResult<Vec<Value>> {
     let sql = format!(
         "SELECT id, code, barcode, name, brand, product_group, subgroup, sale_unit,
                 purchase_unit, units_per_purchase_unit, active, photo_url
-         FROM products WHERE {clause} ORDER BY name, id LIMIT {MAX_LINES}"
+         FROM products WHERE {clause} ORDER BY name, id LIMIT {limit}"
     );
     let rows = db.query(&sql, args, |row| {
         Ok(json!({
@@ -560,7 +562,7 @@ pub async fn stock_everywhere(
 ) -> ApiResult<Json<Value>> {
     app.db
         .read(move |db| {
-            let holder = Holder::of(db, id).map_err(|_| ApiError::not_found())?;
+            let holder = Holder::found(db, id)?;
             let mut stock = shops_stock(db, &session, &HashMap::from([(id, holder)]))?;
             Ok(Json(json!(stock.remove(&id))))
         })

@@ -14,7 +14,6 @@ use std::future::Future;
 use std::io;
 use std::panic::resume_unwind;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::thread;
@@ -24,6 +23,7 @@ use futures_util::TryStreamExt;
 use time::{Date, macros::date};
 use tokio::runtime::{self, Runtime};
 use tokio::sync::Semaphore;
+use tokio::time::timeout;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::private::BytesMut;
 use tokio_postgres::types::{FromSql, IsNull, ToSql, Type, to_sql_checked};
@@ -31,6 +31,7 @@ use tokio_postgres::{Client, Config, NoTls, Statement};
 
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
+use crate::unflushed::Unflushed;
 
 pub const SCHEMA_VERSION: i64 = 2;
 
@@ -453,6 +454,7 @@ type Answer = Pin<Box<dyn Future<Output = std::result::Result<(), tokio_postgres
 
 /// One connection, usually inside a transaction.
 pub struct Connection {
+    address: Box<str>,
     runtime: Runtime,
     client: Arc<Client>,
     /// Statements the database has already planned, by their text.
@@ -486,6 +488,7 @@ impl Connection {
         // It only moves while a statement is waited for, and ends when the client is gone.
         runtime.spawn(connection);
         Ok(Self {
+            address: address.into(),
             runtime,
             client: Arc::new(client),
             prepared: RefCell::default(),
@@ -718,54 +721,60 @@ impl Connection {
     /// Runs `work` in one transaction. Any error undoes everything.
     fn transaction<T>(
         &self,
-        unsafe_yet: &AtomicUsize,
+        unflushed: &Arc<Unflushed>,
         work: impl FnOnce(&Self) -> ApiResult<T>,
     ) -> ApiResult<T> {
         self.settle()?;
         self.failed.set(false);
         self.batch_later("BEGIN");
         let undo = Undo(self);
-        let result = work(self).and_then(|done| match self.failed.get() {
-            true => Err(ApiError::internal("a statement failed and was ignored")),
-            false => Ok(done),
-        });
-        let done = match result {
-            Ok(done) => done,
-            Err(error) => {
-                drop(undo);
-                // The refusal can rest on what another voucher has only just saved.
-                self.flush_if(unsafe_yet)?;
-                return Err(error);
-            }
-        };
-        let _saving = Saving::new(unsafe_yet);
+        let done = work(self)?;
+        if self.failed.get() {
+            return Err(ApiError::internal("a statement failed and was ignored"));
+        }
+        // Asked for first, because asking takes a trip of its own the first time.
+        let flush = self.prepared(FLUSH)?;
+        std::mem::forget(undo);
+        let address = self.address.clone();
+        let voucher = unflushed.add(move || Self::open(&address).and_then(|db| db.flush()).is_ok());
         // After a statement that failed on the way, this undoes everything, and says so.
         self.batch_later("COMMIT");
-        std::mem::forget(undo);
-        match self.flush() {
-            // The database said no. Any other failure means its answer never came.
-            Err(error) if error.state().is_none() || error.is_unavailable() => {
-                Err(ApiError::outcome_unknown(error))
+        // Leaves together with the commit, but has an answer of its own.
+        let mut flushed = std::pin::pin!(self.client.query_opt(&flush, &[]));
+        let ready = flushed
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()));
+        let saved = self.settle();
+        let flushed = match ready {
+            Poll::Ready(result) => result,
+            Poll::Pending => self.runtime.block_on(flushed),
+        };
+        // Without `settled`, the voucher counts as one that may be lost.
+        let lost = match (saved, flushed) {
+            (Ok(()), Ok(_)) => {
+                voucher.settled();
+                return Ok(done);
             }
-            saved => Ok(saved.map(|()| done)?),
-        }
+            // The database said no.
+            (Err(error), _) if error.state().is_some() && !error.is_unavailable() => {
+                voucher.settled();
+                return Err(error.into());
+            }
+            // Its answer never came.
+            (Err(error), _) => error,
+            (Ok(()), Err(error)) => error.into(),
+        };
+        Err(ApiError::outcome_unknown(lost))
     }
 
     /// Runs `work` against one consistent snapshot.
-    fn look<T>(
-        &self,
-        unsafe_yet: &AtomicUsize,
-        work: impl FnOnce(&Self) -> ApiResult<T>,
-    ) -> ApiResult<T> {
+    fn look<T>(&self, work: impl FnOnce(&Self) -> ApiResult<T>) -> ApiResult<T> {
         self.settle()?;
         self.failed.set(false);
         self.batch_later(SNAPSHOT);
         // Nothing can be lost, so nobody waits for the end of it.
-        let end = End(self);
-        let result = work(self);
-        drop(end);
-        self.flush_if(unsafe_yet)?;
-        result
+        let _end = End(self);
+        work(self)
     }
 
     /// Writes everything that this connection has saved or seen to the disk.
@@ -778,40 +787,13 @@ impl Connection {
     ///
     /// It has to be the same connection. A crash ends every connection, so if this one still
     /// answers, nothing it saved or saw was lost before.
-    fn flush(&self) -> Result<()> {
-        // An empty note in the log. Writing it to the disk writes everything before it.
-        self.query_one(
-            "SELECT pg_logical_emit_message(false, '', '', true)::TEXT",
-            (),
-            |_| Ok(()),
-        )
-    }
-
-    /// The same, if anything is not on the disk yet. Without this, someone who only looks
-    /// could be told about a voucher that is lost a moment later.
-    fn flush_if(&self, unsafe_yet: &AtomicUsize) -> Result<()> {
-        match unsafe_yet.load(Ordering::SeqCst) {
-            0 => Ok(()),
-            _ => self.flush(),
-        }
+    pub fn flush(&self) -> Result<()> {
+        self.query_one(FLUSH, (), |_| Ok(()))
     }
 }
 
-/// Counts a voucher that others may see already, but that may not be on the disk yet.
-struct Saving<'a>(&'a AtomicUsize);
-
-impl<'a> Saving<'a> {
-    fn new(unsafe_yet: &'a AtomicUsize) -> Self {
-        unsafe_yet.fetch_add(1, Ordering::SeqCst);
-        Self(unsafe_yet)
-    }
-}
-
-impl Drop for Saving<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
-    }
-}
+/// An empty note in the database's log. Writing it to the disk writes everything before it.
+const FLUSH: &str = "SELECT pg_logical_emit_message(false, '', '', true)::TEXT";
 
 /// The answer to a question that is on its way.
 #[must_use]
@@ -882,6 +864,31 @@ impl Pool {
         }
     }
 
+    /// Runs `work`, and starts again if the database was not there. Also returns what `start`
+    /// said just before.
+    fn run<T, S>(
+        &self,
+        work: impl Fn(&Connection) -> ApiResult<T>,
+        start: impl Fn() -> S,
+    ) -> (ApiResult<T>, S) {
+        let began = Instant::now();
+        loop {
+            let start = start();
+            let result = self.take().and_then(|connection| {
+                let result = work(&connection);
+                self.give_back(connection);
+                result
+            });
+            match result {
+                // It restarts. Nothing was saved.
+                Err(error) if error.is_unavailable() && began.elapsed() < RESTART => {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                result => return (result, start),
+            }
+        }
+    }
+
     fn give_back(&self, connection: Connection) {
         if let Ok(mut free) = self.free.lock() {
             free.push(connection);
@@ -903,24 +910,33 @@ pub struct Db {
     readers: Arc<Pool>,
     lookups: Arc<Pool>,
     reports: Arc<Pool>,
-    /// How many vouchers may not be on the disk yet. One program writes to a database.
-    unsafe_yet: Arc<AtomicUsize>,
+    /// One program at a time serves a database, so it knows of every voucher.
+    unflushed: Arc<Unflushed>,
 }
 
 impl Db {
     /// Opens a database whose tables are there already.
     pub fn open(address: &str) -> Self {
+        Self::with_writers(
+            address,
+            "-c synchronous_commit=off -c statement_timeout=60s",
+        )
+    }
+
+    /// For a job on the server itself. The program that serves the shops does not know what it
+    /// saves, so nobody may see that before it is on the disk.
+    pub fn for_job(address: &str) -> Self {
+        Self::with_writers(address, "")
+    }
+
+    fn with_writers(address: &str, settings: &'static str) -> Self {
         let address = Arc::from(address);
         Self {
-            writers: Pool::new(
-                &address,
-                WRITERS,
-                "-c synchronous_commit=off -c statement_timeout=60s",
-            ),
+            writers: Pool::new(&address, WRITERS, settings),
             readers: Pool::new(&address, READERS, "-c statement_timeout=10s"),
             lookups: Pool::new(&address, LOOKUPS, "-c statement_timeout=10s"),
             reports: Pool::new(&address, REPORTS, "-c statement_timeout=60s"),
-            unsafe_yet: Arc::default(),
+            unflushed: Arc::default(),
         }
     }
 
@@ -931,19 +947,18 @@ impl Db {
         T: Send + 'static,
         F: Fn(&Connection) -> ApiResult<T> + Send + 'static,
     {
-        let unsafe_yet = self.unsafe_yet.clone();
-        run(self.writers.clone(), move |connection| {
-            let mut result = connection.transaction(&unsafe_yet, &work);
+        let unflushed = self.unflushed.clone();
+        let work = move |connection: &Connection| {
             for _ in 1..TRIES {
-                match result {
+                match connection.transaction(&unflushed, &work) {
                     Err(error) if error.is_clash() => {}
                     result => return result,
                 }
-                result = connection.transaction(&unsafe_yet, &work);
             }
-            result
-        })
-        .await
+            connection.transaction(&unflushed, &work)
+        };
+        // Its own voucher is on the disk. A refusal can rest on what others have just saved.
+        self.run(&self.writers, work, ApiResult::is_err).await
     }
 
     /// Runs `work` against one consistent snapshot. For answers a till waits for.
@@ -952,28 +967,19 @@ impl Db {
         T: Send + 'static,
         F: Fn(&Connection) -> ApiResult<T> + Send + 'static,
     {
-        self.look(&self.readers, work).await
+        let look = move |connection: &Connection| connection.look(&work);
+        self.run(&self.readers, look, |_| true).await
     }
 
-    /// The same for something small that every request needs.
+    /// The same for something small that every request needs and nobody is shown. It does not
+    /// wait for the disk.
     pub async fn look_up<T, F>(&self, work: F) -> ApiResult<T>
     where
         T: Send + 'static,
         F: Fn(&Connection) -> ApiResult<T> + Send + 'static,
     {
-        self.look(&self.lookups, work).await
-    }
-
-    async fn look<T, F>(&self, pool: &Arc<Pool>, work: F) -> ApiResult<T>
-    where
-        T: Send + 'static,
-        F: Fn(&Connection) -> ApiResult<T> + Send + 'static,
-    {
-        let unsafe_yet = self.unsafe_yet.clone();
-        run(pool.clone(), move |connection| {
-            connection.look(&unsafe_yet, &work)
-        })
-        .await
+        let look = move |connection: &Connection| connection.look(&work);
+        self.run(&self.lookups, look, |_| false).await
     }
 
     /// The same for reports, which can take long and must not keep a till waiting.
@@ -982,45 +988,52 @@ impl Db {
         T: Send + 'static,
         F: Fn(&Connection) -> ApiResult<T> + Send + 'static,
     {
-        self.look(&self.reports, work).await
+        let look = move |connection: &Connection| connection.look(&work);
+        self.run(&self.reports, look, |_| true).await
+    }
+
+    /// Runs `work` on a connection of `pool`. If `rests_on_others` says so, the answer waits
+    /// until every voucher that it can have seen is on the disk.
+    async fn run<T, F>(
+        &self,
+        pool: &Arc<Pool>,
+        mut work: F,
+        rests_on_others: fn(&ApiResult<T>) -> bool,
+    ) -> ApiResult<T>
+    where
+        T: Send + 'static,
+        F: Fn(&Connection) -> ApiResult<T> + Send + 'static,
+    {
+        loop {
+            // Whoever waits longer than this has mostly given up, and working for nobody would
+            // make everyone else wait longer too.
+            let turn = timeout(PATIENCE, pool.turns.clone().acquire_owned())
+                .await
+                .map_err(|_| ApiError::busy())?
+                .map_err(ApiError::internal)?;
+            let (pool, unflushed) = (pool.clone(), self.unflushed.clone());
+            // The turn moves into the job, so a client that disconnects cannot free it early.
+            let job = tokio::task::spawn_blocking(move || {
+                let _turn = turn;
+                let (result, start) = pool.run(&work, || unflushed.start());
+                (work, result, unflushed.seen(start))
+            });
+            let (again, result, seen) = job.await.map_err(ApiError::internal)?;
+            let nothing_shown = matches!(&result, Err(error) if error.is_try_again());
+            if nothing_shown || !rests_on_others(&result) {
+                return result;
+            }
+            match timeout(PATIENCE, self.unflushed.wait(seen)).await {
+                Ok(true) => return result,
+                // It may have shown a voucher that is lost.
+                Ok(false) => work = again,
+                Err(_) => return Err(ApiError::busy()),
+            }
+        }
     }
 }
 
 const SNAPSHOT: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
-
-async fn run<T, F>(pool: Arc<Pool>, work: F) -> ApiResult<T>
-where
-    T: Send + 'static,
-    F: Fn(&Connection) -> ApiResult<T> + Send + 'static,
-{
-    // Whoever waits longer than this has mostly given up, and working for nobody would make
-    // everyone else wait longer too.
-    let turn = tokio::time::timeout(PATIENCE, pool.turns.clone().acquire_owned())
-        .await
-        .map_err(|_| ApiError::busy())?
-        .map_err(ApiError::internal)?;
-    // The turn moves into the job, so a client that disconnects cannot free it early.
-    tokio::task::spawn_blocking(move || {
-        let _turn = turn;
-        let started = Instant::now();
-        loop {
-            let result = pool.take().and_then(|connection| {
-                let result = work(&connection);
-                pool.give_back(connection);
-                result
-            });
-            match result {
-                // The database restarts. Nothing was saved, so this can start again.
-                Err(error) if error.is_unavailable() && started.elapsed() < RESTART => {
-                    thread::sleep(Duration::from_millis(50));
-                }
-                result => return result,
-            }
-        }
-    })
-    .await
-    .map_err(ApiError::internal)?
-}
 
 /// What a transaction may not share with others. Everything is held until it ends, and is
 /// always taken in the order below, so that two can never wait for each other.
@@ -1120,7 +1133,7 @@ pub fn apart<T: Send>(work: impl FnOnce() -> T + Send) -> T {
 pub fn prepare(address: &str, create: bool) -> std::result::Result<Connection, String> {
     let connection =
         Connection::open(address).map_err(|error| format!("cannot open the database: {error}"))?;
-    let found = connection.transaction(&AtomicUsize::new(0), |db| {
+    let found = connection.transaction(&Arc::default(), |db| {
         lock::tables(db)?;
         let found = version(db)?;
         if found.is_none() && create {
@@ -1157,7 +1170,7 @@ pub fn snapshot<T>(
     connection: &Connection,
     work: impl FnOnce(&Connection) -> ApiResult<T>,
 ) -> ApiResult<T> {
-    connection.look(&AtomicUsize::new(0), work)
+    connection.look(work)
 }
 
 #[cfg(test)]

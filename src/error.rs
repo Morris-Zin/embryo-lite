@@ -74,6 +74,11 @@ impl ApiError {
         self.code == UNAVAILABLE
     }
 
+    /// Says nothing about any voucher, only that the request has to be sent again.
+    pub fn is_try_again(&self) -> bool {
+        self.status == StatusCode::SERVICE_UNAVAILABLE
+    }
+
     /// The work got in the way of another voucher, and trying it again can succeed.
     pub fn is_clash(&self) -> bool {
         self.code == CLASH

@@ -70,6 +70,13 @@ impl Holder {
             .ok_or_else(|| ApiError::unknown_product(product))
     }
 
+    /// For a product that the request is about, not one that a voucher names.
+    pub fn found(db: &Connection, product: i64) -> ApiResult<Self> {
+        let codes = codes(db, &[product])?;
+        let code = codes.get(&product).ok_or_else(ApiError::not_found)?;
+        Ok(code.holder)
+    }
+
     /// `qty` of the product in the units its stock is held in.
     pub fn pieces(self, qty: i64) -> ApiResult<i64> {
         money::check_qty(qty.saturating_mul(self.units))
@@ -98,7 +105,7 @@ pub async fn update(
     app.write_as(session, move |db, session| {
         session.require(Right::ChangePrices)?;
         lock::change_links(db)?;
-        let now = Holder::of(db, id).map_err(|_| ApiError::not_found())?;
+        let now = Holder::found(db, id)?;
         match &link {
             Some(link) => set(db, session, id, link.base_product_id, link.units)?,
             None if now.id != id => remove(db, id)?,
