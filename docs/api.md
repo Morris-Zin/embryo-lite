@@ -254,7 +254,7 @@ Prices set with `new_prices` stay as they are. Change them back by hand.
 | `POST /transfers/{id}/count` **key** | `lines` with `product_id` and `qty`, and an optional `note`. The receiving shop posts it |
 | `POST /transfers/{id}/settle` **key** | Owner. `reason`, and `lines` with `product_id`, `qty` and `outcome` |
 
-1. **Send.** Goods leave the sender's stock and are on the way. `requested_qty` records what was asked for. With it, `qty` can be `0` when there was none to send.
+1. **Send.** Goods leave the sender's stock and are on the way. They join the receiver's stock when counted. Where `sell_without_stock` is `true`, the receiver can sell them before that, and its stock is below zero until the count. `requested_qty` records what was asked for. With it, `qty` can be `0` when there was none to send.
 2. **Count.** The receiving shop counts what arrived. Until then its staff see which products are coming, but not how many. Every product sent needs a count, and `0` must be typed. A forgotten one gives `count_missing` with `product_ids`. Products that are not on the voucher can be added.
 3. **Compare.** What arrived goes into the receiver's stock, up to the quantity sent, at the sender's cost. The rest shows as `missing_qty` or `extra_qty`. A count above the quantity sent puts nothing of that product into stock until the shop counts again or the owner settles the extra. Otherwise typing a very high number would show how many were sent. The receiving staff only see `"different": true` on the line, so that they look again instead of typing the expected number.
 4. **Explain.** If goods turn up later, the shop counts again with the new total for that product. Otherwise the owner settles the difference.
