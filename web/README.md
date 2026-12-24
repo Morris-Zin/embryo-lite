@@ -33,15 +33,16 @@ Measured with 20,000 products in Chromium with a processor four times slower tha
 
 Somebody with `can_handle_orders` chooses a photo of a handwritten page or of a chat. The Worker has an AI model copy what is written, the server finds the products, and the person checks the lines and saves an order (`POST /orders`).
 
-- A line is filled in only when exactly one product fits and its name has every word on the page. Assorted goods, unknown pack sizes and unreadable numbers are always left to the person, and the order cannot be saved while one is open.
+- The reader gets the names of what the shop sold most in the last 30 days (`GET /products/lately`). It then knows what difficult words can be, and says which of these products it recognised. On 150 lines of real pages, this and a better model put the right product first for 79% instead of 41%, and among the first five for 93%. About half the lines were filled in, 95% of them with the right product. The instructions were not tuned on these pages, but the model was chosen on them.
+- A line is filled in when the reader recognised the product, or when one product fits clearly better than the next (`POST /products/likely`) and has the same numbers. When the two disagree, a person chooses. For the others the likeliest three are shown to choose from. Assorted goods, unknown pack sizes and unreadable numbers are always left to the person, and the order cannot be saved while one is open.
 - For assorted goods the person picks the titles from a list (`GET /assorted`): what the shop has, best sellers first, with what is left and what this customer took last time.
 - A dozen or a pack is the pack size of that product (`units_per_purchase_unit`), and never simply 12. A box or a carton counts as one only if the product is bought in it. The page shows the sum.
 - The order keeps what was ordered, also when the page says that fewer are there. That number is shown beside the line.
-- The photo goes to the company that runs the model, with everything that is on the page. The app keeps it only until another one is chosen, and the server never gets it.
+- The photo goes to the company that runs the model, with everything that is on the page, and with the names of those products, the best sellers first. The app keeps it only until another one is chosen, and the server never gets it.
 
 An order can also be typed during a call, or copied from a chat: the customer on the first line, then a product or a code with its number on each line. No AI model is used for that, so it always works.
 
-Photos are off until the Worker knows a reader: `READER_URL` and `READER_MODEL` in `wrangler.jsonc`, and the key with `npx wrangler secret put READER_KEY`. The address has to answer like OpenAI's chat completions, with pictures and a JSON schema. The request also carries OpenRouter's `provider` setting, which leaves out companies that keep what they are sent. Set a spending limit on the key, because the Worker does not count.
+Photos are off until the Worker knows a reader: `READER_URL` and `READER_MODEL` in `wrangler.jsonc`, and the key with `npx wrangler secret put READER_KEY`. The address has to answer like OpenAI's chat completions, with pictures and a JSON schema. `google/gemini-4-hydrogen` read best for its price in December 2026: about 2 US cents and 11 seconds a page. The request also carries OpenRouter's `provider` setting, which leaves out companies that keep what they are sent, and `reasoning`, so the model has to know that setting. Set a spending limit on the key, because the Worker does not count.
 
 ## Try it
 

@@ -1,14 +1,14 @@
 /** The order pages that somebody is checking. They stay while other pages of the app are open. */
 import { Failure } from './api.ts'
-import { choose, prepare, ready, toSave, typedOrder, type Choice, type Line, type ReadOrder, type Suggested } from './order.ts'
+import { choose, prepare, ready, toSave, typedOrder, type Choice, type Line, type ReadLine, type ReadOrder, type Suggested } from './order.ts'
 import { session } from './session.svelte.ts'
 
 export type Customer = { id: number; name: string; phone: string }
 
 /** Long enough for a model to read a full page. */
 const READING = 90_000
-/** How many lines are looked up at once. */
-const TOGETHER = 6
+/** How many texts the server takes at once. */
+const AT_ONCE = 100
 /** Refused before the server looks whether it was saved: signed out, not allowed, too slow, too often. */
 const UNSEEN = [401, 403, 408, 429]
 /** Larger than this, a phone sends for long and nothing is read better. */
@@ -135,29 +135,34 @@ class Pages {
 
 /** The products are looked up, so that a person can check the orders. */
 async function check(orders: ReadOrder[]): Promise<Order[]> {
-  const found = await look(orders.flatMap(({ lines }) => lines.map(({ text }) => text)))
+  const found = await look(orders.flatMap(({ lines }) => lines))
   let key = 0
   return orders.map(({ customer, lines }) => new Order(customer ?? '', lines.map((line) => prepare(key, line, found[key++]!))))
 }
 
-/** Likely products for each text. */
-export async function look(texts: string[]): Promise<Choice[][]> {
+/** Likely products for each line. What the reader recognised comes first. */
+export async function look(lines: ReadLine[]): Promise<Choice[][]> {
+  const known = [...new Set(lines.flatMap(({ code }) => (code ? [code] : [])))]
+  const texts = [...lines.map(({ text }) => text), ...known]
   const found: Choice[][] = []
-  let next = 0
-  const work = async () => {
-    while (next < texts.length) {
-      const at = next++
-      try {
-        found[at] = texts[at] ? await find(texts[at]) : []
-      } catch (error) {
-        if (!(error instanceof Failure) || error.status === 401 || error.code === 'left') throw error
-        // The page was read and paid for. The person can still search for this one.
-        found[at] = []
-      }
+  for (let from = 0; from < texts.length; from += AT_ONCE) {
+    const some = texts.slice(from, from + AT_ONCE)
+    try {
+      found.push(...(await session.post<Choice[][]>('/products/likely', { texts: some, most: 5 })))
+    } catch (error) {
+      if (!(error instanceof Failure) || error.status === 401 || error.code === 'left') throw error
+      // The page was read and paid for. The person can still search for these.
+      found.push(...some.map(() => []))
     }
   }
-  await Promise.all(Array.from({ length: TOGETHER }, work))
-  return found
+  return lines.map(({ code }, at) => {
+    const first = code ? found[lines.length + known.indexOf(code)]?.find((choice) => choice.code === code) : undefined
+    const others = found[at]!
+    if (!first) return others
+    // Its points say how well it fits the text, and not its own code.
+    const { exact = false, points = 0 } = others.find(({ id }) => id === first.id) ?? {}
+    return [{ ...first, exact, points }, ...others.filter(({ id }) => id !== first.id)]
+  })
 }
 
 export function find(text: string): Promise<Choice[]> {

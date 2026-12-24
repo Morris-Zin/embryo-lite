@@ -401,6 +401,7 @@ fn orders_and_deliveries() -> Router<App> {
         .route("/orders/{id}/cancel", post(orders::cancel))
         .route("/order-work", get(orders::work))
         .route("/assorted", get(assorted::suggest))
+        .route("/products/lately", get(assorted::lately))
         .route(
             "/deliveries",
             get(orders::deliveries).post(orders::send_out),

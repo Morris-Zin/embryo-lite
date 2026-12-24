@@ -1907,6 +1907,12 @@ async fn whoever_chooses_an_assortment_sees_what_is_here_and_sells() {
     )
     .await;
 
+    // What sells lately, by how often, without what came back whole. Only the names.
+    let lately = t.get("/products/lately", &t.till_a).await;
+    let names = json!([{ "code": "STAR2", "name": lately[0]["name"] }]);
+    assert_eq!(lately, names);
+    assert_eq!(t.get("/products/lately", &t.till_b).await, json!([]));
+
     // The last time may be longer ago than the vouchers that this person can open.
     let before: String = today.as_str().unwrap().into();
     (t.db).run("UPDATE sales SET business_date = business_date - 50");

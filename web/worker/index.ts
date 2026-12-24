@@ -4,7 +4,7 @@ import { readPage } from './reader.ts'
  * Passes the app's questions on to the server. Cloudflare answers the phone from close by and
  * keeps its line to the server open, so a phone does not have to open one across the sea.
  *
- * Only what the app needs passes: reading, signing in and out, and writing down an order. Every
+ * Only what the app needs passes: reading, finding products, signing in and out, and writing down an order. Every
  * one of them can be asked twice, which is why it may go to the other server when the first does
  * not answer. An order carries a key, so the server saves it once.
  */
@@ -20,7 +20,7 @@ export interface Env {
   READER_KEY?: string
 }
 
-const POSTS = new Set(['/login', '/logout', '/switch-shop', '/orders'])
+const POSTS = new Set(['/login', '/logout', '/switch-shop', '/orders', '/products/likely'])
 /** Answered here, and not by the server. */
 const READ_PAGE = '/order-page'
 /** After this the other server is asked. */
@@ -56,7 +56,7 @@ export default {
     if (path === READ_PAGE) {
       if (request.method !== 'POST') return told(405, 'method_not_allowed')
       headers.delete('content-type')
-      return readPage(request, env, await askServers(servers, '/me', { headers }))
+      return readPage(request, env, (path) => askServers(servers, path, { headers }))
     }
     const body = request.method === 'POST' ? await request.arrayBuffer() : undefined
     const reply = await askServers(servers, path + url.search, { method: request.method, headers, body })

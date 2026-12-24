@@ -83,7 +83,8 @@ describe('reading an order page', () => {
   const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 1, 2, 3])
   const line = { text: 'Pen A', qty: 3, unit: null, available: null, crossed_out: false }
   const says = (content: unknown, finish_reason = 'stop') => ({ choices: [{ finish_reason, message: { content: JSON.stringify(content) } }] })
-  const seller: Answer = () => Response.json({ can_handle_orders: true, shop_id: 1 })
+  const goods = [{ code: 'P1', name: 'Pen A' }, { code: 'B2', name: 'Book\nB' }]
+  const seller: Answer = ({ path }) => Response.json(path === '/me' ? { can_handle_orders: true, shop_id: 1 } : goods)
   const read = (photo: Uint8Array = JPEG, more: Partial<Env> = {}) =>
     worker.fetch(
       new Request('https://web.example.com/api/order-page', { method: 'POST', body: photo as BodyInit, headers: { authorization: 'Bearer t', 'content-type': 'image/jpeg' } }),
@@ -92,14 +93,15 @@ describe('reading an order page', () => {
 
   it('asks who it is, and then the reader, which learns nothing about them', async () => {
     let sent: RequestInit = {}
-    servers = { [A]: seller, [READER]: ({ init }) => ((sent = init), Response.json(says({ orders: [{ customer: 'A', lines: [line] }] }))) }
+    servers = { [A]: seller, [READER]: ({ init }) => ((sent = init), Response.json(says({ orders: [{ customer: 'A', lines: [{ ...line, known: 1 }] }] }))) }
     const reply = await read()
-    expect(await reply.json()).toEqual({ orders: [{ customer: 'A', lines: [line] }] })
+    expect(await reply.json()).toEqual({ orders: [{ customer: 'A', lines: [{ ...line, code: 'P1' }] }] })
     expect(reply.headers.get('cache-control')).toBe('no-store')
-    expect(asked).toEqual([`GET ${A}/me`, `POST ${READER}/chat`])
+    expect(asked).toEqual([`GET ${A}/me`, `GET ${A}/products/lately`, `POST ${READER}/chat`])
     expect(Object.fromEntries(new Headers(sent.headers))).toEqual({ authorization: 'Bearer reader-key', 'content-type': 'application/json' })
     const body = JSON.parse(String(sent.body))
     expect(body.provider.data_collection).toBe('deny')
+    expect(body.messages[0].content).toMatch(/\n1\. Pen A\n2\. Book B$/)
     expect(body.messages[1].content[0].image_url.url).toBe('data:image/jpeg;base64,/9j/AQID')
   })
 
@@ -121,6 +123,23 @@ describe('reading an order page', () => {
     expect(reader).not.toHaveBeenCalled()
   })
 
+  it('reads without the list when there is none', async () => {
+    for (const answer of [() => Response.json({ error: 'busy' }, { status: 503 }), () => Response.json(null), () => new Response('nonsense')]) {
+      servers = { [A]: (request) => (request.path === '/me' ? seller(request) : answer()), [READER]: () => Response.json(says({ orders: [{ customer: 'A', lines: [{ ...line, known: 1 }] }] })) }
+      expect(await (await read()).json()).toEqual({ orders: [{ customer: 'A', lines: [{ ...line, code: null }] }] })
+    }
+  })
+
+  it('does not wait long for the list', async () => {
+    vi.useFakeTimers()
+    const hanging = () => new Response(new ReadableStream({}))
+    servers = { [A]: (request) => (request.path === '/me' ? seller(request) : hanging()), [READER]: () => Response.json(says({ orders: [] })) }
+    const reply = read()
+    await vi.advanceTimersByTimeAsync(4_000)
+    expect((await reply).status).toBe(200)
+    vi.useRealTimers()
+  })
+
   it('says so when the reader fails', async () => {
     servers = { [A]: seller, [READER]: () => new Response('no money left', { status: 402 }) }
     expect(await (await read()).json()).toEqual({ error: 'reader_busy', detail: null })
@@ -132,13 +151,13 @@ describe('reading an order page', () => {
     expect(understand(says({ orders: [{ customer: 'A', lines: [line] }] }, 'length'))).toBeNull()
     expect(understand(says({ orders: [{ customer: 'A' }] }))).toBeNull()
     expect(understand(null)).toBeNull()
-    const odd = { text: ' Pen ', qty: -4, unit: '', available: 1.5, crossed_out: 'yes', price: 5 }
+    const odd = { text: ' Pen ', qty: -4, unit: '', available: 1.5, crossed_out: 'yes', price: 5, known: 7 }
     expect(understand(says({ orders: [{ customer: 7, lines: [odd, { text: ' ' }, { text: 'B', qty: '3' }] }, { lines: [] }] }))).toEqual([
       {
         customer: null,
         lines: [
-          { text: 'Pen', qty: null, unit: null, available: null, crossed_out: false },
-          { text: 'B', qty: null, unit: null, available: null, crossed_out: false },
+          { text: 'Pen', qty: null, unit: null, available: null, crossed_out: false, code: null },
+          { text: 'B', qty: null, unit: null, available: null, crossed_out: false, code: null },
         ],
       },
     ])

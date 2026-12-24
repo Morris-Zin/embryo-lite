@@ -290,6 +290,7 @@ Search looks in the name, code and brand. Spaces, letter case, and Burmese or La
 
 | Route | Body |
 |---|---|
+| `GET /products/lately` | `code` and `name` of up to 200 products that sold most often in the caller's shop in the last 30 days, a week ago counting half. For whoever reads a handwritten order. Needs `can_handle_orders` |
 | `POST /products/likely` | For the lines of an order. `texts`, at most 100, and `most`, how many products to give for each, at most 10. Gives a list for each text, the likeliest product first, with `points`: 1000 is a full match, and an exact code or barcode has 3000. Two products with nearly the same points need a person to choose |
 | `GET /short-names` | What staff call a maker or a title for short: `id`, `version`, `short`, `means` and `active` of each |
 | `POST /short-names`, `PUT /short-names/{id}` | Owner. `short`, one word, and `means`, what the search looks for as well when it is typed. `active` false takes it out of the search. `PUT` also needs `version` |

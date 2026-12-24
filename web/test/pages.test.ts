@@ -4,7 +4,7 @@ import { prepare, type Choice } from '../src/lib/order.ts'
 import { look, Order, pages } from '../src/lib/pages.svelte.ts'
 import { session } from '../src/lib/session.svelte.ts'
 
-const pen: Choice = { id: 7, code: 'P7', name: 'Pen A', sale_unit: 'ခု', purchase_unit: 'ခု', units_per_purchase_unit: 1, active: true, exact: false }
+const pen: Choice = { id: 7, code: 'P7', name: 'Pen A', sale_unit: 'ခု', purchase_unit: 'ခု', units_per_purchase_unit: 1, active: true, exact: false, points: 1000 }
 const order = () => new Order('Shop A', [prepare(1, { text: 'Pen A', qty: 2, unit: null, available: null, crossed_out: false }, [pen])])
 const answers = (...all: (Failure | { id: number })[]) => {
   const post = vi.spyOn(session, 'post')
@@ -55,9 +55,21 @@ describe('an order without an answer', () => {
   })
 })
 
-it('keeps what was read when one search fails, but not for somebody who has left', async () => {
-  const get = vi.spyOn(session, 'get').mockRejectedValueOnce(new Failure('offline')).mockResolvedValueOnce([pen])
-  expect(await look(['a', 'b'])).toEqual([[], [pen]])
-  get.mockRejectedValue(new Failure('left'))
-  await expect(look(['a'])).rejects.toThrow('left')
+describe('looking up what was read', () => {
+  const line = (text: string, code: string | null = null) => ({ text, qty: 1, unit: null, available: null, crossed_out: false, code })
+  const book = { ...pen, id: 8, code: 'B8' }
+
+  it('puts what the reader recognised first', async () => {
+    const post = vi.spyOn(session, 'post').mockResolvedValueOnce([[book, pen], [book], [], [{ ...pen, exact: true }]])
+    expect(await look([line('a', 'P7'), line('b'), line('c', 'P7')])).toEqual([[pen, book], [book], [{ ...pen, points: 0 }]])
+    expect(post).toHaveBeenCalledExactlyOnceWith('/products/likely', { texts: ['a', 'b', 'c', 'P7'], most: 5 })
+  })
+
+  it('keeps the lines when a search fails, but not for somebody who has left', async () => {
+    const post = vi.spyOn(session, 'post').mockRejectedValueOnce(new Failure('no_answer')).mockResolvedValueOnce([[pen]])
+    const many = Array.from({ length: 101 }, () => line('a'))
+    expect((await look(many)).map((found) => found.length)).toEqual([...Array(100).fill(0), 1])
+    post.mockRejectedValue(new Failure('left'))
+    await expect(look([line('a')])).rejects.toThrow('left')
+  })
 })
