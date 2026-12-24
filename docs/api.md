@@ -218,7 +218,7 @@ Do not sell a result with `"active": false`: it is off sale. Do not pick a resul
 
 ### A copy in the shop
 
-`GET /copy` gives every product with its prices, and the stock, in pages of up to 1,000 changes. Send `after` from the last reply to get only what changed since. While `more` is true, ask again at once. After that, every 15 seconds is plenty: the server looks for changes at most every 5 seconds.
+`GET /copy` gives every product with its prices, and the stock, in pages of at most a few hundred kilobytes. Send `after` from the last reply to get only what changed since. While `more` is true, ask again at once. After that, every 15 seconds is plenty: the server looks for changes at most every 5 seconds.
 
 - `anew` true means: throw the old copy away, this is the start of a new one. That happens after a restart of the server, or when the person may see other shops than before.
 - `products` have the fields of `GET /products` without the stock and without empty fields, and `search_text`, which holds the name, code and brand in the spelling that searches use.

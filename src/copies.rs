@@ -29,8 +29,10 @@ use crate::transfers;
 const FRESH: Duration = Duration::from_secs(5);
 /// The product list is read when it says that it changed, and after this long in any case.
 const LISTED: Duration = Duration::from_secs(600);
-/// The most products and quantities in one answer, so that a slow line can carry it.
-const PAGE: usize = 1000;
+/// The most quantities in one answer, so that a slow line can carry it. A product counts for
+/// as many of them as take the same room. Smaller answers would cost too many trips.
+const PAGE: usize = 8000;
+const PRODUCT: usize = 10;
 
 pub struct Copies(Mutex<Held>);
 
@@ -310,13 +312,19 @@ impl Held {
                     .map(|(at, stock)| (stock.change, false, at)),
             )
             .collect();
-        let more = found.len() > PAGE;
-        if more {
-            found.select_nth_unstable(PAGE);
-            found.truncate(PAGE);
-        }
+        found.sort_unstable();
+        let mut room = PAGE;
+        let fits = found.iter().take_while(|(_, is_product, _)| {
+            let taken = if *is_product { PRODUCT } else { 1 };
+            let left = room.checked_sub(taken);
+            room = left.unwrap_or(0);
+            left.is_some()
+        });
+        let fits = fits.count();
+        let more = fits < found.len();
+        found.truncate(fits);
         let reached = match more {
-            true => found.iter().map(|(change, ..)| *change).max().unwrap_or(0),
+            true => found.last().map_or(from, |(change, ..)| *change),
             false => self.last,
         };
         let mut answer = Answer {
@@ -412,8 +420,8 @@ mod tests {
         let mut after = String::new();
         let mut paged = false;
         for round in 0..60 {
-            for _ in 0..if round % 20 == 0 { 4000 } else { 30 } {
-                let place = (random(900), random(6));
+            for _ in 0..if round % 20 == 0 { 40_000 } else { 30 } {
+                let place = (random(9_000), random(6));
                 match random(5) {
                     0 => truth.remove(&place),
                     _ => truth.insert(place, random(50) - 5),
