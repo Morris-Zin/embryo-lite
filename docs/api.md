@@ -742,7 +742,7 @@ These routes are for the owner.
 
 | Route | Notes |
 |---|---|
-| `GET /agents`, `POST /agents` | `name` and `user_id` say who may connect an assistant. That person then signs in. `sees_vouchers`, `sees_money` and `prepares` are off when left out. It ends after 90 days, or when the same person is allowed again. With `key`, the answer has a `token` for a program instead, which is told only once, and `shop_id` is the only shop it reads. It is needed unless the owner's program sees everything and prepares nothing |
+| `GET /agents`, `POST /agents` | `name` and `user_id` say who may connect an assistant. That person then signs in. `sees_vouchers`, `sees_money` and `prepares` are off when left out. It ends after 90 days, or when the same person is allowed again. With `key`, the answer has a `token` for a program instead, which is told only once, and `shop_id` is the only shop it reads, also for stock. It is needed unless the owner's program sees everything and prepares nothing |
 | `POST /agents/{id}/end` | Its next question is refused |
 | `GET /agents/{id}/calls` | The last 100 things it asked for |
 
