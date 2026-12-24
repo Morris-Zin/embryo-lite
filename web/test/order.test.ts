@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { choose, matches, pieces, prepare, ready, shared, take, taken, toSave, type Choice, type ReadLine } from '../src/lib/order.ts'
+import { choose, matches, pieces, prepare, ready, shared, take, taken, toSave, typedOrder, type Choice, type ReadLine } from '../src/lib/order.ts'
 
 const pen: Choice = { id: 7, code: 'P7', name: 'Pen A', sale_unit: 'ချောင်း', purchase_unit: 'ဘူး', units_per_purchase_unit: 36, active: true, exact: false }
 const book: Choice = { ...pen, id: 8, code: 'B8', name: 'Book', sale_unit: 'အုပ်', purchase_unit: 'အုပ်', units_per_purchase_unit: 1 }
@@ -73,4 +73,25 @@ it('makes an order of the goods that a person chose for an assortment', () => {
   expect(ready(take(prepare(1, read({ text: 'Star အစုံ', qty: 2, unit: 'ဒါဇင်' }), []), pen, 2))).toBe(false)
   line = take(take(line, pen, null), book, null)
   expect(ready(line)).toBe(false)
+})
+
+describe('an order that is typed or copied', () => {
+  const lines = (value: string) => typedOrder(value).lines.map(({ text, qty, unit }) => [text, qty, unit])
+  it('has a product, a number and perhaps a unit on each line', () => {
+    expect(typedOrder('Shop A\nPen A - ၂ ဒါဇင်')).toMatchObject({ customer: 'Shop A', lines: [{ text: 'Pen A', qty: 2, unit: 'ဒါဇင်' }] })
+    expect(lines('P7 10\nPen A ၁၀အုပ်\n\nBook=3\n၁ထုပ်')).toEqual([['P7', 10, null], ['Pen A', 10, 'အုပ်'], ['Book', 3, null], ['', 1, 'ထုပ်']])
+  })
+  it('keeps every line that it does not understand', () => {
+    expect(lines('Pen A 2\nyes please\nPen 5kg')).toEqual([['Pen A', 2, null], ['yes please', null, null], ['Pen 5kg', null, null]])
+  })
+  it('leaves out who wrote it and when', () => {
+    expect(typedOrder('[ 24/12/2026 4:46 PM ] \u2068Shop A\u2069: Pen A - 2\n[ 24/12/2026 4:47 PM ] Shop A: Book 1')).toMatchObject({ customer: 'Shop A', lines: [{ text: 'Pen A', qty: 2 }, { text: 'Book', qty: 1 }] })
+  })
+  it('does not take the number of a name for the number ordered', () => {
+    const twelve = { ...book, name: 'Book Grade 12' }
+    const [line] = typedOrder('book grade 12').lines
+    expect(prepare(1, line!, [twelve])).toMatchObject({ product: twelve, qty: null, doubt: 'quantity' })
+    expect(prepare(1, typedOrder('book grade 12 - 12').lines[0]!, [twelve])).toMatchObject({ qty: 12 })
+    expect(prepare(1, typedOrder('book grade 12 5').lines[0]!, [twelve])).toMatchObject({ qty: 5 })
+  })
 })

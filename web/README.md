@@ -39,7 +39,9 @@ Somebody with `can_handle_orders` chooses a photo of a handwritten page or of a 
 - The order keeps what was ordered, also when the page says that fewer are there. That number is shown beside the line.
 - The photo goes to the company that runs the model, with everything that is on the page. The app keeps it only until another one is chosen, and the server never gets it.
 
-This is off until the Worker knows a reader: `READER_URL` and `READER_MODEL` in `wrangler.jsonc`, and the key with `npx wrangler secret put READER_KEY`. The address has to answer like OpenAI's chat completions, with pictures and a JSON schema. The request also carries OpenRouter's `provider` setting, which leaves out companies that keep what they are sent. Set a spending limit on the key, because the Worker does not count.
+An order can also be typed during a call, or copied from a chat: the customer on the first line, then a product or a code with its number on each line. No AI model is used for that, so it always works.
+
+Photos are off until the Worker knows a reader: `READER_URL` and `READER_MODEL` in `wrangler.jsonc`, and the key with `npx wrangler secret put READER_KEY`. The address has to answer like OpenAI's chat completions, with pictures and a JSON schema. The request also carries OpenRouter's `provider` setting, which leaves out companies that keep what they are sent. Set a spending limit on the key, because the Worker does not count.
 
 ## Try it
 

@@ -2,7 +2,7 @@
 import { code } from './text.ts'
 
 /** What the reader saw. See worker/reader.ts. */
-export type ReadLine = { text: string; qty: number | null; unit: string | null; available: number | null; crossed_out: boolean }
+export type ReadLine = { text: string; qty: number | null; unit: string | null; available: number | null; crossed_out: boolean; /** The number may be part of the name, as in "Grade 12". */ loose?: boolean }
 export type ReadOrder = { customer: string | null; lines: ReadLine[] }
 
 export type Choice = {
@@ -68,9 +68,11 @@ const unitOf = (value: string | null) => code(value ?? '').toLowerCase().replace
 const same = (one: string, other: string) => one === other || CONTAINERS.some((names) => names.test(one) && names.test(other))
 const holdsMany = (unit: string) => PACK.test(unit) || CONTAINERS.some((names) => names.test(unit))
 
+const split = (value: string) => code(value).toLowerCase().split(/[\s()/,၊.-]+/).filter(Boolean)
+
 /** The number that is ordered, in the unit the product is sold in, or why nobody can tell. */
 export function pieces(read: ReadLine, product: Choice): { qty: number | null; doubt: 'quantity' | 'pack' | null } {
-  if (!read.qty) return { qty: null, doubt: 'quantity' }
+  if (!read.qty || (read.loose && split(product.name).includes(String(read.qty)))) return { qty: null, doubt: 'quantity' }
   const [unit, sold, bought] = [unitOf(read.unit), unitOf(product.sale_unit), unitOf(product.purchase_unit)]
   if (!unit || same(unit, sold)) return { qty: read.qty, doubt: null }
   // Pieces of something that is sold by the box, or packs of it: only a person can tell.
@@ -84,9 +86,36 @@ export function pieces(read: ReadLine, product: Choice): { qty: number | null; d
 
 /** Whether every word on the page is a whole word of the name. "Book 2" is not "Book 12". */
 function named(text: string, { name, exact }: Choice): boolean {
-  const split = (value: string) => code(value).toLowerCase().split(/[\s()/,၊.-]+/).filter(Boolean)
   const known = new Set(split(name))
   return exact || split(text).every((word) => known.has(word))
+}
+
+/** What a copied chat puts before a message: when, and who. */
+const SENDER = /^\[[^\]]*\d:\d\d[^\]]*\]\s*([^:]{1,60}):\s*/
+/** A name, perhaps a dash, the number, and perhaps a unit. */
+const TYPED = /^(.*?)(\s*[-–—=:×*]\s*|\s+|^)(\d{1,7})\s*([^\d\s]{1,20})?$/
+
+/** An order that somebody types during a call, or copies from a chat: one product on each line. */
+export function typedOrder(value: string): ReadOrder {
+  let customer: string | null = null
+  const lines: ReadLine[] = []
+  for (const row of value.split('\n')) {
+    let text = code(row.replace(/[\u2066-\u2069]/g, ''))
+    const sender = SENDER.exec(text)
+    if (sender) {
+      customer ??= sender[1]!.trim()
+      text = text.slice(sender[0].length).trim()
+    }
+    if (!text) continue
+    const [, name = '', between = '', number, unit] = TYPED.exec(text) ?? []
+    const known = !unit || PIECE.test(unitOf(unit)) || holdsMany(unitOf(unit))
+    const more = { available: null, crossed_out: false }
+    if (number && known) lines.push({ text: name.trim(), qty: Number(number), unit: unit ?? null, ...more, loose: !unit && !between.trim() })
+    // The first line can be the name of the customer.
+    else if (!number && !lines.length && customer === null) customer = text
+    else lines.push({ text, qty: null, unit: null, ...more })
+  }
+  return { customer, lines }
 }
 
 /** Fills in a line only when nothing about it is open. */
