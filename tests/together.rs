@@ -423,6 +423,8 @@ async fn open_shops(db: &Database) -> Till {
 async fn whatever_happens_at_once_the_books_add_up() {
     let db = Database::new();
     let till = open_shops(&db).await;
+    // The other two sell far more than they have, which leaves nothing to send away.
+    db.run("UPDATE shops SET sell_without_stock = false WHERE id = 3");
 
     let work: Vec<_> = (1..=TILLS)
         .map(|number| {
