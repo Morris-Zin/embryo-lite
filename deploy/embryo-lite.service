@@ -13,6 +13,8 @@ StateDirectoryMode=0700
 WorkingDirectory=/var/lib/embryo
 Environment=EMBRYO_DB=postgresql:///embryo?host=/var/run/postgresql
 Environment=EMBRYO_BIND=127.0.0.1:8088
+# For AI assistants that sign in. Replace with your own domain, and take the # away.
+#Environment=EMBRYO_URL=https://shop.example.com
 # Two memory pools instead of one per thread. Saves memory and costs no speed.
 Environment=MALLOC_ARENA_MAX=2
 ExecStart=/usr/local/bin/embryo-lite serve

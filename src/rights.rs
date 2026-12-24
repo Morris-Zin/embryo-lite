@@ -118,6 +118,12 @@ impl Rights {
         self.0[right as usize]
     }
 
+    pub fn take_away(&mut self, rights: &[Right]) {
+        for right in rights {
+            self.0[*right as usize] = false;
+        }
+    }
+
     pub fn values(&self) -> &[bool] {
         &self.0
     }

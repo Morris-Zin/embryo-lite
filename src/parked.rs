@@ -17,6 +17,8 @@ use crate::vouchers::{Edit, Replaced, parse, post_once};
 
 /// Per person and shop. More than this is a till that saves in a loop.
 const MOST: i64 = 100;
+/// An assistant that prepares in a loop must not take the person's places.
+const MOST_BY_AGENT: i64 = 20;
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -66,23 +68,43 @@ pub async fn create(
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let input: NewParked = parse(&body)?;
-    post_once(&app, session, &headers, "parked", body, move |db, session| {
-        session.require(input.kind.right())?;
-        let shop = session.shop()?;
-        let held: i64 = db.query_one(
-            "SELECT COUNT(*) FROM parked WHERE user_id = $1 AND shop_id = $2", 
-            [session.user_id, shop],
-            |row| row.get(0))?;
-        if held >= MOST {
-            return Err(ApiError::conflict("too_many_parked"));
-        }
-        let id = db.insert(
-            "INSERT INTO parked (kind, shop_id, user_id, created_at, body) VALUES ($1, $2, $3, $4, $5)
+    post_once(
+        &app,
+        session,
+        &headers,
+        "parked",
+        body,
+        move |db, session| {
+            session.require(input.kind.right())?;
+            let shop = session.shop()?;
+            let (by_agent, most) = match session.agent {
+                Some(_) => (true, MOST_BY_AGENT),
+                None => (false, MOST),
+            };
+            let held: i64 = db.query_one(
+                "SELECT COUNT(*) FROM parked WHERE user_id = $1 AND shop_id = $2 AND by_agent = $3",
+                params![session.user_id, shop, by_agent],
+                |row| row.get(0),
+            )?;
+            if held >= most {
+                return Err(ApiError::conflict("too_many_parked"));
+            }
+            let id = db.insert(
+                "INSERT INTO parked (kind, shop_id, user_id, created_at, body, by_agent)
+             VALUES ($1, $2, $3, $4, $5, $6)
              RETURNING id",
-            params![input.kind.name(), shop, session.user_id, clock::now(), input.body.to_string()],
-        )?;
-        Ok(json!({ "id": id }))
-    })
+                params![
+                    input.kind.name(),
+                    shop,
+                    session.user_id,
+                    clock::now(),
+                    input.body.to_string(),
+                    by_agent
+                ],
+            )?;
+            Ok(json!({ "id": id }))
+        },
+    )
     .await
 }
 

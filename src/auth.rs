@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::sync::LazyLock;
 
 use crate::db::{Connection, params};
@@ -6,13 +7,14 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use axum::Json;
 use axum::extract::{FromRequestParts, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::App;
 use crate::clock;
+use crate::connect;
 use crate::error::{ApiError, ApiResult};
 use crate::guesses::Client;
 use crate::rights::{self, Right, Rights};
@@ -45,6 +47,8 @@ pub struct Session {
     rights: Rights,
     shop_id: Option<i64>,
     token_hash: String,
+    /// The connection of an AI assistant that asks for this person. See `agents`.
+    pub agent: Option<i64>,
 }
 
 impl Session {
@@ -72,6 +76,7 @@ impl Session {
                 shop_id: Some(row.get(2)?),
                 // It opens nothing else.
                 token_hash: String::new(),
+                agent: None,
             };
             let pass = Pass {
                 active: row.get(3)?,
@@ -95,6 +100,7 @@ impl Session {
             rights: Rights::every(),
             shop_id: None,
             token_hash: String::new(),
+            agent: None,
         })
     }
 
@@ -179,10 +185,91 @@ impl Session {
                 },
                 shop_id: row.get(2)?,
                 token_hash: token_hash.clone(),
+                agent: None,
             })
         })?
         .ok_or_else(ApiError::unauthorized)
     }
+
+    /// An assistant that asks for a person. It never has more rights than that person has now.
+    pub fn of_agent(db: &Connection, token_hash: String) -> ApiResult<(Self, Agent)> {
+        static SELECT: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "SELECT u.id, u.role, t.shop_id, a.id, a.name, a.sees_vouchers, a.sees_money,
+                        a.prepares, a.has_key, {}
+                 FROM agent_tokens t JOIN agents a ON a.id = t.agent_id
+                 JOIN users u ON u.id = a.user_id
+                 WHERE t.token_hash = $1 AND t.expires_at > $2 AND a.expires_at > $2
+                   AND a.ended_at IS NULL AND u.active
+                   AND (u.role = 'owner' OR EXISTS (
+                       SELECT 1 FROM user_shops m WHERE m.user_id = u.id AND m.shop_id = t.shop_id))",
+                *rights::COLUMNS
+            )
+        });
+        db.query_opt(&SELECT, params![token_hash, clock::now()], |row| {
+            let role: String = row.get(1)?;
+            let owner = role == "owner";
+            let agent = Agent {
+                id: row.get(3)?,
+                name: row.get(4)?,
+                sees_vouchers: row.get(5)?,
+                sees_money: row.get(6)?,
+                prepares: row.get(7)?,
+            };
+            let mut rights = match owner {
+                true => Rights::every(),
+                false => Rights::from_row(row, 9)?,
+            };
+            if !agent.sees_vouchers {
+                rights.take_away(&[Right::SeeAllVouchers]);
+            }
+            if !agent.sees_money {
+                rights.take_away(&[
+                    Right::SeeCosts,
+                    Right::SeeTotals,
+                    Right::SeeProfit,
+                    Right::PaySuppliers,
+                ]);
+            }
+            // A key for one shop stays in that shop. Whoever signs in also chooses one, but may
+            // look at the others as in the shop app.
+            let shop_id: Option<i64> = row.get(2)?;
+            let one_shop = row.get(8)? && shop_id.is_some();
+            let session = Session {
+                user_id: row.get(0)?,
+                // The owner sees costs and profit without any right, so an assistant that may
+                // not see them is never the owner.
+                role: match owner && agent.sees_money && agent.sees_vouchers && !one_shop {
+                    true => Role::Owner,
+                    false => Role::Staff,
+                },
+                rights,
+                shop_id,
+                token_hash: token_hash.clone(),
+                agent: Some(agent.id),
+            };
+            Ok((session, agent))
+        })?
+        .ok_or_else(ApiError::unauthorized)
+    }
+
+    /// The same session with the rights it has now.
+    fn again(&self, db: &Connection) -> ApiResult<Self> {
+        match self.agent {
+            Some(_) => Self::of_agent(db, self.token_hash.clone()).map(|(session, _)| session),
+            None => Self::load(db, self.token_hash.clone()),
+        }
+    }
+}
+
+/// What the owner lets one connection of an assistant do.
+#[derive(Clone)]
+pub struct Agent {
+    pub id: i64,
+    pub name: String,
+    pub sees_vouchers: bool,
+    pub sees_money: bool,
+    pub prepares: bool,
 }
 
 impl App {
@@ -195,7 +282,7 @@ impl App {
     {
         self.db
             .write(move |db| {
-                let session = Session::load(db, session.token_hash.clone())?;
+                let session = session.again(db)?;
                 work(db, &session)
             })
             .await
@@ -206,6 +293,15 @@ impl FromRequestParts<App> for Session {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, app: &App) -> Result<Self, ApiError> {
+        // Only `agents` puts one here. Whatever a tool asks for, all it can change is what is
+        // parked for a person to look at.
+        if let Some(session) = parts.extensions.get::<Session>() {
+            let parks = parts.method == Method::POST && parts.uri.path() == "/parked";
+            return match parts.method == Method::GET || parks {
+                true => Ok(session.clone()),
+                false => Err(ApiError::forbidden()),
+            };
+        }
         let hash = token_hash(bearer(parts)?);
         app.db
             .look_up(move |db| Session::load(db, hash.clone()))
@@ -269,9 +365,9 @@ pub struct Login {
     shop_id: Option<i64>,
 }
 
-struct Account {
-    id: i64,
-    hash: String,
+pub struct Account {
+    pub id: i64,
+    pub hash: String,
     owner: bool,
 }
 
@@ -311,12 +407,14 @@ where
     .map_err(ApiError::internal)?
 }
 
-pub async fn login(
-    State(app): State<App>,
-    Client(client): Client,
-    Json(input): Json<Login>,
-) -> ApiResult<Json<Value>> {
-    let username = text::clean(&input.username).to_lowercase();
+/// Whose name and password these are. Slows down whoever guesses.
+pub async fn who_is(
+    app: &App,
+    client: IpAddr,
+    username: &str,
+    password: String,
+) -> ApiResult<Account> {
+    let username = text::clean(username).to_lowercase();
     let found = {
         let username = username.clone();
         app.db.read(move |db| account(db, &username)).await?
@@ -325,9 +423,9 @@ pub async fn login(
         || app.decoy_hash.to_string(),
         |account| account.hash.clone(),
     );
-    let (guesses, password) = (app.guesses.clone(), input.password);
+    let guesses = app.guesses.clone();
     let known = found.is_some();
-    password_job(&app, move || {
+    password_job(app, move || {
         guesses.check(client, &username, || {
             // Always does the slow work, so timing does not reveal which names exist.
             let matches = password_matches(&password, &stored);
@@ -335,8 +433,15 @@ pub async fn login(
         })
     })
     .await?;
-    let account = found.ok_or_else(ApiError::unauthorized)?;
+    found.ok_or_else(ApiError::unauthorized)
+}
 
+pub async fn login(
+    State(app): State<App>,
+    Client(client): Client,
+    Json(input): Json<Login>,
+) -> ApiResult<Json<Value>> {
+    let account = who_is(&app, client, &input.username, input.password).await?;
     let token = new_token()?;
     let hash = token_hash(&token);
     let requested = input.shop_id;
@@ -348,6 +453,7 @@ pub async fn login(
                 "DELETE FROM sessions WHERE expires_at <= $1",
                 [clock::now()],
             )?;
+            connect::tidy(db)?;
             // Re-checks the password hash, in case it changed while this login was running.
             let created = db.execute(
                 "INSERT INTO sessions (token_hash, user_id, shop_id, expires_at)
@@ -371,7 +477,7 @@ pub async fn login(
 }
 
 /// Staff can move between shops, so the shop belongs to the session, not the person.
-fn choose_shop(
+pub fn choose_shop(
     db: &Connection,
     account: &Account,
     requested: Option<i64>,

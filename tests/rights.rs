@@ -40,6 +40,55 @@ fn work_routes() -> Vec<Line> {
     let null = Value::Null;
     let reason = json!({ "reason": "typed wrong" });
     vec![
+        ("GET", "/agents", Owner, "", null.clone()),
+        (
+            "POST",
+            "/agents",
+            Owner,
+            "",
+            json!({ "name": "N", "user_id": 2, "shop_id": 2 }),
+        ),
+        (
+            "POST",
+            "/agents/{id}/end",
+            Owner,
+            "/agents/1/end",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/agents/{id}/calls",
+            Owner,
+            "/agents/1/calls",
+            null.clone(),
+        ),
+        // Opened only by an assistant's own key. See tests/agents.rs.
+        ("POST", "/mcp", PassOnly, "", json!({})),
+        // Without an address of its own, the server has none of these.
+        ("GET", "/authorize", Everyone, "", null.clone()),
+        ("POST", "/authorize", Everyone, "", null.clone()),
+        ("POST", "/token", Everyone, "", null.clone()),
+        (
+            "GET",
+            "/.well-known/oauth-protected-resource",
+            Everyone,
+            "",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/.well-known/oauth-protected-resource/mcp",
+            Everyone,
+            "",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/.well-known/oauth-authorization-server",
+            Everyone,
+            "",
+            null.clone(),
+        ),
         (
             "GET",
             "/box",
@@ -1681,6 +1730,9 @@ const SAME: &str = "same";
 /// The code, name or phone number is taken after the first time.
 const UNIQUE: &str = "unique";
 const NEWEST: &str = "only the newest badge works, and the old one says so at the door";
+const REPLACED: &str =
+    "allowing a person again replaces the first time, and a key nobody received can be ended";
+const DRAFTS: &str = "it only parks, with the name of the draft as the key";
 const NO_RECORD: &str = "signs in or calculates, and changes nothing that anyone works with";
 const ONE_ROW: &str = "saves one row that no voucher counts with";
 const FINDS: &str = "the same search runs with every bank statement";
@@ -1688,8 +1740,11 @@ const FINDS: &str = "the same search runs with every bank statement";
 /// Every changing route needs an `Idempotency-Key`, or it is here with what else keeps it safe.
 const WITHOUT_KEY: &[(&str, &str, &str)] = &[
     ("DELETE", "/parked/{id}", ONCE),
+    ("POST", "/agents", REPLACED),
+    ("POST", "/agents/{id}/end", SAME),
     ("POST", "/arrivals/{id}/cancel", ONCE),
     ("POST", "/attendance/{id}/answer", ONCE),
+    ("POST", "/authorize", NO_RECORD),
     ("POST", "/bank-matches/find", SAME),
     ("POST", "/bank-matches/{id}/undo", ONCE),
     ("POST", "/bank-statements/{id}/undo", ONCE),
@@ -1697,6 +1752,7 @@ const WITHOUT_KEY: &[(&str, &str, &str)] = &[
     ("POST", "/deliveries/{id}/deliver", ONCE),
     ("POST", "/login", NO_RECORD),
     ("POST", "/logout", NO_RECORD),
+    ("POST", "/mcp", DRAFTS),
     ("POST", "/offline-missing/{pass_id}/seen", SAME),
     ("POST", "/offline-pass", NO_RECORD),
     ("POST", "/offline-sales/{id}/seen", SAME),
@@ -1713,6 +1769,7 @@ const WITHOUT_KEY: &[(&str, &str, &str)] = &[
     ("POST", "/staff", UNIQUE),
     ("POST", "/stock-check-lines/{id}/accept", ONCE),
     ("POST", "/switch-shop", NO_RECORD),
+    ("POST", "/token", NO_RECORD),
     ("PUT", "/arrivals/{id}/purchase", ONCE),
     ("PUT", "/attendance", SAME),
     ("PUT", "/bank-accounts/{id}", VERSION),
@@ -1734,6 +1791,11 @@ const WITHOUT_KEY: &[(&str, &str, &str)] = &[
 /// tests/overlap.rs and tests/faults.rs try every changing route that `World::changes` has. The
 /// others are here, with the reason.
 const NOT_IN_THE_LAB: &[(&str, &str, &str)] = &[
+    ("POST", "/agents", ONE_ROW),
+    ("POST", "/agents/{id}/end", ONE_ROW),
+    ("POST", "/authorize", NO_RECORD),
+    ("POST", "/mcp", DRAFTS),
+    ("POST", "/token", NO_RECORD),
     ("POST", "/bank-accounts", ONE_ROW),
     ("POST", "/orders", ONE_ROW),
     ("POST", "/owed-goods", ONE_ROW),

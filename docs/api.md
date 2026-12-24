@@ -724,6 +724,36 @@ A route whose right is missing answers `forbidden` with the right's name. The ow
 
 Dates always come from the server. Nobody can post or change a voucher for another day. The one exception is a sale from a day on which the server could not be reached, and its day comes from the pass the server gave out.
 
+## AI assistants
+
+An assistant that speaks the Model Context Protocol connects at `POST /mcp`, with a token that opens nothing else. It asks for one person, and never sees more than that person may see at that moment. It can park a voucher, but not save, void or pay one, or change a price.
+
+These routes are for the owner.
+
+| Route | Notes |
+|---|---|
+| `GET /agents`, `POST /agents` | `name` and `user_id` say who may connect an assistant. That person then signs in. `sees_vouchers`, `sees_money` and `prepares` are off when left out. It ends after 90 days, or when the same person is allowed again. With `key`, the answer has a `token` for a program instead, which is told only once, and `shop_id` is the only shop it reads. It is needed unless the owner's program sees everything and prepares nothing |
+| `POST /agents/{id}/end` | Its next question is refused |
+| `GET /agents/{id}/calls` | The last 100 things it asked for |
+
+Without `sees_money` it gets no costs, purchases, expenses or reports. Amounts are in whole kyat for assistants, and phone numbers and addresses are left out, though a search finds a voucher by a phone number that the person gives. A list that is too long has `rows` and says in `left_out` how many are missing. After 60 questions in a minute it gets `too_many_calls`.
+
+### Signing in
+
+The person gives their assistant the address `https://shop.example.com/mcp`. The assistant's app opens `/authorize`, a page of this server, where they type their shop name and password. The app never sees the password. It works only when the server knows its own address, from `EMBRYO_URL`, and only for the apps listed in `src/connect.rs`.
+
+| Route | Notes |
+|---|---|
+| `GET /.well-known/oauth-protected-resource`, also with `/mcp` after it, and `GET /.well-known/oauth-authorization-server` | Tell the app where to sign in |
+| `GET /authorize`, `POST /authorize` | The page, and the way back to the app with a code that works once, for a minute |
+| `POST /token` | A form. Gives a token for an hour, and a refresh token that works once. An error has only `error`, as OAuth says |
+
+A new password, ending the permission, or switching the person off ends the assistant's tokens at once. Switching off also ends keys.
+
+An assistant that prepares vouchers, or does not see everything, needs a shop, also for the owner. It can have 20 parked vouchers that nobody has opened and removed yet, apart from the person's own.
+
+What it parked is in `GET /parked` of that person, with `prepared_by`, `why` and `lines` in the `body`.
+
 ## Lists
 
 `GET /sales`, `/receipts`, `/returns`, `/purchases`, `/purchase-returns`, `/supplier-payments`, `/expenses`, `/cash-moves` and `/transfers` take `from`, `to`, `shop_id` and `before_id`. Without dates they show today. Staff see only what they entered themselves, and cash that came from another shop, within the shop's `history_days`, unless they have `can_see_all_vouchers`. They return up to 100 rows, newest first. For the next page, send the last row's `id` as `before_id`.
