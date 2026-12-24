@@ -1,0 +1,10 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "shops-web",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-12-17",
+  "assets": { "directory": "dist", "run_worker_first": ["/api/*"] },
+  // The addresses of the servers, the usual one first, with a comma between them.
+  "vars": { "SERVERS": "http://127.0.0.1:8088" },
+  "observability": { "enabled": true, "head_sampling_rate": 0.1, "traces": { "enabled": true, "head_sampling_rate": 0.01 } }
+}
