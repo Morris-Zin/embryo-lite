@@ -118,6 +118,7 @@ With made-up data on one machine with four cores, in three containers with these
 | What happened in the rush | Longest time without a sale |
 |---|---|
 | Main server switched off the hard way | 29 s |
+| The same three times in one run, back and forth, 82,038 confirmed sales | 22 s each |
 | Main server cut off from the other two, but not from the shops | 22 to 25 s |
 | Patroni hangs on the main server | 0.8 s |
 | Planned switch | 2.5 s |
