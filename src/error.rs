@@ -5,6 +5,10 @@ use axum::http::header::CONTENT_TYPE;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 
+use crate::db;
+
+const BUSY: &str = "busy";
+
 /// An error the client can act on. `code` is stable; the client translates it.
 #[derive(Debug)]
 pub struct ApiError {
@@ -58,27 +62,36 @@ impl ApiError {
         Self::new(StatusCode::UNAUTHORIZED, "unauthorized")
     }
 
+    /// The work got in the way of another voucher, and trying it again can succeed.
+    pub fn is_clash(&self) -> bool {
+        self.code == BUSY
+    }
+
+    /// The voucher may be saved or not. Sending it again with the same key tells.
+    pub fn outcome_unknown(context: impl std::fmt::Display) -> Self {
+        eprintln!("no answer to a commit: {context}");
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, "outcome_unknown")
+    }
+
     pub fn internal(context: impl std::fmt::Display) -> Self {
         eprintln!("internal error: {context}");
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal")
     }
 }
 
-impl From<rusqlite::Error> for ApiError {
-    fn from(error: rusqlite::Error) -> Self {
-        use rusqlite::ffi;
-        if let rusqlite::Error::SqliteFailure(failure, message) = &error {
-            match failure.extended_code {
-                ffi::SQLITE_CONSTRAINT_UNIQUE | ffi::SQLITE_CONSTRAINT_PRIMARYKEY => {
-                    // SQLite says "UNIQUE constraint failed: shops.code".
-                    let field = message.as_deref().and_then(|text| text.rsplit('.').next());
-                    return Self::conflict("already_exists").with(json!({ "field": field }));
-                }
-                ffi::SQLITE_CONSTRAINT_FOREIGNKEY => return Self::invalid("unknown_reference"),
-                _ => {}
-            }
+impl From<db::Error> for ApiError {
+    fn from(error: db::Error) -> Self {
+        if let Some(field) = error.repeated_field() {
+            Self::conflict("already_exists").with(json!({ "field": field }))
+        } else if error.is_missing_reference() {
+            Self::invalid("unknown_reference")
+        } else if error.is_clash() {
+            Self::new(StatusCode::SERVICE_UNAVAILABLE, BUSY)
+        } else if error.is_bad_text() {
+            Self::invalid("invalid_text")
+        } else {
+            Self::internal(error)
         }
-        Self::internal(error)
     }
 }
 

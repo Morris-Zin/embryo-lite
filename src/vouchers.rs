@@ -1,7 +1,7 @@
 //! What every voucher shares: numbering and safe retries.
 
+use crate::db::{Connection, params};
 use axum::http::HeaderMap;
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -11,15 +11,15 @@ use crate::clock;
 use crate::error::{ApiError, ApiResult};
 
 pub fn next_number(db: &Connection, shop: i64, kind: &str) -> ApiResult<String> {
-    let last: i64 = db
-        .prepare_cached(
-            "INSERT INTO counters (shop_id, kind, last) VALUES (?1, ?2, 1)
-             ON CONFLICT DO UPDATE SET last = last + 1 RETURNING last",
-        )?
-        .query_row(params![shop, kind], |row| row.get(0))?;
-    let code: String = db
-        .prepare_cached("SELECT code FROM shops WHERE id = ?1")?
-        .query_row([shop], |row| row.get(0))?;
+    let last: i64 = db.query_one(
+        "INSERT INTO counters AS c (shop_id, kind, last) VALUES ($1, $2, 1)
+             ON CONFLICT (shop_id, kind) DO UPDATE SET last = c.last + 1 RETURNING last",
+        params![shop, kind],
+        |row| row.get(0),
+    )?;
+    let code: String = db.query_one("SELECT code FROM shops WHERE id = $1", [shop], |row| {
+        row.get(0)
+    })?;
     Ok(format!("{code}-{kind}-{last:06}"))
 }
 
@@ -35,7 +35,7 @@ pub async fn post_once<F>(
     work: F,
 ) -> ApiResult<axum::Json<Value>>
 where
-    F: FnOnce(&Transaction, &Session) -> ApiResult<Value> + Send + 'static,
+    F: Fn(&Connection, &Session) -> ApiResult<Value> + Send + 'static,
 {
     let key = headers
         .get("idempotency-key")
@@ -48,11 +48,18 @@ where
         session.shop().ok()
     )));
     app.write_as(session, move |db, session| {
-        let earlier: Option<(String, String)> = db
-            .prepare_cached("SELECT fingerprint, response FROM requests WHERE key = ?1")?
-            .query_row([&key], |row| Ok((row.get(0)?, row.get(1)?)))
-            .optional()?;
-        if let Some((seen, response)) = earlier {
+        // Added first, so that the same voucher sent twice at once waits here for the other.
+        let first = db.execute(
+            "INSERT INTO requests (key, fingerprint, response, created_at) VALUES ($1, $2, '', $3)
+             ON CONFLICT DO NOTHING",
+            params![key, fingerprint, clock::now()],
+        )?;
+        if first == 0 {
+            let (seen, response): (String, String) = db.query_one(
+                "SELECT fingerprint, response FROM requests WHERE key = $1",
+                [&key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
             if seen != fingerprint {
                 return Err(ApiError::conflict("idempotency_key_reused"));
             }
@@ -61,16 +68,10 @@ where
                 .map_err(ApiError::internal);
         }
         let response = work(db, session)?;
-        db.prepare_cached(
-            "INSERT INTO requests (key, fingerprint, response, created_at)
-                 VALUES (?1, ?2, ?3, ?4)",
-        )?
-        .execute(params![
-            key,
-            fingerprint,
-            response.to_string(),
-            clock::now()
-        ])?;
+        db.execute(
+            "UPDATE requests SET response = $2 WHERE key = $1",
+            params![key, response.to_string()],
+        )?;
         Ok(axum::Json(response))
     })
     .await

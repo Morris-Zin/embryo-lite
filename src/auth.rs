@@ -1,12 +1,12 @@
 use std::sync::LazyLock;
 
+use crate::db::{Connection, params};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
 use axum::Json;
 use axum::extract::{FromRequestParts, State};
 use axum::http::request::Parts;
 use axum::http::{StatusCode, header};
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -40,7 +40,7 @@ impl Session {
     /// The owner's rights, for jobs run on the server itself.
     pub fn owner(db: &Connection) -> ApiResult<Self> {
         Ok(Self {
-            user_id: db.query_row("SELECT id FROM users WHERE role = 'owner'", [], |row| {
+            user_id: db.query_one("SELECT id FROM users WHERE role = 'owner'", (), |row| {
                 row.get(0)
             })?,
             role: Role::Owner,
@@ -98,9 +98,11 @@ impl Session {
         if self.is_owner() {
             return Ok("0000-01-01".into());
         }
-        let days = db
-            .prepare_cached("SELECT history_days FROM shops WHERE id = ?1")?
-            .query_row([shop], |row| row.get(0))?;
+        let days = db.query_one(
+            "SELECT history_days FROM shops WHERE id = $1",
+            [shop],
+            |row| row.get(0),
+        )?;
         Ok(clock::window_start(days))
     }
 }
@@ -111,29 +113,27 @@ impl Session {
             format!(
                 "SELECT u.id, u.role, s.shop_id, {}
                  FROM sessions s JOIN users u ON u.id = s.user_id
-                 WHERE s.token_hash = ?1 AND s.expires_at > ?2 AND u.active = 1
+                 WHERE s.token_hash = $1 AND s.expires_at > $2 AND u.active
                    AND (u.role = 'owner' OR EXISTS (
                        SELECT 1 FROM user_shops a WHERE a.user_id = u.id AND a.shop_id = s.shop_id))",
                 *rights::COLUMNS
             )
         });
-        db.prepare_cached(&SELECT)?
-            .query_row(params![token_hash, clock::now()], |row| {
-                let role: String = row.get(1)?;
-                let owner = role == "owner";
-                Ok(Session {
-                    user_id: row.get(0)?,
-                    role: if owner { Role::Owner } else { Role::Staff },
-                    rights: match owner {
-                        true => Rights::every(),
-                        false => Rights::from_row(row, 3)?,
-                    },
-                    shop_id: row.get(2)?,
-                    token_hash: token_hash.clone(),
-                })
+        db.query_opt(&SELECT, params![token_hash, clock::now()], |row| {
+            let role: String = row.get(1)?;
+            let owner = role == "owner";
+            Ok(Session {
+                user_id: row.get(0)?,
+                role: if owner { Role::Owner } else { Role::Staff },
+                rights: match owner {
+                    true => Rights::every(),
+                    false => Rights::from_row(row, 3)?,
+                },
+                shop_id: row.get(2)?,
+                token_hash: token_hash.clone(),
             })
-            .optional()?
-            .ok_or_else(ApiError::unauthorized)
+        })?
+        .ok_or_else(ApiError::unauthorized)
     }
 }
 
@@ -143,11 +143,11 @@ impl App {
     pub async fn write_as<T, F>(&self, session: Session, work: F) -> ApiResult<T>
     where
         T: Send + 'static,
-        F: FnOnce(&Transaction, &Session) -> ApiResult<T> + Send + 'static,
+        F: Fn(&Connection, &Session) -> ApiResult<T> + Send + 'static,
     {
         self.db
             .write(move |db| {
-                let session = Session::load(db, session.token_hash)?;
+                let session = Session::load(db, session.token_hash.clone())?;
                 work(db, &session)
             })
             .await
@@ -159,7 +159,7 @@ impl FromRequestParts<App> for Session {
 
     async fn from_request_parts(parts: &mut Parts, app: &App) -> Result<Self, ApiError> {
         let hash = token_hash(bearer(parts)?);
-        app.db.read(move |db| Session::load(db, hash)).await
+        app.db.look_up(move |db| Session::load(db, hash)).await
     }
 }
 
@@ -218,20 +218,18 @@ struct Account {
 }
 
 fn account(db: &Connection, username: &str) -> ApiResult<Option<Account>> {
-    Ok(db
-        .query_row(
-            "SELECT id, password_hash, role FROM users WHERE username = ?1 AND active = 1",
-            [username],
-            |row| {
-                let role: String = row.get(2)?;
-                Ok(Account {
-                    id: row.get(0)?,
-                    hash: row.get(1)?,
-                    owner: role == "owner",
-                })
-            },
-        )
-        .optional()?)
+    Ok(db.query_opt(
+        "SELECT id, password_hash, role FROM users WHERE username = $1 AND active",
+        [username],
+        |row| {
+            let role: String = row.get(2)?;
+            Ok(Account {
+                id: row.get(0)?,
+                hash: row.get(1)?,
+                owner: role == "owner",
+            })
+        },
+    )?)
 }
 
 /// Runs slow password work, one job at a time, so memory stays flat when every shop
@@ -288,12 +286,22 @@ pub async fn login(
         .db
         .write(move |db| {
             let shop_id = choose_shop(db, &account, requested)?;
-            db.execute("DELETE FROM sessions WHERE expires_at <= ?1", [clock::now()])?;
+            db.execute(
+                "DELETE FROM sessions WHERE expires_at <= $1",
+                [clock::now()],
+            )?;
             // Re-checks the password hash, in case it changed while this login was running.
             let created = db.execute(
                 "INSERT INTO sessions (token_hash, user_id, shop_id, expires_at)
-                 SELECT ?1, id, ?3, ?4 FROM users WHERE id = ?2 AND active = 1 AND password_hash = ?5",
-                params![hash, account.id, shop_id, clock::now() + SESSION_SECONDS, account.hash],
+                 SELECT $1, id, $3::BIGINT, $4::BIGINT FROM users WHERE id = $2 AND active AND password_hash = $5
+                 FOR SHARE",
+                params![
+                    hash,
+                    account.id,
+                    shop_id,
+                    clock::now() + SESSION_SECONDS,
+                    account.hash
+                ],
             )?;
             if created == 0 {
                 return Err(ApiError::unauthorized());
@@ -313,10 +321,11 @@ fn choose_shop(
     if account.owner {
         return Ok(requested);
     }
-    let shops = db
-        .prepare("SELECT shop_id FROM user_shops WHERE user_id = ?1 ORDER BY shop_id")?
-        .query_map([account.id], |row| row.get(0))?
-        .collect::<Result<Vec<i64>, _>>()?;
+    let shops = db.query(
+        "SELECT shop_id FROM user_shops WHERE user_id = $1 ORDER BY shop_id",
+        [account.id],
+        |row| row.get(0),
+    )?;
     match (requested, shops.as_slice()) {
         (Some(shop), allowed) if allowed.contains(&shop) => Ok(Some(shop)),
         (Some(_), _) | (None, []) => Err(ApiError::forbidden()),
@@ -328,8 +337,8 @@ fn choose_shop(
 pub async fn me(State(app): State<App>, session: Session) -> ApiResult<Json<Value>> {
     app.db
         .read(move |db| {
-            let username: String = db.query_row(
-                "SELECT username FROM users WHERE id = ?1",
+            let username: String = db.query_one(
+                "SELECT username FROM users WHERE id = $1",
                 [session.user_id],
                 |row| row.get(0),
             )?;
@@ -350,7 +359,7 @@ pub async fn logout(State(app): State<App>, parts: Parts) -> ApiResult<StatusCod
     let hash = token_hash(bearer(&parts)?);
     app.db
         .write(move |db| {
-            db.execute("DELETE FROM sessions WHERE token_hash = ?1", [hash])?;
+            db.execute("DELETE FROM sessions WHERE token_hash = $1", [&hash])?;
             Ok(StatusCode::NO_CONTENT)
         })
         .await

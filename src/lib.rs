@@ -8,6 +8,7 @@ mod db;
 mod error;
 mod guesses;
 mod history;
+mod layers;
 mod links;
 mod money;
 pub mod ops;
@@ -18,13 +19,13 @@ mod purchases;
 mod reports;
 mod rights;
 mod sales;
+mod stock;
 mod suppliers;
 mod text;
 mod transfers;
 mod voids;
 mod vouchers;
 
-use std::path::Path;
 use std::sync::Arc;
 
 use axum::Router;
@@ -47,20 +48,24 @@ pub struct App {
 }
 
 impl App {
-    /// Opens a database that must be there already. A missing one means a wrong path or a
-    /// failed restore, and starting with an empty shop would hide that.
-    pub fn open_existing(path: &Path) -> Result<Self, String> {
-        drop(ops::open_any_version(path)?);
-        Self::open(path)
+    /// Opens a database that must have its tables already. An empty one means a wrong address
+    /// or a failed restore, and starting with no shops would hide that.
+    pub fn open_existing(address: &str) -> Result<Self, String> {
+        db::apart(|| db::prepare(address, false).map(drop))?;
+        Self::over(address)
     }
 
-    /// Opens a database, creating it if needed.
-    pub fn open(path: &Path) -> Result<Self, String> {
-        let db = db::Db::open(path)?;
+    /// Opens a database, creating its tables if it is empty.
+    pub fn open(address: &str) -> Result<Self, String> {
+        db::apart(|| db::prepare(address, true).map(drop))?;
+        Self::over(address)
+    }
+
+    fn over(address: &str) -> Result<Self, String> {
         let decoy =
             auth::hash_password("no account has this").map_err(|error| error.code.to_owned())?;
         Ok(Self {
-            db,
+            db: db::Db::open(address),
             catalog: Arc::default(),
             password_turn: Arc::new(Semaphore::new(1)),
             guesses: Arc::default(),
@@ -108,6 +113,7 @@ fn masters() -> Router<App> {
         )
         .route("/parties/{kind}/{id}", put(parties::update))
         .route("/products", get(products::search).post(products::create))
+        .route("/products/choices", get(products::choices))
         .route("/products/{id}", get(products::show).put(products::update))
         .route(
             "/products/{id}/prices",
@@ -171,10 +177,12 @@ fn money_out_and_reports() -> Router<App> {
             "/expenses",
             get(history::expenses).post(reports::add_expense),
         )
+        .route("/expenses/categories", get(reports::categories))
         .route("/expenses/{id}/void", post(voids::expense))
         .route("/voids", get(voids::list))
         .route("/reports/today", get(reports::today))
         .route("/reports/profit", get(reports::profit))
+        .route("/reports/sales-profit", get(reports::sales_profit))
         .route("/reports/debts", get(reports::debts))
         .route("/reports/supplier-debts", get(suppliers::debts))
 }

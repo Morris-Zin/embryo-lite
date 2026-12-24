@@ -2,7 +2,7 @@
 
 use std::sync::LazyLock;
 
-use rusqlite::Row;
+use crate::db::{self, Row};
 use serde_json::{Map, Value, json};
 
 use crate::error::{ApiError, ApiResult};
@@ -77,7 +77,7 @@ impl Rights {
     }
 
     /// Reads `COLUMNS`, starting at column `first`.
-    pub fn from_row(row: &Row, first: usize) -> rusqlite::Result<Self> {
+    pub fn from_row(row: &Row, first: usize) -> db::Result<Self> {
         (first..first + ALL.len())
             .map(|index| row.get(index))
             .collect::<Result<_, _>>()

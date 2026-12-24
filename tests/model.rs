@@ -1,15 +1,17 @@
 //! Random operations against the server, checked against a separate in-memory model.
 //! The model is written from the business rules and shares no code with `src/`.
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::Request;
+use common::Database;
 use embryo_lite::{App, admin, ops, router};
 use serde_json::{Value, json};
-use tempfile::TempDir;
 use tower::ServiceExt;
 
 /// 187 prices a replayed shortage at the booked cost, and counts higher again after miscounted units
@@ -160,35 +162,90 @@ impl Sale {
     }
 }
 
-/// Takes `n` out of a stock of (quantity, value) and returns their cost. Goods the stock does not
-/// have are priced by `known`, a quantity and its value, or cost nothing without it.
-fn take(held: &mut (i64, i64), n: i64, known: Option<(i64, i64)>) -> i64 {
-    let (qty, value) = *held;
-    let there = qty.clamp(0, n);
-    let mut cost = if there == 0 {
-        0
-    } else {
-        (value * there).div_euclid(qty)
-    };
-    if let Some((units, worth)) = known.filter(|_| there < n) {
-        cost += (worth * (n - there)).div_euclid(units);
-    }
-    *held = (qty - n, value - cost);
-    cost
+/// A quantity and its total cost.
+type Layer = (i64, i64);
+
+fn sum(layers: &[Layer]) -> Layer {
+    let add = |all: Layer, layer: &Layer| (all.0 + layer.0, all.1 + layer.1);
+    layers.iter().fold((0, 0), add)
 }
 
-/// Puts `n` worth `v` into a stock. Returns the cost correction: how far what the covered goods
-/// were taken to cost differs from what they turned out to cost.
-fn put(held: &mut (i64, i64), n: i64, v: i64) -> i64 {
-    let (qty, value) = *held;
-    let owed = (-qty).clamp(0, n);
-    let diff = if owed == 0 {
-        0
-    } else {
-        (-value * owed).div_euclid(-qty) - (v * owed).div_euclid(n)
-    };
-    *held = (qty + n, value + v + diff);
-    diff
+/// Takes up to `n` pieces from the oldest layers, and returns them as the layers they were.
+fn take_front(layers: &mut Vec<Layer>, n: i64) -> Vec<Layer> {
+    let mut taken = Vec::new();
+    let mut wanted = n;
+    while wanted > 0 && !layers.is_empty() {
+        let (qty, cost) = layers[0];
+        if qty <= wanted {
+            join(&mut taken, &[layers.remove(0)]);
+        } else {
+            let part = cost * wanted / qty;
+            layers[0] = (qty - wanted, cost - part);
+            join(&mut taken, &[(wanted, part)]);
+        }
+        wanted -= qty.min(wanted);
+    }
+    taken
+}
+
+/// Adds layers at the back. Neighbours whose pieces cost the same whole cents are one layer.
+fn join(layers: &mut Vec<Layer>, others: &[Layer]) {
+    for &(qty, cost) in others {
+        match layers.last_mut() {
+            Some(last)
+                if last.1 % last.0 == 0 && cost % qty == 0 && last.1 / last.0 == cost / qty =>
+            {
+                *last = (last.0 + qty, last.1 + cost);
+            }
+            _ => layers.push((qty, cost)),
+        }
+    }
+}
+
+/// One shop's stock of a product: layers, oldest first, or below zero the pieces it lacks.
+#[derive(Clone, Default)]
+struct Shelf {
+    layers: Vec<Layer>,
+    /// Pieces given out that were not there, and what they were taken to cost.
+    owed: Layer,
+}
+
+impl Shelf {
+    /// Quantity and value, both below zero when pieces are owed.
+    fn total(&self) -> Layer {
+        let (qty, cost) = sum(&self.layers);
+        (qty - self.owed.0, cost - self.owed.1)
+    }
+
+    /// Takes out `n` pieces and returns them as layers. Pieces the shop does not have make a
+    /// last layer, priced by `known`, a quantity and its cost, or free without it.
+    fn take(&mut self, n: i64, known: Option<Layer>) -> Vec<Layer> {
+        let mut taken = take_front(&mut self.layers, n);
+        let short = n - sum(&taken).0;
+        if short > 0 {
+            let cost = known.map_or(0, |(qty, cost)| cost * short / qty);
+            self.owed = (self.owed.0 + short, self.owed.1 + cost);
+            join(&mut taken, &[(short, cost)]);
+        }
+        taken
+    }
+
+    /// Brings in layers, which first cover what is owed. Returns the cost correction: how far
+    /// what the covered pieces were taken to cost differs from what they turned out to cost.
+    fn put(&mut self, arriving: &[Layer]) -> i64 {
+        let (owed, assumed) = self.owed;
+        let mut rest = arriving.to_vec();
+        let covered = owed.min(sum(&rest).0);
+        let mut correction = 0;
+        if covered > 0 {
+            let real = sum(&take_front(&mut rest, covered)).1;
+            let dropped = assumed * covered / owed;
+            correction = dropped - real;
+            self.owed = (owed - covered, assumed - dropped);
+        }
+        join(&mut self.layers, &rest);
+        correction
+    }
 }
 
 /// `added` holds stock code, pieces and landed value of each arrival, `sent` the lines as typed.
@@ -285,8 +342,8 @@ struct Carried {
     received: i64,
     /// Extra units put down to miscounting.
     ignored: i64,
-    /// Quantity and value still on the way.
-    way: (i64, i64),
+    /// What is still on the way, in the order it was sent.
+    way: Vec<Layer>,
     /// A void has changed the value of what is on the way.
     recosted: bool,
     /// How many counts have named this product.
@@ -302,14 +359,14 @@ struct Carried {
 }
 
 impl Carried {
-    fn new(product: usize, sent: i64, value: i64) -> Self {
+    fn new(product: usize, sent: i64, way: Vec<Layer>) -> Self {
         Self {
             product,
             sent,
             counted: None,
             received: 0,
             ignored: 0,
-            way: (sent, value),
+            way,
             recosted: false,
             counts: 0,
             lost: false,
@@ -319,6 +376,10 @@ impl Carried {
         }
     }
 
+    fn way_qty(&self) -> i64 {
+        sum(&self.way).0
+    }
+
     /// Units counted that neither arrived nor were explained.
     fn claimed(&self) -> i64 {
         (self.counted.unwrap_or(0) - self.received - self.ignored).max(0)
@@ -326,20 +387,20 @@ impl Carried {
 
     /// Claimed beyond what is on the way.
     fn extra(&self) -> i64 {
-        (self.claimed() - self.way.0).max(0)
+        (self.claimed() - self.way_qty()).max(0)
     }
 
     /// On the way and not claimed.
     fn missing(&self) -> i64 {
-        (self.way.0 - self.claimed()).max(0)
+        (self.way_qty() - self.claimed()).max(0)
     }
 
     fn is_uncounted(&self) -> bool {
-        self.way.0 > 0 && self.counted.is_none()
+        self.way_qty() > 0 && self.counted.is_none()
     }
 
     fn is_open(&self) -> bool {
-        self.way.0 > 0 || self.extra() > 0
+        self.way_qty() > 0 || self.extra() > 0
     }
 }
 
@@ -455,13 +516,10 @@ enum Kind {
 }
 
 impl Move {
-    fn has_entered_cost(&self) -> bool {
-        matches!(self.kind, Kind::Bought(_) | Kind::Added)
-    }
-
-    /// Whether goods of this value say what they cost.
-    fn tells(&self, value: i64) -> bool {
-        value != 0 && !self.free
+    /// Whether goods of this value say what the product costs: bought, or entered by opening
+    /// stock or a count, and neither free nor worth nothing.
+    fn is_certain(&self, value: i64) -> bool {
+        matches!(self.kind, Kind::Bought(_) | Kind::Added) && value > 0 && !self.free
     }
 
     /// Whether goods arrive somewhere.
@@ -474,7 +532,7 @@ impl Move {
 enum Source {
     LastIn,
     FirstEntered,
-    Free,
+    Uncertain,
     Booked,
 }
 
@@ -484,17 +542,16 @@ enum Source {
 /// the last void of the code.
 #[derive(Default)]
 struct Replay {
-    /// Quantity and value in each shop.
-    held: [(i64, i64); SHOPS],
-    /// Quantity and value of the latest inflow that tells a cost, and of the latest of any.
+    held: [Shelf; SHOPS],
+    /// Quantity and value of the latest inflow with a certain cost, and of the latest of any.
     latest: Option<(i64, i64)>,
     latest_any: Option<(i64, i64)>,
     /// The right value of each movement.
     values: Vec<i64>,
     /// Net value received by transfer.
     moved: [i64; SHOPS],
-    /// Quantity and value on the way, by transfer index.
-    way: BTreeMap<usize, (i64, i64)>,
+    /// Layers on the way, by transfer index.
+    way: BTreeMap<usize, Vec<Layer>>,
     /// Cost and quantity sold of each sale line.
     lines: BTreeMap<(usize, usize), (i64, i64)>,
     noted: BTreeSet<&'static str>,
@@ -509,27 +566,27 @@ impl Replay {
             let (shop, qty) = (step.shop, step.qty);
             let value = match step.kind {
                 Kind::Bought(_) | Kind::Added | Kind::Brought | Kind::GoodKept => {
-                    replay.put(shop, qty, step.booked);
+                    replay.put(shop, &[(qty, step.booked)]);
                     step.booked
                 }
-                Kind::Removed => replay.take(moves, i),
+                Kind::Removed => sum(&replay.take(moves, i)).1,
                 Kind::Sent(transfer) => {
-                    let cost = replay.take(moves, i);
-                    let way = replay.way.entry(transfer).or_default();
-                    *way = (way.0 + qty, way.1 + cost);
+                    let taken = replay.take(moves, i);
+                    let cost = sum(&taken).1;
+                    join(replay.way.entry(transfer).or_default(), &taken);
                     replay.moved[shop] -= cost;
                     cost
                 }
                 Kind::Arrived(transfer) => {
                     let way = replay.way.get_mut(&transfer).unwrap();
-                    let value = way.1 * qty / way.0;
-                    *way = (way.0 - qty, way.1 - value);
-                    replay.put(shop, qty, value);
+                    let arriving = take_front(way, qty);
+                    let value = sum(&arriving).1;
+                    replay.put(shop, &arriving);
                     replay.moved[shop] += value;
                     value
                 }
                 Kind::Sold(line) => {
-                    let cost = replay.take(moves, i);
+                    let cost = sum(&replay.take(moves, i)).1;
                     // Sale lines count in packs, the movement in pieces.
                     replay.lines.insert(line, (cost, qty));
                     cost
@@ -538,18 +595,18 @@ impl Replay {
                     // `qty` is in pieces, so the whole line is too.
                     let (cost, sold) = replay.lines[&line];
                     let value = cost * (before + qty) / sold - cost * before / sold;
-                    replay.put(shop, qty, value);
+                    replay.put(shop, &[(qty, value)]);
                     value
                 }
                 Kind::Loose | Kind::GoodLoose => {
                     let value = replay.loose_cost(moves, i);
-                    replay.put(shop, qty, value);
+                    replay.put(shop, &[(qty, value)]);
                     value
                 }
             };
             if step.is_inflow() {
                 replay.latest_any = Some((qty, value));
-                if step.tells(value) {
+                if step.is_certain(value) {
                     replay.latest = Some((qty, value));
                 }
             }
@@ -562,18 +619,18 @@ impl Replay {
         replay
     }
 
-    fn put(&mut self, shop: usize, qty: i64, value: i64) {
-        if put(&mut self.held[shop], qty, value) != 0 {
+    fn put(&mut self, shop: usize, arriving: &[Layer]) {
+        if self.held[shop].put(arriving) != 0 {
             self.noted.insert("void replay covering below zero");
         }
     }
 
-    /// Cost of the goods that movement `i` takes out, below zero if need be.
-    fn take(&mut self, moves: &[Move], i: usize) -> i64 {
+    /// The layers that movement `i` takes out, below zero if need be.
+    fn take(&mut self, moves: &[Move], i: usize) -> Vec<Layer> {
         let Move {
             shop, qty, short, ..
         } = moves[i];
-        let known = (self.held[shop].0 < qty).then(|| {
+        let known = (self.held[shop].total().0 < qty).then(|| {
             if !short {
                 self.noted.insert("void replay going below zero");
             }
@@ -581,20 +638,20 @@ impl Replay {
             self.noted.insert(match source {
                 Source::LastIn => "replayed shortage costed by last_in",
                 Source::FirstEntered => "replayed shortage costed by the first entered cost",
-                Source::Free => "replayed shortage costed as free",
+                Source::Uncertain => "replayed shortage costed by an uncertain cost",
                 Source::Booked => "replayed shortage costed by the booked cost",
             });
             found
         });
-        take(&mut self.held[shop], qty, known)
+        self.held[shop].take(qty, known)
     }
 
-    /// Quantity and value that price movement `i` when the shop does not hold the goods: the
-    /// latest inflow if it tells a cost, else the first cost ever entered for the code, else the
-    /// latest inflow of free goods, else what the movement was booked at.
-    fn known_cost(&self, moves: &[Move], i: usize) -> ((i64, i64), Source) {
+    /// Quantity and value that price movement `i` when it needs the newest known cost: the
+    /// latest certain one, else the first certain cost ever entered for the code, else the
+    /// latest inflow of any kind, else what the movement was booked at.
+    fn known_cost(&self, moves: &[Move], i: usize) -> (Layer, Source) {
         let first = || {
-            let entered = |m: &&Move| m.has_entered_cost() && m.tells(m.booked);
+            let entered = |m: &&Move| m.is_certain(m.booked);
             moves.iter().find(entered).map(|m| (m.qty, m.booked))
         };
         if let Some(found) = self.latest {
@@ -602,26 +659,19 @@ impl Replay {
         } else if let Some(found) = first() {
             (found, Source::FirstEntered)
         } else if let Some(found) = self.latest_any {
-            (found, Source::Free)
+            (found, Source::Uncertain)
         } else {
             ((moves[i].qty, moves[i].booked), Source::Booked)
         }
     }
 
     fn loose_cost(&mut self, moves: &[Move], i: usize) -> i64 {
-        let Move {
-            shop, qty, booked, ..
-        } = moves[i];
-        let held = self.held[shop];
-        let value = if held.0 > 0 {
-            held.1 * qty / held.0
-        } else {
-            if self.latest_any.is_none() && matches!(moves[i].kind, Kind::Loose) {
-                self.noted.insert("loose return replayed before any inflow");
-            }
-            let (units, value) = self.known_cost(moves, i).0;
-            value * qty / units
-        };
+        let Move { qty, booked, .. } = moves[i];
+        if self.latest_any.is_none() && matches!(moves[i].kind, Kind::Loose) {
+            self.noted.insert("loose return replayed before any inflow");
+        }
+        let (units, worth) = self.known_cost(moves, i).0;
+        let value = worth * qty / units;
         if value != booked && matches!(moves[i].kind, Kind::Loose) {
             self.noted.insert("void re-costing a loose return");
         }
@@ -724,8 +774,8 @@ type Outcome = Result<Value, Vec<&'static str>>;
 
 #[derive(Clone, Default)]
 struct Model {
-    /// Quantity and total value of each (shop, product).
-    stock: [[(i64, i64); UNITS.len()]; SHOPS],
+    /// Layers of each (shop, product).
+    stock: [[Shelf; UNITS.len()]; SHOPS],
     sales: Vec<Sale>,
     purchases: Vec<Purchase>,
     expenses: Vec<Expense>,
@@ -752,9 +802,10 @@ struct Model {
 
 impl Model {
     /// Every inflow: below zero it also books the cost correction.
-    fn put(&mut self, shop: usize, product: usize, qty: i64, value: i64) -> i64 {
-        let owed = -self.stock[shop][product].0;
-        let diff = put(&mut self.stock[shop][product], qty, value);
+    fn put(&mut self, shop: usize, product: usize, arriving: &[Layer]) -> i64 {
+        let qty = sum(arriving).0;
+        let owed = self.stock[shop][product].owed.0;
+        let diff = self.stock[shop][product].put(arriving);
         self.totals[shop].corrections += diff;
         if diff != 0 {
             self.noted.insert(if qty < owed {
@@ -842,47 +893,52 @@ impl Model {
     /// Pieces the shop holds of `code`, counted in that code.
     fn on_hand(&self, shop: usize, code: usize) -> i64 {
         let (stock, units) = self.stock_of(code);
-        self.stock[shop][stock].0.div_euclid(units)
+        self.stock[shop][stock].total().0.div_euclid(units)
     }
 
     fn is_voided(&self, step: &Move) -> bool {
         matches!(step.kind, Kind::Bought(p) if self.purchases[p].voided)
     }
 
-    /// Value of goods coming into a shop with no price of their own, and whether the shop's
-    /// stock gave it. `None` if the product never came in anywhere.
-    fn current_value(&self, shop: usize, product: usize, qty: i64) -> Option<(i64, bool)> {
-        let (held, value) = self.stock[shop][product];
-        if held > 0 {
-            return Some((value * qty / held, true));
-        }
+    /// Cost of `qty` pieces at the newest known cost, or `None` if the product never came in.
+    fn newest_cost(&self, product: usize, qty: i64) -> Option<i64> {
         let (units, worth) = self.latest(product)?;
-        Some((worth * qty / units, false))
+        Some(worth * qty / units)
     }
 
-    /// Quantity and value of the latest inflow anywhere that tells a cost, else of any.
-    fn latest(&self, product: usize) -> Option<(i64, i64)> {
+    /// The newest known cost of one of `code`, rounded down.
+    fn unit_cost(&self, code: usize) -> Option<i64> {
+        let (stock, units) = self.stock_of(code);
+        self.newest_cost(stock, units)
+    }
+
+    fn holds_any(&self, shop: usize, product: usize) -> bool {
+        self.stock[shop][product].total().0 > 0
+    }
+
+    /// Quantity and value of the latest certain inflow anywhere, else of the latest of any.
+    fn latest(&self, product: usize) -> Option<Layer> {
         let inflows = || {
             let all = self.log[product].iter().rev();
             all.filter(|m| m.is_inflow() && !self.is_voided(m))
         };
         let latest = inflows()
-            .find(|m| m.tells(m.value))
+            .find(|m| m.is_certain(m.value))
             .or_else(|| inflows().next())?;
         Some((latest.qty, latest.value))
     }
 
     /// Cost of goods coming back without their sale, or `None` if they never had one.
     fn loose_cost(&mut self, shop: usize, product: usize, qty: i64) -> Option<i64> {
-        let (cost, held) = self.current_value(shop, product, qty)?;
+        let cost = self.newest_cost(product, qty)?;
         let newest = self.log[product]
             .iter()
             .rev()
             .find(|m| m.is_inflow() && !self.is_voided(m));
-        if !held && newest.is_some_and(|m| !m.tells(m.value)) {
+        if newest.is_some_and(|m| m.free || m.value == 0) {
             self.noted.insert("loose return after a free inflow");
         }
-        self.noted.insert(if held {
+        self.noted.insert(if self.holds_any(shop, product) {
             "loose return of goods the shop holds"
         } else {
             "loose return of goods the shop has none of"
@@ -904,7 +960,7 @@ impl Model {
         let shop = self.purchases[index].shop;
         self.brought(index)
             .iter()
-            .all(|(&product, &(qty, _))| self.stock[shop][product].0 >= qty)
+            .all(|(&product, &(qty, _))| self.stock[shop][product].total().0 >= qty)
     }
 
     /// A purchase's goods can be taken back out unless they were linked since, or the shop lacks
@@ -934,11 +990,12 @@ impl Model {
         for (&i, &value) in kept.iter().zip(&replay.values) {
             self.log[product][i].value = value;
         }
-        let held = &mut self.stock[at][product];
-        *held = (held.0 - removed.0, held.1 - removed.1);
         for shop in 0..SHOPS {
-            let (held, value) = self.stock[shop][product];
-            let (again, worth) = replay.held[shop];
+            let (mut held, mut value) = self.stock[shop][product].total();
+            if shop == at {
+                (held, value) = (held - removed.0, value - removed.1);
+            }
+            let (again, worth) = replay.held[shop].total();
             assert_eq!(again, held, "the replay lost track of the quantity");
             let transferred = replay.moved[shop] - self.moved[shop][product];
             if transferred != 0 {
@@ -954,19 +1011,24 @@ impl Model {
                     .insert("void with a cost correction after a corrected transfer");
             }
             self.totals[shop].corrections += correction;
-            self.stock[shop][product].1 = worth;
+            self.stock[shop][product] = replay.held[shop].clone();
             self.moved[shop][product] = replay.moved[shop];
         }
         for (index, transfer) in self.transfers.iter_mut().enumerate() {
             for line in transfer.lines.iter_mut().filter(|l| l.product == product) {
-                let (qty, value) = replay.way.get(&index).copied().unwrap_or_default();
-                assert_eq!(qty, line.way.0, "the replay lost track of goods on the way");
+                let way = replay.way.get(&index).cloned().unwrap_or_default();
+                let qty = sum(&way).0;
+                assert_eq!(
+                    qty,
+                    line.way_qty(),
+                    "the replay lost track of goods on the way"
+                );
                 if qty > 0 {
                     self.noted.insert("void while goods are on the way");
                 }
-                if value != line.way.1 {
+                if way != line.way {
                     self.noted.insert("void re-costing goods on the way");
-                    line.way.1 = value;
+                    line.way = way;
                     line.recosted = true;
                 }
             }
@@ -979,27 +1041,26 @@ impl Model {
         self.noted.extend(replay.noted);
     }
 
-    /// Cost of the goods taken out, below zero if need be.
-    fn take(&mut self, shop: usize, product: usize, qty: i64) -> i64 {
+    /// The layers taken out, below zero if need be.
+    fn take(&mut self, shop: usize, product: usize, qty: i64) -> Vec<Layer> {
         let known = self.latest(product);
-        take(&mut self.stock[shop][product], qty, known)
+        self.stock[shop][product].take(qty, known)
     }
 
     /// For what is refused when short: `None` if the shop holds too few.
-    fn take_held(&mut self, shop: usize, product: usize, qty: i64) -> Option<i64> {
-        (qty <= self.stock[shop][product].0).then(|| self.take(shop, product, qty))
+    fn take_held(&mut self, shop: usize, product: usize, qty: i64) -> Option<Vec<Layer>> {
+        (qty <= self.stock[shop][product].total().0).then(|| self.take(shop, product, qty))
     }
 
-    /// Units leave the way for `shop`, with their share of its value.
+    /// The oldest units on the way reach `shop`, as the layers they are.
     fn arrive(&mut self, transfer: usize, line: usize, shop: usize, qty: i64) {
         let carried = &mut self.transfers[transfer].lines[line];
-        let (left, worth) = carried.way;
-        let (product, value) = (carried.product, worth * qty / left);
-        carried.way = (left - qty, worth - value);
+        let arriving = take_front(&mut carried.way, qty);
+        let (product, value) = (carried.product, sum(&arriving).1);
         if carried.recosted {
             self.noted.insert("arrival of goods re-costed on the way");
         }
-        if self.put(shop, product, qty, value) != 0 {
+        if self.put(shop, product, &arriving) != 0 {
             self.noted
                 .insert("stock below zero covered by a transfer arrival");
         }
@@ -1011,7 +1072,7 @@ impl Model {
     fn let_in(&mut self, transfer: usize, line: usize) -> i64 {
         let to = self.transfers[transfer].to;
         let carried = &self.transfers[transfer].lines[line];
-        let qty = carried.claimed().min(carried.way.0);
+        let qty = carried.claimed().min(carried.way_qty());
         if qty == 0 {
             return 0;
         }
@@ -1024,11 +1085,11 @@ impl Model {
     fn dispatch(&mut self, transfer: usize, line: usize, qty: i64) -> Option<()> {
         let from = self.transfers[transfer].from;
         let product = self.transfers[transfer].lines[line].product;
-        let cost = self.take_held(from, product, qty)?;
+        let taken = self.take_held(from, product, qty)?;
+        let cost = sum(&taken).1;
         self.moved[from][product] -= cost;
         self.record(from, product, qty, Kind::Sent(transfer), cost);
-        let way = &mut self.transfers[transfer].lines[line].way;
-        *way = (way.0 + qty, way.1 + cost);
+        join(&mut self.transfers[transfer].lines[line].way, &taken);
         Some(())
     }
 
@@ -1047,8 +1108,8 @@ impl Model {
         for &(product, qty) in &lines {
             let transfer = &self.transfers[index];
             let line = transfer.line_of(product).map(|i| &transfer.lines[i]);
-            let (sent, way) = line.map_or((0, 0), |line| (line.sent, line.way.0));
-            if qty > sent && qty - sent > self.stock[from][product].0 {
+            let (sent, way) = line.map_or((0, 0), |line| (line.sent, line.way_qty()));
+            if qty > sent && qty - sent > self.stock[from][product].total().0 {
                 broken.push("not_enough_stock");
             }
             if sent - qty > way {
@@ -1063,11 +1124,11 @@ impl Model {
             let i = found.unwrap_or_else(|| {
                 self.noted.insert("new product added by a correction");
                 let lines = &mut self.transfers[index].lines;
-                lines.push(Carried::new(product, 0, 0));
+                lines.push(Carried::new(product, 0, Vec::new()));
                 lines.len() - 1
             });
             let line = &mut self.transfers[index].lines[i];
-            let (more, way, extra) = (qty - line.sent, line.way.0, line.extra());
+            let (more, way, extra) = (qty - line.sent, line.way_qty(), line.extra());
             let (counted, sent) = (line.counted, line.sent);
             line.sent = qty;
             line.added = 0;
@@ -1084,7 +1145,7 @@ impl Model {
                 self.dispatch(index, i, more).unwrap();
                 // Goods the owner once ignored may be the ones the sender adds now.
                 let line = &mut self.transfers[index].lines[i];
-                let beyond = line.counted.unwrap_or(0) - line.received - line.way.0;
+                let beyond = line.counted.unwrap_or(0) - line.received - line.way_qty();
                 line.ignored = line.ignored.min(beyond.max(0));
                 self.let_in(index, i);
             } else if more < 0 {
@@ -1135,7 +1196,7 @@ impl Model {
             }
             let (product, units) = self.stock_of(code);
             asked[product] += qty * units;
-            if asked[product] > 0 && asked[product] > self.stock[from][product].0 {
+            if asked[product] > 0 && asked[product] > self.stock[from][product].total().0 {
                 broken.push("not_enough_stock");
             }
         }
@@ -1147,15 +1208,16 @@ impl Model {
         let index = self.transfers.len();
         let mut carried = Vec::new();
         for (product, qty) in lines {
-            let mut cost = 0;
+            let mut way = Vec::new();
             if qty > 0 {
-                cost = self.take_held(from, product, qty).unwrap();
+                way = self.take_held(from, product, qty).unwrap();
+                let cost = sum(&way).1;
                 self.moved[from][product] -= cost;
                 self.record(from, product, qty, Kind::Sent(index), cost);
             } else {
                 self.noted.insert("sending none of what was requested");
             }
-            carried.push(Carried::new(product, qty, cost));
+            carried.push(Carried::new(product, qty, way));
         }
         let (id, lines) = (0, carried);
         self.transfers.push(Transfer {
@@ -1202,7 +1264,7 @@ impl Model {
             let i = found.unwrap_or_else(|| {
                 self.noted.insert("product added at the count");
                 let lines = &mut self.transfers[index].lines;
-                lines.push(Carried::new(product, 0, 0));
+                lines.push(Carried::new(product, 0, Vec::new()));
                 lines.len() - 1
             });
             let line = &mut self.transfers[index].lines[i];
@@ -1222,14 +1284,14 @@ impl Model {
             line.counted = Some(qty);
             line.counts += 1;
             // Measured against what had arrived and was on the way before this count.
-            let beyond = (qty - line.received - line.way.0).max(0);
+            let beyond = (qty - line.received - line.way_qty()).max(0);
             if beyond < line.ignored {
                 self.noted.insert("recount below the miscounted settlement");
                 line.ignored = beyond;
                 line.shrunk = true;
             }
             let line = &self.transfers[index].lines[i];
-            let beyond_way = line.way.0 > 0 && line.claimed() > line.way.0;
+            let beyond_way = line.way_qty() > 0 && line.claimed() > line.way_qty();
             if beyond_way {
                 self.noted
                     .insert("count above what was sent with goods on the way");
@@ -1249,7 +1311,7 @@ impl Model {
                 self.noted.insert("second count bringing more goods");
             }
             let line = &self.transfers[index].lines[i];
-            assert!(line.extra() == 0 || line.way.0 == 0);
+            assert!(line.extra() == 0 || line.way_qty() == 0);
             if over && lower && line.extra() == 0 {
                 self.noted.insert("extra ended by a lower recount");
             }
@@ -1300,20 +1362,21 @@ impl Model {
                     self.noted.insert(note);
                     self.arrive(index, i, shop, qty);
                     // The loss comes out of the shop's stock, so a shop below zero may refuse it.
-                    let Some(cost) = self.take_held(shop, product, qty) else {
+                    let Some(taken) = self.take_held(shop, product, qty) else {
                         broken.push("not_enough_stock");
                         continue;
                     };
+                    let cost = sum(&taken).1;
                     self.record(shop, product, qty, Kind::Removed, cost);
                     self.totals[shop].counts -= cost;
                     self.transfers[index].lines[i].lost = true;
                 }
                 Fate::Found => {
-                    let Some((value, held)) = self.current_value(to, product, qty) else {
+                    let Some(value) = self.newest_cost(product, qty) else {
                         broken.push("cost_unknown");
                         continue;
                     };
-                    self.noted.insert(if held {
+                    self.noted.insert(if self.holds_any(to, product) {
                         "found goods the receiver holds"
                     } else {
                         "found goods the receiver has none of"
@@ -1321,7 +1384,7 @@ impl Model {
                     if self.transfers[index].lines[i].lost {
                         self.noted.insert("found after a loss");
                     }
-                    self.put(to, product, qty, value);
+                    self.put(to, product, &[(qty, value)]);
                     self.record(to, product, qty, Kind::Added, value);
                     self.totals[to].counts += value;
                     self.transfers[index].lines[i].received += qty;
@@ -1341,7 +1404,7 @@ impl Model {
             }
             self.let_in(index, i);
             let line = &self.transfers[index].lines[i];
-            assert!(line.extra() == 0 || line.way.0 == 0);
+            assert!(line.extra() == 0 || line.way_qty() == 0);
             if over > 0 && line.extra() > 0 {
                 self.noted
                     .insert("a partial settlement leaves something extra");
@@ -1615,7 +1678,7 @@ impl Model {
                         broken.push("cost_unknown");
                         continue;
                     };
-                    if self.put(shop, product, qty, back) != 0 {
+                    if self.put(shop, product, &[(qty, back)]) != 0 {
                         self.noted.insert("stock below zero covered by a return");
                     }
                     self.record(shop, product, qty, Kind::Loose, back);
@@ -1637,12 +1700,11 @@ impl Model {
                 let (product, units) = self.stock_of(*code);
                 let pieces = change.abs() * units;
                 let value = if *change > 0 {
-                    self.put(shop, product, pieces, change * unit);
+                    self.put(shop, product, &[(pieces, change * unit)]);
                     change * unit
                 } else {
-                    -self
-                        .take_held(shop, product, pieces)
-                        .ok_or(vec!["not_enough_stock"])?
+                    let taken = self.take_held(shop, product, pieces);
+                    -sum(&taken.ok_or(vec!["not_enough_stock"])?).1
                 };
                 let kind = if *change > 0 {
                     Kind::Added
@@ -1663,7 +1725,7 @@ impl Model {
                 // How a packing code's quantity is reported is not specified.
                 Ok(match self.links[*code] {
                     Some(_) => json!({}),
-                    None => json!({ "on_hand": self.stock[shop][product].0 }),
+                    None => json!({ "on_hand": self.stock[shop][product].total().0 }),
                 })
             }
         }
@@ -1709,7 +1771,7 @@ impl Model {
             let (stock, units) = self.stock_of(item.product);
             let pieces = item.qty * units;
             let line = (self.sales.len(), i);
-            let before = self.stock[shop][stock].0;
+            let before = self.stock[shop][stock].total().0;
             let goes_short = pieces > before;
             if strict && goes_short {
                 filled = false;
@@ -1725,7 +1787,7 @@ impl Model {
             if before < 0 {
                 self.noted.insert("sale while already below zero");
             }
-            let cost = self.take(shop, stock, pieces);
+            let cost = sum(&self.take(shop, stock, pieces)).1;
             self.record(shop, stock, pieces, Kind::Sold(line), cost);
             self.log[stock].last_mut().unwrap().short = goes_short;
             // A free line keeps a price for the voucher, from the list if none is typed.
@@ -1868,7 +1930,7 @@ impl Model {
             }
             let pieces = qty * line.units;
             let (stock, units) = self.stock_of(line.stock);
-            if self.put(shop, stock, pieces * units, back) != 0 {
+            if self.put(shop, stock, &[(pieces * units, back)]) != 0 {
                 self.noted.insert("stock below zero covered by a return");
             }
             if stock == line.stock {
@@ -1928,14 +1990,14 @@ impl Model {
             }
             Origin::Loose => {
                 self.noted.insert("broken goods without a sale found good");
-                let current = self.current_value(shop, product, pieces);
-                if current.is_some_and(|(_, held)| held) {
-                    self.noted.insert("found good at the shop's average");
+                if self.holds_any(shop, product) {
+                    self.noted.insert("found good where the shop holds some");
                 }
-                (current.map_or(0, |c| c.0), Kind::GoodLoose)
+                let value = self.newest_cost(product, pieces).unwrap_or(0);
+                (value, Kind::GoodLoose)
             }
         };
-        self.put(shop, product, pieces, value);
+        self.put(shop, product, &[(pieces, value)]);
         self.record(shop, product, pieces, kind, value);
         self.totals[shop].counts += value;
         Ok(json!({}))
@@ -2014,7 +2076,7 @@ impl Model {
             }
         }
         for &(stock, qty, landed, goods) in &arrivals {
-            self.put(shop, stock, qty, landed);
+            self.put(shop, stock, &[(qty, landed)]);
             let bought = Kind::Bought(self.purchases.len());
             self.record(shop, stock, qty, bought, landed);
             self.log[stock].last_mut().unwrap().free = goods == 0;
@@ -2091,24 +2153,19 @@ impl Model {
             self.noted.insert("link changed");
         } else {
             for shop in 0..SHOPS {
-                let (qty, value) = self.stock[shop][code];
+                let qty = self.stock[shop][code].total().0;
                 if qty > 0 {
                     self.noted.insert("link of a code that holds stock");
-                    self.take(shop, code, qty);
-                    self.record(shop, code, qty, Kind::Removed, value);
-                    self.log[code].last_mut().unwrap().link = true;
-                    self.put(shop, base, qty * units, value);
-                    self.record(shop, base, qty * units, Kind::Added, value);
-                    self.log[base].last_mut().unwrap().link = true;
+                    self.link_layers(shop, code, base, units);
                 } else if qty < 0 {
                     self.noted.insert("link of a code below zero");
                     let (packs, pieces) = (-qty, -qty * units);
-                    let short = pieces > self.stock[shop][base].0;
-                    let cost = self.take(shop, base, pieces);
+                    let short = pieces > self.stock[shop][base].total().0;
+                    let cost = sum(&self.take(shop, base, pieces)).1;
                     self.record(shop, base, pieces, Kind::Removed, cost);
                     let taken = self.log[base].last_mut().unwrap();
                     (taken.link, taken.short) = (true, short);
-                    self.put(shop, code, packs, cost);
+                    self.put(shop, code, &[(packs, cost)]);
                     self.record(shop, code, packs, Kind::Added, cost);
                     self.log[code].last_mut().unwrap().link = true;
                 }
@@ -2118,6 +2175,18 @@ impl Model {
             purchase.frozen |= purchase.added.iter().any(|a| a.0 == code);
         }
         Ok(json!({}))
+    }
+
+    /// Turns a shop's packs into pieces, one layer at a time, oldest first.
+    fn link_layers(&mut self, shop: usize, code: usize, base: usize, units: i64) {
+        for (qty, cost) in self.stock[shop][code].layers.clone() {
+            self.take(shop, code, qty);
+            self.record(shop, code, qty, Kind::Removed, cost);
+            self.log[code].last_mut().unwrap().link = true;
+            self.put(shop, base, &[(qty * units, cost)]);
+            self.record(shop, base, qty * units, Kind::Added, cost);
+            self.log[base].last_mut().unwrap().link = true;
+        }
     }
 
     fn expenses_of(&self, shop: usize) -> i64 {
@@ -2202,7 +2271,7 @@ impl Model {
 
     fn generate_link(&self, rng: &mut Rng) -> Op {
         let below = (1..UNITS.len())
-            .find(|&p| self.links[p].is_none() && self.stock.iter().any(|shop| shop[p].0 < 0));
+            .find(|&p| self.links[p].is_none() && self.stock.iter().any(|s| s[p].total().0 < 0));
         let code = if let Some(code) = below.filter(|_| rng.chance(25)) {
             code
         } else if rng.chance(75) {
@@ -2311,7 +2380,7 @@ impl Model {
             lines.extend(self.in_packs(rng, line.product, qty));
         }
         // Sometimes a product that never had a cost, so it cannot be found later.
-        let unpriced = (0..UNITS.len()).find(|&p| self.current_value(transfer.to, p, 1).is_none());
+        let unpriced = (0..UNITS.len()).find(|&p| self.newest_cost(p, 1).is_none());
         let product = unpriced
             .filter(|_| rng.chance(50))
             .unwrap_or_else(|| rng.below(UNITS.len()));
@@ -2351,10 +2420,7 @@ impl Model {
                     // Refused: nothing is missing while something is extra.
                     rng.pick(&FATES[..3])
                 } else if line.extra() > 0
-                    && (line.lost
-                        || self
-                            .current_value(self.transfers[index].to, line.product, 1)
-                            .is_none())
+                    && (line.lost || self.newest_cost(line.product, 1).is_none())
                     && rng.chance(60)
                 {
                     Fate::Found
@@ -2412,8 +2478,8 @@ impl Model {
                 continue;
             }
             let line = transfer.line_of(product).map(|i| &transfer.lines[i]);
-            let (sent, way, extra) = line.map_or((0, 0, 0), |l| (l.sent, l.way.0, l.extra()));
-            let held = self.stock[from][self.stock_of(product).0].0.max(0);
+            let (sent, way, extra) = line.map_or((0, 0, 0), |l| (l.sent, l.way_qty(), l.extra()));
+            let held = self.stock[from][self.stock_of(product).0].total().0.max(0);
             let choice = rng.below(100);
             let qty = match choice {
                 0..25 if extra > 0 => sent + rng.pick(&[extra, extra.min(1), extra + 3]),
@@ -2756,8 +2822,7 @@ struct Call {
 
 struct Server {
     app: Router,
-    dir: TempDir,
-    db: rusqlite::Connection,
+    db: Database,
     /// One owner session per shop.
     tokens: Vec<String>,
     shops: Vec<i64>,
@@ -2822,16 +2887,14 @@ impl Server {
     }
 
     async fn open() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("model.db");
-        let state = App::open(&file).unwrap();
+        let db = Database::new();
+        let state = App::open(&db.address).unwrap();
         admin::create_owner(&state, "owner", "owner-password")
             .await
             .unwrap();
         let mut server = Self {
             app: router(state),
-            db: rusqlite::Connection::open(&file).unwrap(),
-            dir,
+            db,
             tokens: Vec::new(),
             shops: Vec::new(),
             products: Vec::new(),
@@ -3135,18 +3198,14 @@ impl Server {
 
     /// The ids of the payments of a purchase that stand. Equal amounts are interchangeable.
     fn learn_payments(&self, purchase: &mut Purchase) {
-        let mut query = self
-            .db
-            .prepare_cached(
+        let found: Vec<(i64, i64)> = self.db.query(
+            &format!(
                 "SELECT amount_cents, id FROM supplier_payments
-                 WHERE purchase_id = ?1 AND voided = 0 ORDER BY amount_cents, id",
-            )
-            .unwrap();
-        let found: Vec<(i64, i64)> = query
-            .query_map([purchase.id], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
+                 WHERE purchase_id = {} AND NOT voided ORDER BY amount_cents, id",
+                purchase.id
+            ),
+            |row| (row.get(0), row.get(1)),
+        );
         let mut kept: Vec<&mut Payment> =
             purchase.payments.iter_mut().filter(|p| !p.voided).collect();
         kept.sort_by_key(|p| p.amount);
@@ -3164,17 +3223,10 @@ impl Server {
     /// The ids of the broken lines just taken back, which are the newest.
     fn learn_broken(&self, model: &mut Model) {
         let new = model.broken.iter().rev().take_while(|b| b.id == 0).count();
-        let mut query = self
-            .db
-            .prepare_cached(
-                "SELECT id FROM sale_return_lines WHERE broken = 1 ORDER BY id DESC LIMIT ?1",
-            )
-            .unwrap();
-        let ids: Vec<i64> = query
-            .query_map([new as i64], |row| row.get(0))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
+        let ids: Vec<i64> = self.db.query(
+            &format!("SELECT id FROM sale_return_lines WHERE broken ORDER BY id DESC LIMIT {new}"),
+            |row| row.get(0),
+        );
         assert_eq!(ids.len(), new, "broken lines");
         for (entry, id) in model.broken.iter_mut().rev().zip(ids) {
             entry.id = id;
@@ -3183,18 +3235,11 @@ impl Server {
 
     /// Every payment to the supplier that stands: purchase, shop and amount.
     fn check_payments(&self, model: &Model) {
-        let mut query = self
-            .db
-            .prepare_cached(
-                "SELECT purchase_id, shop_id, amount_cents FROM supplier_payments
-                 WHERE voided = 0 ORDER BY 1, 2, 3",
-            )
-            .unwrap();
-        let found: Vec<(i64, i64, i64)> = query
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
+        let found: Vec<(i64, i64, i64)> = self.db.query(
+            "SELECT purchase_id, shop_id, amount_cents FROM supplier_payments
+             WHERE NOT voided ORDER BY 1, 2, 3",
+            |row| (row.get(0), row.get(1), row.get(2)),
+        );
         let mut expected = Vec::new();
         for p in &model.purchases {
             let kept = p.payments.iter().filter(|payment| !payment.voided);
@@ -3278,20 +3323,20 @@ impl Server {
     }
 
     fn check_stock(&self, model: &Model) {
-        let mut query = self
-            .db
-            .prepare_cached(
-                "SELECT qty, value_cents FROM stock WHERE shop_id = ?1 AND product_id = ?2",
-            )
-            .unwrap();
+        let rows: Vec<(i64, i64, i64, i64, Vec<i64>)> = self.db.query(
+            "SELECT shop_id, product_id, qty, value_cents, layers FROM stock",
+            |row| (row.get(0), row.get(1), row.get(2), row.get(3), row.get(4)),
+        );
         for (s, shop) in model.stock.iter().enumerate() {
             for (p, expected) in shop.iter().enumerate() {
-                let found: (i64, i64) = query
-                    .query_row([self.shops[s], self.products[p]], |row| {
-                        Ok((row.get(0)?, row.get(1)?))
-                    })
-                    .unwrap_or((0, 0));
-                assert_eq!(found, *expected, "stock: shop {s} product {p}");
+                let found = rows
+                    .iter()
+                    .find(|row| (row.0, row.1) == (self.shops[s], self.products[p]));
+                let total = found.map_or((0, 0), |row| (row.2, row.3));
+                assert_eq!(total, expected.total(), "stock: shop {s} product {p}");
+                let numbers = found.map_or(&[][..], |row| &row.4);
+                let layers: Vec<Layer> = numbers.chunks(2).map(|two| (two[0], two[1])).collect();
+                assert_eq!(layers, expected.layers, "layers: shop {s} product {p}");
             }
         }
     }
@@ -3362,16 +3407,21 @@ impl Server {
                     "stock here: shop {s} product {p}"
                 );
             }
-            // How a packing code's stock is listed by shop is not specified.
-            if model.links[p].is_some() {
-                continue;
-            }
             let rows = self.get(0, &format!("/products/{id}/stock")).await;
             for s in 0..SHOPS {
                 assert_eq!(
-                    rows[s]["qty"], model.stock[s][p].0,
-                    "quantity: shop {s} product {p}"
+                    rows[s]["unit_cost_cents"],
+                    json!(model.unit_cost(p)),
+                    "unit cost: shop {s} product {p}"
                 );
+                // How a packing code's quantity is listed by shop is not specified.
+                if model.links[p].is_none() {
+                    assert_eq!(
+                        rows[s]["qty"],
+                        model.stock[s][p].total().0,
+                        "quantity: shop {s} product {p}"
+                    );
+                }
             }
         }
         for sale in &model.sales {
@@ -3428,10 +3478,7 @@ impl Server {
 
     /// The server's own consistency check finds nothing wrong.
     fn check_books(&self) {
-        assert_eq!(
-            ops::check(&self.dir.path().join("model.db")).unwrap(),
-            Vec::<String>::new()
-        );
+        assert_eq!(ops::check(&self.db.address).unwrap(), Vec::<String>::new());
     }
 }
 
@@ -3506,6 +3553,65 @@ fn bought(product: usize, qty: i64, price: i64) -> Op {
         freight: 0,
         paid: None,
     })
+}
+
+/// A sale of product 2 on credit, at any price.
+fn sold(qty: i64) -> Op {
+    let item = Item {
+        product: 2,
+        qty,
+        price: Some(200),
+        discount: None,
+        foc: false,
+        level: None,
+    };
+    Op::Sale(vec![item], None, None, 0, true)
+}
+
+/// The model after these operations, each of them accepted.
+fn after(steps: &[(usize, Op)]) -> Model {
+    let mut model = starting_model(0);
+    for (shop, op) in steps {
+        model.apply(*shop, op).unwrap();
+    }
+    model
+}
+
+#[test]
+fn a_sale_takes_the_oldest_layers_first() {
+    let model = after(&[
+        (0, bought(2, 10, 100)),
+        (0, bought(2, 10, 150)),
+        (0, sold(12)),
+    ]);
+    assert_eq!(model.sales[0].lines[0].cost, 1_300);
+    assert_eq!(model.stock[0][2].layers, [(8, 1_200)]);
+}
+
+#[test]
+fn layers_stay_separate_on_a_transfer() {
+    let mut model = after(&[
+        (0, bought(2, 10, 100)),
+        (0, bought(2, 10, 150)),
+        (0, Op::Transfer(1, vec![(2, 12, None)])),
+        (1, Op::Count(0, vec![(2, 12)])),
+    ]);
+    assert_eq!(model.stock[1][2].layers, [(10, 1_000), (2, 300)]);
+    model.apply(1, &sold(10)).unwrap();
+    assert_eq!(model.sales[0].lines[0].cost, 1_000);
+}
+
+#[test]
+fn goods_coming_in_cover_what_is_owed() {
+    let model = after(&[
+        (0, bought(2, 10, 100)),
+        (0, sold(12)),
+        (0, bought(2, 5, 130)),
+    ]);
+    assert_eq!(model.sales[0].lines[0].cost, 1_200);
+    assert_eq!(model.totals[0].corrections, -60);
+    assert_eq!(model.stock[0][2].layers, [(3, 390)]);
+    assert_eq!(model.stock[0][2].owed, (0, 0));
 }
 
 /// Fixed steps for what random ones reach too seldom, above all a correction upwards on goods
@@ -3968,7 +4074,7 @@ fn the_server_agrees_with_the_reference_model() {
         "broken goods of a sale found good",
         "broken goods without a sale found good",
         "found good after the cost changed",
-        "found good at the shop's average",
+        "found good where the shop holds some",
         "void re-costing goods found good",
         "broken line decided in parts with a remainder",
         "purchase partly paid",

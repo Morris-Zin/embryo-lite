@@ -1,6 +1,7 @@
 [Unit]
 Description=Embryo Lite shop server
-After=network.target
+After=network.target postgresql.service
+Wants=postgresql.service
 # Keep trying, however often it stops.
 StartLimitIntervalSec=0
 
@@ -10,7 +11,7 @@ Group=embryo
 StateDirectory=embryo
 StateDirectoryMode=0700
 WorkingDirectory=/var/lib/embryo
-Environment=EMBRYO_DB=/var/lib/embryo/embryo.db
+Environment=EMBRYO_DB=postgresql:///embryo?host=/var/run/postgresql
 Environment=EMBRYO_BIND=127.0.0.1:8088
 # Two memory pools instead of one per thread. Saves memory and costs no speed.
 Environment=MALLOC_ARENA_MAX=2

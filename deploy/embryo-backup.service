@@ -2,7 +2,7 @@
 Description=Back up the shop database
 # The copy to a second place needs the network, also when a missed night runs at boot.
 Wants=network-online.target
-After=network-online.target
+After=network-online.target postgresql.service
 
 [Service]
 Type=oneshot
@@ -10,7 +10,7 @@ User=embryo
 Group=embryo
 StateDirectory=embryo
 StateDirectoryMode=0700
-Environment=EMBRYO_DB=/var/lib/embryo/embryo.db
+Environment=EMBRYO_DB=postgresql:///embryo?host=/var/run/postgresql
 # Both files are optional. See docs/deploy.md.
 Environment=RCLONE_CONFIG=/var/lib/embryo/rclone.conf
 EnvironmentFile=-/etc/embryo/backup.env

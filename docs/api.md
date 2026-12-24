@@ -17,7 +17,7 @@ Requests and replies are JSON. Amounts are whole cents (`150000` is 1,500 kyat).
 
 ## Errors
 
-Every error is `{"error": "<code>", "detail": ...}`. Show your own text for each code. A rejected request changes nothing.
+Every error is `{"error": "<code>", "detail": ...}`. Show your own text for each code. A rejected request changes nothing. After a 500 or 503, or no answer at all, nobody knows: send it again with the same `Idempotency-Key`. That posts it, or returns the answer of the one that was saved.
 
 | Status | Meaning |
 |---|---|
@@ -29,6 +29,7 @@ Every error is `{"error": "<code>", "detail": ...}`. Show your own text for each
 | 409 | Conflicts with current data, such as `not_enough_stock` |
 | 422 | The request itself is wrong |
 | 429 | Too many wrong passwords, or too many sales looked up. Wait |
+| 500, 503 | The server or its database has trouble: `internal`, `busy` or `outcome_unknown`. Send it again with the same key |
 
 These are the ones staff can meet. Others point to a mistake in the app.
 
@@ -183,6 +184,8 @@ A line can be decided in parts. `left_qty` is what still waits. Both lists take 
 |---|---|
 | `GET /products?q=` | An exact code or barcode comes back alone with `"exact": true`. Otherwise up to 30 similar products |
 | `GET /products?ids=1,2,3` | Up to 500 products by number, in that order. Numbers that do not exist are left out. Good for opening a voucher again |
+| `GET /products?group=&subgroup=&brand=&q=` | Products of a group or brand by name, 30 at a time. For the next page, send the last one's `id` as `after_id`. Every filter can be left out |
+| `GET /products/choices` | What to choose from: `brands`, `units`, and `groups` with a `name` and its `subgroups` |
 | `GET /products?...&stock=all` | Adds `stock` to each product: what `GET /products/{id}/stock` returns |
 | `GET /products/{id}` | One product |
 | `POST /products` | `code`, `barcode`, `name`, `brand`, `group`, `subgroup`, `sale_unit`, `purchase_unit`, `units_per_purchase_unit`, `photo_url`, `prices`, `active` |
@@ -201,7 +204,7 @@ Search looks in the name, code and brand. Every word must be there, in any order
 
 Do not sell a result with `"active": false`: it is off sale. Do not pick a result with `"exact": false` without asking.
 
-`reason` is `opening` for stock held before this system, or `count` for a counting difference. Only `count` changes profit. Added stock needs `unit_cost_cents`. The one in `GET /products/{id}/stock` is a good suggestion: the shop's average cost rounded down, or the latest cost in any shop when it holds none, or `null` when nobody ever entered one. The reply is `{"on_hand"}`.
+`reason` is `opening` for stock held before this system, or `count` for a counting difference. Only `count` changes profit. Added stock needs `unit_cost_cents`. The one in `GET /products/{id}/stock` is a good suggestion: what the newest goods cost in any shop, rounded down, or `null` when none came in yet. The reply is `{"on_hand"}`.
 
 ### Linked codes
 
@@ -322,9 +325,11 @@ The owner can also settle missing goods before anyone has counted. Lists show a 
 |---|---|
 | `POST /expenses` **key** | `category`, `note`, `amount_cents` |
 | `GET /expenses` | |
+| `GET /expenses/categories` | Needs `can_enter_expenses`. The names used before, the most used first |
 | `POST /expenses/{id}/void` **key** | `{"reason"}` |
 | `GET /reports/today` | Needs `can_see_totals`. Sales, returns, money received and money due for one shop |
 | `GET /reports/profit?from=&to=&shop_id=` | Needs `can_see_profit`. Profit per shop. Staff only get their own |
+| `GET /reports/sales-profit?from=&to=&shop_id=&before_id=` | What each sale voucher earned. Needs `can_see_profit`, `can_see_all_vouchers` and `can_see_costs`. Staff only get their own shop, within its `history_days` |
 | `GET /reports/supplier-debts` | Needs `can_pay_suppliers`. What each shop owes each supplier. Staff only get their own shop |
 | `GET /reports/debts` | Needs `can_see_profit`. Who owes what, to which shop. Staff only get their own |
 
@@ -343,6 +348,14 @@ The profit report has one row per shop in `shops`:
 | `net_profit_cents` | Gross profit, minus expenses, plus the two lines above |
 | `net_received_cents` | Money received minus refunds |
 | `paid_to_suppliers_cents` | Money that went to suppliers. It is not a cost: the goods are |
+
+The report of sale vouchers has `totals` for the whole period and `vouchers`, the newest 100 of them. For the next page, send the last one's `id` as `before_id`.
+
+- A voucher has `id`, `number`, `date`, `created_at`, `shop_id`, `shop`, `customer`, `entered_by`, `remark`, `subtotal_cents`, `discount_cents`, `total_cents`, `returned_cents`, `paid_cents`, `due_cents`, `cost_cents`, `gross_profit_cents` and `lines`.
+- A line has `id`, `product_id`, `code`, `name`, `unit`, `qty`, `foc`, `price_level`, `unit_price_cents`, `discount_cents`, `amount_cents`, `voucher_discount_cents`, `cost_cents` and `gross_profit_cents`. `amount_cents` is before the voucher's discount, as in `GET /sales/{id}`. The gross profit is after both discounts.
+- `totals` has `vouchers`, `pieces`, `subtotal_cents`, `discount_cents`, `total_cents`, `paid_cents`, `due_cents`, `cost_cents` and `gross_profit_cents`. Packs count as the pieces in them.
+- Returns are not taken off a voucher's profit. `totals` has `returns_cents` and `returned_cost_cents` for goods that came back in the period, whenever they were sold. `gross_profit_after_returns_cents` is the gross profit of the profit report.
+- The cost is what the goods were taken to cost on the day. If a purchase is undone later, the profit report shows the difference in `cost_corrections_cents`.
 
 The debts report has one row per customer and shop, with `vouchers`, `oldest` and `due_cents`.
 
@@ -394,6 +407,8 @@ Dates always come from the server. Nobody can post or change a voucher for anoth
 ## Lists
 
 `GET /sales`, `/receipts`, `/returns`, `/purchases`, `/supplier-payments`, `/expenses` and `/transfers` take `from`, `to`, `shop_id` and `before_id`. Without dates they show today. Staff see only what they entered themselves, within the shop's `history_days`, unless they have `can_see_all_vouchers`. They return up to 100 rows, newest first. For the next page, send the last row's `id` as `before_id`.
+
+`q` finds part of the voucher's number, the customer's or supplier's name or phone, or the remark. Expenses are found by category and note, and receipts and supplier payments also by the number of the voucher they paid. Spaces and letter case make no difference. `/transfers` has no `q`. With `unpaid=true`, `/sales` and `/purchases` show only vouchers that still have something owed.
 
 ## CSV files
 

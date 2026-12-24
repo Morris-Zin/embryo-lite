@@ -1,15 +1,17 @@
 //! Kills the real server in the middle of posting sales, then checks that every sale
 //! a till was told about is still there, exactly once.
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use common::Database;
 use embryo_lite::ops;
 use serde_json::{Value, json};
 
@@ -23,7 +25,7 @@ struct Server {
 }
 
 impl Server {
-    fn start(db: &Path) -> Self {
+    fn start(db: &str) -> Self {
         let mut process = Command::new(SERVER)
             .arg("serve")
             .env("EMBRYO_DB", db)
@@ -68,7 +70,7 @@ fn post(address: &str, path: &str, token: &str, key: &str, body: &Value) -> Opti
     Some(body)
 }
 
-fn create_owner(db: &Path) {
+fn create_owner(db: &str) {
     let mut owner = Command::new(SERVER)
         .args(["create-owner", "owner"])
         .env("EMBRYO_DB", db)
@@ -87,10 +89,9 @@ fn create_owner(db: &Path) {
 #[cfg(unix)]
 #[test]
 fn a_stalled_client_cannot_hold_up_a_restart() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("stop.db");
-    create_owner(&db);
-    let mut server = Server::start(&db);
+    let db = Database::new();
+    create_owner(&db.address);
+    let mut server = Server::start(&db.address);
     let mut stalled = TcpStream::connect(&server.address).unwrap();
     stalled.write_all(b"POST /login HTTP/1.1\r\nhost:").unwrap();
     thread::sleep(Duration::from_millis(200));
@@ -100,17 +101,14 @@ fn a_stalled_client_cannot_hold_up_a_restart() {
     assert!(Command::new("kill").arg(pid).status().unwrap().success());
     assert!(server.process.wait().unwrap().success());
     assert!(asked.elapsed() < Duration::from_secs(10));
-    // Everything is in the one file, so copying it after a stop is safe.
-    assert!(!dir.path().join("stop.db-wal").exists());
 }
 
 #[test]
 fn confirmed_sales_survive_a_killed_server() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("crash.db");
-    create_owner(&db);
+    let db = Database::new();
+    create_owner(&db.address);
 
-    let server = Server::start(&db);
+    let server = Server::start(&db.address);
     let login = |shop: Value| {
         let body = json!({ "username": "owner", "password": "owner-password", "shop_id": shop });
         let answer = post(&server.address, "/login", "", "", &body).unwrap();
@@ -132,7 +130,7 @@ fn confirmed_sales_survive_a_killed_server() {
     let mut confirmed = BTreeSet::new();
     let mut unanswered: Vec<String> = Vec::new();
     for round in 0..ROUNDS {
-        let server = Server::start(&db);
+        let server = Server::start(&db.address);
         let address = server.address.clone();
         // Tills first resend whatever got no answer before the last crash.
         for key in unanswered.drain(..) {
@@ -167,23 +165,19 @@ fn confirmed_sales_survive_a_killed_server() {
             );
         }
         unanswered = lost;
-        assert_eq!(ops::check(&db).unwrap(), Vec::<String>::new());
+        assert_eq!(ops::check(&db.address).unwrap(), Vec::<String>::new());
     }
 
-    let server = Server::start(&db);
+    let server = Server::start(&db.address);
     for key in unanswered {
         let answer = post(&server.address, "/sales", &token, &key, &sale).unwrap();
         assert!(confirmed.insert(answer["number"].as_str().unwrap().to_owned()));
     }
     server.kill();
-    let stored: BTreeSet<String> = rusqlite::Connection::open(&db)
-        .unwrap()
-        .prepare("SELECT number FROM sales")
-        .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
+    let stored: BTreeSet<String> = db
+        .query("SELECT number FROM sales", |row| row.get(0))
+        .into_iter()
+        .collect();
     assert!(
         confirmed.len() > ROUNDS * TILLS,
         "too few sales to prove anything"

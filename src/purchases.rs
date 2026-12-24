@@ -1,7 +1,7 @@
+use crate::db::{Connection, lock, params};
 use axum::Json;
 use axum::extract::State;
 use axum::http::HeaderMap;
-use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -9,15 +9,17 @@ use crate::App;
 use crate::auth::Session;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
-use crate::links::Holder;
+use crate::layers::Layers;
+use crate::links::{self, Holder};
 use crate::money;
 use crate::parked;
 use crate::parties::{optional, required};
-use crate::products::{self, Prices, Source};
+use crate::products::{self, Prices};
 use crate::rights::Right;
 use crate::sales::{check_lines, line_amount, share_discount};
+use crate::stock::{Source, Stock};
 use crate::suppliers;
-use crate::voids;
+use crate::voids::{self, PurchaseUndo};
 use crate::vouchers::{next_number, parse, post_once};
 
 #[derive(Deserialize)]
@@ -151,14 +153,16 @@ fn shown(line: &Costed, arrivals: &[Arrival]) -> Value {
 fn cost_lines(db: &Connection, input: &NewPurchase) -> ApiResult<Vec<Costed>> {
     check_lines(&input.lines)?;
     money::check_cents(input.freight_cents)?;
+    let products: Vec<i64> = input.lines.iter().map(|line| line.product_id).collect();
+    let codes = links::codes(db, &products)?;
     let mut lines = Vec::with_capacity(input.lines.len());
     for line in &input.lines {
-        let holder = Holder::of(db, line.product_id)?;
-        let factor: i64 = db
-            .prepare_cached("SELECT units_per_purchase_unit FROM products WHERE id = ?1")?
-            .query_row([line.product_id], |row| row.get(0))?;
+        let code = codes
+            .get(&line.product_id)
+            .ok_or_else(|| ApiError::unknown_product(line.product_id))?;
+        let holder = code.holder;
         let qty = money::check_qty(line.qty)?;
-        let stock_qty = money::check_qty(qty.saturating_mul(factor))?;
+        let stock_qty = money::check_qty(qty.saturating_mul(code.units_per_purchase_unit))?;
         holder.pieces(stock_qty)?;
         let unit_price = line
             .unit_price_cents
@@ -274,9 +278,11 @@ fn check_correctable(db: &Connection, session: &Session, shop: i64, id: i64) -> 
         session.require(Right::CorrectPurchases)?;
     }
     let (made_in, user, date): (i64, i64, String) = db
-        .prepare_cached("SELECT shop_id, user_id, business_date FROM purchases WHERE id = ?1")?
-        .query_row([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-        .optional()?
+        .query_opt(
+            "SELECT shop_id, user_id, business_date FROM purchases WHERE id = $1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?
         .ok_or_else(ApiError::not_found)?;
     if made_in != shop || !trusted && user != session.user_id {
         return Err(ApiError::not_found());
@@ -291,9 +297,15 @@ fn check_correctable(db: &Connection, session: &Session, shop: i64, id: i64) -> 
 fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> ApiResult<Value> {
     session.require(Right::Purchase)?;
     let shop = session.shop()?;
-    if let Some(replaced) = input.replaces_id {
-        check_correctable(db, session, shop, replaced)?;
-    }
+    let undo = match input.replaces_id {
+        Some(replaced) => {
+            lock::row(db, "purchases", replaced)?;
+            check_correctable(db, session, shop, replaced)?;
+            Some(PurchaseUndo::prepare(db, replaced)?)
+        }
+        None => None,
+    };
+    lock::keep_links(db)?;
     parked::finish(db, session, parked::Kind::Purchase, input.parked_id)?;
     let remark = optional(input.remark.as_deref(), 500)?;
     let lines = cost_lines(db, input)?;
@@ -301,30 +313,24 @@ fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> Api
     let subtotal = money::sum(lines.iter().map(|line| line.amount))?;
     let goods = subtotal - input.discount_cents;
     let date = clock::text(clock::today());
+    let coming: Vec<i64> = arrivals.iter().map(|arrival| arrival.holder).collect();
+    let going = undo.iter().flat_map(PurchaseUndo::products);
+    lock::stock(db, coming.iter().copied().chain(going))?;
+    let mut stock = Stock::lock(db, session.user_id, &date, &[shop], coming)?;
     let number = next_number(db, shop, "P")?;
-    db.execute(
+    let id = db.insert(
         "INSERT INTO purchases (number, shop_id, supplier_id, user_id, business_date, goods_cents, freight_cents,
                                 discount_cents, remark)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id",
         params![number, shop, input.supplier_id, session.user_id, date, goods, input.freight_cents,
                 input.discount_cents, remark],
     )?;
-    let id = db.last_insert_rowid();
-    let source = Source {
-        shop,
-        user: session.user_id,
-        date: &date,
-        kind: "purchase",
-        ref_id: Some(id),
-    };
     for line in &lines {
-        db.prepare_cached(
+        db.execute(
             "INSERT INTO purchase_lines (purchase_id, product_id, purchase_qty, stock_qty,
                                          unit_price_cents, amount_cents, freight_cents, discount_cents,
                                          voucher_discount_cents, foc, stock_product_id, units)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-        )?
-        .execute(params![
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)", params![
             id,
             line.product,
             line.qty,
@@ -339,16 +345,20 @@ fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> Api
             line.holder.units,
         ])?;
     }
-    for arrival in &arrivals {
-        products::stock_in_at(
-            db,
-            source,
-            arrival.holder,
-            arrival.pieces,
-            arrival.landed,
-            !arrival.free,
-        )?;
+    if let Some(undo) = &undo {
+        undo.lock_days(db, &date)?;
     }
+    let source = Source {
+        shop,
+        kind: "purchase",
+        ref_id: Some(id),
+        line: None,
+    };
+    for arrival in &arrivals {
+        let goods = Layers::one(arrival.pieces, arrival.landed);
+        stock.put_layers(source, arrival.holder, &goods, !arrival.free)?;
+    }
+    stock.save()?;
     for (line, asked) in lines.iter().zip(&input.lines) {
         products::set_prices(db, session, line.holder.id, &asked.base_new_prices)?;
         if line.holder.id == line.product {
@@ -362,13 +372,13 @@ fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> Api
         }
     }
     let paid = suppliers::pay_new(db, session, id, goods, input.paid_cents, input.replaces_id)?;
-    if let Some(replaced) = input.replaces_id {
+    if let Some(undo) = undo {
         // The right goods are in first, so the wrong ones can go even if some were sold.
         let reason = required(
             input.reason.as_deref().unwrap_or_default(),
             "reason_required",
         )?;
-        voids::undo_purchase(db, session, replaced, &reason)?;
+        undo.finish(db, session, &reason)?;
     }
     Ok(json!({
         "id": id, "number": number, "subtotal_cents": subtotal,
