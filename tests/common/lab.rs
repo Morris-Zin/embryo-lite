@@ -484,7 +484,7 @@ impl World {
                 "pay a supplier",
                 b,
                 format!("/purchases/{}/payments", ids.debt_purchase),
-                json!({ "amount_cents": 2_138 }),
+                json!({ "amount_cents": 1_918 }),
             ),
             post(
                 "void a supplier payment",
@@ -504,7 +504,7 @@ impl World {
                 b,
                 "/purchase-returns".into(),
                 json!({ "supplier_id": 1, "received_cents": 200, "lines": [
-                    { "product_id": PEN, "qty": 6, "unit_price_cents": 400 }] }),
+                    { "product_id": PEN, "qty": 1, "unit_price_cents": 400 }] }),
             ),
             post(
                 "take money from a supplier",
