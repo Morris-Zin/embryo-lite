@@ -4,6 +4,7 @@ mod broken;
 mod cash;
 mod catalog;
 mod clock;
+mod copies;
 mod costs;
 mod db;
 mod error;
@@ -43,6 +44,7 @@ pub use error::ApiError;
 pub struct App {
     db: db::Db,
     catalog: Arc<catalog::Catalog>,
+    copies: Arc<copies::Copies>,
     password_turn: Arc<Semaphore>,
     guesses: Arc<guesses::Guesses>,
     lookups: Arc<guesses::Lookups>,
@@ -76,6 +78,7 @@ impl App {
         Ok(Self {
             db: db::Db::open(address),
             catalog: Arc::default(),
+            copies: Arc::new(copies::Copies::new().map_err(|error| error.to_string())?),
             password_turn: Arc::new(Semaphore::new(1)),
             guesses: Arc::default(),
             lookups: Arc::default(),
@@ -128,6 +131,7 @@ fn masters() -> Router<App> {
         )
         .route("/parties/{kind}/{id}", put(parties::update))
         .route("/products", get(products::search).post(products::create))
+        .route("/copy", get(copies::changes))
         .route("/products/choices", get(products::choices))
         .route("/products/{id}", get(products::show).put(products::update))
         .route(
