@@ -350,7 +350,7 @@ The owner can also settle missing goods before anyone has counted. Lists show a 
 | `GET /expenses` | |
 | `GET /expenses/categories` | Needs `can_enter_expenses`. The names used before, the most used first |
 | `POST /expenses/{id}/void` **key** | `{"reason"}` |
-| `GET /reports/today` | Needs `can_see_totals`. Sales, returns, money received and money due for one shop |
+| `GET /reports/today` | Needs `can_see_totals`. Sales, returns, money received and money due for one shop. `paid_to_suppliers_cents` is left out without `can_see_costs` or `can_pay_suppliers` |
 | `GET /reports/profit?from=&to=&shop_id=` | Needs `can_see_profit`. Profit per shop. Staff only get their own |
 | `GET /reports/sales-profit?from=&to=&shop_id=&before_id=` | What each sale voucher earned. Needs `can_see_profit`, `can_see_all_vouchers` and `can_see_costs`. Staff only get their own shop, within its `history_days` |
 | `GET /reports/supplier-debts` | Needs `can_pay_suppliers`. What each shop owes each supplier. Staff only get their own shop |
@@ -456,7 +456,7 @@ People are everyone who works in the shops. Most have no account. They move betw
 | `GET /people` | Needs `can_manage_people`. Everyone in every shop. Only the owner gets `monthly_pay_cents` |
 | `POST /people` **key**, `PUT /people/{id}` | Owner. `name`, `shop_id`, `joined`, `monthly_pay_cents`, `active`. `PUT` needs all of them |
 | `POST /people/{id}/badge` | Needs `can_manage_people`. A new `badge`, to be printed as a QR code. It is told only once, and the old one stops working. Managers can do this for people who usually work in their shop |
-| `GET /shops/{id}/hours`, `PUT /shops/{id}/hours` | `start` and `end`, such as `08:00`, or both `null`. Only the owner changes them |
+| `GET /shops/{id}/hours`, `PUT /shops/{id}/hours` | `start` and `end`, such as `08:00`, or both `null`. Reading them needs `can_manage_people`. Only the owner changes them |
 | `POST /attendance/scan` **key** | Needs `can_record_attendance`. `action` is `come` or `leave`, with the scanned `badge`. Who has `can_manage_people` can send `person_id` instead |
 | `GET /attendance/waiting` | Needs `can_manage_people`, as all routes below. Who asked to leave. The owner sees every shop |
 | `POST /attendance/{id}/answer` | `allow`, `note` |
@@ -483,7 +483,7 @@ These routes need `can_receive_goods` and move no stock. Everyone in a shop sees
 | Route | Notes |
 |---|---|
 | `GET /arrivals`, `POST /arrivals` **key** | One of `supplier_id`, `supplier_name` and `transfer_id`, with `badge` of who brought them, `photo` and `note` |
-| `PUT /arrivals/{id}/purchase` | Needs `can_purchase`. `purchase_id` says which purchase it was entered as, and `null` takes that back |
+| `PUT /arrivals/{id}/purchase` | Needs `can_purchase` instead. `purchase_id` says which purchase it was entered as, and `null` takes that back |
 | `POST /arrivals/{id}/cancel` | `reason` |
 | `GET /owed-goods`, `POST /owed-goods` **key** | Goods a customer bought and still has to get: `customer_id`, `note`, `sale_id`, `photo` |
 | `PUT /owed-goods/{id}` | `note`, `photo` and `receipt_back`. After the delivery only `receipt_back` can change |
@@ -533,7 +533,7 @@ Compares receipts with bank statements. It never changes a voucher or a total. A
 | `POST /bank-statements` **key** | `account_id`, `from_at` and `to_at`, the first and last second it covers, and `lines` of money that came in: `at`, `amount_cents`, `sender`, `reference`. Answers how many are `new` and `known`, and how many payments it `found` |
 | `GET /bank-statements?before_id=` | The statements that were added, newest first |
 | `POST /bank-statements/{id}/undo` | Owner. `reason`. For a statement of the wrong account. Its lines no longer count and their matches are undone. If a newer one covers some of the same time, that one has to go first (`newer_statement_first`) |
-| `POST /bank-matches/find?from=&to=` | Looks again, for payments that were entered after the statement |
+| `POST /bank-matches/find?from=&to=` | Looks again, for payments that were entered after the statement. As long as a day is not `covered`, what was found by itself can change: if there are more payments of an amount than lines, all of them are shown as not found, because nobody can tell which one is wrong |
 | `GET /bank-days?method_id=&from=&to=` | For each day how much was `found`, was `explained` by the owner, is `not_in_bank` and is `only_in_bank`, and whether it is `covered`. The method cannot be cash or the box |
 | `GET /bank-day?method_id=&date=&shop_id=` | One day's `payments`, those not found first, and the lines `only_in_bank` |
 | `GET /receipts/{id}/likely-lines` | Free lines of about the same amount, at most three days away |
@@ -553,7 +553,7 @@ These are for the owner, except `GET /shops`.
 
 | Route | Body |
 |---|---|
-| `GET /shops`, `POST /shops`, `PUT /shops/{id}` | `code`, `name`, `history_days`, `default_price_level`, `scan_asks_qty`, `sell_without_stock`, `takes_all_payments`, `uses_customer_prices`, `cash_difference_cents`, `opening_cash_cents` |
+| `GET /shops`, `POST /shops`, `PUT /shops/{id}` | `code`, `name`, `history_days`, `default_price_level`, `scan_asks_qty`, `sell_without_stock`, `takes_all_payments`, `uses_customer_prices`, `cash_difference_cents`, `opening_cash_cents`. Only the owner gets the last two |
 | `GET /staff`, `POST /staff` | `username`, `password`, `shop_ids`, and the rights below |
 | `PUT /staff` | `user_id`, `shop_ids`, `active`, and all the rights |
 

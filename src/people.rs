@@ -301,10 +301,11 @@ struct Record {
     asked: Option<i64>,
 }
 
+/// Keeps the day as it is until this is saved, so that a manager's answer cannot come between.
 fn record(db: &Connection, person: i64, date: &str) -> ApiResult<Option<Record>> {
     Ok(db.query_opt(
         "SELECT id, shop_id, came_at, left_at, asked_at FROM attendance
-         WHERE person_id = $1 AND business_date = $2",
+         WHERE person_id = $1 AND business_date = $2 FOR NO KEY UPDATE",
         params![person, date],
         |row| {
             Ok(Record {
@@ -555,7 +556,7 @@ pub async fn correct(
     let input: Correction = parse(&body)?;
     app.write_as(session, move |db, session| {
         session.require(Right::ManagePeople)?;
-        let shop = session.readable_shop(Some(input.shop_id))?;
+        let mut shop = session.readable_shop(Some(input.shop_id))?;
         let reason = required(&input.reason, "reason_required")?;
         lock::row(db, "people", input.person_id)?;
         let date = workday(db, input.person_id, &input.date)?;
@@ -575,6 +576,11 @@ pub async fn correct(
             // Another shop's day is for that shop's manager or the owner.
             session.readable_shop(Some(before.shop))?;
         }
+        if input.came_at.is_none() {
+            // Someone who did not come was missed where they usually work.
+            shop = usual_shop(db, input.person_id)?;
+            session.readable_shop(Some(shop))?;
+        }
         let id = db.insert(
             "INSERT INTO attendance (person_id, business_date, shop_id, came_at, left_at)
              VALUES ($1, $2, $3, $4, $5)
@@ -593,6 +599,12 @@ pub async fn correct(
         Ok(Json(json!({ "id": id })))
     })
     .await
+}
+
+fn usual_shop(db: &Connection, person: i64) -> ApiResult<i64> {
+    let sql = "SELECT shop_id FROM people WHERE id = $1";
+    db.query_opt(sql, [person], |row| row.get(0))?
+        .ok_or_else(|| ApiError::invalid("unknown_reference"))
 }
 
 /// A day on which this person already worked here and that has come.

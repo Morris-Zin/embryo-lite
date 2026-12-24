@@ -1,0 +1,1351 @@
+//! What every account may do and see.
+//!
+//! The first test tries every route with every right missing in turn. A new route needs a line
+//! in `routes`, or it fails. The others compare two groups of shops that are the same except
+//! for something a person may not know. Whatever that person asks, both have to give the same
+//! answer. So nothing can leak through a total, an order or a refusal either.
+
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use common::Database;
+use common::lab::{Answer, Ask, Setup, World, id, rights, send};
+use embryo_lite::{App, admin, router};
+use serde_json::{Value, json};
+
+/// Who may use a route.
+#[derive(Clone, Debug)]
+enum For {
+    Everyone,
+    SignedIn,
+    /// Staff with all of these rights, and the owner.
+    Staff(&'static [&'static str]),
+    /// Staff with any one of these rights, and the owner.
+    AnyOf(&'static [&'static str]),
+    Owner,
+}
+use For::{AnyOf, Everyone, Owner, SignedIn, Staff};
+
+type Line = (&'static str, &'static str, For, &'static str, Value);
+
+/// The routes of the everyday work beside vouchers.
+fn work_routes() -> Vec<Line> {
+    let null = Value::Null;
+    let reason = json!({ "reason": "typed wrong" });
+    vec![
+        (
+            "GET",
+            "/box",
+            Staff(&["can_enter_expenses"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/people",
+            Staff(&["can_manage_people"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/people",
+            Owner,
+            "",
+            json!({ "name": "N", "shop_id": 2, "joined": "2026-01-01", "monthly_pay_cents": null, "active": true }),
+        ),
+        (
+            "PUT",
+            "/people/{id}",
+            Owner,
+            "/people/1",
+            json!({ "name": "N", "shop_id": 2, "joined": "2026-01-01", "monthly_pay_cents": null, "active": true }),
+        ),
+        (
+            "POST",
+            "/people/{id}/badge",
+            Staff(&["can_manage_people"]),
+            "/people/1/badge",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/people/{id}/attendance",
+            Staff(&["can_manage_people"]),
+            "/people/1/attendance",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/shops/{id}/hours",
+            Staff(&["can_manage_people"]),
+            "/shops/2/hours",
+            null.clone(),
+        ),
+        (
+            "PUT",
+            "/shops/{id}/hours",
+            Owner,
+            "/shops/2/hours",
+            json!({ "start": null, "end": null }),
+        ),
+        (
+            "GET",
+            "/attendance",
+            Staff(&["can_manage_people"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "PUT",
+            "/attendance",
+            Staff(&["can_manage_people"]),
+            "",
+            json!({ "person_id": 1, "date": "2026-01-01", "shop_id": 2, "came_at": null, "left_at": null, "reason": "ill" }),
+        ),
+        (
+            "POST",
+            "/attendance/scan",
+            Staff(&["can_record_attendance"]),
+            "",
+            json!({ "action": "come", "badge": "x" }),
+        ),
+        (
+            "GET",
+            "/attendance/waiting",
+            Staff(&["can_manage_people"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/attendance/absences",
+            Staff(&["can_manage_people"]),
+            "",
+            json!({ "absences": [] }),
+        ),
+        (
+            "GET",
+            "/attendance/summary",
+            Staff(&["can_manage_people"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/attendance/{id}/answer",
+            Staff(&["can_manage_people"]),
+            "/attendance/1/answer",
+            json!({ "allow": true }),
+        ),
+        (
+            "GET",
+            "/arrivals",
+            Staff(&["can_receive_goods"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/arrivals",
+            Staff(&["can_receive_goods"]),
+            "",
+            json!({ "supplier_name": "Someone" }),
+        ),
+        (
+            "PUT",
+            "/arrivals/{id}/purchase",
+            Staff(&["can_purchase"]),
+            "/arrivals/1/purchase",
+            json!({ "purchase_id": 1 }),
+        ),
+        (
+            "POST",
+            "/arrivals/{id}/cancel",
+            Staff(&["can_receive_goods"]),
+            "/arrivals/1/cancel",
+            reason.clone(),
+        ),
+        (
+            "GET",
+            "/owed-goods",
+            Staff(&["can_receive_goods"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/owed-goods",
+            Staff(&["can_receive_goods"]),
+            "",
+            json!({ "customer_id": 1, "note": "Chairs" }),
+        ),
+        (
+            "PUT",
+            "/owed-goods/{id}",
+            Staff(&["can_receive_goods"]),
+            "/owed-goods/1",
+            json!({ "note": "Chairs", "photo": null, "receipt_back": false }),
+        ),
+        (
+            "POST",
+            "/owed-goods/{id}/deliver",
+            Staff(&["can_receive_goods"]),
+            "/owed-goods/1/deliver",
+            json!({ "photo": null }),
+        ),
+        (
+            "POST",
+            "/owed-goods/{id}/cancel",
+            Staff(&["can_receive_goods"]),
+            "/owed-goods/1/cancel",
+            reason.clone(),
+        ),
+        (
+            "GET",
+            "/bank-accounts",
+            Staff(&["can_check_bank"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/bank-accounts",
+            Owner,
+            "",
+            json!({ "method_id": 2, "name": "Account", "since": "2026-01-01" }),
+        ),
+        (
+            "PUT",
+            "/bank-accounts/{id}",
+            Owner,
+            "/bank-accounts/1",
+            json!({ "name": "Account", "since": "2026-01-01", "until": null }),
+        ),
+        (
+            "GET",
+            "/bank-statements",
+            Staff(&["can_check_bank"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/bank-statements",
+            Staff(&["can_check_bank"]),
+            "",
+            json!({ "account_id": 1, "from_at": 0, "to_at": 1, "lines": [] }),
+        ),
+        (
+            "POST",
+            "/bank-statements/{id}/undo",
+            Owner,
+            "/bank-statements/1/undo",
+            reason.clone(),
+        ),
+        (
+            "GET",
+            "/bank-days",
+            Staff(&["can_check_bank"]),
+            "/bank-days?method_id=2",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/bank-day",
+            Staff(&["can_check_bank"]),
+            "/bank-day?method_id=2",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/receipts/{id}/likely-lines",
+            Staff(&["can_check_bank"]),
+            "/receipts/1/likely-lines",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/bank-matches",
+            Staff(&["can_check_bank"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/bank-matches",
+            Owner,
+            "",
+            json!({ "receipt_ids": [1], "line_ids": [], "reason": "seen" }),
+        ),
+        (
+            "POST",
+            "/bank-matches/find",
+            Staff(&["can_check_bank"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/bank-matches/{id}/undo",
+            Owner,
+            "/bank-matches/1/undo",
+            reason.clone(),
+        ),
+    ]
+}
+
+/// Every route, who may use it, and a request that is right in the shops of `World`.
+fn routes(world: &World) -> Vec<Line> {
+    let ids = &world.ids;
+    let path = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
+    let reason = json!({ "reason": "typed wrong" });
+    let line = |product: i64, qty: i64| json!([{ "product_id": product, "qty": qty }]);
+    let person =
+        json!({ "name": "N", "phone": "0933333333", "address": "", "allow_duplicate": true });
+    let changed = json!({ "name": "N", "phone": "0933333333", "address": "" });
+    let sale = json!({ "paid_cents": 1_000, "lines": line(1, 1) });
+    let purchase = json!({ "supplier_id": 1,
+        "lines": [{ "product_id": 1, "qty": 1, "unit_price_cents": 60 }] });
+    let product = json!({ "code": "NEW", "name": "New", "sale_unit": "pcs", "prices": { "1": 5 } });
+    let product_change = json!({ "code": "CUP", "barcode": null, "name": "Cup", "brand": null,
+        "group": null, "subgroup": null, "sale_unit": "pcs", "purchase_unit": "pcs",
+        "units_per_purchase_unit": 1, "photo_url": null, "active": true });
+    let shop = json!({ "code": "D", "name": "Shop D" });
+    let shop_change = json!({ "code": "C", "name": "Shop C", "history_days": 4,
+        "default_price_level": 1, "scan_asks_qty": true, "sell_without_stock": false,
+        "takes_all_payments": false });
+    let staff = json!({ "username": "new", "password": "long-password", "shop_ids": [1] });
+    let mut staff_change = json!({ "user_id": 2, "shop_ids": [2], "active": true });
+    for right in rights(&world.db) {
+        staff_change[right] = json!(false);
+    }
+    let accept = json!({ "shop_id": 2, "date": "2000-01-01", "reason": "fine", "count_id": 1,
+                         "expected_cents": 1 });
+    let settle = json!({ "reason": "gone",
+        "lines": [{ "product_id": 1, "qty": 1, "outcome": "back_to_sender" }] });
+    let null = Value::Null;
+    vec![
+        ("GET", "/health", Everyone, "", null.clone()),
+        (
+            "POST",
+            "/login",
+            Everyone,
+            "",
+            json!({ "username": "x", "password": "long-password" }),
+        ),
+        ("POST", "/logout", Everyone, "", null.clone()),
+        (
+            "POST",
+            "/switch-shop",
+            SignedIn,
+            "",
+            json!({ "shop_id": 2 }),
+        ),
+        ("GET", "/me", SignedIn, "", null.clone()),
+        (
+            "PUT",
+            "/password",
+            SignedIn,
+            "",
+            json!({ "current_password": "wrong", "password": "x" }),
+        ),
+        ("GET", "/copy", SignedIn, "", null.clone()),
+        ("GET", "/shops", SignedIn, "", null.clone()),
+        ("POST", "/shops", Owner, "", shop),
+        ("PUT", "/shops/{id}", Owner, "/shops/3", shop_change),
+        ("GET", "/staff", Owner, "", null.clone()),
+        ("POST", "/staff", Owner, "", staff),
+        ("PUT", "/staff", Owner, "", staff_change),
+        (
+            "GET",
+            "/parties/{kind}",
+            SignedIn,
+            "/parties/customers?q=some",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/parties/{kind}",
+            Staff(&["can_purchase"]),
+            "/parties/suppliers?q=some",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/parties/{kind}",
+            Staff(&["can_add_customers"]),
+            "/parties/customers",
+            person.clone(),
+        ),
+        (
+            "POST",
+            "/parties/{kind}",
+            Staff(&["can_purchase"]),
+            "/parties/suppliers",
+            person,
+        ),
+        (
+            "PUT",
+            "/parties/{kind}/{id}",
+            Staff(&["can_add_customers"]),
+            "/parties/customers/1",
+            changed.clone(),
+        ),
+        (
+            "PUT",
+            "/parties/{kind}/{id}",
+            Staff(&["can_purchase"]),
+            "/parties/suppliers/1",
+            changed,
+        ),
+        (
+            "GET",
+            "/products",
+            SignedIn,
+            "/products?q=pen",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/products",
+            Staff(&["can_change_prices"]),
+            "",
+            product,
+        ),
+        ("GET", "/products/choices", SignedIn, "", null.clone()),
+        (
+            "GET",
+            "/products/{id}",
+            SignedIn,
+            "/products/1",
+            null.clone(),
+        ),
+        (
+            "PUT",
+            "/products/{id}",
+            Staff(&["can_change_prices"]),
+            "/products/2",
+            product_change,
+        ),
+        (
+            "GET",
+            "/products/{id}/prices",
+            Owner,
+            "/products/1/prices",
+            null.clone(),
+        ),
+        (
+            "PUT",
+            "/products/{id}/prices",
+            Staff(&["can_change_prices"]),
+            "/products/1/prices",
+            json!({ "2": 901 }),
+        ),
+        (
+            "PUT",
+            "/products/{id}/link",
+            Staff(&["can_change_prices"]),
+            "/products/4/link",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/products/{id}/recent-purchases",
+            Staff(&["can_purchase"]),
+            "/products/1/recent-purchases",
+            null.clone(),
+        ),
+        ("GET", "/stock-adjustments", Owner, "", null.clone()),
+        (
+            "GET",
+            "/products/{id}/recent-sales",
+            SignedIn,
+            "/products/1/recent-sales",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/products/{id}/stock",
+            SignedIn,
+            "/products/1/stock",
+            null.clone(),
+        ),
+        ("GET", "/stock-below-zero", Owner, "", null.clone()),
+        (
+            "POST",
+            "/stock-adjustments",
+            Owner,
+            "",
+            json!({ "shop_id": 1, "product_id": 1,
+            "reason": "count", "qty_change": -1 }),
+        ),
+        (
+            "GET",
+            "/transfers",
+            Staff(&["can_transfer"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/transfers",
+            Staff(&["can_transfer"]),
+            "",
+            json!({ "to_shop_id": 1, "lines": line(1, 1) }),
+        ),
+        (
+            "GET",
+            "/transfers/{id}",
+            Staff(&["can_transfer"]),
+            path(format!("/transfers/{}", ids.sent)),
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/transfers/{id}/count",
+            Staff(&["can_transfer"]),
+            path(format!("/transfers/{}/count", ids.sent)),
+            json!({ "lines": [{ "product_id": 1, "qty": 2 }, { "product_id": 2, "qty": 1 }] }),
+        ),
+        (
+            "POST",
+            "/transfers/{id}/correct",
+            Staff(&["can_transfer"]),
+            path(format!("/transfers/{}/correct", ids.sent)),
+            json!({ "lines": line(1, 1) }),
+        ),
+        (
+            "POST",
+            "/transfers/{id}/settle",
+            Owner,
+            path(format!("/transfers/{}/settle", ids.different)),
+            settle,
+        ),
+        ("GET", "/sales", SignedIn, "", null.clone()),
+        ("POST", "/sales", Staff(&["can_sell"]), "", sale),
+        (
+            "POST",
+            "/sales",
+            Staff(&["can_sell", "can_discount"]),
+            "/sales",
+            json!({ "paid_cents": 0, "lines": [{ "product_id": 1, "qty": 1, "foc": true }] }),
+        ),
+        (
+            "GET",
+            "/sales/{id}",
+            SignedIn,
+            path(format!("/sales/{}", ids.paid_sale)),
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/sales/by-number/{number}",
+            Staff(&["can_take_returns"]),
+            "/sales/by-number/B-S-000001",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/sales/{id}/receipts",
+            Staff(&["can_collect_debts"]),
+            path(format!("/sales/{}/receipts", ids.credit_sale)),
+            json!({ "amount_cents": 1 }),
+        ),
+        (
+            "GET",
+            "/customers/{id}/unpaid",
+            Staff(&["can_collect_debts"]),
+            "/customers/1/unpaid",
+            null.clone(),
+        ),
+        ("GET", "/receipts", SignedIn, "", null.clone()),
+        (
+            "POST",
+            "/receipts/{id}/void",
+            Staff(&["can_fix_recent_vouchers"]),
+            path(format!("/receipts/{}/void", ids.receipt)),
+            reason.clone(),
+        ),
+        ("GET", "/returns", SignedIn, "", null.clone()),
+        (
+            "POST",
+            "/returns",
+            Staff(&["can_take_returns"]),
+            "",
+            json!({ "sale_id": ids.paid_sale,
+            "lines": [{ "sale_line_id": ids.paid_line, "qty": 1 }] }),
+        ),
+        (
+            "POST",
+            "/returns",
+            Staff(&["can_take_old_returns"]),
+            "/returns",
+            json!({ "customer_id": 1,
+            "lines": [{ "product_id": 1, "qty": 1, "unit_price_cents": 5 }] }),
+        ),
+        ("GET", "/returns/{id}", SignedIn, "/returns/1", null.clone()),
+        (
+            "GET",
+            "/broken",
+            AnyOf(&["can_take_returns", "can_check_broken"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/broken/checked",
+            Staff(&["can_check_broken"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/broken/{id}/check",
+            Staff(&["can_check_broken"]),
+            path(format!("/broken/{}/check", ids.broken_line)),
+            json!({ "qty": 1, "outcome": "damaged" }),
+        ),
+        (
+            "GET",
+            "/parked",
+            SignedIn,
+            "/parked?kind=sale",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/parked",
+            Staff(&["can_sell"]),
+            "/parked",
+            json!({ "kind": "sale", "body": {} }),
+        ),
+        (
+            "POST",
+            "/parked",
+            Staff(&["can_purchase"]),
+            "/parked",
+            json!({ "kind": "purchase", "body": {} }),
+        ),
+        (
+            "PUT",
+            "/parked/{id}",
+            SignedIn,
+            "/parked/1",
+            json!({ "body": {} }),
+        ),
+        (
+            "DELETE",
+            "/parked/{id}",
+            SignedIn,
+            "/parked/1",
+            null.clone(),
+        ),
+        ("GET", "/purchases", SignedIn, "", null.clone()),
+        (
+            "POST",
+            "/purchases",
+            Staff(&["can_purchase"]),
+            "",
+            purchase.clone(),
+        ),
+        (
+            "POST",
+            "/purchases/preview",
+            Staff(&["can_purchase"]),
+            "",
+            purchase,
+        ),
+        (
+            "GET",
+            "/purchases/{id}",
+            SignedIn,
+            path(format!("/purchases/{}", ids.purchase)),
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/purchases/{id}/void",
+            Staff(&["can_fix_recent_vouchers"]),
+            path(format!("/purchases/{}/void", ids.purchase)),
+            reason.clone(),
+        ),
+        (
+            "POST",
+            "/purchases/{id}/payments",
+            Staff(&["can_pay_suppliers"]),
+            path(format!("/purchases/{}/payments", ids.debt_purchase)),
+            json!({ "amount_cents": 1 }),
+        ),
+        (
+            "GET",
+            "/suppliers/{id}/unpaid",
+            Staff(&["can_pay_suppliers"]),
+            "/suppliers/1/unpaid",
+            null.clone(),
+        ),
+        ("GET", "/supplier-payments", SignedIn, "", null.clone()),
+        (
+            "POST",
+            "/supplier-payments/{id}/void",
+            Staff(&["can_fix_recent_vouchers"]),
+            path(format!("/supplier-payments/{}/void", ids.supplier_payment)),
+            reason.clone(),
+        ),
+        ("GET", "/payment-methods", SignedIn, "", null.clone()),
+        (
+            "POST",
+            "/payment-methods",
+            Owner,
+            "",
+            json!({ "name": "Wallet" }),
+        ),
+        (
+            "PUT",
+            "/payment-methods/{id}",
+            Owner,
+            "/payment-methods/2",
+            json!({ "name": "Bank" }),
+        ),
+        (
+            "GET",
+            "/cash-moves",
+            Staff(&["can_move_cash"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/cash-moves",
+            Staff(&["can_move_cash"]),
+            "",
+            json!({ "direction": "in", "amount_cents": 1 }),
+        ),
+        (
+            "POST",
+            "/cash-moves/{id}/void",
+            Staff(&["can_fix_recent_vouchers"]),
+            path(format!("/cash-moves/{}/void", ids.cash_move)),
+            reason.clone(),
+        ),
+        (
+            "POST",
+            "/cash-counts",
+            Staff(&["can_close_day"]),
+            "",
+            json!({ "counted_cents": 1 }),
+        ),
+        ("POST", "/cash-counts/accept", Owner, "", accept),
+        (
+            "GET",
+            "/cash-day",
+            Staff(&["can_close_day"]),
+            "",
+            null.clone(),
+        ),
+        ("GET", "/cash-days", Owner, "", null.clone()),
+        ("GET", "/expenses", SignedIn, "", null.clone()),
+        (
+            "POST",
+            "/expenses",
+            Staff(&["can_enter_expenses"]),
+            "",
+            json!({ "category": "Tea", "amount_cents": 1 }),
+        ),
+        (
+            "GET",
+            "/expenses/categories",
+            Staff(&["can_enter_expenses"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/expenses/{id}/void",
+            Staff(&["can_fix_recent_vouchers"]),
+            path(format!("/expenses/{}/void", ids.expense)),
+            reason,
+        ),
+        ("GET", "/voids", Owner, "", null.clone()),
+        (
+            "GET",
+            "/reports/today",
+            Staff(&["can_see_totals"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/reports/profit",
+            Staff(&["can_see_profit"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/reports/sales-profit",
+            Staff(&["can_see_profit", "can_see_all_vouchers", "can_see_costs"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/reports/debts",
+            Staff(&["can_see_profit"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/reports/supplier-debts",
+            Staff(&["can_pay_suppliers"]),
+            "",
+            null,
+        ),
+    ]
+}
+
+/// The routes that the program really has, read from its source.
+fn real_routes() -> BTreeSet<(String, String)> {
+    let source = include_str!("../src/lib.rs");
+    let mut found = BTreeSet::new();
+    for piece in source.split(".route(").skip(1) {
+        let path = piece.split('"').nth(1).unwrap();
+        let mut depth = 1;
+        let end = piece
+            .find(|c| {
+                depth += i32::from(c == '(') - i32::from(c == ')');
+                depth == 0
+            })
+            .unwrap();
+        for method in ["get", "post", "put", "delete"] {
+            for before in [" ", ".", "\n"] {
+                if piece[..end].contains(&format!("{before}{method}(")) {
+                    found.insert((method.to_uppercase(), path.to_owned()));
+                }
+            }
+        }
+    }
+    found
+}
+
+async fn staff_with(
+    setup: &Setup<'_>,
+    owner: &str,
+    name: &str,
+    shop: i64,
+    given: &BTreeSet<&str>,
+    all: &[String],
+) -> String {
+    let mut body = json!({ "username": name, "password": "long-password", "shop_ids": [shop] });
+    for right in all {
+        body[right] = json!(given.contains(right.as_str()));
+    }
+    setup.ok(owner, "POST", "/staff", body).await;
+    setup.login(name, None).await
+}
+
+fn is_refused(answer: &Answer) -> bool {
+    answer.status == 403
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_route_asks_for_its_rights_and_no_others() {
+    let world = World::open().await;
+    let mut table = routes(&world);
+    table.extend(work_routes());
+    let listed: BTreeSet<(String, String)> = table
+        .iter()
+        .map(|(method, path, ..)| ((*method).to_owned(), (*path).to_owned()))
+        .collect();
+    let real = real_routes();
+    assert!(real.len() > 60);
+    let missing: Vec<_> = real.difference(&listed).collect();
+    assert!(
+        missing.is_empty(),
+        "say in `routes` who may use {missing:?}"
+    );
+
+    let all = rights(&world.db);
+    let app = router(App::open(&world.db.address).unwrap());
+    let setup = Setup::new(&app);
+    let owner = &world.tokens[1];
+    let everything: BTreeSet<&str> = all.iter().map(String::as_str).collect();
+    // One person who lacks each right, one with each set of rights a route needs, and one
+    // with none at all.
+    let mut lacks = BTreeMap::new();
+    for right in &everything {
+        let mut given = everything.clone();
+        given.remove(right);
+        let name = format!("lacks {right}");
+        lacks.insert(
+            *right,
+            staff_with(&setup, owner, &name, 2, &given, &all).await,
+        );
+    }
+    let mut only = BTreeMap::new();
+    only.insert(
+        Vec::new(),
+        staff_with(&setup, owner, "nothing", 2, &BTreeSet::new(), &all).await,
+    );
+    let trusted = staff_with(&setup, owner, "everything", 2, &everything, &all).await;
+    let sets = table.iter().flat_map(|(.., who, _, _)| match who {
+        Staff(needed) => vec![needed.to_vec()],
+        AnyOf(needed) => needed.iter().map(|right| vec![*right]).collect(),
+        _ => Vec::new(),
+    });
+    for set in sets.collect::<BTreeSet<_>>() {
+        let given = set.iter().copied().collect();
+        let name = format!("only {}", set.join(" "));
+        only.insert(set, staff_with(&setup, owner, &name, 2, &given, &all).await);
+    }
+
+    let mut asked = 0;
+    let mut wrong = Vec::new();
+    for (method, route, who, path, body) in table {
+        if !real.contains(&(method.to_owned(), route.to_owned())) {
+            continue;
+        }
+        let ask = Ask {
+            name: "route",
+            who: 0,
+            method,
+            path: if path.is_empty() {
+                route.to_owned()
+            } else {
+                path.to_owned()
+            },
+            body,
+        };
+        let mut check = async |token: &str, name: &str, allowed: bool, right: Option<&str>| {
+            asked += 1;
+            let answer = send(&app, token, &format!("rights-{asked}"), &ask).await;
+            // The owner's own things say only that they are forbidden.
+            let named = answer.body["detail"]["right"].as_str();
+            let as_expected = is_refused(&answer) != allowed && (allowed || named == right);
+            if !as_expected || answer.status >= 500 {
+                wrong.push(format!("{method} {} as {name}: {answer:?}", ask.path));
+            }
+        };
+        // They would sign out the one who asks. tests/api.rs looks at them.
+        let leaves = ["/logout", "/switch-shop"].contains(&route);
+        let needed = match &who {
+            Staff(needed) => *needed,
+            _ => &[],
+        };
+        // First those who may not, so that the request is still a right one.
+        for right in needed {
+            check(
+                &lacks[right],
+                &format!("staff without {right}"),
+                false,
+                Some(right),
+            )
+            .await;
+        }
+        match who {
+            Owner => check(&trusted, "staff with every right", false, None).await,
+            Staff(_) => {
+                check(
+                    &only[&Vec::new()],
+                    "staff without rights",
+                    false,
+                    Some(needed[0]),
+                )
+                .await;
+                check(
+                    &only[&needed.to_vec()],
+                    "staff with just these rights",
+                    true,
+                    None,
+                )
+                .await;
+            }
+            AnyOf(enough) => {
+                check(
+                    &only[&Vec::new()],
+                    "staff without rights",
+                    false,
+                    Some(enough[0]),
+                )
+                .await;
+                for right in enough {
+                    check(
+                        &only[&vec![*right]],
+                        &format!("staff with just {right}"),
+                        true,
+                        None,
+                    )
+                    .await;
+                }
+            }
+            Everyone | SignedIn if leaves => {}
+            Everyone | SignedIn => {
+                check(&only[&Vec::new()], "staff without rights", true, None).await;
+            }
+        }
+        if !matches!(who, Owner) && !leaves {
+            for (right, token) in &lacks {
+                if !needed.contains(right) {
+                    check(token, &format!("staff without {right}"), true, None).await;
+                }
+            }
+        }
+        if !leaves {
+            check(owner, "the owner", true, None).await;
+        }
+        if !matches!(who, Everyone) {
+            let answer = send(&app, "nobody", "stranger-key", &ask).await;
+            if answer.status != 401 {
+                wrong.push(format!("{method} {} as a stranger: {answer:?}", ask.path));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+    assert!(asked > 1_000, "{asked}");
+}
+
+// ------------------------------------------------------------------ what nobody may learn
+
+/// What differs between two groups of shops that are the same otherwise.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Secret {
+    /// What another shop sold for, spent, counted, paid and wrote down.
+    OtherShop,
+    /// What goods cost.
+    Costs,
+    /// What a colleague in the same shop sold for, spent and wrote down.
+    Colleague,
+    /// What should be in the drawer.
+    Drawer,
+}
+
+/// Three shops of which the second one is where the curious person works.
+struct Twin {
+    db: Database,
+    app: axum::Router,
+    curious: String,
+}
+
+impl Twin {
+    /// `more` is 0 in one group and something else in the other.
+    async fn open(secret: Secret, without: &[&str], more: i64) -> Self {
+        let db = Database::new();
+        let state = App::open(&db.address).unwrap();
+        admin::create_owner(&state, "owner", "long-password")
+            .await
+            .unwrap();
+        let app = router(state);
+        let setup = Setup::new(&app);
+        let when = |which: Secret| if secret == which { more } else { 0 };
+        let (other, cost) = (when(Secret::OtherShop), when(Secret::Costs));
+        let (colleague, drawer) = (when(Secret::Colleague), when(Secret::Drawer));
+        let owner = setup.login("owner", None).await;
+        for code in ["A", "B", "C"] {
+            let body = json!({ "code": code, "name": format!("Shop {code}"), "history_days": 4 });
+            setup.ok(&owner, "POST", "/shops", body).await;
+        }
+        for code in ["PEN", "CUP"] {
+            let body = json!({ "code": code, "name": format!("Thing {code}"), "sale_unit": "pcs",
+                               "prices": { "1": 1_000, "2": 900 } });
+            setup.ok(&owner, "POST", "/products", body).await;
+        }
+        for kind in ["customers", "suppliers"] {
+            for phone in ["0912345678", "0987654321"] {
+                let body = json!({ "name": "Someone", "phone": phone });
+                setup
+                    .ok(&owner, "POST", &format!("/parties/{kind}"), body)
+                    .await;
+            }
+        }
+        setup
+            .ok(
+                &owner,
+                "POST",
+                "/payment-methods",
+                json!({ "name": "Bank" }),
+            )
+            .await;
+        let all = rights(&db);
+        let every: BTreeSet<&str> = all.iter().map(String::as_str).collect();
+        let curious = every
+            .iter()
+            .copied()
+            .filter(|right| !without.contains(right))
+            .collect();
+        let curious = staff_with(&setup, &owner, "curious", 2, &curious, &all).await;
+        let ann = staff_with(&setup, &owner, "ann", 2, &every, &all).await;
+        let far = staff_with(&setup, &owner, "far", 1, &every, &all).await;
+
+        // Every shop starts with goods. Their cost is a secret in one test.
+        for shop in 1..=3 {
+            for product in [1, 2] {
+                let body = json!({ "shop_id": shop, "product_id": product, "reason": "opening",
+                                   "qty_change": 50, "unit_cost_cents": 300 + cost });
+                setup.ok(&owner, "POST", "/stock-adjustments", body).await;
+            }
+        }
+        // The same things happen in the other shop, at a colleague's till and at the curious
+        // person's own. Only the first two hold secrets.
+        for (token, secret, cost) in [
+            (&far, other, cost),
+            (&ann, colleague, cost),
+            (&curious, 0, 0),
+        ] {
+            Self::a_day(&setup, token, secret, cost).await;
+        }
+        let tea = json!({ "category": "Tea", "amount_cents": 40 + drawer });
+        let there = setup.login("owner", Some(2)).await;
+        setup.ok(&there, "POST", "/expenses", tea).await;
+        if other != 0 || secret == Secret::OtherShop {
+            let body = json!({ "counted_cents": 5 + other });
+            setup.ok(&far, "POST", "/cash-counts", body).await;
+        }
+        if secret == Secret::Drawer {
+            // Much less than there should be, in both groups.
+            setup
+                .ok(
+                    &curious,
+                    "POST",
+                    "/cash-counts",
+                    json!({ "counted_cents": 1 }),
+                )
+                .await;
+        }
+        Self { db, app, curious }
+    }
+
+    /// One of everything. Quantities are never secret, because staff may see all stock.
+    async fn a_day(setup: &Setup<'_>, token: &str, secret: i64, cost: i64) {
+        let sale = |customer: i64, paid: i64| {
+            json!({ "customer_id": customer, "remark": format!("note {secret}"),
+                    "lines": [{ "product_id": 1, "qty": 3, "unit_price_cents": 1_010 + secret }],
+                    "paid_cents": paid, "due_cents": 3 * (1_010 + secret) - paid })
+        };
+        let sold = id(&setup
+            .ok(token, "POST", "/sales", sale(1, 3 * (1_010 + secret)))
+            .await);
+        setup
+            .ok(token, "POST", "/sales", sale(2, 100 + secret))
+            .await;
+        let line = &setup
+            .ok(token, "GET", &format!("/sales/{sold}"), Value::Null)
+            .await["lines"][0];
+        let back = json!({ "sale_id": sold, "lines": [{ "sale_line_id": line["id"], "qty": 1 }] });
+        setup.ok(token, "POST", "/returns", back).await;
+        // Paid by bank, so that costs do not change what is in the drawer.
+        let buy = json!({ "supplier_id": 1, "method_id": 2, "remark": format!("note {secret}"),
+                          "lines": [{ "product_id": 2, "qty": 5, "unit_price_cents": 300 + cost }] });
+        setup.ok(token, "POST", "/purchases", buy).await;
+        let rent = json!({ "category": "Rent", "note": format!("note {secret}"),
+                           "amount_cents": 90 + secret });
+        setup.ok(token, "POST", "/expenses", rent).await;
+        let cash = json!({ "direction": "in", "amount_cents": 50 + secret,
+                           "note": format!("note {secret}") });
+        setup.ok(token, "POST", "/cash-moves", cash).await;
+        let body = json!({ "kind": "sale", "body": { "note": secret } });
+        setup.ok(token, "POST", "/parked", body).await;
+    }
+
+    async fn ask(
+        &self,
+        number: usize,
+        (method, path, body): &(&'static str, String, Value),
+    ) -> Answer {
+        let ask = Ask {
+            name: "curious",
+            who: 0,
+            method,
+            path: path.clone(),
+            body: body.clone(),
+        };
+        let mut answer = send(&self.app, &self.curious, &format!("curious-{number}"), &ask).await;
+        without_times(&mut answer.body);
+        answer
+    }
+}
+
+/// The two groups are made a moment apart.
+fn without_times(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            fields.remove("created_at");
+            fields.remove("as_of");
+            // Begins with a random word that every start of a server chooses anew.
+            if let Some(Value::String(after)) = fields.get_mut("after") {
+                *after = after.split_once('-').map_or("", |(_, rest)| rest).into();
+            }
+            fields.values_mut().for_each(without_times);
+        }
+        Value::Array(values) => values.iter_mut().for_each(without_times),
+        _ => {}
+    }
+}
+
+/// Everything a person could look at, with every filter there is.
+fn questions() -> Vec<(&'static str, String, Value)> {
+    let filters = [
+        "",
+        "?shop_id=1",
+        "?shop_id=2",
+        "?from=2000-01-01&to=2100-01-01",
+        "?from=2000-01-01&to=2100-01-01&shop_id=1",
+        "?from=2000-01-01&shop_id=2&unpaid=true",
+        "?open=true",
+        "?owing=true",
+        "?q=note",
+        "?q=A-",
+        "?q=1",
+        "?before_id=3",
+        "?ids=1,2",
+        "?q=thing&stock=all",
+        "?kind=sale",
+        "?kind=purchase",
+        "?customer_id=1",
+    ];
+    let mut asked = Vec::new();
+    for (method, route) in real_routes() {
+        // Looking for a sale by its number, and at what a customer owes, may show a little of
+        // what others sold. tests/api.rs checks how much, and that it is limited.
+        let limited = ["/sales/by-number/{number}", "/customers/{id}/unpaid"];
+        if method != "GET" || limited.contains(&route.as_str()) {
+            continue;
+        }
+        let kinds = match route.contains("{kind}") {
+            true => vec![
+                route.replace("{kind}", "customers"),
+                route.replace("{kind}", "suppliers"),
+            ],
+            false => vec![route],
+        };
+        for path in kinds {
+            let numbers = if path.contains("{id}") { 1..=12 } else { 1..=1 };
+            for number in numbers {
+                let path = path.replace("{id}", &number.to_string());
+                asked.extend(filters.map(|filter| ("GET", format!("{path}{filter}"), Value::Null)));
+            }
+        }
+    }
+    asked
+}
+
+/// Changes that a person could try, to learn something from the answer or the refusal.
+fn attempts() -> Vec<(&'static str, String, Value)> {
+    let mut asked = Vec::new();
+    let mut post = |path: String, body: Value| asked.push(("POST", path, body));
+    let line = |product: i64, qty: i64, price: i64| json!([{ "product_id": product, "qty": qty, "unit_price_cents": price }]);
+    let reason = json!({ "reason": "curious" });
+    for kind in [
+        "receipts",
+        "expenses",
+        "cash-moves",
+        "supplier-payments",
+        "purchases",
+    ] {
+        // The first ones belong to the other shop.
+        post(format!("/{kind}/1/void"), reason.clone());
+    }
+    let far_sale = json!({ "sale_id": 1, "lines": [{ "sale_line_id": 1, "qty": 9 }] });
+    post("/returns".into(), far_sale);
+    post(
+        "/sales/1/receipts".into(),
+        json!({ "amount_cents": 999_999 }),
+    );
+    post(
+        "/purchases/1/payments".into(),
+        json!({ "amount_cents": 999_999 }),
+    );
+    post(
+        "/sales".into(),
+        json!({ "paid_cents": 1, "lines": line(1, 1, 1_000) }),
+    );
+    post(
+        "/sales".into(),
+        json!({ "paid_cents": 1_000, "lines": line(1, 1, 1_000) }),
+    );
+    post(
+        "/sales".into(),
+        json!({ "paid_cents": 90_000, "lines": line(1, 90, 1_000) }),
+    );
+    post(
+        "/purchases/preview".into(),
+        json!({ "supplier_id": 1, "lines": line(1, 5, 77) }),
+    );
+    post(
+        "/transfers".into(),
+        json!({ "to_shop_id": 1, "lines": [{ "product_id": 1, "qty": 1 }] }),
+    );
+    post(
+        "/returns".into(),
+        json!({ "customer_id": 1, "lines": line(1, 1, 500) }),
+    );
+    asked
+}
+
+/// Asks everything in two groups of shops that differ only in the secret.
+async fn cannot_learn(secret: Secret, without: &[&str]) {
+    let (one, other) = tokio::join!(
+        Twin::open(secret, without, 0),
+        Twin::open(secret, without, 7)
+    );
+    let (mut told, mut compared) = (Vec::new(), 0);
+    for (number, question) in questions().into_iter().chain(attempts()).enumerate() {
+        let (first, second) =
+            tokio::join!(one.ask(number, &question), other.ask(number, &question));
+        assert!(first.status < 500, "{question:?}: {first:?}");
+        compared += usize::from(first.worked());
+        if first != second {
+            told.push(format!(
+                "{} {}\n  {} {}\n  {} {}",
+                question.0, question.1, first.status, first.body, second.status, second.body
+            ));
+        }
+    }
+    assert!(compared > 200, "only {compared} answers");
+    // The secret is really there: the owner sees two different groups of shops.
+    let content = |twin: &Twin| {
+        twin.db.query(
+            "SELECT SUM(sales_cents + 7 * expenses_cents + 11 * sold_cost_cents)::BIGINT
+                       FROM day_totals",
+            |row| row.get::<_, i64>(0),
+        )
+    };
+    assert_ne!(content(&one), content(&other));
+    assert!(
+        told.is_empty(),
+        "{secret:?}: {} answers differ\n{}",
+        told.len(),
+        told.join("\n")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_learns_what_another_shop_earns_even_with_every_right() {
+    cannot_learn(Secret::OtherShop, &[]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_learns_what_goods_cost_without_the_right() {
+    // Profit is what is left after the cost, and today's report has what suppliers were paid,
+    // so the owner gives those rights knowingly.
+    let without = ["can_see_costs", "can_see_profit", "can_see_totals"];
+    cannot_learn(Secret::Costs, &without).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_learns_what_a_colleague_sold_without_the_right() {
+    let without = ["can_see_all_vouchers", "can_see_totals", "can_see_profit"];
+    cannot_learn(Secret::Colleague, &without).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_counts_the_drawer_never_learns_what_should_be_in_it() {
+    let without = ["can_see_all_vouchers", "can_see_totals", "can_see_profit"];
+    cannot_learn(Secret::Drawer, &without).await;
+}

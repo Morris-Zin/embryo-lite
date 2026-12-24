@@ -417,11 +417,13 @@ pub async fn find_again(
 
 /// Matches what can only be right: on one day and for one way of paying, as many payments of
 /// an amount as lines of that amount. Which line is whose does not matter then, because every
-/// one of these payments came in. Gives how many payments were found.
+/// one of these payments came in. Gives how many payments were found that were not before.
 ///
-/// A match that somebody undid is never made again.
+/// A payment that was entered later can make it uncertain which of its equals came in. What
+/// was found for them is then looked at again. What somebody undid is never matched again.
 fn find(db: &Connection, from: &str, to: &str) -> ApiResult<usize> {
-    let pairs: Vec<(Vec<i64>, Vec<i64>)> = db.query(
+    let before = look_again(db, from, to)?;
+    let groups: Vec<(Vec<i64>, Vec<i64>)> = db.query(
         "WITH paid AS (
              SELECT r.method_id, r.business_date, r.amount_cents, ARRAY_AGG(r.id ORDER BY r.id) AS ids
              FROM receipts r JOIN payment_methods m ON m.id = r.method_id AND NOT m.cash
@@ -437,9 +439,8 @@ fn find(db: &Connection, from: &str, to: &str) -> ApiResult<usize> {
              GROUP BY 1, 2, 3
          )
          SELECT p.ids, c.ids FROM paid p JOIN came c USING (method_id, business_date, amount_cents)
-         WHERE CARDINALITY(p.ids) = CARDINALITY(c.ids) AND CARDINALITY(p.ids) <= $3
-         ORDER BY p.ids",
-        params![from, to, MOST_ITEMS as i64 / 2],
+         WHERE CARDINALITY(p.ids) = CARDINALITY(c.ids) ORDER BY p.ids",
+        [from, to],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let apart: Vec<(i64, i64)> = db.query(
@@ -451,17 +452,61 @@ fn find(db: &Connection, from: &str, to: &str) -> ApiResult<usize> {
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let apart = Apart::new(apart);
-    let mut found = 0;
-    for (receipts, lines) in pairs {
-        if apart.any(&receipts, &lines) {
-            continue;
-        }
-        if hold(db, &receipts)?.len() == receipts.len() {
-            found += receipts.len();
-            save_match(db, "exact", None, None, &receipts, &lines)?;
+    let all: Vec<i64> = groups.iter().flat_map(|group| group.0.clone()).collect();
+    let held: HashSet<i64> = hold(db, &all)?.iter().map(|payment| payment.id).collect();
+    let (mut receipts, mut lines) = (Vec::new(), Vec::new());
+    for (paid, came) in groups {
+        if paid.iter().all(|id| held.contains(id)) && !apart.any(&paid, &came) {
+            receipts.extend(paid);
+            lines.extend(came);
         }
     }
-    Ok(found)
+    save_pairs(db, &receipts, &lines)?;
+    Ok(receipts.iter().filter(|id| !before.contains(id)).count())
+}
+
+/// Undoes what the program matched for payments that have a new equal without a line. Gives
+/// the payments that were found until now.
+fn look_again(db: &Connection, from: &str, to: &str) -> ApiResult<HashSet<i64>> {
+    let old: Vec<(i64, i64)> = db.query(
+        "WITH new AS (
+             SELECT DISTINCT r.method_id, r.business_date, r.amount_cents
+             FROM receipts r JOIN payment_methods m ON m.id = r.method_id AND NOT m.cash
+             WHERE r.shop_id = ANY(ARRAY(SELECT id FROM shops))
+               AND r.business_date BETWEEN $1 AND $2 AND NOT r.voided
+               AND NOT EXISTS (SELECT 1 FROM bank_match_items i JOIN bank_matches b ON b.id = i.match_id
+                               WHERE i.receipt_id = r.id AND (i.active OR b.undone_by IS NOT NULL))
+         )
+         SELECT r.id, b.id FROM receipts r
+         JOIN new USING (method_id, business_date, amount_cents)
+         JOIN bank_match_items i ON i.receipt_id = r.id AND i.active
+         JOIN bank_matches b ON b.id = i.match_id AND b.kind = 'exact'
+         WHERE r.shop_id = ANY(ARRAY(SELECT id FROM shops)) AND r.business_date BETWEEN $1 AND $2",
+        [from, to],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let (receipts, matches): (Vec<i64>, Vec<i64>) = old.into_iter().unzip();
+    // Whoever undoes a payment locks it before its match.
+    hold(db, &receipts)?;
+    end_matches(db, None, &matches, "looked_again")?;
+    Ok(receipts.into_iter().collect())
+}
+
+/// Every payment gets a line of its own, so undoing one leaves the others found.
+fn save_pairs(db: &Connection, receipts: &[i64], lines: &[i64]) -> ApiResult<()> {
+    let ids: Vec<i64> = db.query(
+        "INSERT INTO bank_matches (kind, created_at)
+         SELECT 'exact', $1 FROM GENERATE_SERIES(1, $2::BIGINT) RETURNING id",
+        [clock::now(), receipts.len() as i64],
+        |row| row.get(0),
+    )?;
+    db.execute(
+        "INSERT INTO bank_match_items (match_id, receipt_id, line_id)
+         SELECT id, receipt, NULL::BIGINT FROM UNNEST($1::BIGINT[], $2::BIGINT[]) t(id, receipt)
+         UNION ALL SELECT id, NULL, line FROM UNNEST($1::BIGINT[], $3::BIGINT[]) t(id, line)",
+        params![ids, receipts, lines],
+    )?;
+    Ok(())
 }
 
 /// Payments and lines that somebody said do not belong together.
@@ -484,6 +529,7 @@ impl Apart {
 
 /// A payment that is being compared.
 struct Payment {
+    id: i64,
     amount: i64,
     method: i64,
 }
@@ -492,14 +538,15 @@ struct Payment {
 /// and what is not electronic.
 fn hold(db: &Connection, receipts: &[i64]) -> ApiResult<Vec<Payment>> {
     Ok(db.query(
-        "SELECT r.amount_cents, r.method_id FROM receipts r
+        "SELECT r.id, r.amount_cents, r.method_id FROM receipts r
          JOIN payment_methods m ON m.id = r.method_id AND NOT m.cash
          WHERE r.id = ANY($1) AND NOT r.voided ORDER BY r.id FOR SHARE OF r",
         params![receipts],
         |row| {
             Ok(Payment {
-                amount: row.get(0)?,
-                method: row.get(1)?,
+                id: row.get(0)?,
+                amount: row.get(1)?,
+                method: row.get(2)?,
             })
         },
     )?)
@@ -564,12 +611,13 @@ pub async fn match_by_hand(
             lock::bank(db)?;
             let payments = hold(db, &input.receipt_ids)?;
             let lines: Vec<Payment> = db.query(
-                "SELECT amount_cents, method_id FROM bank_money WHERE id = ANY($1)",
+                "SELECT id, amount_cents, method_id FROM bank_money WHERE id = ANY($1)",
                 params![input.line_ids],
                 |row| {
                     Ok(Payment {
-                        amount: row.get(0)?,
-                        method: row.get(1)?,
+                        id: row.get(0)?,
+                        amount: row.get(1)?,
+                        method: row.get(2)?,
                     })
                 },
             )?;
@@ -824,19 +872,27 @@ pub async fn likely(
     session.require(Right::CheckBank)?;
     app.db
         .read(move |db| {
+            let Some((day, method, amount)): Option<(String, i64, i64)> = db.query_opt(
+                "SELECT business_date, method_id, amount_cents FROM receipts
+                 WHERE id = $1 AND NOT voided",
+                [receipt],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?
+            else {
+                return Ok(Json(json!([])));
+            };
             let rows: Vec<Value> = db.query(
                 "SELECT l.id, l.account, l.business_date AS date, l.at, l.amount_cents,
-                        l.amount_cents - r.amount_cents AS difference_cents, l.sender, l.reference
-                 FROM receipts r JOIN bank_money l ON l.method_id = r.method_id
-                      AND l.business_date BETWEEN r.business_date - 3 AND r.business_date + 3
-                 WHERE r.id = $1 AND NOT r.voided
-                   AND ABS(l.amount_cents - r.amount_cents) <= GREATEST(50000, r.amount_cents / 100)
+                        l.amount_cents - $3 AS difference_cents, l.sender, l.reference
+                 FROM bank_money l
+                 WHERE l.method_id = $2
+                   AND l.business_date BETWEEN $1::DATE - 3 AND $1::DATE + 3
+                   AND ABS(l.amount_cents - $3) <= GREATEST(50000, $3 / 100)
                    AND NOT EXISTS (SELECT 1 FROM bank_match_items i
                                    WHERE i.line_id = l.id AND i.active)
-                 ORDER BY ABS(l.amount_cents - r.amount_cents),
-                          ABS(l.business_date - r.business_date), l.id
+                 ORDER BY ABS(l.amount_cents - $3), ABS(l.business_date - $1::DATE), l.id
                  LIMIT 20",
-                [receipt],
+                params![day, method, amount],
                 object,
             )?;
             Ok(Json(json!(rows)))
