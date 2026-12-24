@@ -37,7 +37,7 @@ function onePage(): Plugin {
         "default-src 'none'",
         `script-src ${hash(script)}`,
         `style-src ${hash(style)}`,
-        "img-src 'self' https:",
+        "img-src 'self' https: blob:",
         "connect-src 'self'",
         "manifest-src 'self'",
         "worker-src 'self'",

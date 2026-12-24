@@ -16,18 +16,23 @@ export class Failure extends Error {
 /** Weak phone internet is slow but not dead, so this is generous. */
 const PATIENCE = 25_000
 
-export async function ask<T>(method: 'GET' | 'POST', path: string, token?: string | null, body?: unknown): Promise<T> {
+/** `key` lets the server save something once, however often it is sent. */
+export type More = { key?: string; patience?: number }
+
+export async function ask<T>(method: 'GET' | 'POST', path: string, token?: string | null, body?: unknown, more: More = {}): Promise<T> {
   const stop = new AbortController()
-  const timer = setTimeout(() => stop.abort(), PATIENCE)
+  const timer = setTimeout(() => stop.abort(), more.patience ?? PATIENCE)
   try {
     const headers: Record<string, string> = {}
     if (token) headers.authorization = `Bearer ${token}`
-    if (body !== undefined) headers['content-type'] = 'application/json'
+    const photo = body instanceof Blob
+    if (body !== undefined) headers['content-type'] = photo ? 'image/jpeg' : 'application/json'
+    if (more.key) headers['idempotency-key'] = more.key
     const reply = await fetch(`/api${path}`, {
       method,
       headers,
       signal: stop.signal,
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: body === undefined ? undefined : photo ? body : JSON.stringify(body),
     })
     const text = await reply.text()
     if (reply.ok) return (text ? JSON.parse(text) : null) as T
@@ -60,6 +65,16 @@ export function problem(error: unknown): string {
       return 'အကြိမ်များလွန်းသည်။ တစ်မိနစ်ခန့် စောင့်ပြီး ထပ်လုပ်ပါ'
     case 'invalid_date':
       return 'ဤနေ့ကို မရွေးနိုင်ပါ'
+    case 'too_many_lookups':
+      return 'ဝယ်သူများ၏ ယခင်ဝယ်မှုကို ကြည့်သည့်အကြိမ် များလွန်းသည်။ တစ်နာရီအတွင်း ထပ်လုပ်ပါ'
+    case 'no_reader':
+      return 'ဓာတ်ပုံဖတ်ခြင်းကို မဖွင့်ရသေးပါ'
+    case 'reader_busy':
+    case 'not_read':
+      return 'ဓာတ်ပုံကို မဖတ်နိုင်ပါ။ ထပ်လုပ်ပါ သို့မဟုတ် ပိုရှင်းသော ပုံ ရိုက်ပါ'
+    case 'photo_too_large':
+    case 'not_a_photo':
+      return 'ဤဖိုင်ကို ဓာတ်ပုံအဖြစ် မဖွင့်နိုင်ပါ'
     case 'busy':
     case 'internal':
       return 'ဆာဗာ အလုပ်များနေသည်။ ခဏနေ ထပ်လုပ်ပါ'

@@ -1,5 +1,5 @@
 /** Who is signed in. Leaving wipes everything the phone kept, and being signed out by the server the figures. */
-import { ask, Failure } from './api.ts'
+import { ask, Failure, type More } from './api.ts'
 import { copy } from './copy.svelte.ts'
 import { forgetAll, keep } from './kept.ts'
 import { dayAgo, now } from './show.ts'
@@ -15,6 +15,7 @@ export type Me = {
   can_see_costs: boolean
   can_see_other_shops_stock: boolean
   can_change_prices: boolean
+  can_handle_orders: boolean
 }
 export type Shop = { id: number; code: string; name: string; default_price_level: number }
 
@@ -162,13 +163,20 @@ class Session {
     }
   }
 
+  get<T>(path: string): Promise<T> {
+    return this.#ask('GET', path)
+  }
+  post<T>(path: string, body: unknown, more?: More): Promise<T> {
+    return this.#ask('POST', path, body, more)
+  }
+
   /** An answer for someone who has left meanwhile is thrown away. */
-  async get<T>(path: string): Promise<T> {
+  async #ask<T>(method: 'GET' | 'POST', path: string, body?: unknown, more?: More): Promise<T> {
     await this.#changing
     const token = this.token
     if (!token) throw new Failure('unauthorized', 401)
     try {
-      const answer = await ask<T>('GET', path, token)
+      const answer = await ask<T>(method, path, token, body, more)
       if (this.token !== token) throw new Failure('left')
       return answer
     } catch (error) {
