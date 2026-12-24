@@ -849,6 +849,21 @@ async fn assistants_leave_the_tills_their_connections() {
 async fn a_key_for_one_shop_stays_there() {
     let trial = Trial::open().await;
     let token = trial.connect(true, Some(2), [true; 3]).await;
+    let shops_with_stock = async |token: &str| {
+        let (_, text) = trial
+            .call(token, "find_goods", json!({ "search": "Pen" }))
+            .await;
+        let goods: Value = serde_json::from_str(&text).unwrap();
+        let stock = goods[0]["stock"].as_array().unwrap();
+        stock
+            .iter()
+            .map(|row| row["shop_id"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(shops_with_stock(&token).await, [2]);
+    // Whoever signs in sees what they see in the shop app.
+    let signed_in = trial.owner_signs_in().await;
+    assert_eq!(shops_with_stock(&signed_in).await.len(), 3);
     let there = json!({ "kind": "sales", "shop_id": 2 });
     assert!(trial.call(&token, "list_vouchers", there).await.0);
     for (tool, asked) in [

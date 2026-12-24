@@ -49,6 +49,7 @@ main {
 }
 button,
 input,
+textarea,
 select {
   font: inherit;
   color: inherit;
@@ -275,6 +276,7 @@ button:disabled {
 }
 
 input:not([type='checkbox']),
+textarea,
 select {
   width: 100%;
   min-height: 3rem;

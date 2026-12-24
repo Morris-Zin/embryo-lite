@@ -19,6 +19,7 @@
   /** The search that is open: for a line, or for the customer of an order. */
   let searching = $state<{ order: Order; line: Line | null } | null>(null)
   let query = $state('')
+  let typedText = $state('')
   let results = $state.raw<{ query: string; products: Choice[]; customers: Customer[] } | null>(null)
 
   /** Shows where a number comes from that is not the one on the page. */
@@ -33,6 +34,11 @@
     const file = event.currentTarget.files?.[0]
     event.currentTarget.value = ''
     if (file) attempt(pages.read(file))
+  }
+
+  async function write(): Promise<void> {
+    await pages.write(typedText)
+    if (pages.orders) typedText = ''
   }
 
   function search(order: Order, line: Line | null): void {
@@ -84,8 +90,14 @@
   {pages.orders ? 'နောက်တစ်ပုံ ဖတ်မည်' : 'အော်ဒါ ဓာတ်ပုံ ရွေးမည်'}
 </label>
 
+<details class="page">
+  <summary>စာဖြင့် ရိုက်ထည့်မည်</summary>
+  <textarea rows="6" bind:value={typedText} aria-label="အော်ဒါ စာရင်း" placeholder={'ဝယ်သူအမည်\nပစ္စည်း သို့မဟုတ် ကုဒ် - 2 ဒါဇင်\nပစ္စည်း သို့မဟုတ် ကုဒ် - 10'}></textarea>
+  <button class="more" disabled={!typedText.trim() || pages.busy || pages.waiting} onclick={() => attempt(write())}>ပစ္စည်းများ ရှာမည်</button>
+</details>
+
 {#if told}<p class="note bad" role="alert">{told}</p>{/if}
-{#if pages.busy}<p class="note" role="status">ဓာတ်ပုံကို ဖတ်နေသည်…</p>{/if}
+{#if pages.busy}<p class="note" role="status">{pages.photo ? 'ဓာတ်ပုံကို ဖတ်နေသည်…' : 'ရှာနေသည်…'}</p>{/if}
 {#if pages.photo}
   <details class="page" open={!pages.orders}>
     <summary>မူရင်း ဓာတ်ပုံ</summary>
@@ -116,7 +128,7 @@
 
     {#each order.lines as line (line.key)}
       <div class={{ line: true, asks: !ready(line), out: !line.kept }}>
-        <small class="read">{line.read.text} — {line.read.qty ?? '?'} {line.read.unit ?? ''}{line.read.available ? ` (${count(line.read.available)} ရှိ)` : ''}</small>
+        <small class="read">{line.read.text || '?'} — {line.read.qty ?? '?'} {line.read.unit ?? ''}{line.read.available ? ` (${count(line.read.available)} ရှိ)` : ''}</small>
         {#if line.kept}
           <button class="what" disabled={order.state !== 'open'} onclick={() => search(order, line)}>
             {#if line.parts.length}<span>{line.parts.map(({ name, qty }) => `${name} × ${count(qty)}`).join('၊ ')}</span>{:else if line.product}<span>{line.product.name}</span><small>{line.product.code} · {unit(line)}</small>{:else}<span class="bad">{WHY[line.doubt ?? 'product']}</span>{/if}
