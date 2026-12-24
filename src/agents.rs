@@ -379,7 +379,8 @@ fn tools(agent: &Agent) -> Vec<Value> {
         tools.push(tool(
             "list_vouchers",
             "Vouchers between two dates, the newest first, up to 100. `left_out` says how many \
-             did not fit: go on with `before_id`.",
+             did not fit: go on with `before_id`. A sale with `old_debt` is a debt from before \
+             this system. It is not in any total.",
             true,
             &["kind"],
             json!({

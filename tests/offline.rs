@@ -580,7 +580,7 @@ async fn a_wrong_clock_neither_moves_a_sale_nor_stops_it() {
     let pass = t.pass(CLERK).await;
     t.days_ago(&pass, 2);
     let given = t.number("SELECT MAX(created_at) FROM offline_passes");
-    let days = "SELECT COUNT(DISTINCT business_date) FROM sales";
+    let days = "SELECT COUNT(DISTINCT business_date) FROM sales WHERE NOT old_debt";
     for (place, told) in [
         (1, 0),
         (2, given - 60),

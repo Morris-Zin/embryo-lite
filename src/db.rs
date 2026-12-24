@@ -33,7 +33,7 @@ use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::unflushed::Unflushed;
 
-pub const SCHEMA_VERSION: i64 = 15;
+pub const SCHEMA_VERSION: i64 = 16;
 
 /// Vouchers saved at the same time. More would only wait for the same disk.
 const WRITERS: usize = 8;
@@ -1166,6 +1166,12 @@ pub mod lock {
     /// wait for it.
     pub fn customer(db: &Connection, id: i64) -> Result<()> {
         row(db, "customers", id)
+    }
+
+    /// The same for several.
+    pub fn customers(db: &Connection, ids: &[i64]) -> Result<()> {
+        let sql = "SELECT 1 FROM customers WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE";
+        db.query(sql, params![ids], |_| Ok(())).map(drop)
     }
 
     /// One purchase at a time is undone for each of these products, because undoing writes down
