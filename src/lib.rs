@@ -34,6 +34,7 @@ mod reports;
 mod rights;
 mod sales;
 pub mod serve;
+pub mod standby;
 mod stock;
 mod stock_checks;
 mod suppliers;
@@ -44,14 +45,22 @@ mod voids;
 mod vouchers;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
-use axum::extract::DefaultBodyLimit;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::middleware::{from_fn, map_response};
+use axum::response::IntoResponse;
 use axum::routing::{get, post, put};
 use tokio::sync::Semaphore;
+use tokio::time::timeout;
+
+use crate::error::ApiResult;
 
 pub use error::ApiError;
+
+/// A server that needs longer than this to say that it is there cannot serve anyone.
+const HEALTH: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 pub struct App {
@@ -109,6 +118,11 @@ impl App {
     }
 }
 
+/// What an app can rely on. Goes up by one with every change of a request or an answer that a newer
+/// app needs. An app only updates itself once the server in use offers what it needs. Apps that are
+/// older than the server must go on working, so what they send and read stays.
+pub const API: u32 = 1;
+
 pub fn router(app: App) -> Router {
     let shops = everything(app.clone());
     // Tools ask the same routes as the apps do, so they meet the same rules.
@@ -139,7 +153,7 @@ pub fn router(app: App) -> Router {
 
 fn everything(app: App) -> Router {
     Router::new()
-        .route("/health", get(async || "ok"))
+        .route("/health", get(health))
         .merge(accounts())
         .merge(assistants())
         .merge(masters())
@@ -156,6 +170,18 @@ fn everything(app: App) -> Router {
         .layer(DefaultBodyLimit::max(serve::MAX_BODY))
         .layer(map_response(error::always_json))
         .with_state(app)
+}
+
+/// Says whether this server can serve the shops, and in which reign. If two servers say so,
+/// the one with the higher number is right, and the other has not noticed yet.
+async fn health(State(app): State<App>) -> ApiResult<impl IntoResponse> {
+    match timeout(HEALTH, app.db.look_up(|db| Ok(db::reign(db)?))).await {
+        Ok(reign) => {
+            let headers = [("reign", reign?.to_string()), ("api", API.to_string())];
+            Ok((headers, "ok"))
+        }
+        Err(_) => Err(ApiError::busy()),
+    }
 }
 
 fn accounts() -> Router<App> {

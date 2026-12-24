@@ -2,7 +2,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::{env, io};
 
-use embryo_lite::{App, admin, ops, router, serve};
+use embryo_lite::{App, admin, ops, router, serve, standby};
 
 const DATABASE: &str = "postgresql://embryo@localhost/embryo";
 const USAGE: &str = "usage:
@@ -45,14 +45,7 @@ async fn run() -> Result<(), String> {
         .collect::<Vec<_>>()
         .as_slice()
     {
-        ["serve"] => {
-            let app = App::open_existing(&address)?;
-            start(match env::var("EMBRYO_URL") {
-                Ok(url) => app.found_at(&url),
-                Err(_) => app,
-            })
-            .await
-        }
+        ["serve"] => start(&address).await,
         ["create-owner", username] => admin::create_owner(
             &App::open(&address)?.for_job(&address),
             username,
@@ -103,14 +96,30 @@ async fn import(address: &str, kind: &str, shop: Option<&str>, file: &str) -> Re
     Ok(())
 }
 
-async fn start(app: App) -> Result<(), String> {
+async fn start(database: &str) -> Result<(), String> {
+    let reign = tokio::select! {
+        reign = standby::wait_to_serve(database) => reign?,
+        () = stop_signal() => return Ok(()),
+    };
+    let mut app = App::open_existing(database)?;
+    if let Ok(url) = env::var("EMBRYO_URL") {
+        app = app.found_at(&url);
+    }
     let address = env::var("EMBRYO_BIND").unwrap_or_else(|_| "127.0.0.1:8088".to_owned());
     let listener = tokio::net::TcpListener::bind(&address)
         .await
         .map_err(|error| format!("cannot listen on {address}: {error}"))?;
     let bound = listener.local_addr().map_err(|error| error.to_string())?;
     println!("listening on {bound}");
-    serve::serve(listener, router(app), stop_signal()).await;
+    let stop = async {
+        tokio::select! {
+            () = stop_signal() => {}
+            () = standby::reign_ended(database, reign) => {
+                println!("another server has taken over, so this one starts again");
+            }
+        }
+    };
+    serve::serve(listener, router(app), stop).await;
     Ok(())
 }
 

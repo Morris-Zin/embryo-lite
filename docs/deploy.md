@@ -53,7 +53,7 @@ A nightly backup can lose a day of vouchers if the disk fails. To lose only minu
 
 ### A second place
 
-A lost server takes its own backups with it. [rclone](https://rclone.org) can copy each new backup to cloud storage such as Backblaze B2, Cloudflare R2 or Google Drive.
+A lost server takes its own backups with it. To go on selling when a server is lost, add [a second server that takes over](standby.md). It does not replace this second place. [rclone](https://rclone.org) can copy each new backup to cloud storage such as Backblaze B2, Cloudflare R2 or Google Drive.
 
 1. Install it with `apt install rclone`.
 2. Run `sudo -u embryo rclone --config /var/lib/embryo/rclone.conf config`. Add your storage, then add a second remote of type `crypt` on top of it, named `offsite`. Everything is then encrypted before it leaves the server.
