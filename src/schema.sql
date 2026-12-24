@@ -92,7 +92,10 @@ CREATE TABLE products (
     base_units INTEGER NOT NULL DEFAULT 1 CHECK (base_units BETWEEN 1 AND 10000),
     -- The newest stock movement when this code was last linked. Purchases before it cannot be
     -- voided any more, because their goods became pieces.
-    linked_after_move INTEGER NOT NULL DEFAULT 0
+    linked_after_move INTEGER NOT NULL DEFAULT 0,
+    -- Grows with every change to a product. The newest one tells whether the names held in
+    -- memory are still right.
+    revision INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE INDEX products_base ON products(base_product_id) WHERE base_product_id IS NOT NULL;
 
@@ -102,6 +105,14 @@ CREATE TABLE prices (
     price_cents INTEGER NOT NULL CHECK (price_cents > 0),
     PRIMARY KEY (product_id, level)
 ) STRICT, WITHOUT ROWID;
+
+CREATE INDEX products_revision ON products(revision);
+CREATE TRIGGER product_added AFTER INSERT ON products BEGIN
+    UPDATE products SET revision = (SELECT MAX(revision) + 1 FROM products) WHERE id = NEW.id;
+END;
+CREATE TRIGGER product_changed AFTER UPDATE ON products WHEN NEW.revision = OLD.revision BEGIN
+    UPDATE products SET revision = (SELECT MAX(revision) + 1 FROM products) WHERE id = NEW.id;
+END;
 
 CREATE TABLE price_changes (
     id INTEGER PRIMARY KEY,
@@ -173,7 +184,8 @@ CREATE TABLE sales (
     CHECK (paid_cents BETWEEN 0 AND total_cents - returned_cents)
 ) STRICT;
 CREATE INDEX sales_shop_date ON sales(shop_id, business_date);
-CREATE INDEX sales_unpaid ON sales(customer_id, shop_id) WHERE paid_cents < total_cents - returned_cents;
+CREATE INDEX sales_unpaid ON sales(customer_id, shop_id, business_date, total_cents, returned_cents, paid_cents)
+    WHERE paid_cents < total_cents - returned_cents;
 
 CREATE TABLE sale_lines (
     id INTEGER PRIMARY KEY,
@@ -383,3 +395,73 @@ CREATE TABLE parked (
     body TEXT NOT NULL
 ) STRICT;
 CREATE INDEX parked_owner ON parked(user_id, shop_id, kind);
+
+-- What reports add up, for each shop and day. Only the triggers below write here, so no
+-- voucher can forget to. `check` compares it with the vouchers.
+CREATE TABLE day_totals (
+    shop_id INTEGER NOT NULL REFERENCES shops(id),
+    business_date TEXT NOT NULL,
+    vouchers INTEGER NOT NULL DEFAULT 0,
+    sales_cents INTEGER NOT NULL DEFAULT 0,
+    -- Still owed on that day's sales.
+    due_cents INTEGER NOT NULL DEFAULT 0,
+    returns_cents INTEGER NOT NULL DEFAULT 0,
+    refunds_cents INTEGER NOT NULL DEFAULT 0,
+    receipts_cents INTEGER NOT NULL DEFAULT 0,
+    expenses_cents INTEGER NOT NULL DEFAULT 0,
+    -- Stock value that left with sales, minus what came back with returns.
+    goods_cost_cents INTEGER NOT NULL DEFAULT 0,
+    counts_cents INTEGER NOT NULL DEFAULT 0,
+    corrections_cents INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (shop_id, business_date)
+) STRICT, WITHOUT ROWID;
+CREATE TRIGGER sale_added AFTER INSERT ON sales BEGIN
+    INSERT INTO day_totals (shop_id, business_date, vouchers, sales_cents, due_cents)
+    VALUES (NEW.shop_id, NEW.business_date, 1, NEW.total_cents,
+            NEW.total_cents - NEW.returned_cents - NEW.paid_cents)
+    ON CONFLICT DO UPDATE SET vouchers = vouchers + excluded.vouchers,
+        sales_cents = sales_cents + excluded.sales_cents,
+        due_cents = due_cents + excluded.due_cents;
+END;
+CREATE TRIGGER sale_owes AFTER UPDATE OF total_cents, returned_cents, paid_cents ON sales BEGIN
+    UPDATE day_totals SET
+        sales_cents = sales_cents + NEW.total_cents - OLD.total_cents,
+        due_cents = due_cents + (NEW.total_cents - NEW.returned_cents - NEW.paid_cents)
+                              - (OLD.total_cents - OLD.returned_cents - OLD.paid_cents)
+    WHERE shop_id = NEW.shop_id AND business_date = NEW.business_date;
+END;
+CREATE TRIGGER return_added AFTER INSERT ON sale_returns BEGIN
+    INSERT INTO day_totals (shop_id, business_date, returns_cents, refunds_cents)
+    VALUES (NEW.shop_id, NEW.business_date, NEW.total_cents, NEW.refund_cents)
+    ON CONFLICT DO UPDATE SET returns_cents = returns_cents + excluded.returns_cents,
+        refunds_cents = refunds_cents + excluded.refunds_cents;
+END;
+CREATE TRIGGER receipt_added AFTER INSERT ON receipts BEGIN
+    INSERT INTO day_totals (shop_id, business_date, receipts_cents)
+    VALUES (NEW.shop_id, NEW.business_date, NEW.amount_cents)
+    ON CONFLICT DO UPDATE SET receipts_cents = receipts_cents + excluded.receipts_cents;
+END;
+CREATE TRIGGER receipt_voided AFTER UPDATE OF voided ON receipts WHEN NEW.voided <> OLD.voided BEGIN
+    UPDATE day_totals SET receipts_cents = receipts_cents + (OLD.voided - NEW.voided) * NEW.amount_cents
+    WHERE shop_id = NEW.shop_id AND business_date = NEW.business_date;
+END;
+CREATE TRIGGER expense_added AFTER INSERT ON expenses BEGIN
+    INSERT INTO day_totals (shop_id, business_date, expenses_cents)
+    VALUES (NEW.shop_id, NEW.business_date, NEW.amount_cents)
+    ON CONFLICT DO UPDATE SET expenses_cents = expenses_cents + excluded.expenses_cents;
+END;
+CREATE TRIGGER expense_voided AFTER UPDATE OF voided ON expenses WHEN NEW.voided <> OLD.voided BEGIN
+    UPDATE day_totals SET expenses_cents = expenses_cents + (OLD.voided - NEW.voided) * NEW.amount_cents
+    WHERE shop_id = NEW.shop_id AND business_date = NEW.business_date;
+END;
+CREATE TRIGGER stock_value_moved AFTER INSERT ON stock_moves
+WHEN NEW.kind IN ('sale', 'return', 'count', 'correction') BEGIN
+    INSERT INTO day_totals (shop_id, business_date, goods_cost_cents, counts_cents, corrections_cents)
+    VALUES (NEW.shop_id, NEW.business_date,
+            CASE WHEN NEW.kind IN ('sale', 'return') THEN -NEW.value_cents ELSE 0 END,
+            CASE NEW.kind WHEN 'count' THEN NEW.value_cents ELSE 0 END,
+            CASE NEW.kind WHEN 'correction' THEN NEW.value_cents ELSE 0 END)
+    ON CONFLICT DO UPDATE SET goods_cost_cents = goods_cost_cents + excluded.goods_cost_cents,
+        counts_cents = counts_cents + excluded.counts_cents,
+        corrections_cents = corrections_cents + excluded.corrections_cents;
+END;

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use rusqlite::{Connection, OptionalExtension, Params, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, Params, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -19,6 +19,9 @@ use crate::rights::Right;
 use crate::text;
 use crate::transfers;
 use crate::vouchers::{parse, require_all};
+
+/// The most products one search returns.
+const SHOWN: usize = 30;
 
 /// Price level (1 to 5) to price in cents. Levels left out stay as they are.
 /// Zero or `null` removes that level, so an empty price can never sell goods for free.
@@ -319,6 +322,7 @@ pub async fn search(
     session: Session,
     Query(query): Query<Search>,
 ) -> ApiResult<Json<Value>> {
+    let catalog = app.catalog.clone();
     app.db
         .read(move |db| {
             // A scanned product that is off sale is shown as such, never swapped for a similar one.
@@ -326,13 +330,12 @@ pub async fn search(
             let exact = !found.is_empty();
             if !exact {
                 // People who maintain products must be able to find the ones that are off sale.
-                let shown = if session.may(Right::ChangePrices) {
-                    ""
-                } else {
-                    " AND active = 1"
-                };
-                let (clause, words) = text::contains_all(&query.q);
-                found = list(db, &(clause + shown), params_from_iter(words))?;
+                let words: Vec<String> = text::words(&query.q).into_iter().take(8).collect();
+                let ids = catalog.find(db, &words, session.may(Right::ChangePrices), SHOWN)?;
+                found.reserve(ids.len());
+                for id in ids {
+                    found.append(&mut list(db, "id = ?1", [id])?);
+                }
             }
             for product in &mut found {
                 product["exact"] = json!(exact);
@@ -370,7 +373,7 @@ fn list(db: &Connection, clause: &str, args: impl Params) -> ApiResult<Vec<Value
     let sql = format!(
         "SELECT id, code, barcode, name, brand, product_group, subgroup, sale_unit,
                 purchase_unit, units_per_purchase_unit, active
-         FROM products WHERE {clause} ORDER BY name, id LIMIT 30"
+         FROM products WHERE {clause} ORDER BY name, id LIMIT {SHOWN}"
     );
     let rows = db
         .prepare_cached(&sql)?

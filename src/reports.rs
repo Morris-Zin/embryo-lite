@@ -1,7 +1,7 @@
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -75,36 +75,49 @@ fn report_shop(session: &Session, named: Option<i64>) -> ApiResult<Option<i64>> 
     }
 }
 
-const VALID_AMOUNT: &str = "CASE WHEN voided THEN 0 ELSE amount_cents END";
-
-/// Adds up `column` for one shop between two dates, both included.
-fn total(
-    db: &Connection,
-    table: &str,
-    column: &str,
-    shop: i64,
-    from: &str,
-    to: &str,
-) -> ApiResult<i64> {
-    let sql = format!(
-        "SELECT COALESCE(SUM({column}), 0) FROM {table}
-         WHERE shop_id = ?1 AND business_date BETWEEN ?2 AND ?3"
-    );
-    Ok(db
-        .prepare_cached(&sql)?
-        .query_row(params![shop, from, to], |row| row.get(0))?)
+/// One shop's totals over some days, from the table that every voucher keeps up to date.
+#[derive(Default)]
+struct Totals {
+    vouchers: i64,
+    sales: i64,
+    due: i64,
+    returns: i64,
+    refunds: i64,
+    receipts: i64,
+    expenses: i64,
+    goods_cost: i64,
+    counts: i64,
+    corrections: i64,
 }
 
-/// Stock value gained or lost by one kind of movement. `kind` is written into the
-/// query so that its own small index is used.
-fn moved(db: &Connection, kind: &str, shop: i64, from: &str, to: &str) -> ApiResult<i64> {
-    let sql = format!(
-        "SELECT COALESCE(SUM(value_cents), 0) FROM stock_moves
-         WHERE kind = '{kind}' AND shop_id = ?1 AND business_date BETWEEN ?2 AND ?3"
-    );
-    Ok(db
-        .prepare_cached(&sql)?
-        .query_row(params![shop, from, to], |row| row.get(0))?)
+impl Totals {
+    /// Both dates are included.
+    fn between(db: &Connection, shop: i64, from: &str, to: &str) -> ApiResult<Self> {
+        Ok(db
+            .prepare_cached(
+                "SELECT SUM(vouchers), SUM(sales_cents), SUM(due_cents), SUM(returns_cents),
+                        SUM(refunds_cents), SUM(receipts_cents), SUM(expenses_cents),
+                        SUM(goods_cost_cents), SUM(counts_cents), SUM(corrections_cents)
+                 FROM day_totals WHERE shop_id = ?1 AND business_date BETWEEN ?2 AND ?3
+                 HAVING COUNT(*) > 0",
+            )?
+            .query_row(params![shop, from, to], |row| {
+                Ok(Self {
+                    vouchers: row.get(0)?,
+                    sales: row.get(1)?,
+                    due: row.get(2)?,
+                    returns: row.get(3)?,
+                    refunds: row.get(4)?,
+                    receipts: row.get(5)?,
+                    expenses: row.get(6)?,
+                    goods_cost: row.get(7)?,
+                    counts: row.get(8)?,
+                    corrections: row.get(9)?,
+                })
+            })
+            .optional()?
+            .unwrap_or_default())
+    }
 }
 
 /// Today for one shop. Sales and money received are separate: credit sales add to the
@@ -119,23 +132,19 @@ pub async fn today(
             session.require(Right::SeeTotals)?;
             let shop = session.readable_shop(choice.shop_id)?;
             let day = clock::text(clock::today());
-            let sum = |table, column| total(db, table, column, shop, &day, &day);
-            let sales = sum("sales", "total_cents")?;
-            let returns = sum("sale_returns", "total_cents")?;
-            let received = sum("receipts", VALID_AMOUNT)?;
-            let refunded = sum("sale_returns", "refund_cents")?;
+            let t = Totals::between(db, shop, &day, &day)?;
             Ok(Json(json!({
                 "date": day,
                 "shop_id": shop,
-                "vouchers": sum("sales", "1")?,
-                "sales_cents": sales,
-                "returns_cents": returns,
-                "net_sales_cents": sales - returns,
-                "received_cents": received,
-                "refunded_cents": refunded,
-                "net_received_cents": received - refunded,
-                "due_from_today_cents": sum("sales", "total_cents - returned_cents - paid_cents")?,
-                "expenses_cents": sum("expenses", VALID_AMOUNT)?,
+                "vouchers": t.vouchers,
+                "sales_cents": t.sales,
+                "returns_cents": t.returns,
+                "net_sales_cents": t.sales - t.returns,
+                "received_cents": t.receipts,
+                "refunded_cents": t.refunds,
+                "net_received_cents": t.receipts - t.refunds,
+                "due_from_today_cents": t.due,
+                "expenses_cents": t.expenses,
             })))
         })
         .await
@@ -160,26 +169,20 @@ pub async fn profit(
                 .collect::<Result<_, _>>()?;
             let mut rows = Vec::with_capacity(shops.len());
             for (shop, name) in shops {
-                let sum = |table, column| total(db, table, column, shop, &from, &to);
-                let net_sales = sum("sales", "total_cents")? - sum("sale_returns", "total_cents")?;
-                let cost = sum(
-                    "sales",
-                    "(SELECT SUM(cost_cents) FROM sale_lines WHERE sale_id = sales.id)",
-                )? - sum("sale_returns", "cost_cents")?;
-                let expenses = sum("expenses", VALID_AMOUNT)?;
-                let count_changes = moved(db, "count", shop, &from, &to)?;
-                let corrections = moved(db, "correction", shop, &from, &to)?;
+                let t = Totals::between(db, shop, &from, &to)?;
+                let net_sales = t.sales - t.returns;
+                let gross = net_sales - t.goods_cost;
                 rows.push(json!({
                     "shop_id": shop,
                     "shop": name,
                     "net_sales_cents": net_sales,
-                    "cost_of_goods_cents": cost,
-                    "gross_profit_cents": net_sales - cost,
-                    "expenses_cents": expenses,
-                    "stock_count_changes_cents": count_changes,
-                    "cost_corrections_cents": corrections,
-                    "net_profit_cents": net_sales - cost - expenses + count_changes + corrections,
-                    "net_received_cents": sum("receipts", VALID_AMOUNT)? - sum("sale_returns", "refund_cents")?,
+                    "cost_of_goods_cents": t.goods_cost,
+                    "gross_profit_cents": gross,
+                    "expenses_cents": t.expenses,
+                    "stock_count_changes_cents": t.counts,
+                    "cost_corrections_cents": t.corrections,
+                    "net_profit_cents": gross - t.expenses + t.counts + t.corrections,
+                    "net_received_cents": t.receipts - t.refunds,
                 }));
             }
             Ok(Json(json!({ "from": from, "to": to, "shops": rows })))
@@ -195,12 +198,18 @@ pub async fn debts(State(app): State<App>, session: Session) -> ApiResult<Json<V
         .read(move |db| {
             let rows: Vec<Value> = db
                 .prepare_cached(
+                    // Added up first, so each customer's name is read once.
                     "SELECT s.customer_id, c.name AS customer, c.phone, s.shop_id, h.name AS shop,
-                            COUNT(*) AS vouchers, MIN(s.business_date) AS oldest,
-                            SUM(s.total_cents - s.returned_cents - s.paid_cents) AS due_cents
-                     FROM sales s JOIN customers c ON c.id = s.customer_id JOIN shops h ON h.id = s.shop_id
-                     WHERE s.paid_cents < s.total_cents - s.returned_cents AND (?1 IS NULL OR s.shop_id = ?1)
-                     GROUP BY s.customer_id, s.shop_id ORDER BY due_cents DESC",
+                            s.vouchers, s.oldest, s.due_cents
+                     FROM (SELECT customer_id, shop_id, COUNT(*) AS vouchers,
+                                  MIN(business_date) AS oldest,
+                                  SUM(total_cents - returned_cents - paid_cents) AS due_cents
+                           FROM sales INDEXED BY sales_unpaid
+                           WHERE paid_cents < total_cents - returned_cents
+                              AND (?1 IS NULL OR shop_id = ?1)
+                           GROUP BY customer_id, shop_id) s
+                     JOIN customers c ON c.id = s.customer_id JOIN shops h ON h.id = s.shop_id
+                     ORDER BY s.due_cents DESC, s.customer_id, s.shop_id",
                 )?
                 .query_map([only], object)?
                 .collect::<Result<_, _>>()?;

@@ -484,6 +484,41 @@ const CHECKS: &[(&str, &str)] = &[
              WHEN 'transfer' THEN NOT EXISTS (SELECT 1 FROM transfers WHERE id = m.ref_id)
              ELSE 0 END",
     ),
+    (
+        "daily totals do not match the vouchers",
+        "SELECT COUNT(*) FROM (SELECT 1 FROM (
+                 SELECT shop_id, business_date, 1 AS vouchers, total_cents AS sales_cents,
+                            total_cents - returned_cents - paid_cents AS due_cents, 0 AS returns_cents,
+                            0 AS refunds_cents, 0 AS receipts_cents, 0 AS expenses_cents, 0 AS goods_cost_cents,
+                            0 AS counts_cents, 0 AS corrections_cents
+                     FROM sales
+                     UNION ALL
+                 SELECT shop_id, business_date, 0, 0, 0, total_cents, refund_cents, 0, 0, 0, 0, 0
+                     FROM sale_returns
+                     UNION ALL
+                 SELECT shop_id, business_date, 0, 0, 0, 0, 0, amount_cents * (1 - voided), 0, 0, 0, 0
+                     FROM receipts
+                     UNION ALL
+                 SELECT shop_id, business_date, 0, 0, 0, 0, 0, 0, amount_cents * (1 - voided), 0, 0, 0
+                     FROM expenses
+                     UNION ALL
+                 SELECT shop_id, business_date, 0, 0, 0, 0, 0, 0, 0,
+                            CASE WHEN kind IN ('sale', 'return') THEN -value_cents ELSE 0 END,
+                            CASE kind WHEN 'count' THEN value_cents ELSE 0 END,
+                            CASE kind WHEN 'correction' THEN value_cents ELSE 0 END
+                     FROM stock_moves
+                     WHERE kind IN ('sale', 'return', 'count', 'correction')
+                 UNION ALL
+                 SELECT shop_id, business_date, -vouchers, -sales_cents, -due_cents, -returns_cents,
+                        -refunds_cents, -receipts_cents, -expenses_cents, -goods_cost_cents,
+                        -counts_cents, -corrections_cents
+                 FROM day_totals
+             ) GROUP BY shop_id, business_date
+             HAVING SUM(vouchers) <> 0 OR SUM(sales_cents) <> 0 OR SUM(due_cents) <> 0
+                 OR SUM(returns_cents) <> 0 OR SUM(refunds_cents) <> 0 OR SUM(receipts_cents) <> 0
+                 OR SUM(expenses_cents) <> 0 OR SUM(goods_cost_cents) <> 0
+                 OR SUM(counts_cents) <> 0 OR SUM(corrections_cents) <> 0)",
+    ),
 ];
 
 fn problems(db: &Connection) -> rusqlite::Result<Vec<String>> {

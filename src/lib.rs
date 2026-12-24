@@ -1,5 +1,6 @@
 pub mod admin;
 mod auth;
+mod catalog;
 mod clock;
 mod costs;
 mod db;
@@ -35,6 +36,7 @@ pub use error::ApiError;
 #[derive(Clone)]
 pub struct App {
     db: db::Db,
+    catalog: Arc<catalog::Catalog>,
     password_turn: Arc<Semaphore>,
     guesses: Arc<guesses::Guesses>,
     lookups: Arc<guesses::Lookups>,
@@ -57,6 +59,7 @@ impl App {
             auth::hash_password("no account has this").map_err(|error| error.code.to_owned())?;
         Ok(Self {
             db,
+            catalog: Arc::default(),
             password_turn: Arc::new(Semaphore::new(1)),
             guesses: Arc::default(),
             lookups: Arc::default(),
