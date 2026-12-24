@@ -29,6 +29,273 @@ use For::{AnyOf, Everyone, Owner, SignedIn, Staff};
 
 type Line = (&'static str, &'static str, For, &'static str, Value);
 
+/// The routes of the everyday work beside vouchers.
+fn work_routes() -> Vec<Line> {
+    let null = Value::Null;
+    let reason = json!({ "reason": "typed wrong" });
+    vec![
+        (
+            "GET",
+            "/box",
+            Staff(&["can_enter_expenses"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/people",
+            Staff(&["can_manage_people"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/people",
+            Owner,
+            "",
+            json!({ "name": "N", "shop_id": 2, "joined": "2026-01-01", "monthly_pay_cents": null, "active": true }),
+        ),
+        (
+            "PUT",
+            "/people/{id}",
+            Owner,
+            "/people/1",
+            json!({ "name": "N", "shop_id": 2, "joined": "2026-01-01", "monthly_pay_cents": null, "active": true }),
+        ),
+        (
+            "POST",
+            "/people/{id}/badge",
+            Staff(&["can_manage_people"]),
+            "/people/1/badge",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/people/{id}/attendance",
+            Staff(&["can_manage_people"]),
+            "/people/1/attendance",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/shops/{id}/hours",
+            Staff(&["can_manage_people"]),
+            "/shops/2/hours",
+            null.clone(),
+        ),
+        (
+            "PUT",
+            "/shops/{id}/hours",
+            Owner,
+            "/shops/2/hours",
+            json!({ "start": null, "end": null }),
+        ),
+        (
+            "GET",
+            "/attendance",
+            Staff(&["can_manage_people"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "PUT",
+            "/attendance",
+            Staff(&["can_manage_people"]),
+            "",
+            json!({ "person_id": 1, "date": "2026-01-01", "shop_id": 2, "came_at": null, "left_at": null, "reason": "ill" }),
+        ),
+        (
+            "POST",
+            "/attendance/scan",
+            Staff(&["can_record_attendance"]),
+            "",
+            json!({ "action": "come", "badge": "x" }),
+        ),
+        (
+            "GET",
+            "/attendance/waiting",
+            Staff(&["can_manage_people"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/attendance/absences",
+            Staff(&["can_manage_people"]),
+            "",
+            json!({ "absences": [] }),
+        ),
+        (
+            "GET",
+            "/attendance/summary",
+            Staff(&["can_manage_people"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/attendance/{id}/answer",
+            Staff(&["can_manage_people"]),
+            "/attendance/1/answer",
+            json!({ "allow": true }),
+        ),
+        (
+            "GET",
+            "/arrivals",
+            Staff(&["can_receive_goods"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/arrivals",
+            Staff(&["can_receive_goods"]),
+            "",
+            json!({ "supplier_name": "Someone" }),
+        ),
+        (
+            "PUT",
+            "/arrivals/{id}/purchase",
+            Staff(&["can_purchase"]),
+            "/arrivals/1/purchase",
+            json!({ "purchase_id": 1 }),
+        ),
+        (
+            "POST",
+            "/arrivals/{id}/cancel",
+            Staff(&["can_receive_goods"]),
+            "/arrivals/1/cancel",
+            reason.clone(),
+        ),
+        (
+            "GET",
+            "/owed-goods",
+            Staff(&["can_receive_goods"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/owed-goods",
+            Staff(&["can_receive_goods"]),
+            "",
+            json!({ "customer_id": 1, "note": "Chairs" }),
+        ),
+        (
+            "PUT",
+            "/owed-goods/{id}",
+            Staff(&["can_receive_goods"]),
+            "/owed-goods/1",
+            json!({ "note": "Chairs", "photo": null, "receipt_back": false }),
+        ),
+        (
+            "POST",
+            "/owed-goods/{id}/deliver",
+            Staff(&["can_receive_goods"]),
+            "/owed-goods/1/deliver",
+            json!({ "photo": null }),
+        ),
+        (
+            "POST",
+            "/owed-goods/{id}/cancel",
+            Staff(&["can_receive_goods"]),
+            "/owed-goods/1/cancel",
+            reason.clone(),
+        ),
+        (
+            "GET",
+            "/bank-accounts",
+            Staff(&["can_check_bank"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/bank-accounts",
+            Owner,
+            "",
+            json!({ "method_id": 2, "name": "Account", "since": "2026-01-01" }),
+        ),
+        (
+            "PUT",
+            "/bank-accounts/{id}",
+            Owner,
+            "/bank-accounts/1",
+            json!({ "name": "Account", "since": "2026-01-01", "until": null }),
+        ),
+        (
+            "GET",
+            "/bank-statements",
+            Staff(&["can_check_bank"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/bank-statements",
+            Staff(&["can_check_bank"]),
+            "",
+            json!({ "account_id": 1, "from_at": 0, "to_at": 1, "lines": [] }),
+        ),
+        (
+            "POST",
+            "/bank-statements/{id}/undo",
+            Owner,
+            "/bank-statements/1/undo",
+            reason.clone(),
+        ),
+        (
+            "GET",
+            "/bank-days",
+            Staff(&["can_check_bank"]),
+            "/bank-days?method_id=2",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/bank-day",
+            Staff(&["can_check_bank"]),
+            "/bank-day?method_id=2",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/receipts/{id}/likely-lines",
+            Staff(&["can_check_bank"]),
+            "/receipts/1/likely-lines",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/bank-matches",
+            Staff(&["can_check_bank"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/bank-matches",
+            Owner,
+            "",
+            json!({ "receipt_ids": [1], "line_ids": [], "reason": "seen" }),
+        ),
+        (
+            "POST",
+            "/bank-matches/find",
+            Staff(&["can_check_bank"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/bank-matches/{id}/undo",
+            Owner,
+            "/bank-matches/1/undo",
+            reason.clone(),
+        ),
+    ]
+}
+
 /// Every route, who may use it, and a request that is right in the shops of `World`.
 fn routes(world: &World) -> Vec<Line> {
     let ids = &world.ids;
@@ -586,7 +853,8 @@ fn is_refused(answer: &Answer) -> bool {
 #[tokio::test(flavor = "multi_thread")]
 async fn every_route_asks_for_its_rights_and_no_others() {
     let world = World::open().await;
-    let table = routes(&world);
+    let mut table = routes(&world);
+    table.extend(work_routes());
     let listed: BTreeSet<(String, String)> = table
         .iter()
         .map(|(method, path, ..)| ((*method).to_owned(), (*path).to_owned()))

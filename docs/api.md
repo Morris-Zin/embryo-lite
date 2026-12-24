@@ -456,7 +456,7 @@ People are everyone who works in the shops. Most have no account. They move betw
 | `GET /people` | Needs `can_manage_people`. Everyone in every shop. Only the owner gets `monthly_pay_cents` |
 | `POST /people` **key**, `PUT /people/{id}` | Owner. `name`, `shop_id`, `joined`, `monthly_pay_cents`, `active`. `PUT` needs all of them |
 | `POST /people/{id}/badge` | Needs `can_manage_people`. A new `badge`, to be printed as a QR code. It is told only once, and the old one stops working. Managers can do this for people who usually work in their shop |
-| `GET /shops/{id}/hours`, `PUT /shops/{id}/hours` | `start` and `end`, such as `08:00`, or both `null`. Only the owner changes them |
+| `GET /shops/{id}/hours`, `PUT /shops/{id}/hours` | `start` and `end`, such as `08:00`, or both `null`. Reading them needs `can_manage_people`. Only the owner changes them |
 | `POST /attendance/scan` **key** | Needs `can_record_attendance`. `action` is `come` or `leave`, with the scanned `badge`. Who has `can_manage_people` can send `person_id` instead |
 | `GET /attendance/waiting` | Needs `can_manage_people`, as all routes below. Who asked to leave. The owner sees every shop |
 | `POST /attendance/{id}/answer` | `allow`, `note` |
@@ -483,7 +483,7 @@ These routes need `can_receive_goods` and move no stock. Everyone in a shop sees
 | Route | Notes |
 |---|---|
 | `GET /arrivals`, `POST /arrivals` **key** | One of `supplier_id`, `supplier_name` and `transfer_id`, with `badge` of who brought them, `photo` and `note` |
-| `PUT /arrivals/{id}/purchase` | Needs `can_purchase`. `purchase_id` says which purchase it was entered as, and `null` takes that back |
+| `PUT /arrivals/{id}/purchase` | Needs `can_purchase` instead. `purchase_id` says which purchase it was entered as, and `null` takes that back |
 | `POST /arrivals/{id}/cancel` | `reason` |
 | `GET /owed-goods`, `POST /owed-goods` **key** | Goods a customer bought and still has to get: `customer_id`, `note`, `sale_id`, `photo` |
 | `PUT /owed-goods/{id}` | `note`, `photo` and `receipt_back`. After the delivery only `receipt_back` can change |
