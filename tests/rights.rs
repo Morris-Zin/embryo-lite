@@ -41,6 +41,45 @@ fn work_routes() -> Vec<Line> {
     let reason = json!({ "reason": "typed wrong" });
     vec![
         ("GET", "/agents", Owner, "", null.clone()),
+        // Who sees which photo is in tests/photos.rs.
+        (
+            "GET",
+            "/photos",
+            SignedIn,
+            "/photos?for=product&of=1",
+            null.clone(),
+        ),
+        ("POST", "/photos", SignedIn, "", null.clone()),
+        ("GET", "/photos/recent", SignedIn, "", null.clone()),
+        (
+            "GET",
+            "/photos/counts",
+            SignedIn,
+            "/photos/counts?for=product&of=1",
+            null.clone(),
+        ),
+        ("GET", "/photos/{id}", SignedIn, "/photos/72", null.clone()),
+        (
+            "GET",
+            "/photos/{id}/small",
+            SignedIn,
+            "/photos/72/small",
+            null.clone(),
+        ),
+        (
+            "PUT",
+            "/products/{id}/photos/{photo}/first",
+            Staff(&["can_change_prices"]),
+            "/products/1/photos/73/first",
+            null.clone(),
+        ),
+        (
+            "DELETE",
+            "/photos/{id}",
+            Staff(&["can_change_prices"]),
+            "/photos/72?for=product&of=1",
+            null.clone(),
+        ),
         (
             "POST",
             "/agents",
@@ -125,6 +164,13 @@ fn work_routes() -> Vec<Line> {
             null.clone(),
         ),
         (
+            "PUT",
+            "/people/{id}/badge",
+            Staff(&["can_manage_people"]),
+            "/people/1/badge",
+            json!({ "card": "a card from before, 1" }),
+        ),
+        (
             "GET",
             "/people/{id}/attendance",
             Staff(&["can_manage_people"]),
@@ -165,6 +211,48 @@ fn work_routes() -> Vec<Line> {
             Staff(&["can_record_attendance"]),
             "",
             json!({ "action": "come", "badge": "x" }),
+        ),
+        (
+            "POST",
+            "/attendance/look",
+            Staff(&["can_record_attendance"]),
+            "",
+            json!({ "badge": "x" }),
+        ),
+        (
+            "POST",
+            "/attendance/late",
+            Staff(&["can_record_attendance"]),
+            "",
+            json!({ "action": "come", "badge": "x", "at": 1, "clock_sure": true }),
+        ),
+        (
+            "GET",
+            "/attendance/late",
+            Staff(&["can_manage_people"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/attendance/late/{id}/answer",
+            Staff(&["can_manage_people"]),
+            "/attendance/late/1/answer",
+            json!({ "allow": false }),
+        ),
+        (
+            "GET",
+            "/attendance/today",
+            Staff(&["can_record_attendance"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/attendance/days",
+            Staff(&["can_manage_people"]),
+            "",
+            null.clone(),
         ),
         (
             "GET",
@@ -418,7 +506,7 @@ fn order_routes() -> Vec<Line> {
             "/orders/{id}",
             Staff(&["can_handle_orders"]),
             "/orders/1",
-            json!({ "destination": "Market", "note": "Pens", "photo": null, "urgent": true, "sale_id": null }),
+            json!({ "destination": "Market", "note": "Pens", "photo": null, "urgent": true, "sale_ids": [] }),
         ),
         (
             "POST",
@@ -446,6 +534,20 @@ fn order_routes() -> Vec<Line> {
             "/orders/{id}/collected",
             Staff(&["can_handle_orders"]),
             "/orders/1/collected",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/orders/{id}/settled",
+            Staff(&["can_handle_orders"]),
+            "/orders/1/settled",
+            json!({ "settled": true }),
+        ),
+        (
+            "GET",
+            "/customers/{id}/missed",
+            Staff(&["can_handle_orders"]),
+            "/customers/1/missed",
             null.clone(),
         ),
         (
@@ -516,6 +618,7 @@ fn routes(world: &World) -> Vec<Line> {
     let product_change = json!({ "code": "CUP", "barcode": null, "name": "Cup", "brand": null,
         "group": null, "subgroup": null, "sale_unit": "pcs", "purchase_unit": "pcs",
         "units_per_purchase_unit": 1, "photo_url": null, "active": true });
+    let raise = json!({ "all": true, "levels": [1], "add_cents": 100, "seen": "an old mark" });
     let shop = json!({ "code": "D", "name": "Shop D" });
     let shop_change = json!({ "code": "C", "name": "Shop C", "history_days": 4,
         "default_price_level": 1, "scan_asks_qty": true, "sell_without_stock": false,
@@ -620,18 +723,18 @@ fn routes(world: &World) -> Vec<Line> {
         ),
         ("GET", "/products/choices", SignedIn, "", null.clone()),
         (
-            "GET",
-            "/products/lately",
-            Staff(&["can_handle_orders"]),
-            "",
-            null.clone(),
-        ),
-        (
             "POST",
             "/products/likely",
             SignedIn,
             "",
             json!({ "texts": ["pen"], "most": 5 }),
+        ),
+        (
+            "GET",
+            "/products/lately",
+            Staff(&["can_handle_orders"]),
+            "",
+            null.clone(),
         ),
         (
             "GET",
@@ -660,6 +763,49 @@ fn routes(world: &World) -> Vec<Line> {
             Staff(&["can_change_prices"]),
             "/products/1/prices",
             json!({ "2": 901 }),
+        ),
+        (
+            "GET",
+            "/price-list",
+            Staff(&["can_change_prices"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/price-list/typed",
+            Staff(&["can_change_prices"]),
+            "",
+            json!({ "prices": [{ "product_id": 1, "level": 4, "seen_cents": null,
+                                 "price_cents": null }] }),
+        ),
+        (
+            "POST",
+            "/price-list/preview",
+            Staff(&["can_change_prices", "can_change_many_prices"]),
+            "",
+            raise.clone(),
+        ),
+        (
+            "POST",
+            "/price-list/changes",
+            Staff(&["can_change_prices", "can_change_many_prices"]),
+            "",
+            raise,
+        ),
+        (
+            "GET",
+            "/price-list/copies",
+            Staff(&["can_change_prices", "can_change_many_prices"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/price-list/copies",
+            Staff(&["can_change_prices", "can_change_many_prices"]),
+            "",
+            json!({ "name": "Before the new year" }),
         ),
         (
             "PUT",
@@ -776,6 +922,27 @@ fn routes(world: &World) -> Vec<Line> {
             "/customers/{id}/unpaid",
             Staff(&["can_collect_debts"]),
             "/customers/1/unpaid",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/customers/{id}/receipts",
+            Staff(&["can_collect_debts"]),
+            "/customers/1/receipts",
+            json!({ "amount_cents": 1 }),
+        ),
+        (
+            "GET",
+            "/customers/{id}/due",
+            Staff(&["can_take_returns"]),
+            "/customers/1/due",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/customers/{id}/products/{product}",
+            Staff(&["can_take_returns"]),
+            "/customers/1/products/1",
             null.clone(),
         ),
         (
@@ -1576,9 +1743,14 @@ fn questions() -> Vec<(&'static str, String, Value)> {
     ];
     let mut asked = Vec::new();
     for (method, route) in real_routes() {
-        // Looking for a sale by its number, and at what a customer owes, may show a little of
-        // what others sold. tests/api.rs checks how much, and that it is limited.
-        let limited = ["/sales/by-number/{number}", "/customers/{id}/unpaid"];
+        // Looking for a sale by its number, and at what a customer owes or bought, may show a
+        // little of what others sold. tests/api.rs checks how much, and that it is limited.
+        let limited = [
+            "/sales/by-number/{number}",
+            "/customers/{id}/unpaid",
+            "/customers/{id}/due",
+            "/customers/{id}/products/{product}",
+        ];
         if method != "GET" || limited.contains(&route.as_str()) {
             continue;
         }
@@ -1765,6 +1937,7 @@ const ONCE: &str = "once";
 const SAME: &str = "same";
 /// The code, name or phone number is taken after the first time.
 const UNIQUE: &str = "unique";
+const ONE_PHOTO: &str = "the same photo from the same person is kept once, see tests/photos.rs";
 const NEWEST: &str = "only the newest badge works, and the old one says so at the door";
 const REPLACED: &str =
     "allowing a person again replaces the first time, and a key nobody received can be ended";
@@ -1776,10 +1949,15 @@ const FINDS: &str = "the same search runs with every bank statement";
 /// Every changing route needs an `Idempotency-Key`, or it is here with what else keeps it safe.
 const WITHOUT_KEY: &[(&str, &str, &str)] = &[
     ("DELETE", "/parked/{id}", ONCE),
+    ("DELETE", "/photos/{id}", SAME),
+    ("POST", "/photos", ONE_PHOTO),
+    ("PUT", "/products/{id}/photos/{photo}/first", SAME),
     ("POST", "/agents", REPLACED),
     ("POST", "/agents/{id}/end", SAME),
     ("POST", "/arrivals/{id}/cancel", ONCE),
     ("POST", "/attendance/{id}/answer", ONCE),
+    ("POST", "/attendance/late/{id}/answer", ONCE),
+    ("POST", "/attendance/look", NO_RECORD),
     ("POST", "/authorize", NO_RECORD),
     ("POST", "/bank-matches/find", SAME),
     ("POST", "/bank-matches/{id}/undo", ONCE),
@@ -1794,11 +1972,14 @@ const WITHOUT_KEY: &[(&str, &str, &str)] = &[
     ("POST", "/offline-sales/{id}/seen", SAME),
     ("POST", "/orders/{id}/cancel", ONCE),
     ("POST", "/orders/{id}/collected", ONCE),
+    ("POST", "/orders/{id}/settled", SAME),
     ("POST", "/owed-goods/{id}/cancel", ONCE),
     ("POST", "/owed-goods/{id}/deliver", ONCE),
     ("POST", "/parties/{kind}", UNIQUE),
     ("POST", "/payment-methods", UNIQUE),
     ("POST", "/people/{id}/badge", NEWEST),
+    ("POST", "/price-list/preview", NO_RECORD),
+    ("POST", "/price-list/typed", SAME),
     ("POST", "/products", UNIQUE),
     ("POST", "/products/likely", NO_RECORD),
     ("POST", "/purchases/preview", NO_RECORD),
@@ -1818,6 +1999,7 @@ const WITHOUT_KEY: &[(&str, &str, &str)] = &[
     ("PUT", "/password", NO_RECORD),
     ("PUT", "/payment-methods/{id}", VERSION),
     ("PUT", "/people/{id}", VERSION),
+    ("PUT", "/people/{id}/badge", SAME),
     ("PUT", "/products/{id}", VERSION),
     ("PUT", "/products/{id}/link", SAME),
     ("PUT", "/products/{id}/prices", SAME),
@@ -1830,8 +2012,10 @@ const WITHOUT_KEY: &[(&str, &str, &str)] = &[
 /// tests/overlap.rs and tests/faults.rs try every changing route that `World::changes` has. The
 /// others are here, with the reason.
 const NOT_IN_THE_LAB: &[(&str, &str, &str)] = &[
+    ("POST", "/photos", ONE_PHOTO),
     ("POST", "/agents", ONE_ROW),
     ("POST", "/agents/{id}/end", ONE_ROW),
+    ("POST", "/attendance/look", NO_RECORD),
     ("POST", "/authorize", NO_RECORD),
     ("POST", "/mcp", DRAFTS),
     ("POST", "/token", NO_RECORD),
@@ -1842,6 +2026,8 @@ const NOT_IN_THE_LAB: &[(&str, &str, &str)] = &[
     ("POST", "/people", ONE_ROW),
     ("POST", "/parties/{kind}", ONE_ROW),
     ("POST", "/payment-methods", ONE_ROW),
+    ("POST", "/price-list/copies", ONE_ROW),
+    ("POST", "/price-list/preview", NO_RECORD),
     ("POST", "/products", ONE_ROW),
     ("POST", "/products/likely", NO_RECORD),
     ("POST", "/shops", ONE_ROW),

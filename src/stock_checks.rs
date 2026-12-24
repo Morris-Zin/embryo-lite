@@ -24,6 +24,7 @@ use crate::links;
 use crate::money;
 use crate::parties::{optional, required};
 use crate::people::scanned;
+use crate::photos::{self, Kind};
 use crate::rights::Right;
 use crate::sales::checked_date;
 use crate::stock::newest_moves;
@@ -51,6 +52,9 @@ struct NewCheck {
     #[serde(default)]
     note: String,
     photo: Option<String>,
+    /// Waiting photos that belong to it.
+    #[serde(default)]
+    photos: Vec<i64>,
 }
 
 pub async fn create(
@@ -66,7 +70,7 @@ pub async fn create(
     }
     // Sorted, so that two checks lock the same people in the same order.
     let badges: BTreeSet<String> = (input.badges.iter())
-        .map(|badge| auth::token_hash(badge))
+        .map(|badge| auth::badge_hash(badge))
         .collect();
     let note = optional(Some(&input.note), NOTE)?.unwrap_or_default();
     let photo = optional(input.photo.as_deref(), PHOTO)?;
@@ -101,6 +105,7 @@ pub async fn create(
                     photo
                 ],
             )?;
+            photos::attach(db, session, Kind::StockCheck, id, &input.photos)?;
             db.execute(
                 "INSERT INTO stock_check_people (check_id, person_id)
                  SELECT $1::BIGINT, person FROM UNNEST($2::BIGINT[]) person",

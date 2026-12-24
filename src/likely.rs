@@ -14,7 +14,11 @@ use unicode_normalization::UnicodeNormalization;
 const FULL: i32 = 1000;
 /// School books start with their grade, and kindergarten is 0.
 const HIGHEST_GRADE: u32 = 12;
+/// Longer texts are cut, because every word is compared with all goods.
+const MOST_LETTERS: usize = 200;
 const MOST_WORDS: usize = 12;
+/// The words that a short name can stand for.
+const MOST_MEANT: usize = 6;
 /// Bits in the number that `near` counts with.
 const LONGEST: usize = 64;
 /// So few goods are searched before another core has begun.
@@ -33,6 +37,7 @@ pub struct Goods {
     code: Box<str>,
 }
 
+#[derive(PartialEq)]
 enum Piece {
     Number(u32),
     English(String),
@@ -153,11 +158,22 @@ pub fn find(
     most: usize,
     order: impl Fn(usize, usize) -> Ordering,
 ) -> Vec<(usize, i32)> {
-    let asked: Vec<Asked> = words(typed)
+    let typed: String = typed.chars().take(MOST_LETTERS).collect();
+    let typed = typed.as_str();
+    let mut asked: Vec<Asked> = words(typed)
         .into_iter()
         .map(|word| Asked::new(word, short_names))
         .collect();
+    // Nobody types so many short names at once. Without this they would take long to compare.
+    let mut meant = 0;
+    for asked in &mut asked {
+        meant += asked.meaning.len();
+        if meant > MOST_WORDS {
+            asked.meaning.clear();
+        }
+    }
     let mut plain = crate::text::words(typed);
+    plain.truncate(MOST_WORDS);
     if plain.is_empty() {
         return Vec::new();
     }
@@ -272,7 +288,13 @@ fn small(number: usize) -> i32 {
 }
 
 fn words(typed: &str) -> Vec<Word> {
-    let mut pieces = pieces(typed);
+    let mut pieces: Vec<Piece> = Vec::new();
+    for piece in self::pieces(typed) {
+        // A number can come twice: as the grade and in the title.
+        if matches!(piece, Piece::Number(_)) || !pieces.contains(&piece) {
+            pieces.push(piece);
+        }
+    }
     pieces.truncate(MOST_WORDS);
     let several = pieces.len() > 1;
     let word = |(at, piece)| match piece {
@@ -315,6 +337,11 @@ impl Asked {
 /// Whether this can be a short name: one word in one kind of writing.
 pub fn is_one_word(text: &str) -> bool {
     matches!(&pieces(text)[..], [Piece::English(_) | Piece::Burmese(_)])
+}
+
+/// Whether a short name can stand for this.
+pub fn is_short_enough(means: &str) -> bool {
+    means.chars().count() <= MOST_LETTERS && pieces(means).len() <= MOST_MEANT
 }
 
 impl Burmese {
@@ -574,6 +601,23 @@ mod tests {
         assert!(codes("wxyz", &[("mth", "math")]).is_empty());
         assert!(is_one_word("rb") && is_one_word("တစ်"));
         assert!(!is_one_word("r b") && !is_one_word("5") && !is_one_word("rb5"));
+    }
+
+    #[test]
+    fn a_long_text_gives_few_words() {
+        let all: String = (b'a'..=b'z')
+            .map(|c| format!("{0}{0} ", c as char))
+            .collect();
+        assert_eq!(words(&all).len(), MOST_WORDS);
+        assert_eq!(words(&"rb ".repeat(500)).len(), 1);
+        // What comes after the first letters does not count, and nothing takes long.
+        let long = format!("rb math {}", "x".repeat(30_000));
+        assert_eq!(
+            codes(&long, &[]),
+            codes(&format!("rb math {}", "x".repeat(192)), &[])
+        );
+        assert!(is_short_enough("River Bend") && !is_short_enough("a b c d e f g"));
+        assert!(!is_short_enough(&"x".repeat(201)));
     }
 
     #[test]

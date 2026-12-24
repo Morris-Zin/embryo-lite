@@ -33,7 +33,7 @@ use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::unflushed::Unflushed;
 
-pub const SCHEMA_VERSION: i64 = 11;
+pub const SCHEMA_VERSION: i64 = 15;
 
 /// Vouchers saved at the same time. More would only wait for the same disk.
 const WRITERS: usize = 8;
@@ -43,6 +43,8 @@ const READERS: usize = 4;
 const LOOKUPS: usize = 2;
 /// And again, because a report can take long.
 const REPORTS: usize = 2;
+/// And again, because a page of photos asks for dozens at once.
+const PHOTOS: usize = 2;
 /// How long a request waits for a database that is not there.
 const RESTART: Duration = Duration::from_secs(5);
 /// How long a request waits for its turn.
@@ -190,7 +192,16 @@ macro_rules! sent_as_is {
         }
     )*};
 }
-sent_as_is!(i32, bool, [i64], [Option<i64>], [bool], [&str], [String]);
+sent_as_is!(
+    i32,
+    bool,
+    [u8],
+    [i64],
+    [Option<i64>],
+    [bool],
+    [&str],
+    [String]
+);
 
 impl Param for String {
     fn send(&self, ty: &Type, out: &mut BytesMut) -> std::result::Result<IsNull, BoxedError> {
@@ -323,11 +334,29 @@ impl Column for String {
     }
 }
 
+impl Column for serde_json::Value {
+    fn read(ty: &Type, bytes: &[u8]) -> std::result::Result<Self, BoxedError> {
+        match *ty {
+            Type::JSON => Ok(serde_json::from_slice(bytes)?),
+            _ => Err(format!("{ty} is not JSON").into()),
+        }
+    }
+}
+
 impl Column for Vec<i64> {
     fn read(ty: &Type, bytes: &[u8]) -> std::result::Result<Self, BoxedError> {
         match *ty {
             Type::INT8_ARRAY => Self::from_sql(ty, bytes),
             _ => Err(format!("{ty} is not a list of whole numbers").into()),
+        }
+    }
+}
+
+impl Column for Vec<u8> {
+    fn read(ty: &Type, bytes: &[u8]) -> std::result::Result<Self, BoxedError> {
+        match *ty {
+            Type::BYTEA => Ok(bytes.to_vec()),
+            _ => Err(format!("{ty} is not a file").into()),
         }
     }
 }
@@ -927,6 +956,7 @@ pub struct Db {
     readers: Arc<Pool>,
     lookups: Arc<Pool>,
     reports: Arc<Pool>,
+    photos: Arc<Pool>,
     /// One program at a time serves a database, so it knows of every voucher.
     unflushed: Arc<Unflushed>,
 }
@@ -953,6 +983,7 @@ impl Db {
             readers: Pool::new(&address, READERS, "-c statement_timeout=10s"),
             lookups: Pool::new(&address, LOOKUPS, "-c statement_timeout=10s"),
             reports: Pool::new(&address, REPORTS, "-c statement_timeout=60s"),
+            photos: Pool::new(&address, PHOTOS, "-c statement_timeout=10s"),
             unflushed: Arc::default(),
         }
     }
@@ -1007,6 +1038,16 @@ impl Db {
     {
         let look = move |connection: &Connection| connection.look(&work);
         self.run(&self.reports, look, |_| true).await
+    }
+
+    /// The same for a photo.
+    pub async fn photo<T, F>(&self, work: F) -> ApiResult<T>
+    where
+        T: Send + 'static,
+        F: Fn(&Connection) -> ApiResult<T> + Send + 'static,
+    {
+        let look = move |connection: &Connection| connection.look(&work);
+        self.run(&self.photos, look, |_| true).await
     }
 
     /// Runs `work` on a connection of `pool`. If `rests_on_others` says so, the answer waits
@@ -1093,6 +1134,15 @@ pub mod lock {
         exclusive(db, BANK)
     }
 
+    /// One change to the photos of a voucher at a time, so that they are counted right.
+    pub fn photos_of(db: &Connection, kind: &str, id: i64) -> Result<()> {
+        db.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, $2))",
+            super::params![kind, id],
+        )?;
+        Ok(())
+    }
+
     /// One program at a time creates the tables.
     pub fn tables(db: &Connection) -> Result<()> {
         exclusive(db, TABLES)
@@ -1109,6 +1159,13 @@ pub mod lock {
     pub fn suppliers(db: &Connection, ids: &[i64]) -> Result<()> {
         let sql = "SELECT 1 FROM suppliers WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE";
         db.query(sql, params![ids], |_| Ok(())).map(drop)
+    }
+
+    /// What a customer owes. Whoever changes any of it takes this first, because a payment or
+    /// goods that come back clear the oldest voucher, whichever that is. A new sale does not
+    /// wait for it.
+    pub fn customer(db: &Connection, id: i64) -> Result<()> {
+        row(db, "customers", id)
     }
 
     /// One purchase at a time is undone for each of these products, because undoing writes down

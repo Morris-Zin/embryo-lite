@@ -128,7 +128,7 @@ impl Shops {
              FROM purchase_returns"
                 .to_owned(),
             "SELECT 'owed', id, paid_cents, credited_cents, goods_cents FROM purchases".to_owned(),
-            "SELECT 'sale', id, shop_id, total_cents, returned_cents, paid_cents FROM sales"
+            "SELECT 'sale', id, shop_id, total_cents, paid_cents, credited_cents FROM sales"
                 .to_owned(),
             "SELECT 'purchase', id, shop_id, voided FROM purchases".to_owned(),
             "SELECT 'paid', shop_id, purchase_id, SUM(amount_cents) FROM supplier_payments
@@ -169,7 +169,7 @@ fn next(dice: &mut Dice, shops: &Shops) -> Ask {
         "SELECT sale_id FROM sale_lines WHERE id = {sale_line}"
     ));
     let transfer = choose("SELECT id FROM transfers");
-    let owing = choose("SELECT id FROM sales WHERE total_cents - returned_cents > paid_cents");
+    let owing = choose("SELECT id FROM sales WHERE total_cents > paid_cents + credited_cents");
     let payment = choose("SELECT id FROM supplier_payments WHERE NOT voided");
     let of = |table: &str, id: i64| {
         let shop = shops.ids(&format!("SELECT shop_id FROM {table} WHERE id = {id}"));

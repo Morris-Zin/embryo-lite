@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use crate::App;
 use crate::auth::Session;
-use crate::catalog::Catalog;
+use crate::catalog::{self, Catalog};
 use crate::clock;
 use crate::costs;
 use crate::error::{ApiError, ApiResult};
@@ -17,6 +17,7 @@ use crate::layers::{Cost, scale};
 use crate::links::{self, Holder};
 use crate::money;
 use crate::parties::{optional, required};
+use crate::photos;
 use crate::rights::Right;
 use crate::sales::MAX_LINES;
 use crate::stock;
@@ -184,7 +185,7 @@ fn check(input: NewProduct) -> ApiResult<(Details, Prices)> {
     let photo_url = optional(input.photo_url.as_deref(), 500)?;
     if photo_url
         .as_ref()
-        .is_some_and(|url| !url.starts_with("https://"))
+        .is_some_and(|url| !url.starts_with("https://") && !photos::is_address(url))
     {
         return Err(ApiError::invalid("invalid_photo_url"));
     }
@@ -377,6 +378,7 @@ pub async fn search(
     let catalog = app.catalog.clone();
     app.db
         .read(move |db| {
+            let mut names = names_for(&catalog, &session);
             let everywhere = match query.stock.as_deref() {
                 None => false,
                 Some("all") => true,
@@ -384,9 +386,9 @@ pub async fn search(
             };
             let mut found = match &query.ids {
                 Some(ids) => named(db, ids)?,
-                None if query.browses() => browse(db, &session, &query)?,
+                None if query.browses() => browse(db, &session, &query, SHOWN)?,
                 None => {
-                    let found = similar(db, &catalog, &session, &query.q, SHOWN)?;
+                    let found = similar(db, &mut names, &query.q, SHOWN)?;
                     found.into_iter().map(|(product, _)| product).collect()
                 }
             };
@@ -427,32 +429,55 @@ pub async fn likely(
     if asked.texts.len() > MOST_TEXTS || !(1..=10).contains(&asked.most) {
         return Err(ApiError::invalid("too_many_at_once"));
     }
+    let turn = (app.order_turn.clone().acquire_owned().await).map_err(ApiError::internal)?;
     let catalog = app.catalog.clone();
     app.db
         .read(move |db| {
+            let _turn = &turn;
+            let mut names = names_for(&catalog, &session);
             let mut lists = Vec::with_capacity(asked.texts.len());
+            // Each product once, although several lines can be like it.
+            let mut products: BTreeMap<i64, Value> = BTreeMap::new();
             for text in &asked.texts {
-                let mut found = Vec::new();
+                let mut likely = Vec::new();
                 if !text::words(text).is_empty() {
-                    for (mut product, points) in similar(db, &catalog, &session, text, asked.most)?
-                    {
-                        product["points"] = json!(points);
-                        found.push(product);
+                    for (product, points) in similar(db, &mut names, text, asked.most)? {
+                        likely.push((id_of(&product), product["exact"].clone(), points));
+                        products.insert(id_of(&product), product);
                     }
-                    complete(db, &session, &mut found)?;
                 }
-                lists.push(found);
+                lists.push(likely);
             }
+            let mut products: Vec<Value> = products.into_values().collect();
+            complete(db, &session, &mut products)?;
+            let products: HashMap<i64, Value> = (products
+                .into_iter()
+                .map(|product| (id_of(&product), product)))
+            .collect();
+            let shown = |(id, exact, points): &(i64, Value, i32)| {
+                let mut product = products[id].clone();
+                product["exact"] = exact.clone();
+                product["points"] = json!(points);
+                product
+            };
+            let lists: Vec<Vec<Value>> = (lists
+                .iter()
+                .map(|likely| likely.iter().map(shown).collect()))
+            .collect();
             Ok(Json(json!(lists)))
         })
         .await
 }
 
+/// People who maintain products must be able to find the ones that are off sale.
+fn names_for<'a>(catalog: &'a Catalog, session: &Session) -> catalog::Reader<'a> {
+    catalog.reader(session.may(Right::ChangePrices))
+}
+
 /// The likeliest products for what was typed, with their points.
 fn similar(
     db: &Connection,
-    catalog: &Catalog,
-    session: &Session,
+    names: &mut catalog::Reader,
     asked: &str,
     most: usize,
 ) -> ApiResult<Vec<(Value, i32)>> {
@@ -466,8 +491,7 @@ fn similar(
     let exact = !found.is_empty();
     let mut points = HashMap::new();
     if !exact {
-        // People who maintain products must be able to find the ones that are off sale.
-        let likely = catalog.find(db, asked, session.may(Right::ChangePrices), most)?;
+        let likely = names.find(db, asked, most)?;
         let ids: Vec<i64> = likely.iter().map(|(id, _)| *id).collect();
         found = in_order(db, &ids)?;
         points.extend(likely);
@@ -485,7 +509,12 @@ fn similar(
 }
 
 /// Products of a group or brand by name, after the one with the id `after_id`.
-fn browse(db: &Connection, session: &Session, query: &Search) -> ApiResult<Vec<Value>> {
+pub fn browse(
+    db: &Connection,
+    session: &Session,
+    query: &Search,
+    limit: usize,
+) -> ApiResult<Vec<Value>> {
     list(
         db,
         "($1::TEXT IS NULL OR product_group = $1) AND ($2::TEXT IS NULL OR subgroup = $2)
@@ -500,7 +529,7 @@ fn browse(db: &Connection, session: &Session, query: &Search) -> ApiResult<Vec<V
             query.after_id,
             text::words(&query.q)
         ],
-        SHOWN,
+        limit,
     )
 }
 
@@ -533,7 +562,7 @@ pub async fn choices(State(app): State<App>, _: Session) -> ApiResult<Json<Value
 }
 
 /// The products with these numbers, such as `1,2,3`, in the same order.
-fn named(db: &Connection, ids: &str) -> ApiResult<Vec<Value>> {
+pub fn named(db: &Connection, ids: &str) -> ApiResult<Vec<Value>> {
     let refused = || ApiError::invalid("invalid_ids");
     if ids.split(',').count() > MAX_LINES {
         return Err(refused());

@@ -48,7 +48,6 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `credit_needs_customer` | Money is due but no customer is named | |
 | `paid_more_than_due` | Also for payments to suppliers | `due_cents`, unless it is someone else's sale |
 | `returned_more_than_sold` | | `sale_line_id`, `returnable`, unless it is someone else's sale |
-| `customer_has_unpaid_sales` | A return without its sale, while money is owed | |
 | `cost_unknown` | A return without its sale, of goods that never had a cost | `product_id` |
 | `possible_duplicate` | The phone number is on file | The matching records |
 | `already_exists` | A code, barcode or name is taken | `product_id` and `name`, or `field` |
@@ -65,7 +64,6 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `code_linked_since` | A voided return to a supplier, or the purchase it names, is of a code that was linked since | `product_id` |
 | `goods_already_used` | A voided purchase's goods are gone, or their code was linked since | `product_id`, `on_hand`, `needed` |
 | `already_voided` | | |
-| `money_already_refunded` | A payment that is voided was already paid back in a return | |
 | `waiting_for_owner` | Staff counted the drawer wrong too often | |
 | `already_closed` | The day's cash is right or accepted | |
 | `day_changed` | The owner accepts a count that is no longer the newest, or the cash changed meanwhile | |
@@ -82,9 +80,17 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `goods_on_the_way` | A code to be linked is in an unfinished transfer | `product_id` |
 | `all_fields_required` | A change left fields out | `missing` |
 | `changed_since` | Someone else changed the record after it was read | `version` |
-| `stock_changed`, `due_changed`, `returned_changed`, `moved_since` | The stock, the debt or the goods are no longer as the person saw them, see [Saying what the person saw](#saying-what-the-person-saw) | What to send next |
+| `stock_changed`, `due_changed`, `returned_changed`, `refund_changed`, `moved_since` | The stock, the debt or the goods are no longer as the person saw them, see [Saying what the person saw](#saying-what-the-person-saw) | What to send next |
+| `invalid_photo` | Not a JPEG, damaged, or too many pixels | |
+| `unknown_photo` | See [Photos](#photos) | `photo_id` |
+| `too_many_photos` | One thing has 20 at most | |
+| `price_changed` | Somebody else changed a price before it was typed over | `product_id`, `level`, `seen_cents` |
+| `prices_changed` | Prices are no longer as the preview showed them. Show it again | |
+| `price_too_low` | A change would leave goods without a price | `product_ids` |
+| `nothing_to_change` | Every chosen price is already so | |
 | `already_entered` | The arrival belongs to another purchase | `purchase_id` |
-| `already_sold` | The order belongs to another sale | `sale_id` |
+| `already_sold` | The order became another sale meanwhile | `sale_id`, the newest one, and `seen_sales` |
+| `sale_of_another_order` | A sale is only for one order | `order_id` |
 
 ## Posting vouchers safely
 
@@ -108,9 +114,14 @@ Two people can work on the same thing without knowing of each other. So whoever 
 | `POST /stock-checks`, on every line | `last_move` | `GET /products?counting=true` with `q` or `ids`. Ask when the product is first scanned, before it is counted | `moved_since`, with the `product_ids` to count again |
 | `POST /stock-adjustments` | `seen_qty` | `base_qty` of that shop where there is one, otherwise `qty` | `stock_changed`, with `seen_qty` |
 | `POST /sales/{id}/receipts`, `POST /purchases/{id}/payments` | `seen_due_cents` | `due_cents` | `due_changed`, with `seen_due_cents` |
+| `POST /sales` with an `order_id` | `seen_sales`, 0 if left out | The number of the order's `sales` | `already_sold`, with `seen_sales` |
+| `POST /returns`, which may leave it out | `seen_refund_cents` | The value of the goods minus `due_cents` in `GET /customers/{id}/due`, not below 0 | `refund_changed`, with `seen_refund_cents` |
+| `POST /customers/{id}/receipts` | `seen_due_cents` | the sum of `due_cents` in `GET /customers/{id}/unpaid` | `due_changed`, with `seen_due_cents` |
 | `POST /purchase-returns/{id}/receive` | `seen_open_cents` | `open_cents` | `due_changed`, with `seen_open_cents` |
 | `POST /returns`, on every line with a `sale_line_id` | `seen_returned_qty` | The line's `returned_qty` | `returned_changed`, with `sale_line_id` and `seen_returned_qty` |
 | `POST /purchase-returns`, on every line with a `purchase_line_id` | `seen_returned_stock_qty` | The line's `returned_stock_qty` | `returned_changed`, with `purchase_line_id` and `seen_returned_stock_qty` |
+| `POST /price-list/typed`, on every price | `seen_cents` | The price in the list, or `null` | `price_changed`, with `seen_cents` |
+| `POST /price-list/changes` | `seen` | `POST /price-list/preview` | `prices_changed` |
 
 A new price also changes the `version` of the product, and of the packing codes that follow its price. `last_move` changes when the quantity does, not when only the cost is corrected.
 
@@ -124,11 +135,12 @@ An arrival and its purchase must be of the same supplier, and an order and its s
 
 | Route | Body |
 |---|---|
-| `POST /sales` **key** | `customer_id`, `price_level`, `lines`, `discount_cents`, `paid_cents` or `payments`, `due_cents`, `remark`, `parked_id`, `order_id` |
+| `POST /sales` **key** | `customer_id`, `price_level`, `lines`, `discount_cents`, `paid_cents` or `payments`, `due_cents`, `remark`, `parked_id`, `order_id` and `seen_sales`, see [What was not sent](#what-was-not-sent) |
 | `GET /sales` | List. See [Lists](#lists) |
 | `GET /sales/{id}` | One sale with its lines |
-| `POST /sales/{id}/receipts` **key** | `amount_cents`, `method_id` and `seen_due_cents`, for money paid later |
-| `GET /customers/{id}/unpaid` | What this customer still owes this shop |
+| `POST /sales/{id}/receipts` **key** | `amount_cents`, `method_id` and `seen_due_cents`, for money paid later for this sale |
+| `POST /customers/{id}/receipts` **key** | The same, for money that clears the customer's oldest sales |
+| `GET /customers/{id}/unpaid` | What this customer still owes this shop, in the order in which it is cleared |
 | `GET /receipts` | List |
 | `POST /receipts/{id}/void` **key** | `{"reason"}`. See [Undoing](#undoing-a-voucher) |
 
@@ -152,11 +164,13 @@ An arrival and its purchase must be of the same supplier, and an order and its s
 - Stock comes from the shop the person signed in to. See [Selling below zero](#selling-below-zero).
 - `remark` is free text of up to 500 characters, shown on the sale and in the list.
 - A sale cannot be voided. Correct it with a return.
-- In `GET /sales/{id}`, `due_cents` is what is owed now and `paid_cents` is the money kept after refunds. Each line has an `id`, which returns need, a `returned_qty`, and the product's `group` and `subgroup`. `payments` lists the money taken for it, with `date`, `method_id`, `method` and `amount_cents`. Refunds are not in it.
+- In `GET /sales/{id}`, `due_cents` is what is owed now: `total_cents` minus `paid_cents` minus `credited_cents`, which is what the customer's returns took off this sale. `returned_cents` is the value of its own goods that came back. Each line has an `id`, which returns need, a `returned_qty`, and the product's `group` and `subgroup`. `payments` lists the money taken for it, with `date`, `method_id`, `method` and `amount_cents`. People with `can_collect_debts` also get `receipt_cents`, the whole payment, which may have cleared other sales too, and `credits`, the returns that took something off this one, with `return_id`, `number`, `date` and `amount_cents`. Money that was given back is only on the return.
 - A line's `price_level` is `null` when the price was typed and is not the price of the chosen number, and for sales made before this was recorded.
 - Sales have `sold_by`, the username, or `null` when a return finds someone else's sale, and `customer_phone`, in the list too. Purchases have `supplier_phone`, and `group` and `subgroup` on each line.
 - A shop with `takes_all_payments` can take money for any shop's sales, and its `unpaid` lists them all with `shop_id` and `shop`. The money counts in the shop that took it.
 - `POST /sales/{id}/receipts` returns the receipt's `number` and what is still due.
+- `POST /customers/{id}/receipts` takes one payment for several sales. It clears the sale of the oldest day first, then the next, and the last one maybe only in part. It returns the receipt's `id` and `number`, `due_cents`, which is what is still due on all, and `sales` with `sale_id`, `number`, `date`, `amount_cents` and the sale's own `due_cents`. It is one receipt, so it is voided as a whole, and a bank statement shows it as one amount.
+- In `GET /receipts`, `sales` has the `sale_id`, `number` and `amount_cents` of every sale that a payment was for. `sale_id` and `sale_number` are `null` when the payment was made for the customer and not for one sale.
 
 ### Selling below zero
 
@@ -217,13 +231,15 @@ A parked voucher holds no stock and has no number. Send its id as `parked_id` wh
 
 ## Returns
 
-`POST /returns` returns `id`, `number`, `total_cents` and `refund_cents`.
+`POST /returns` returns `id`, `number`, `total_cents` and `refund_cents`, and `credits` for people with `can_collect_debts`.
 
 | Route | Body |
 |---|---|
 | `POST /returns` **key** | One of the two forms below |
 | `GET /returns`, `GET /returns/{id}` | |
 | `GET /sales/by-number/{number}` | Finds the sale printed on a customer's receipt |
+| `GET /customers/{id}/due` | What this customer owes, as one sum |
+| `GET /customers/{id}/products/{product}` | When this customer bought this product here, how many and on which sale |
 
 ```json
 { "sale_id": 90, "lines": [{ "sale_line_id": 301, "qty": 1, "seen_returned_qty": 0 },
@@ -236,10 +252,12 @@ A parked voucher holds no stock and has no number. Send its id as `parked_id` wh
 
 - Use the first form whenever the sale is known. It uses the original price and refuses more than was sold.
 - Returning `qty` pays back `floor(net * (returned + qty) / sold) - floor(net * returned / sold)`, where `net` is `amount_cents - voucher_discount_cents`.
-- A return first lowers what the customer still owes. `refund_cents` in the reply is the cash to hand back.
+- The value of a return comes off the customer's oldest unpaid sale first, then the next, whichever sale the goods are from. These are the sales in `GET /customers/{id}/unpaid`. `refund_cents` in the reply is what is left, to hand back. `credits` in `GET /returns/{id}` lists the sales, with `sale_id`, `number`, `date` and `amount_cents`, for people with `can_collect_debts`.
+- Before a return is saved, `GET /customers/{id}/due` gives the `due_cents` that it comes off first. Send what the person was told would be handed back as `seen_refund_cents`. If it is not that any more, the answer is `refund_changed` with the right `seen_refund_cents`, and nothing is saved. It can be left out, because the reply says how much to hand back before anybody does.
+- `GET /customers/{id}/products/{product}` helps to decide whether to accept goods without a voucher, and gives what the first form needs: `sale_id`, `number`, `date`, `sale_line_id`, `product_id`, `code`, `unit`, `qty`, `returned_qty`, `unit_price_cents`, `foc` and `refundable_cents`, newest first, up to 100 lines. Packs and single pieces are found by either code, if they share their stock now or did when they were sold. Without `can_take_old_returns` it shows the days in the shop's history.
 - `broken` works in both forms. See [Broken goods](#broken-goods).
 - `can_take_old_returns` is needed for a sale outside the shop's history, and for the second form.
-- The second form is refused while the customer owes money to the shop.
+- The second form works without `customer_id` too. Then all of it is handed back.
 
 ### Broken goods
 
@@ -258,6 +276,38 @@ The customer gets the usual refund for a line with `broken`, but the goods do no
 | `missing` | Owner. It never arrived |
 
 A line can be decided in parts. `left_qty` is what still waits. Both lists take `before_id`.
+
+## Photos
+
+An app makes a photo smaller before it sends it, for example to 1600 pixels on the longer side. The server takes a JPEG of up to 1.5 MB, 8.4 million pixels and 4096 pixels on one side, with `Content-Type: image/jpeg` and the picture itself as the body. Turn it upright and leave out where it was taken: the server keeps the file as it is.
+
+| Route | Notes |
+|---|---|
+| `POST /photos` | Returns `id`, `width` and `height`. The photo waits until a voucher names it in `photos`. Until then only the person who sent it can see it, and after 30 days it is deleted |
+| `POST /photos?for=expense&of=12` | The same, for something that is already saved |
+| `GET /photos?for=expense&of=12` | Its photos in the order they were added. For a `receipt`, those of its sale follow. `may_remove` says whether to offer that |
+| `GET /photos/{id}` | The JPEG |
+| `GET /photos/{id}/small` | The same with 360 pixels on the longer side, for lists |
+| `GET /photos/recent` | All that the caller may see, newest first, in parts of up to 60. `for`, `shop_id`, `from` and `to` narrow it down. Returns `photos`, each with the `title` of what it belongs to, and `before` to send for the next part, or `null` after the last one |
+| `GET /photos/counts?for=sale&of=7,8,9` | How many each of up to 200 has, such as `{"8": 2}`, for a mark in a list |
+| `DELETE /photos/{id}?for=expense&of=12` | Takes it off. Staff can do that on the day they added it, the owner always. The owner still sees it in the list of that voucher, with `removed_at` and `removed_by`. Sent again it is back, and says who brought it |
+| `PUT /products/{id}/photos/{photo}/first` | Needs `can_change_prices`. The photo that stands for the product |
+
+These take `photos`, a list of up to 20 numbers, and save it together with everything else: `POST /sales`, `/sales/{id}/receipts`, `/purchases`, `/purchases/{id}/payments`, `/expenses`, `/arrivals`, `/owed-goods`, `/orders` and `/stock-checks`. A purchase that replaces another keeps its photos. One photo can be named on several vouchers by the person who sent it. Until a photo is used, a colleague in the same shop who has its number can name it too. `unknown_photo` means that it is gone or somebody else's.
+
+Every request needs the usual sign-in, also for the picture itself: a number alone opens nothing. A person sees a photo if they may see one of the things it belongs to.
+
+| `for` | Who sees and adds |
+|---|---|
+| `product` | Everyone sees it. Adding needs `can_change_prices`. The first one becomes the product's `photo_url`, as `photos/{id}`. A `photo_url` can also be an `https://` address somewhere else |
+| `sale`, `receipt`, `return`, `purchase`, `purchase_return`, `supplier_payment`, `expense`, `cash_move` | Whoever sees the voucher |
+| `transfer`, `cash_move` | The receiving shop sees them too |
+| `transfer`, `arrival`, `owed`, `order`, `delivery`, `stock_check` | Whoever has the right for that work, in that shop |
+| `attendance` | An event of a day's record, by the `event_id` of the scan. `can_manage_people` sees it. Whoever scanned the badge can add it, until the next day |
+| `late_scan` | The same for a badge that was scanned while the server was away. Once a manager agrees, its photos belong to that day |
+| `person` | A face. `can_record_attendance` or `can_manage_people` sees it in every shop. Adding needs `can_manage_people` |
+
+Sending the same photo again gives the same `id`, so it needs no `Idempotency-Key`. A request may take 60 seconds. 503 `busy` means that many photos are arriving at once, or four from this person: send it again.
 
 ## Products
 
@@ -282,22 +332,59 @@ A line can be decided in parts. `left_qty` is what still waits. Both lists take 
 
 A product has the fields above plus `id`, `prices` such as `{"1": 50000}`, and `stock_here` for the caller's shop.
 
-`photo_url` is an `https://` address. The server does not store pictures.
+`photo_url` is an `https://` address, or `photos/{id}` for one of the product's own [photos](#photos).
 
 Search looks in the name, code and brand. Spaces, letter case, and Burmese or Latin digits make no difference. Only people with `can_change_prices` find products that are off sale by name.
 
-`GET /products?q=` also finds goods from a part of a name, a misspelling, the first letters of English words, or the letters that a code begins with. A word that few products have counts most. A number at the beginning is the grade of a school book, and books of another grade come far behind. With a group, a brand or `after_id`, every word must be in the name, code or brand as it was typed.
+`GET /products?q=` also finds goods from a part of a name, a misspelling, the first letters of English words, or the letters that a code begins with. A word that few products have counts most. The first 12 words and 200 letters count. A number at the beginning is the grade of a school book, and books of another grade come far behind. With a group, a brand or `after_id`, every word must be in the name, code or brand as it was typed.
 
 | Route | Body |
 |---|---|
 | `GET /products/lately` | `code` and `name` of up to 200 products that sold most often in the caller's shop in the last 30 days, a week ago counting half. For whoever reads a handwritten order. Needs `can_handle_orders` |
-| `POST /products/likely` | For the lines of an order. `texts`, at most 100, and `most`, how many products to give for each, at most 10. Gives a list for each text, the likeliest product first, with `points`: 1000 is a full match, and an exact code or barcode has 3000. Two products with nearly the same points need a person to choose |
+| `POST /products/likely` | For the lines of an order. `texts`, at most 100, and `most`, how many products to give for each, at most 10. Gives a list for each text, the likeliest product first, with `points`: an exact code or barcode has 3000, a whole name about 900 and never 1000 without the code. One such request is answered at a time. Two products with nearly the same points need a person to choose |
 | `GET /short-names` | What staff call a maker or a title for short: `id`, `version`, `short`, `means` and `active` of each |
-| `POST /short-names`, `PUT /short-names/{id}` | Owner. `short`, one word, and `means`, what the search looks for as well when it is typed. `active` false takes it out of the search. `PUT` also needs `version` |
+| `POST /short-names`, `PUT /short-names/{id}` | Owner. `short`, one word, and `means`, up to six words, what the search looks for as well when it is typed. `active` false takes it out of the search. `PUT` also needs `version` |
 
 Do not sell a result with `"active": false`: it is off sale. Do not pick a result with `"exact": false` without asking.
 
 `reason` is `opening` for stock held before this system, or `count` for a counting difference. Only `count` changes profit. Added stock needs `unit_cost_cents`. The one in `GET /products/{id}/stock` is a good suggestion: what the newest goods cost in any shop, rounded down, or `null` when none came in yet. The reply is `{"on_hand"}`.
+
+### Many prices at once
+
+The list for people who set prices, and changes of many of them. All of it needs `can_change_prices`. The last four rows also need `can_change_many_prices`.
+
+| Route | Body |
+|---|---|
+| `GET /price-list?group=&subgroup=&brand=&q=` | `products` by name, 1,000 at a time, and `more`. For the next page, send the last one's `id` as `after_id` |
+| `POST /price-list/typed` | `prices`, up to 500, each with `product_id`, `level`, `seen_cents` and `price_cents`. `null` takes a price away. Each `seen_cents` is what the list showed before any of them. Answers with the `products` as the list shows them |
+| `POST /price-list/preview` | A change as below. Shows what it would do and saves nothing |
+| `POST /price-list/changes` **key** | The same change with `seen` from the preview |
+| `GET /price-list/copies` | The kept copies, the newest first: `id`, `name`, `username`, `created_at` and `change`. The newest 200 that changes made, and all that people made |
+| `POST /price-list/copies` **key** | `name`. Keeps all prices as they are now |
+
+A product in the list has `prices`, and with `can_see_costs` also `cost`: `purchase_cents`, `transport_cents`, `total_cents` for one `sale_unit`, and the `date`. They are of the newest purchase in any shop, under its own code or one linked to it now, with its discounts and free goods. For goods that never were in a purchase only the total is known. `cost` is `null` when nothing is. A packing code has `base` and `own_prices`.
+
+```json
+{ "brands": ["Brand A", "Brand B"], "levels": [1, 2], "percent_hundredths": 550, "round_to_cents": 1000, "seen": "5f1c…" }
+```
+
+- Which products: `products` with their numbers, or `"all": true`, or any of `brands`, `groups` and `subgroups`. A product has to be in one of the brands and in one of the groups, as far as both are given. Those that are off sale change too.
+- `levels` are the price numbers.
+- How: one of `percent_hundredths` (550 is 5.5%, below 0 is cheaper), `add_cents` (below 0 too), `set_cents`, or `copy_id` to go back to a copy.
+- `round_to_cents` rounds to the nearest multiple, in whole kyat. Without it, prices are rounded to 1 kyat. If rounding would turn a rise into a fall, or leave nothing of a price, the price stays as it is.
+- A percentage or an amount skips products without a price at that number. A packing code that follows its piece rises with it and gets no price of its own, if both are chosen.
+- Going back makes every chosen price what it was. A price that a product did not have then is taken away. A packing code that followed its piece does so again, or gets the price it had if it is no longer linked that way. Products that are newer than the copy keep their prices.
+
+The preview has `seen`, the first 500 products as `lines` with their `prices` (`level`, `old_cents`, `new_cents`, and `follows` for packing codes that only follow), and these counts, which are of all products:
+
+| Field | Meaning |
+|---|---|
+| `changed_products`, `changed_prices` | What will be different, with the packing codes that follow |
+| `same_prices` | Chosen, but the rounding leaves them as they are |
+| `not_in_copy` | Prices that stay because the product is newer than the copy |
+| `packs_left` | Packing codes with a price of their own that were not chosen, although their piece changes |
+
+`POST /price-list/changes` answers with the counts and `copy_id`: it first keeps a copy of all prices as they were.
 
 ### A copy in the shop
 
@@ -489,7 +576,7 @@ The profit report has one row per shop in `shops`:
 
 The report of sale vouchers has `totals` for the whole period and `vouchers`, the newest 100 of them. For the next page, send the last one's `id` as `before_id`.
 
-- A voucher has `id`, `number`, `date`, `created_at`, `shop_id`, `shop`, `customer`, `entered_by`, `remark`, `subtotal_cents`, `discount_cents`, `total_cents`, `returned_cents`, `paid_cents`, `due_cents`, `cost_cents`, `gross_profit_cents` and `lines`.
+- A voucher has `id`, `number`, `date`, `created_at`, `shop_id`, `shop`, `customer`, `entered_by`, `remark`, `subtotal_cents`, `discount_cents`, `total_cents`, `returned_cents`, `paid_cents`, `credited_cents`, `due_cents`, `cost_cents`, `gross_profit_cents` and `lines`.
 - A line has `id`, `product_id`, `code`, `name`, `unit`, `qty`, `foc`, `price_level`, `unit_price_cents`, `discount_cents`, `amount_cents`, `voucher_discount_cents`, `cost_cents` and `gross_profit_cents`. `amount_cents` is before the voucher's discount, as in `GET /sales/{id}`. The gross profit is after both discounts.
 - `totals` has `vouchers`, `pieces`, `subtotal_cents`, `discount_cents`, `total_cents`, `paid_cents`, `due_cents`, `cost_cents` and `gross_profit_cents`. Packs count as the pieces in them.
 - Returns are not taken off a voucher's profit. `totals` has `returns_cents` and `returned_cost_cents` for goods that came back in the period, whenever they were sold. `gross_profit_after_returns_cents` is the gross profit of the profit report.
@@ -568,20 +655,27 @@ People are everyone who works in the shops. Most have no account. They move betw
 
 | Route | Notes |
 |---|---|
-| `GET /people` | Needs `can_manage_people`. Everyone in every shop. Only the owner gets `monthly_pay_cents` |
+| `GET /people` | Needs `can_manage_people`. Everyone in every shop, each with the newest `photo` of their face. Only the owner gets `monthly_pay_cents` |
 | `POST /people` **key**, `PUT /people/{id}` | Owner. `name`, `shop_id`, `joined`, `monthly_pay_cents`, `active`. `PUT` needs all of them and `version` |
 | `POST /people/{id}/badge` | Needs `can_manage_people`. A new `badge`, to be printed as a QR code. It is told only once, and the old one stops working. Managers can do this for people who usually work in their shop |
+| `PUT /people/{id}/badge` | Needs `can_manage_people`. `card` is what the code on a card says that they already carry, 16 to 200 characters. It becomes their badge, and the one before stops working. `invalid_card` when it is shorter or longer, `card_in_use` when it is the badge of somebody who works here |
 | `GET /shops/{id}/hours`, `PUT /shops/{id}/hours` | `start` and `end`, such as `08:00`, or both `null`. Reading them needs `can_manage_people`. Only the owner changes them |
+| `POST /attendance/look` | Needs `can_record_attendance`. Whose `badge` this is, to show the name before anything is written down: `person` with `name` and `photo`, their `status` today as in the list below, `shop`, `came_at`, `left_at`, `asked_at`, `has_to_ask` when leaving here now needs a manager, and `now`, the server's time. `late_came` is when they came today while the server was away, if no manager has agreed yet. Whoever then leaves is sent to `/attendance/late` too, because their day has not begun. Who has `can_manage_people` can send `person_id` instead |
 | `POST /attendance/scan` **key** | Needs `can_record_attendance`. `action` is `come` or `leave`, with the scanned `badge`. Who has `can_manage_people` can send `person_id` instead |
+| `POST /attendance/late` **key** | Needs `can_record_attendance`. A badge that was scanned while the server was away: `action`, `badge`, the time `at`, and `clock_sure` if the computer's clock was compared with the server's and did not move since. Up to 7 days old, or `invalid_time`. It counts once a manager agrees |
+| `GET /attendance/today` | Needs `can_record_attendance`. The same as `GET /attendance` for today in the caller's shop, without the photos that were taken at the door |
 | `GET /attendance/waiting` | Needs `can_manage_people`, as all routes below. Who asked to leave. The owner sees every shop |
 | `POST /attendance/{id}/answer` | `allow`, `note` |
-| `GET /attendance?date=&shop_id=` | One day in one shop: who came there, and who usually works there and has no record. `status` is `here`, `asked`, `left`, `absent` or `none` |
-| `GET /people/{id}/attendance?from=&to=` | Every day of one person, each with its `events`. For someone who usually works elsewhere, a manager sees only the days in their own shop |
+| `GET /attendance?date=&shop_id=` | One day in one shop: who came there, and who usually works there and has no record. `status` is `here`, `asked`, `left`, `absent` or `none`. `photo` is their face, `came_photo` and `left_photo` were taken at the door, and `start` and `end` are the shop's working hours |
+| `GET /attendance/late` | Late scans that nobody has answered, the oldest first, each with `photo`. The owner sees every shop |
+| `POST /attendance/late/{id}/answer` | `allow`. Agreeing writes the scan into its day, and allows that it was early when they left. `already_here`, `not_here` or `already_left` when it does not fit that day, and `asked_later` when they asked to leave after it |
+| `GET /attendance/days?from=&to=&shop_id=` | Everyone who usually works in the shop, each with their `days`, for a month on one page. `open` lists the days on which anybody came to that shop |
+| `GET /people/{id}/attendance?from=&to=` | Every day of one person, each with its `events` and the `photo` of each. For someone who usually works elsewhere, a manager sees only the days in their own shop |
 | `POST /attendance/absences` **key** | `absences`, each with `person_id` and `dates`. A day that has a record keeps it |
 | `PUT /attendance` | Corrects a day: `person_id`, `date`, `shop_id`, `came_at`, `left_at`, `reason`. `left_at` can be until 06:00 of the next day. Both times `null` means absent |
 | `GET /attendance/summary?from=&to=&shop_id=` | For each person `present`, `absent`, `never_left` and `minutes` worked. Starts with this month |
 
-Times are in seconds since 1970, dates are the shops' days. Everyone has one record a day, in the shop where they came in. The answer to a scan has the `person`, the time `at`, and a `status`:
+Times are in seconds since 1970, dates are the shops' days. Everyone has one record a day, in the shop where they came in. The answer to a scan has the `person`, the time `at`, the `event_id` to which a photo can be added, or `null` when nothing was written down, and a `status`:
 
 | `status` | Meaning |
 |---|---|
@@ -609,17 +703,19 @@ An arrival is `open` until its purchase is entered or its transfer is counted, s
 
 ## Orders and deliveries
 
-What customers ordered, and who prepares and brings it. These routes need `can_handle_orders`. Everyone in a shop sees all its orders. An order moves no stock and is no sale: the goods are sold with a sale voucher, and the order can name it. Lists work as at the door, except that closed orders are found by the day they were delivered, collected or cancelled, and that `open=true` takes no `before_id`. Then urgent and old orders come first, up to 1000.
+What customers ordered, and who prepares and brings it. These routes need `can_handle_orders`. Everyone in a shop sees all its orders. An order moves no stock and is no sale: the goods are sold with one or more sale vouchers, which the order names. Lists work as at the door, except that closed orders are found by the day they were delivered, collected or cancelled, and that `open=true` takes no `before_id`. Then urgent and old orders come first, up to 1000.
 
 | Route | Notes |
 |---|---|
 | `GET /orders`, `POST /orders` **key** | `customer_id` or `destination`, or both. `lines` with `product_id` and `qty`, `note`, `photo`, and at least one of these three. `urgent` |
-| `GET /orders/{id}` | With its `lines` and the `work` of everyone who prepared it |
-| `PUT /orders/{id}` | `destination`, `note`, `photo`, `urgent`, `sale_id`, `version`. An order is sold once. Better is `order_id` on the sale itself, which needs `can_handle_orders` and joins them as it is saved. `sale_id` must be a voucher the caller can see. After the delivery only that can change. For other goods, cancel it and enter a new one |
+| `GET /orders/{id}` | With its `lines`, its `sales` (`id`, `number`, `date`) and the `work` of everyone who prepared it |
+| `PUT /orders/{id}` | `destination`, `note`, `photo`, `urgent`, `sale_ids`, `version`. `sale_ids` are all sales of the order. Better is `order_id` on the sale itself, which needs `can_handle_orders` and joins them as it is saved. New ones must be vouchers the caller can see. After the delivery only `sale_ids` can change. For other goods, cancel it and enter a new one |
 | `POST /orders/{id}/start` **key**, `/finish` **key** | `status`, the one the order is shown with, and `badge` of who does it, or `person_id` with `can_manage_people`. `photo` when finished |
 | `POST /orders/{id}/back` **key** | `status` and `reason`. One stage back, for example when the check found something missing |
 | `POST /orders/{id}/collected` | The customer came for a packed order. No body |
 | `POST /orders/{id}/cancel` | `reason` |
+| `GET /customers/{id}/missed` | What this customer ordered here and did not get. See [What was not sent](#what-was-not-sent) |
+| `POST /orders/{id}/settled` | `settled`: `true` when the customer does not want the rest, `false` to take that back |
 | `GET /order-work?from=&to=&shop_id=` | Needs `can_manage_people`. How many orders each person `gathered`, `checked` and `packed` |
 | `GET /deliveries`, `POST /deliveries` **key** | `order_ids`, `note`, and `badge` or `person_id` of who brings them |
 | `POST /deliveries/{id}/deliver` | `photos` as proof, and `came_back` with the `order_ids` that nobody took. They wait for another delivery. If all came back (`nothing_delivered`), cancel the delivery |
@@ -636,6 +732,14 @@ An order goes from `ordered` to `gathered`, `checked`, `packed` and `delivered`.
 | `not_open` | It was delivered, collected or cancelled |
 
 Someone who starts and never finishes holds the order up. A manager can finish for them, also after they left the shops, or anyone can send the order `back`. Before anything is gathered, that only stops who was at it. Stopped work does not count in `/order-work`.
+
+### What was not sent
+
+An order can become several sales, for example when some goods come days later. Send each with the `order_id`, and from the second on with `seen_sales`, the number of `sales` that the order had on the screen. If it has more by now, the answer is `already_sold`, so that two people do not send the same goods.
+
+A line of an order has its `qty`, `sent_qty` and `missing_qty`, and the same in pieces: `units` in one, `sent_pieces` and `missing_pieces`. A dozen can be sent in single pieces and the other way round. `sent_qty` and `missing_qty` are `null` when a part of a pack was sent. Free goods count as sent, and goods that came back later still do.
+
+`GET /customers/{id}/missed` lists what is missing, to put it into the customer's next order: `order_id`, `date`, `product_id`, `code`, `name`, `unit`, `ordered_qty`, `sent_qty` and `missing_qty`. If only a part of a pack is missing, it names the code of the single pieces. It covers orders of the last 180 days that were sold in part. Something leaves the list when the customer orders or buys it again in this shop, or with `settled`. Everyone with `can_handle_orders` sees this list and can send or settle what is on it, although the order itself may be too old for them to open. That is on purpose: the rest is often sent much later.
 
 ### Choosing an assortment
 
@@ -721,6 +825,7 @@ These are for the owner, except `GET /shops`.
 | `can_transfer` | On | Sending, counting and seeing transfers |
 | `can_enter_expenses` | On | Entering expenses |
 | `can_change_prices` | Off | Changing products, links and the price list |
+| `can_change_many_prices` | Off | Changing many prices at once, and keeping and bringing back copies of the price list. Needs `can_change_prices` too |
 | `can_type_prices` | Off | Selling at a price that is not listed |
 | `can_take_old_returns` | Off | Returns without a voucher, or from an older sale |
 | `can_see_all_vouchers` | Off | Vouchers made by others in the shop. Purchases and returns to suppliers also need `can_see_costs` |
@@ -780,7 +885,7 @@ What it parked is in `GET /parked` of that person, with `prepared_by`, `why` and
 
 Sales, purchases and both kinds of return have `created_at`, in seconds since 1970, and returns the `sale_number`.
 
-`q` finds part of the voucher's number, the customer's or supplier's name or phone, or the remark. On sales, purchases and returns to suppliers it also finds the exact total in kyat, such as `41400`. Expenses are found by category and note, and receipts and supplier payments also by the number of the voucher they paid. Spaces and letter case make no difference. `/transfers` and `/cash-moves` have no `q`. With `unpaid=true`, `/sales`, `/purchases` and `/purchase-returns` show only vouchers that still have something owed.
+`q` finds part of the voucher's number, the customer's or supplier's name or phone, or the remark. On sales, purchases and returns to suppliers it also finds the exact total in kyat, such as `41400`. Expenses are found by category and note, and receipts and supplier payments also by the number of a voucher they paid. Spaces and letter case make no difference. `/transfers` and `/cash-moves` have no `q`. With `unpaid=true`, `/sales`, `/purchases` and `/purchase-returns` show only vouchers that still have something owed.
 
 ## CSV files
 

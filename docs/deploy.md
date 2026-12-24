@@ -49,6 +49,8 @@ A backup is made every night in `/var/lib/embryo/backups`, and the newest 14 are
 systemctl start embryo-backup.service
 ```
 
+Photos are not in these files. They never change, so the backup writes each one once to `/var/lib/embryo/backups/photos` and leaves it there. Copy that folder together with the backup when you move either. The database holds the photos too, so a [second server](standby.md) has them.
+
 A nightly backup can lose a day of vouchers if the disk fails. To lose only minutes, add [pgBackRest](https://pgbackrest.org), which also copies every change as it happens.
 
 ### A second place
@@ -77,6 +79,8 @@ As root, with a backup from the server or fetched with `rclone copy`:
 ```bash
 embryo-restore /var/lib/embryo/backups/NAME.dump
 ```
+
+Photos come back from the folder `photos` beside the backup. If some are missing, it says which and goes on. Put the files there later and run `embryo-lite restore-photos <folder>`.
 
 It loads the backup beside the live database and checks it before it stops the server. The database it replaces is renamed, not deleted, and the last line says to what. If anything fails, the live one stays as it was. **Try this once before you need it.**
 

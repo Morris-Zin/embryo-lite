@@ -16,6 +16,7 @@ use crate::db::{Connection, lock, params};
 use crate::error::{ApiError, ApiResult};
 use crate::history::object;
 use crate::parties::{optional, required};
+use crate::photos::{self, Kind};
 use crate::rights::Right;
 use crate::sales::checked_date;
 use crate::vouchers::{Edit, Replaced, parse, post_once, require_all};
@@ -37,6 +38,9 @@ struct NewArrival {
     photo: Option<String>,
     #[serde(default)]
     note: String,
+    /// Waiting photos that belong to it.
+    #[serde(default)]
+    photos: Vec<i64>,
 }
 
 pub async fn arrive(
@@ -46,7 +50,7 @@ pub async fn arrive(
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let input: NewArrival = parse(&body)?;
-    let badge = input.badge.as_deref().map(auth::token_hash);
+    let badge = input.badge.as_deref().map(auth::badge_hash);
     post_once(
         &app,
         session,
@@ -102,6 +106,7 @@ pub async fn arrive(
                     optional(Some(&input.note), NOTE)?.unwrap_or_default()
                 ],
             )?;
+            photos::attach(db, session, Kind::Arrival, id, &input.photos)?;
             Ok(json!({ "id": id }))
         },
     )
@@ -361,6 +366,9 @@ struct NewOwed {
     /// What the customer still has to get.
     note: String,
     photo: Option<String>,
+    /// Waiting photos that belong to it.
+    #[serde(default)]
+    photos: Vec<i64>,
 }
 
 /// Goods that a customer bought and that still have to be brought to them.
@@ -399,6 +407,7 @@ pub async fn owe(
                 optional(input.photo.as_deref(), PHOTO)?
             ],
         )?;
+        photos::attach(db, session, Kind::Owed, id, &input.photos)?;
         Ok(json!({ "id": id }))
     })
     .await

@@ -88,6 +88,7 @@
         {/each}
         {#if voucher.discount_cents}<div><dt>လျှော့ငွေ</dt><dd>{money(-voucher.discount_cents)}</dd></div>{/if}
         {#if voucher.returned_cents}<div><dt>ပြန်ပို့</dt><dd>{money(-voucher.returned_cents)}</dd></div>{/if}
+        {#if voucher.credited_cents}<div><dt>ပြန်ပို့ငွေဖြင့် အကြွေးနှိမ်</dt><dd>{money(-voucher.credited_cents)}</dd></div>{/if}
         {#if voucher.due_cents}<div><dt>ကျန်ငွေ</dt><dd>{money(voucher.due_cents)}</dd></div>{/if}
         <div><dt>အရောင်းဝန်ထမ်း</dt><dd>{voucher.entered_by}</dd></div>
         {#if voucher.remark}<div><dt>မှတ်ချက်</dt><dd>{voucher.remark}</dd></div>{/if}

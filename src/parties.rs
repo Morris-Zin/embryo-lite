@@ -214,7 +214,7 @@ fn find(db: &Connection, kind: Kind, clause: &str, args: impl Params) -> ApiResu
 
 /// Like `find`, with what is still owed in `shop`, as in the debts report. An owner who is in
 /// none sees what is owed to any of them. A shop that takes payments for all shops looks up one
-/// customer at a time in `sales::unpaid`, which counts the looks.
+/// customer at a time in `debts::unpaid`, which counts the looks.
 fn find_with_debts(
     db: &Connection,
     shop: Option<i64>,
@@ -233,8 +233,8 @@ fn find_with_debts(
             "id, name, phone, address, version, price_level",
             "sales",
             "customer_id",
-            "total_cents - returned_cents - paid_cents",
-            "paid_cents < total_cents - returned_cents",
+            "total_cents - paid_cents - credited_cents",
+            "paid_cents + credited_cents < total_cents",
         ),
         Kind::Suppliers => (
             "id, name, phone, address, version",

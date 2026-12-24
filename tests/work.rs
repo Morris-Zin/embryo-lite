@@ -246,6 +246,317 @@ async fn leaving_during_working_hours_waits_for_a_manager() {
     assert_eq!(events[2]["note"], "Still busy");
 }
 
+/// The only person in a day's list.
+fn only(day: &Value) -> &Value {
+    let people = day["people"].as_array().unwrap();
+    assert_eq!(people.len(), 1, "{day}");
+    &people[0]
+}
+
+fn now() -> i64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    now.as_secs() as i64
+}
+
+#[tokio::test]
+async fn a_badge_tells_whose_it_is_before_anything_is_written() {
+    let t = Shops::open().await;
+    let (may, badge) = t.person("May", t.a).await;
+    let shown = json!({ "badge": badge });
+    let look = "/attendance/look";
+    let before = t.post(look, &t.till_b, shown.clone()).await;
+    let person = json!({ "id": may, "name": "May", "photo": null });
+    assert_eq!(before["person"], person);
+    assert_eq!(
+        (&before["status"], &before["shop"]),
+        (&json!("none"), &Value::Null)
+    );
+    assert_eq!(before["has_to_ask"], false);
+    let day = t.get("/attendance/today", &t.till_a).await;
+    assert_eq!(only(&day)["status"], "none");
+
+    let came = t.post(SCAN, &t.till_a, come(&badge)).await;
+    assert!(came["event_id"].as_i64().is_some());
+    let again = t.post(SCAN, &t.till_a, come(&badge)).await;
+    assert_eq!(again["event_id"], Value::Null);
+    t.always_working(t.b).await;
+    let here = t.post(look, &t.till_b, shown.clone()).await;
+    assert_eq!(
+        (&here["status"], &here["shop"]),
+        (&json!("here"), &json!("Shop A"))
+    );
+    assert_eq!(
+        (&here["came_at"], &here["has_to_ask"]),
+        (&came["at"], &json!(true))
+    );
+    t.post(SCAN, &t.till_b, leave(&badge)).await;
+    let asked = t.post(look, &t.till_a, shown.clone()).await;
+    assert_eq!(
+        (&asked["status"], &asked["has_to_ask"]),
+        (&json!("asked"), &json!(false))
+    );
+    t.post(SCAN, &t.till_a, leave(&badge)).await;
+    assert_eq!(t.post(look, &t.till_a, shown).await["status"], "left");
+
+    let unknown = json!({ "badge": "made up" });
+    t.refused("POST", look, &t.till_a, unknown, "unknown_badge")
+        .await;
+    // Naming somebody without a badge is for managers.
+    let named = json!({ "person_id": may });
+    t.refused("POST", look, &t.till_a, named.clone(), "forbidden")
+        .await;
+    let owner = t.login("owner", "owner-password", Some(t.a)).await;
+    assert_eq!(t.post(look, &owner, named).await["person"], person);
+}
+
+#[tokio::test]
+async fn everyone_at_the_door_sees_who_is_here_today() {
+    let t = Shops::open().await;
+    let (_, badge) = t.person("May", t.a).await;
+    t.always_working(t.a).await;
+    t.post(SCAN, &t.till_a, come(&badge)).await;
+    let seen = t.get("/attendance/today", &t.till_a).await;
+    assert_eq!(only(&seen)["status"], "here");
+    assert_eq!(
+        (&seen["start"], &seen["end"]),
+        (&json!("00:00"), &json!("23:59"))
+    );
+    assert!(only(&seen).get("came_photo").is_none());
+    let managed = t
+        .get(&format!("/attendance?shop_id={}", t.a), &t.owner)
+        .await;
+    assert_eq!(only(&managed)["came_photo"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_card_that_somebody_carries_can_be_their_badge() {
+    let t = Shops::open().await;
+    let (may, badge) = t.person("May", t.a).await;
+    let (june, _) = t.person("June", t.b).await;
+    let card = "00000000-0000-4000-8000-000000000001";
+    let of = |person: i64| format!("/people/{person}/badge");
+    let used = |card: &str| json!({ "card": card });
+    // A scanner may add a space or a new line.
+    t.ok("PUT", &of(may), &t.owner, used(&format!(" {card}\n")))
+        .await;
+    t.refused("POST", SCAN, &t.till_a, come(&badge), "unknown_badge")
+        .await;
+    assert_eq!(
+        t.post(SCAN, &t.till_a, come(card)).await["person"]["id"],
+        may
+    );
+    let spaced = format!("{card} ");
+    let again = t.post(SCAN, &t.till_a, come(&spaced)).await;
+    assert_eq!(again["status"], "already_here");
+    t.ok("PUT", &of(may), &t.owner, used(card)).await;
+    t.refused("PUT", &of(june), &t.owner, used(card), "card_in_use")
+        .await;
+    // Whoever stopped working here does not keep the card.
+    let mut gone = json!({ "name": "May", "shop_id": t.a, "joined": "2020-01-01",
+                           "monthly_pay_cents": null, "active": false });
+    t.ok("PUT", &format!("/people/{may}"), &t.owner, gone.clone())
+        .await;
+    t.ok("PUT", &of(june), &t.owner, used(card)).await;
+    assert_eq!(
+        t.post(SCAN, &t.till_a, come(card)).await["person"]["id"],
+        june
+    );
+    gone["active"] = json!(true);
+    t.ok("PUT", &format!("/people/{may}"), &t.owner, gone).await;
+    // Whoever knows a short number could come for somebody else.
+    t.refused("PUT", &of(june), &t.owner, used("12345"), "invalid_card")
+        .await;
+    let manager_a = t.staff("manager-a", t.a, &["can_manage_people"]).await;
+    let other = used("00000000-0000-4000-8000-000000000002");
+    t.refused("PUT", &of(june), &manager_a, other, "not_found")
+        .await;
+}
+
+#[tokio::test]
+async fn a_month_shows_every_day_and_when_the_shop_was_open() {
+    let t = Shops::open().await;
+    let (may, _) = t.person("May", t.a).await;
+    let (june, _) = t.person("June", t.a).await;
+    let (_, _) = t.person("July", t.b).await;
+    let write = |person: i64, date: &str, shop: i64, came: Option<i64>| {
+        json!({ "person_id": person, "date": date, "shop_id": shop, "came_at": came,
+                "left_at": came.map(|came| came + 60), "reason": "forgot" })
+    };
+    let nine = january_6(9);
+    for body in [
+        write(may, "2026-01-05", t.a, Some(nine - DAY)),
+        write(may, "2026-01-06", t.b, Some(nine)),
+        write(june, "2026-01-06", t.a, None),
+    ] {
+        t.ok("PUT", "/attendance", &t.owner, body).await;
+    }
+    let path = format!(
+        "/attendance/days?from=2026-01-01&to=2026-01-31&shop_id={}",
+        t.a
+    );
+    let month = t.get(&path, &t.owner).await;
+    // On the 6th nobody came to this shop.
+    assert_eq!(month["open"], json!(["2026-01-05"]));
+    let people = month["people"].as_array().unwrap();
+    let names: Vec<&Value> = people.iter().map(|person| &person["name"]).collect();
+    assert_eq!(names, ["June", "May"]);
+    assert_eq!(people[0]["days"][0]["came_at"], Value::Null);
+    let days = people[1]["days"].as_array().unwrap();
+    assert_eq!(days.len(), 2);
+    assert_eq!(
+        (&days[1]["date"], &days[1]["shop_id"]),
+        (&json!("2026-01-06"), &json!(t.b))
+    );
+    let manager_b = t.staff("manager-b", t.b, &["can_manage_people"]).await;
+    t.refused("GET", &path, &manager_b, Value::Null, "forbidden")
+        .await;
+}
+
+#[tokio::test]
+async fn a_badge_scanned_while_the_server_was_away_counts_once_a_manager_agrees() {
+    let t = Shops::open().await;
+    let (may, badge) = t.person("May", t.a).await;
+    let manager_a = t.staff("manager-a", t.a, &["can_manage_people"]).await;
+    let manager_b = t.staff("manager-b", t.b, &["can_manage_people"]).await;
+    let late = "/attendance/late";
+    // Two days ago at nine, so that it works at every time of the day.
+    let midnight = (now() - january_6(0)).div_euclid(DAY) * DAY + january_6(0);
+    let nine = midnight - 2 * DAY + 9 * 60 * 60;
+    let scan = |action: &str, at: i64| json!({ "action": action, "badge": badge, "at": at, "clock_sure": false });
+    for at in [now() - 8 * DAY, now() + 600] {
+        t.refused("POST", late, &t.till_a, scan("come", at), "invalid_time")
+            .await;
+    }
+    let came = id(&t.post(late, &t.till_a, scan("come", nine)).await);
+    let twice = id(&t.post(late, &t.till_a, scan("come", nine + 60)).await);
+    let left = id(&t.post(late, &t.till_a, scan("leave", nine + 3_600)).await);
+    let summary = format!("/attendance/summary?shop_id={}", t.a);
+    assert_eq!(t.get(&summary, &manager_a).await["people"][0]["present"], 0);
+    assert_eq!(t.get(late, &manager_b).await, json!([]));
+    let waiting = t.get(late, &manager_a).await;
+    assert_eq!(waiting.as_array().unwrap().len(), 3);
+    assert_eq!(
+        (&waiting[0]["at"], &waiting[0]["clock_sure"]),
+        (&json!(nine), &json!(false))
+    );
+
+    let answer = |id: i64| format!("/attendance/late/{id}/answer");
+    let (yes, no) = (json!({ "allow": true }), json!({ "allow": false }));
+    t.refused("POST", &answer(came), &manager_b, yes.clone(), "forbidden")
+        .await;
+    t.refused("POST", &answer(left), &manager_a, yes.clone(), "not_here")
+        .await;
+    t.post(&answer(came), &manager_a, yes.clone()).await;
+    t.refused(
+        "POST",
+        &answer(came),
+        &manager_a,
+        yes.clone(),
+        "already_answered",
+    )
+    .await;
+    t.refused(
+        "POST",
+        &answer(twice),
+        &manager_a,
+        yes.clone(),
+        "already_here",
+    )
+    .await;
+    t.post(&answer(twice), &manager_a, no).await;
+    t.post(&answer(left), &manager_a, yes).await;
+    assert_eq!(t.get(late, &manager_a).await, json!([]));
+    let date = "SELECT business_date::TEXT FROM attendance";
+    let date: String = t.db.query(date, |row| row.get(0)).remove(0);
+    let days = format!("/people/{may}/attendance?from={date}&to={date}");
+    let day = &t.get(&days, &manager_a).await[0];
+    assert_eq!(
+        (&day["came_at"], &day["left_at"]),
+        (&json!(nine), &json!(nine + 3_600))
+    );
+    let kinds: Vec<&Value> = (day["events"].as_array().unwrap().iter())
+        .map(|event| &event["kind"])
+        .collect();
+    assert_eq!(kinds, ["late_came", "late_left"]);
+}
+
+/// Midnight in the shops, so many days ago.
+fn midnight(days: i64) -> i64 {
+    (now() - january_6(0)).div_euclid(DAY) * DAY + january_6(0) - days * DAY
+}
+
+#[tokio::test]
+async fn a_late_scan_after_midnight_ends_the_evening_before() {
+    let t = Shops::open().await;
+    let (may, badge) = t.person("May", t.a).await;
+    let (evening, morning) = (midnight(3) + 18 * 3_600, midnight(2) + 9 * 3_600);
+    let date = |days: i64| {
+        let days = format!("(CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Yangon')::DATE - {days}");
+        let found =
+            t.db.query(&format!("SELECT ({days})::TEXT"), |row| row.get(0));
+        found.into_iter().next().unwrap()
+    };
+    let (before, after): (String, String) = (date(3), date(2));
+    for (date, came) in [(&before, evening), (&after, morning)] {
+        let body = json!({ "person_id": may, "date": date, "shop_id": t.a, "came_at": came,
+                           "left_at": null, "reason": "forgot" });
+        t.ok("PUT", "/attendance", &t.owner, body).await;
+    }
+    let left = midnight(2) + 3_600;
+    let late = json!({ "action": "leave", "badge": badge, "at": left, "clock_sure": true });
+    let late = id(&t.post("/attendance/late", &t.till_a, late).await);
+    let answer = format!("/attendance/late/{late}/answer");
+    t.post(&answer, &t.owner, json!({ "allow": true })).await;
+    let days = format!("/people/{may}/attendance?from={before}&to={after}");
+    let days = t.get(&days, &t.owner).await;
+    let mut left_at: Vec<&Value> = Vec::new();
+    for day in days.as_array().unwrap() {
+        left_at.push(&day["left_at"]);
+    }
+    left_at.sort_by_key(|at| at.is_null());
+    assert_eq!(left_at, [&json!(left), &Value::Null]);
+}
+
+#[tokio::test]
+async fn a_late_scan_waits_beside_what_happened_since() {
+    let t = Shops::open().await;
+    let (_, badge) = t.person("May", t.a).await;
+    let late = |action: &str, at: i64| json!({ "action": action, "badge": badge, "at": at, "clock_sure": true });
+    let shown = json!({ "badge": badge });
+    // Midnight is no time to run this, but it must not fail then.
+    let at = now().max(midnight(0) + 2) - 1;
+    let came = id(&t
+        .post("/attendance/late", &t.till_a, late("come", at))
+        .await);
+    let looked = t.post("/attendance/look", &t.till_a, shown.clone()).await;
+    assert_eq!(
+        (&looked["status"], &looked["late_came"]),
+        (&json!("none"), &json!(at))
+    );
+    let yes = json!({ "allow": true });
+    t.post(
+        &format!("/attendance/late/{came}/answer"),
+        &t.owner,
+        yes.clone(),
+    )
+    .await;
+    let looked = t.post("/attendance/look", &t.till_a, shown).await;
+    assert_eq!(
+        (&looked["status"], &looked["late_came"]),
+        (&json!("here"), &Value::Null)
+    );
+
+    let left = id(&t
+        .post("/attendance/late", &t.till_a, late("leave", at))
+        .await);
+    t.always_working(t.a).await;
+    t.post(SCAN, &t.till_a, leave(&badge)).await;
+    t.db.run("UPDATE attendance SET asked_at = asked_at + 10");
+    let answer = format!("/attendance/late/{left}/answer");
+    t.refused("POST", &answer, &t.owner, yes, "asked_later")
+        .await;
+}
+
 /// Seconds since 1970 of a time on 6 January 2026 in the shops.
 fn january_6(hour: i64) -> i64 {
     JANUARY_6 + hour * 60 * 60
@@ -1299,7 +1610,7 @@ async fn an_order_is_gathered_checked_packed_and_delivered() {
     let elsewhere = id(&t.post("/sales", &t.till_b, elsewhere).await);
     let change = |note: &str, sale: i64| {
         json!({ "destination": null, "note": note, "photo": null, "urgent": true,
-                "sale_id": sale })
+                "sale_ids": [sale] })
     };
     for (wrong, code) in [
         (change("", elsewhere), "unknown_reference"),
@@ -1310,7 +1621,7 @@ async fn an_order_is_gathered_checked_packed_and_delivered() {
     t.ok("PUT", &path, &t.till_a, change("", sale)).await;
     let shown = t.get(&path, &t.till_a).await;
     assert_eq!(shown["status"], "delivered");
-    assert_eq!(shown["sale_id"], sale);
+    assert_eq!(shown["sales"][0]["id"], sale);
     assert_eq!(shown["lines"][0]["qty"], 10);
     let work = shown["work"].as_array().unwrap();
     let stages: Vec<&str> = work.iter().map(|w| w["stage"].as_str().unwrap()).collect();
@@ -1467,7 +1778,7 @@ async fn orders_that_nobody_took_come_back_and_others_are_collected() {
     t.refused("GET", &path, &t.till_a, Value::Null, "not_found")
         .await;
     let change = json!({ "destination": "Bus station", "note": "Ten pens", "photo": null,
-                         "urgent": false, "sale_id": null });
+                         "urgent": false, "sale_ids": [] });
     t.refused("PUT", &path, &t.till_a, change.clone(), "not_found")
         .await;
     t.ok("PUT", &path, &t.owner, change).await;
@@ -1516,7 +1827,7 @@ async fn an_order_names_only_a_voucher_that_its_reader_sees() {
     let path = format!("/orders/{order}");
     let change = |note: &str, sale: i64| {
         json!({ "destination": "Market", "note": note, "photo": null, "urgent": false,
-                "sale_id": sale })
+                "sale_ids": [sale] })
     };
     for (wrong, code) in [
         (change("Pens", theirs), "unknown_reference"),
@@ -1528,6 +1839,117 @@ async fn an_order_names_only_a_voucher_that_its_reader_sees() {
     t.ok("PUT", &path, &t.till_a, change("Pens", own)).await;
     // Someone else can still change the note.
     t.ok("PUT", &path, &other, change("Blue pens", own)).await;
+    let second = json!({ "destination": "Market", "note": "Pens" });
+    let second = id(&t.post("/orders", &t.till_a, second).await);
+    let path = format!("/orders/{second}");
+    t.refused(
+        "PUT",
+        &path,
+        &t.till_a,
+        change("Pens", own),
+        "sale_of_another_order",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn what_an_order_left_out_is_shown_until_it_is_ordered_again() {
+    let t = Shops::open().await;
+    let [pen, cup, bag, dozen] = [
+        t.product("PEN").await,
+        t.product("CUP").await,
+        t.product("BAG").await,
+        t.product("DOZEN").await,
+    ];
+    let link = json!({ "base_product_id": pen, "units": 12 });
+    t.ok("PUT", &format!("/products/{dozen}/link"), &t.owner, link)
+        .await;
+    let customer = json!({ "name": "Someone", "phone": "0911" });
+    let customer = id(&t.post("/parties/customers", &t.owner, customer).await);
+    let lines = |of: &[(i64, i64)]| -> Value {
+        let line = |(product, qty): &(i64, i64)| json!({ "product_id": product, "qty": qty });
+        of.iter().map(line).collect()
+    };
+    let order = |of: &[(i64, i64)]| json!({ "customer_id": customer, "lines": lines(of) });
+    let sale = |of: &[(i64, i64)], order: Option<i64>, seen: i64| {
+        let pieces: i64 = of.iter().map(|(_, qty)| qty).sum();
+        json!({ "customer_id": customer, "lines": lines(of), "paid_cents": pieces * 10_000,
+                "order_id": order, "seen_sales": seen })
+    };
+    let missed = format!("/customers/{customer}/missed");
+    let seen = async || -> Vec<[i64; 4]> {
+        let rows = t.get(&missed, &t.till_a).await;
+        let row = |row: &Value| {
+            ["product_id", "ordered_qty", "sent_qty", "missing_qty"]
+                .map(|field| row[field].as_i64().unwrap())
+        };
+        rows.as_array().unwrap().iter().map(row).collect()
+    };
+
+    // Two dozen, ten cups and a bag were ordered. Six pens over a dozen and six cups came.
+    let first = order(&[(dozen, 2), (cup, 10), (bag, 1)]);
+    let first = id(&t.post("/orders", &t.till_a, first).await);
+    assert_eq!(seen().await, [] as [[i64; 4]; 0]);
+    let some = sale(&[(dozen, 1), (cup, 6)], Some(first), 0);
+    t.post("/sales", &t.till_a, some).await;
+    assert_eq!(
+        seen().await,
+        [[dozen, 2, 1, 1], [cup, 10, 6, 4], [bag, 1, 0, 1]]
+    );
+    let more = sale(&[(pen, 6), (cup, 1)], Some(first), 1);
+    t.post("/sales", &t.till_a, more).await;
+    // Half a dozen can only be asked for in pieces.
+    assert_eq!(
+        seen().await,
+        [[pen, 24, 18, 6], [cup, 10, 7, 3], [bag, 1, 0, 1]]
+    );
+    let shown = t.get(&format!("/orders/{first}"), &t.till_a).await;
+    assert_eq!(shown["sales"].as_array().unwrap().len(), 2);
+    let line = &shown["lines"][0];
+    assert_eq!([&line["sent_pieces"], &line["missing_pieces"]], [18, 6]);
+    assert_eq!(line["missing_qty"], Value::Null);
+    assert_eq!(shown["lines"][1]["missing_qty"], 3);
+    assert_eq!(t.get(&missed, &t.till_b).await, json!([]));
+
+    // Bought or ordered again, in packs or pieces, it is not missed any more.
+    t.post("/sales", &t.till_a, sale(&[(bag, 1)], None, 0))
+        .await;
+    t.post("/sales", &t.till_a, sale(&[(cup, 1)], Some(first), 2))
+        .await;
+    let again = id(&t.post("/orders", &t.till_a, order(&[(pen, 1)])).await);
+    assert_eq!(seen().await, [[cup, 10, 8, 2]]);
+    let nothing = json!({ "reason": "typed wrong" });
+    t.ok(
+        "POST",
+        &format!("/orders/{again}/cancel"),
+        &t.till_a,
+        nothing,
+    )
+    .await;
+    assert_eq!(seen().await.len(), 2);
+
+    // What a dozen is from now on changes nothing about this order.
+    let link = format!("/products/{dozen}/link");
+    t.ok("PUT", &link, &t.owner, Value::Null).await;
+    assert_eq!(seen().await, [[pen, 24, 18, 6], [cup, 10, 8, 2]]);
+
+    // Weeks later the order is too old to be opened, but the rest can be sent or forgotten.
+    let path = format!("/orders/{first}");
+    t.db.run(&format!(
+        "UPDATE orders SET status = 'delivered', business_date = CURRENT_DATE - 40,
+                closed_on = CURRENT_DATE - 40 WHERE id = {first}"
+    ));
+    t.refused("GET", &path, &t.till_a, Value::Null, "not_found")
+        .await;
+    t.post("/sales", &t.till_a, sale(&[(cup, 1)], Some(first), 3))
+        .await;
+    assert_eq!(seen().await, [[pen, 24, 18, 6], [cup, 10, 9, 1]]);
+    for settled in [true, false] {
+        let body = json!({ "settled": settled });
+        t.ok("POST", &format!("{path}/settled"), &t.till_a, body)
+            .await;
+        assert_eq!(seen().await.is_empty(), settled);
+    }
 }
 
 impl Shops {

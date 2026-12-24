@@ -36,6 +36,9 @@ impl ShortName {
     fn checked(&self) -> ApiResult<(String, String)> {
         let short = text::words(&required(&self.short, "short_required")?);
         let means = required(&self.means, "means_required")?;
+        if !likely::is_short_enough(&means) {
+            return Err(ApiError::invalid("means_too_long"));
+        }
         match &short[..] {
             [short] if likely::is_one_word(short) => Ok((short.clone(), means)),
             _ => Err(ApiError::invalid("short_is_one_word")),

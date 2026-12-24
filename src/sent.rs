@@ -1,0 +1,176 @@
+//! What was sent of what a customer ordered. One order can become several sales, and what they
+//! leave out is shown when the customer orders again.
+
+use axum::Json;
+use axum::extract::{Path, State};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::App;
+use crate::auth::Session;
+use crate::clock;
+use crate::db::{Connection, params};
+use crate::error::{ApiError, ApiResult};
+use crate::history::object;
+use crate::orders::Order;
+use crate::rights::Right;
+
+/// Days, with today, in which an order may have left something out that is still worth asking
+/// about.
+pub const DAYS: i64 = 180;
+
+/// The lines of the orders `$1`, each with its goods and what was sent of them, in pieces. A
+/// pack counts as the pieces that were in it then, whichever code it was ordered or sold by. The
+/// same code always counts as the same. What was sent of something fills its lines from the first
+/// one on.
+const LINES: &str = "WITH wanted AS (
+        SELECT l.id, l.order_id, l.product_id, l.qty, l.units,
+               COALESCE(l.stock_product_id, l.product_id) AS holder, l.qty * l.units AS pieces,
+               SUM(l.qty * l.units) OVER (
+                   PARTITION BY l.order_id, COALESCE(l.stock_product_id, l.product_id)
+                   ORDER BY l.id) AS until
+        FROM order_lines l WHERE l.order_id = ANY($1)
+    ), codes AS (
+        SELECT order_id, product_id, MIN(holder) AS holder, MIN(units) AS units
+        FROM wanted GROUP BY 1, 2
+    ), sold AS (
+        SELECT o.order_id, COALESCE(c.holder, l.stock_product_id, l.product_id) AS holder,
+               SUM(l.qty * COALESCE(c.units, l.units)) AS pieces
+        FROM order_sales o JOIN sale_lines l ON l.sale_id = o.sale_id
+        LEFT JOIN codes c ON c.order_id = o.order_id AND c.product_id = l.product_id
+        WHERE o.order_id = ANY($1) GROUP BY 1, 2
+    ), filled AS (
+        SELECT w.*, LEAST(w.pieces, GREATEST(0, COALESCE(s.pieces, 0) - (w.until - w.pieces)))::BIGINT
+                        AS sent
+        FROM wanted w LEFT JOIN sold s USING (order_id, holder)
+    )";
+
+/// The lines of one order. What is not a whole number of packs is only given in pieces.
+pub fn lines(db: &Connection, order: i64) -> ApiResult<Vec<Value>> {
+    Ok(db.query(
+        &format!(
+            "{LINES} SELECT f.product_id, p.code, p.name, f.qty, p.sale_unit AS unit, f.units,
+                    f.sent AS sent_pieces, f.pieces - f.sent AS missing_pieces,
+                    CASE WHEN f.sent % f.units = 0 THEN f.sent / f.units END AS sent_qty,
+                    CASE WHEN f.sent % f.units = 0 THEN f.qty - f.sent / f.units END AS missing_qty
+             FROM filled f JOIN products p ON p.id = f.product_id ORDER BY f.id"
+        ),
+        params![vec![order]],
+        object,
+    )?)
+}
+
+/// Joins an order and a sale. The order must be locked.
+pub fn join(db: &Connection, order: i64, sale: i64) -> ApiResult<()> {
+    db.execute(
+        "INSERT INTO order_sales (order_id, sale_id) VALUES ($1, $2)",
+        [order, sale],
+    )?;
+    db.execute("UPDATE orders SET sales = sales + 1 WHERE id = $1", [order])?;
+    Ok(())
+}
+
+/// Makes these the sales of an order, which must be locked.
+pub fn replace(db: &Connection, order: i64, sales: &[i64]) -> ApiResult<()> {
+    db.execute(
+        "DELETE FROM order_sales WHERE order_id = $1 AND sale_id <> ALL($2)",
+        params![order, sales],
+    )?;
+    db.execute(
+        "INSERT INTO order_sales (order_id, sale_id) SELECT $1, UNNEST($2::BIGINT[])
+         ON CONFLICT DO NOTHING",
+        params![order, sales],
+    )?;
+    let taken: Option<i64> = db.query_opt(
+        "SELECT order_id FROM order_sales WHERE sale_id = ANY($1) AND order_id <> $2 LIMIT 1",
+        params![sales, order],
+        |row| row.get(0),
+    )?;
+    if let Some(other) = taken {
+        return Err(ApiError::conflict("sale_of_another_order").with(json!({ "order_id": other })));
+    }
+    db.execute(
+        "UPDATE orders SET sales = CARDINALITY($2::BIGINT[]) WHERE id = $1",
+        params![order, sales],
+    )?;
+    Ok(())
+}
+
+/// What a customer ordered here and did not get, the newest order first, until they order or
+/// buy it again or do not want it any more. An order says so once something of it was sold.
+pub async fn missed(
+    State(app): State<App>,
+    session: Session,
+    Path(customer): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    session.require(Right::HandleOrders)?;
+    app.db
+        .read(move |db| {
+            let shop = session.shop()?;
+            let orders: Vec<i64> = db.query(
+                "SELECT id FROM orders WHERE customer_id = $1 AND shop_id = $2 AND sales > 0
+                   AND NOT settled AND cancelled_reason IS NULL AND business_date >= $3
+                 ORDER BY id DESC LIMIT 100",
+                params![customer, shop, clock::window_start(DAYS)],
+                |row| row.get(0),
+            )?;
+            // A part of a pack is asked for in pieces.
+            let rows: Vec<Value> = db.query(
+                &format!(
+                    "{LINES} SELECT f.order_id, o.business_date AS date, p.id AS product_id, p.code,
+                            p.name, p.sale_unit AS unit, f.pieces / u.units AS ordered_qty, f.sent / u.units AS sent_qty,
+                            (f.pieces - f.sent) / u.units AS missing_qty
+                     FROM filled f JOIN orders o ON o.id = f.order_id
+                     CROSS JOIN LATERAL (
+                         SELECT CASE WHEN f.sent % f.units = 0 THEN f.units ELSE 1 END AS units) u
+                     JOIN products p ON p.id = CASE WHEN u.units = f.units THEN f.product_id
+                                                    ELSE f.holder END
+                     WHERE f.sent < f.pieces AND p.active
+                       AND NOT EXISTS (
+                           SELECT 1 FROM orders later JOIN order_lines l ON l.order_id = later.id
+                           WHERE later.customer_id = o.customer_id AND later.shop_id = o.shop_id
+                             AND later.id > o.id AND later.cancelled_reason IS NULL
+                             AND (l.product_id = f.product_id
+                                  OR COALESCE(l.stock_product_id, l.product_id) = f.holder))
+                       AND NOT EXISTS (
+                           SELECT 1 FROM sales v JOIN sale_lines l ON l.sale_id = v.id
+                           WHERE v.customer_id = o.customer_id AND v.shop_id = o.shop_id
+                             AND v.id > (SELECT MIN(sale_id) FROM order_sales WHERE order_id = o.id)
+                             AND NOT EXISTS (SELECT 1 FROM order_sales j
+                                             WHERE j.sale_id = v.id AND j.order_id = o.id)
+                             AND (l.product_id = f.product_id
+                                  OR COALESCE(l.stock_product_id, l.product_id) = f.holder))
+                     ORDER BY f.order_id DESC, f.id"
+                ),
+                params![orders],
+                object,
+            )?;
+            Ok(Json(json!(rows)))
+        })
+        .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settled {
+    settled: bool,
+}
+
+/// The customer does not want the rest of an order any more, or does after all.
+pub async fn settle(
+    State(app): State<App>,
+    session: Session,
+    Path(id): Path<i64>,
+    Json(Settled { settled }): Json<Settled>,
+) -> ApiResult<Json<Value>> {
+    app.write_as(session, move |db, session| {
+        session.require(Right::HandleOrders)?;
+        Order::lock_to_send(db, session, id)?;
+        db.execute(
+            "UPDATE orders SET settled = $2 WHERE id = $1",
+            params![id, settled],
+        )?;
+        Ok(Json(json!({ "id": id })))
+    })
+    .await
+}

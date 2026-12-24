@@ -14,6 +14,10 @@ use embryo_lite::ops;
 /// Changes without a key. Sent again after they worked, they are refused, and change nothing.
 const REFUSED_AGAIN: &[(&str, &str)] = &[
     ("let someone leave", "already_answered"),
+    (
+        "agree to a badge scanned while the server was away",
+        "already_answered",
+    ),
     ("deliver owed goods", "not_open"),
     ("undo a bank statement", "already_undone"),
     ("undo a match", "already_undone"),

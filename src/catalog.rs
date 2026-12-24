@@ -29,20 +29,42 @@ struct Entry {
     active: bool,
 }
 
-impl Catalog {
-    /// At most `limit` products for the words, the likeliest first, each with its points: 1000
-    /// or more is a full match. Without words, the first ones by name.
+/// The names as one request finds them, read only once and only if it has to look inside them.
+pub struct Reader<'a> {
+    catalog: &'a Catalog,
+    with_inactive: bool,
+    names: Option<Arc<Names>>,
+    short_names: Vec<(String, String)>,
+}
+
+impl Reader<'_> {
+    /// At most `limit` products for the words, the likeliest first, each with its points: about
+    /// 900 for a whole name, more if the code begins so. Without words, the first ones by name.
     pub fn find(
-        &self,
+        &mut self,
         db: &Connection,
         typed: &str,
-        with_inactive: bool,
         limit: usize,
     ) -> ApiResult<Vec<(i64, i32)>> {
-        let short_names = short_names::all(db)?;
-        Ok(self
-            .names(db)?
-            .find(typed, &short_names, with_inactive, limit))
+        let names = match &self.names {
+            Some(names) => names,
+            None => {
+                self.short_names = short_names::all(db)?;
+                self.names.insert(self.catalog.names(db)?)
+            }
+        };
+        Ok(names.find(typed, &self.short_names, self.with_inactive, limit))
+    }
+}
+
+impl Catalog {
+    pub fn reader(&self, with_inactive: bool) -> Reader<'_> {
+        Reader {
+            catalog: self,
+            with_inactive,
+            names: None,
+            short_names: Vec::new(),
+        }
     }
 
     fn names(&self, db: &Connection) -> ApiResult<Arc<Names>> {

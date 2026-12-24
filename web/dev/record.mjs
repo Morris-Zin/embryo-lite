@@ -59,7 +59,7 @@ for (let day = 0; day < DAYS; day++) {
   found.sort((a, b) => b.id - a.id)
   for (const [at, voucher] of found.entries())
     vouchers.push({
-      ...pick(voucher, ['id', 'number', 'shop_id', 'shop', 'customer', 'entered_by', 'remark', 'discount_cents', 'total_cents', 'returned_cents', 'due_cents', 'gross_profit_cents']),
+      ...pick(voucher, ['id', 'number', 'shop_id', 'shop', 'customer', 'entered_by', 'remark', 'discount_cents', 'total_cents', 'returned_cents', 'credited_cents', 'due_cents', 'gross_profit_cents']),
       ago: day,
       part: Number((1 - (at + 0.5) / found.length).toFixed(3)),
       lines: voucher.lines.map((line) => pick(line, ['id', 'name', 'unit', 'qty', 'foc', 'amount_cents'])),

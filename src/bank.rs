@@ -826,11 +826,16 @@ pub async fn day(
             let date = checked_date(when.date.as_deref(), clock::text(clock::today()))?;
             let day = clock::parse(&date).ok_or_else(|| ApiError::invalid("invalid_date"))?;
             let payments: Vec<Value> = db.query(
-                "SELECT r.id, r.number, r.shop_id, s.name AS shop, v.number AS sale,
+                "SELECT r.id, r.number, r.shop_id, s.name AS shop,
+                        COALESCE(v.number,
+                                 (SELECT STRING_AGG(o.number, ', ' ORDER BY o.business_date, o.id)
+                                  FROM receipt_shares p JOIN sales o ON o.id = p.sale_id
+                                  WHERE p.receipt_id = r.id)) AS sale,
                         c.name AS customer, r.amount_cents, u.username AS entered_by,
                         i.match_id, m.kind AS match, m.reason
                  FROM receipts r JOIN shops s ON s.id = r.shop_id
-                 JOIN sales v ON v.id = r.sale_id LEFT JOIN customers c ON c.id = v.customer_id
+                 LEFT JOIN sales v ON v.id = r.sale_id
+                 LEFT JOIN customers c ON c.id = COALESCE(r.customer_id, v.customer_id)
                  JOIN users u ON u.id = r.user_id
                  LEFT JOIN bank_match_items i ON i.receipt_id = r.id AND i.active
                  LEFT JOIN bank_matches m ON m.id = i.match_id

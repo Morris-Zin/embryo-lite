@@ -84,6 +84,8 @@ pub struct Ids {
     pub paid_sale: i64,
     pub paid_line: i64,
     pub receipt: i64,
+    /// It cleared a sale and a part of the next one.
+    pub shared_receipt: i64,
     pub purchase: i64,
     pub debt_purchase: i64,
     pub supplier_payment: i64,
@@ -104,6 +106,8 @@ pub struct Ids {
     pub other_arrival: i64,
     pub owed: i64,
     pub asked: i64,
+    /// A badge that was scanned while the server was away.
+    pub late: i64,
     pub statement: i64,
     pub free_lines: [i64; 2],
     pub found: i64,
@@ -115,12 +119,16 @@ pub struct Ids {
     pub delivery: i64,
     pub counted_line: i64,
     pub offline_differs: i64,
+    pub price_copy: i64,
 }
 
 pub struct World {
     pub db: Database,
     pub tokens: Vec<String>,
     pub ids: Ids,
+    /// Raises prices, and brings back those of a copy. Both as somebody saw them.
+    raise: Value,
+    bring_back: Value,
     /// When, in seconds since 1970.
     made: i64,
 }
@@ -129,6 +137,8 @@ pub const PEN: i64 = 1;
 pub const CUP: i64 = 2;
 /// Ten pens.
 pub const PEN_BOX: i64 = 3;
+/// A photo that the owner has sent and that nothing names yet.
+pub const WAITING_PHOTO: i64 = 71;
 /// Can become a box of cups.
 pub const CUP_BOX: i64 = 4;
 
@@ -245,11 +255,45 @@ impl World {
             .ok(&tokens[OWNER_OFFLINE_IN_C], "POST", "/offline-sales", odd)
             .await;
         ids.offline_differs = id(&odd);
+        // One waits for a voucher, and two show the pen.
+        db.run(&format!(
+            "INSERT INTO photos (id, shop_id, user_id, created_at, width, height, bytes, hash, waiting)
+             SELECT n, 2, 1, 0, 1, 1, 1, n, n = {WAITING_PHOTO} FROM UNNEST(ARRAY[{WAITING_PHOTO}, 72, 73]) n;
+             INSERT INTO photo_files SELECT id, '\\x00', '\\x00' FROM photos;
+             INSERT INTO photo_links (photo_id, kind, of_id, business_date, added_at, added_by)
+             SELECT id, 'product', {PEN}, CURRENT_DATE, 0, 1 FROM photos WHERE NOT waiting ORDER BY id;
+             UPDATE products SET photo_url = 'photos/72' WHERE id = {PEN}"
+        ));
+        let first = tokens[OWNER_IN[0]].as_str();
+        let one = |seen: Option<i64>, price: i64| {
+            json!({ "prices": [{ "product_id": CUP, "level": 5, "seen_cents": seen,
+                                 "price_cents": price }] })
+        };
+        setup
+            .ok(first, "POST", "/price-list/typed", one(None, 700))
+            .await;
+        let kept = json!({ "name": "Before" });
+        ids.price_copy = id(&setup.ok(first, "POST", "/price-list/copies", kept).await);
+        setup
+            .ok(first, "POST", "/price-list/typed", one(Some(700), 800))
+            .await;
+        let mut raise = json!({ "products": [PEN, CUP], "levels": [1, 2],
+                                "percent_hundredths": 1_000 });
+        let mut bring_back = json!({ "all": true, "levels": [1, 2, 3, 4, 5],
+                                     "copy_id": ids.price_copy });
+        for change in [&mut raise, &mut bring_back] {
+            let shown = setup
+                .ok(first, "POST", "/price-list/preview", change.clone())
+                .await;
+            change["seen"] = shown["seen"].clone();
+        }
         drop(app);
         Self {
             db,
             tokens,
             ids,
+            raise,
+            bring_back,
             made: seconds(),
         }
     }
@@ -317,6 +361,19 @@ impl World {
             .await;
         let receipts = setup.ok(b, "GET", "/receipts", Value::Null).await;
         ids.receipt = id(&receipts[0]);
+        let other = json!({ "name": "Other customer", "phone": "0912" });
+        setup.ok(b, "POST", "/parties/customers", other).await;
+        let more = json!({ "supplier_id": 1,
+            "lines": [{ "product_id": CUP, "qty": 3, "unit_price_cents": 211 }] });
+        setup.ok(b, "POST", "/purchases", more).await;
+        for (qty, due) in [(1, 1_000), (2, 2_000)] {
+            let sale = json!({ "customer_id": 2, "paid_cents": 0, "due_cents": due,
+                               "lines": [{ "product_id": CUP, "qty": qty }] });
+            setup.ok(b, "POST", "/sales", sale).await;
+        }
+        let shared = json!({ "amount_cents": 1_500 });
+        let shared = setup.ok(b, "POST", "/customers/2/receipts", shared).await;
+        ids.shared_receipt = id(&shared);
         let back = json!({ "sale_id": ids.paid_sale,
                            "lines": [{ "sale_line_id": ids.paid_line, "qty": 1, "broken": true }] });
         let back = setup.ok(b, "POST", "/returns", back).await;
@@ -369,6 +426,9 @@ impl World {
             let scan = json!({ "action": action, "person_id": 1 });
             setup.ok(b, "POST", "/attendance/scan", scan).await;
         }
+        let card = json!({ "card": "the card of person 2" });
+        setup.ok(b, "PUT", "/people/2/badge", card).await;
+        ids.late = id(&setup.ok(b, "POST", "/attendance/late", late_scan()).await);
         ids.asked = id(&setup.ok(b, "GET", "/attendance/waiting", Value::Null).await[0]);
         for (purchase, kept) in [
             (Some(ids.purchase), &mut ids.arrival),
@@ -485,6 +545,26 @@ impl World {
         };
         vec![
             post(
+                "raise many prices",
+                a,
+                "/price-list/changes".into(),
+                self.raise.clone(),
+            ),
+            post(
+                "go back to a copy of the prices",
+                b,
+                "/price-list/changes".into(),
+                self.bring_back.clone(),
+            ),
+            post(
+                "type prices into the list",
+                c,
+                "/price-list/typed".into(),
+                json!({ "prices": [
+                    { "product_id": PEN_BOX, "level": 2, "seen_cents": 900, "price_cents": null },
+                    { "product_id": PEN, "level": 2, "seen_cents": 900, "price_cents": 800 }] }),
+            ),
+            post(
                 "sold offline by staff",
                 CLERK_OFFLINE,
                 "/offline-sales".into(),
@@ -538,7 +618,26 @@ impl World {
                 "collect a debt",
                 b,
                 format!("/sales/{}/receipts", ids.credit_sale),
-                json!({ "amount_cents": 3_300 }),
+                json!({ "amount_cents": 2_300 }),
+            ),
+            post(
+                "collect for the oldest sales",
+                b,
+                "/customers/1/receipts".into(),
+                json!({ "amount_cents": 2_100, "method_id": 2 }),
+            ),
+            post(
+                "take back without a voucher",
+                b,
+                "/returns".into(),
+                json!({ "customer_id": 1,
+                        "lines": [{ "product_id": PEN, "qty": 1, "unit_price_cents": 900 }] }),
+            ),
+            post(
+                "void a receipt for several sales",
+                b,
+                format!("/receipts/{}/void", ids.shared_receipt),
+                reason.clone(),
             ),
             post(
                 "void a receipt",
@@ -755,6 +854,23 @@ impl World {
                 format!("/attendance/{}/answer", ids.asked),
                 json!({ "allow": true, "note": "ill" }),
             ),
+            post(
+                "send a badge scanned while the server was away",
+                b,
+                "/attendance/late".into(),
+                late_scan(),
+            ),
+            post(
+                "agree to a badge scanned while the server was away",
+                b,
+                format!("/attendance/late/{}/answer", ids.late),
+                json!({ "allow": true }),
+            ),
+            put(
+                "use another card",
+                "/people/2/badge".into(),
+                json!({ "card": "a new card of person 2" }),
+            ),
             Ask {
                 name: "correct who was here",
                 who: b,
@@ -925,13 +1041,43 @@ impl World {
                 "change an order",
                 format!("/orders/{}", ids.order),
                 json!({ "destination": null, "note": "", "photo": null, "urgent": true,
-                        "sale_id": ids.paid_sale, "version": self.version("orders", ids.order) }),
+                        "sale_ids": [ids.paid_sale], "version": self.version("orders", ids.order) }),
+            ),
+            post(
+                "forget the rest of an order",
+                b,
+                format!("/orders/{}/settled", ids.begun),
+                json!({ "settled": true }),
             ),
             put(
                 "change owed goods",
                 format!("/owed-goods/{}", ids.owed),
                 json!({ "note": "Two chairs", "photo": null, "receipt_back": true,
                         "version": self.version("owed_goods", ids.owed) }),
+            ),
+            post(
+                "an expense with a photo",
+                b,
+                "/expenses".into(),
+                json!({ "category": "Rent", "amount_cents": 60, "photos": [WAITING_PHOTO] }),
+            ),
+            post(
+                "goods at the door on the same photo",
+                b,
+                "/arrivals".into(),
+                json!({ "supplier_id": 1, "photos": [WAITING_PHOTO] }),
+            ),
+            Ask {
+                name: "take the first photo off a product",
+                who: b,
+                method: "DELETE",
+                path: format!("/photos/72?for=product&of={PEN}"),
+                body: Value::Null,
+            },
+            put(
+                "let another photo stand for a product",
+                format!("/products/{PEN}/photos/73/first"),
+                Value::Null,
             ),
             put(
                 "change a person",
@@ -1010,6 +1156,12 @@ impl World {
 }
 
 /// The names of all rights.
+/// Of somebody who came a minute ago.
+fn late_scan() -> Value {
+    json!({ "action": "come", "badge": "the card of person 2", "at": seconds() - 60,
+            "clock_sure": true })
+}
+
 pub fn rights(db: &Database) -> Vec<String> {
     db.query(
         "SELECT column_name::TEXT FROM information_schema.columns
@@ -1104,6 +1256,8 @@ const KEPT: &[&str] = &[
 /// Only whether it happened.
 const TIMES: &[&str] = &[
     "at",
+    "added_at",
+    "removed_at",
     "came_at",
     "left_at",
     "asked_at",

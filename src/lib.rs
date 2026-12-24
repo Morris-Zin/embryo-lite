@@ -12,9 +12,11 @@ mod connect;
 mod copies;
 mod costs;
 mod db;
+mod debts;
 mod error;
 mod guesses;
 mod history;
+mod late_scans;
 mod layers;
 #[cfg(test)]
 mod layers_every_case;
@@ -27,6 +29,9 @@ mod orders;
 mod parked;
 mod parties;
 mod people;
+pub mod photo_copies;
+mod photos;
+mod price_list;
 mod products;
 #[cfg(kani)]
 mod proofs;
@@ -35,6 +40,7 @@ mod purchases;
 mod reports;
 mod rights;
 mod sales;
+mod sent;
 pub mod serve;
 mod short_names;
 pub mod standby;
@@ -79,6 +85,11 @@ pub struct App {
     assistants: Arc<Semaphore>,
     /// Where the internet finds this server. Without it, no assistant can sign in.
     address: Option<Arc<str>>,
+    /// One long order is matched at a time, so that a scan never waits for them.
+    order_turn: Arc<Semaphore>,
+    photos_arriving: Arc<Semaphore>,
+    photos_from: photos::Senders,
+    photo_turn: Arc<Semaphore>,
 }
 
 impl App {
@@ -120,16 +131,20 @@ impl App {
             decoy_hash: decoy.into(),
             assistants: Arc::new(Semaphore::new(agents::AT_ONCE)),
             address: None,
+            order_turn: Arc::new(Semaphore::new(1)),
+            photos_arriving: Arc::new(Semaphore::new(photos::ARRIVING)),
+            photos_from: photos::Senders::default(),
+            photo_turn: Arc::new(Semaphore::new(1)),
         })
     }
 }
 
 /// What an app can rely on. Goes up by one with every change of a request or an answer that a newer
 /// app needs. An app only updates itself once the server in use offers what it needs.
-pub const API: u32 = 2;
+pub const API: u32 = 3;
 /// Apps that were written for less than this are refused. While shops use the app, they must go on
 /// working, so raise this only when none of them runs such an app any more.
-pub const OLDEST: u32 = 2;
+pub const OLDEST: u32 = 3;
 
 pub fn router(app: App) -> Router {
     let shops = everything(app.clone());
@@ -182,8 +197,25 @@ fn everything(app: App) -> Router {
         .merge(checking_the_shelves())
         .layer(from_fn(serve::body_in_time))
         .layer(DefaultBodyLimit::max(serve::MAX_BODY))
+        .merge(pictures())
         .layer(map_response(error::always_json))
         .with_state(app)
+}
+
+/// Photos are larger than anything else, so they get more room and more time.
+fn pictures() -> Router<App> {
+    Router::new()
+        .route("/photos", get(photos::list).post(photos::add))
+        .route("/photos/recent", get(photos::recent))
+        .route("/photos/counts", get(photos::counts))
+        .route("/photos/{id}", get(photos::whole).delete(photos::remove))
+        .route("/photos/{id}/small", get(photos::small))
+        .route(
+            "/products/{id}/photos/{photo}/first",
+            put(photos::make_first),
+        )
+        .layer(from_fn(serve::photo_in_time))
+        .layer(DefaultBodyLimit::max(photos::MAX_PHOTO))
 }
 
 /// Says whether this server can serve the shops, and in which reign. If two servers say so,
@@ -252,6 +284,14 @@ fn masters() -> Router<App> {
             "/products/{id}/prices",
             get(products::price_history).put(products::change_prices),
         )
+        .route("/price-list", get(price_list::list))
+        .route("/price-list/typed", post(price_list::typed))
+        .route("/price-list/preview", post(price_list::preview))
+        .route("/price-list/changes", post(price_list::change))
+        .route(
+            "/price-list/copies",
+            get(price_list::copies).post(price_list::keep_copy),
+        )
         .route("/products/{id}/link", put(links::update))
         .route("/products/{id}/recent-sales", get(sales::recent_of_product))
         .route("/products/{id}/stock", get(products::stock_everywhere))
@@ -277,7 +317,10 @@ fn selling() -> Router<App> {
         .route("/sales/{id}", get(sales::show))
         .route("/sales/by-number/{number}", get(sales::find_for_return))
         .route("/sales/{id}/receipts", post(sales::pay))
-        .route("/customers/{id}/unpaid", get(sales::unpaid))
+        .route("/customers/{id}/unpaid", get(debts::unpaid))
+        .route("/customers/{id}/due", get(debts::due))
+        .route("/customers/{id}/receipts", post(debts::pay))
+        .route("/customers/{id}/products/{product}", get(debts::bought))
         .route("/offline-pass", post(offline::pass))
         .route("/offline-sales", get(offline::list).post(offline::record))
         .route("/offline-sales/{id}/seen", post(offline::seen))
@@ -368,14 +411,25 @@ fn everyday_work() -> Router<App> {
     Router::new()
         .route("/people", get(people::list).post(people::create))
         .route("/people/{id}", put(people::update))
-        .route("/people/{id}/badge", post(people::new_badge))
+        .route(
+            "/people/{id}/badge",
+            post(people::new_badge).put(people::use_card),
+        )
         .route("/people/{id}/attendance", get(people::of_person))
         .route(
             "/shops/{id}/hours",
             get(people::hours).put(people::set_hours),
         )
         .route("/attendance", get(people::day).put(people::correct))
+        .route("/attendance/today", get(people::today))
+        .route("/attendance/look", post(people::look))
         .route("/attendance/scan", post(people::scan))
+        .route(
+            "/attendance/late",
+            get(late_scans::list).post(late_scans::add),
+        )
+        .route("/attendance/late/{id}/answer", post(late_scans::answer))
+        .route("/attendance/days", get(people::days))
         .route("/attendance/waiting", get(people::waiting))
         .route("/attendance/absences", post(people::add_absences))
         .route("/attendance/summary", get(people::summary))
@@ -399,6 +453,8 @@ fn orders_and_deliveries() -> Router<App> {
         .route("/orders/{id}/back", post(orders::send_back))
         .route("/orders/{id}/collected", post(orders::collected))
         .route("/orders/{id}/cancel", post(orders::cancel))
+        .route("/orders/{id}/settled", post(sent::settle))
+        .route("/customers/{id}/missed", get(sent::missed))
         .route("/order-work", get(orders::work))
         .route("/assorted", get(assorted::suggest))
         .route("/products/lately", get(assorted::lately))
