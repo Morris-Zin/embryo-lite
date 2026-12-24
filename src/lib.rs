@@ -201,6 +201,7 @@ fn drawer() -> Router<App> {
         .route("/payment-methods/{id}", put(cash::update_method))
         .route("/cash-moves", get(cash::cash_moves).post(cash::move_cash))
         .route("/cash-moves/{id}/void", post(voids::cash_move))
+        .route("/box", get(cash::small_box))
         .route("/cash-counts", post(cash::count))
         .route("/cash-counts/accept", post(cash::accept))
         .route("/cash-day", get(cash::day))

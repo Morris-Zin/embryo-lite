@@ -30,11 +30,21 @@ const TRIES: i64 = 2;
 const WRONG_COUNTS: i64 = 4;
 
 /// The way money was paid: the one that was named, or cash. For use inside a statement.
-/// Gives nothing, which a statement then refuses, for one that is unknown or switched off.
+/// Gives nothing, which a statement then refuses, for one that is unknown or switched off,
+/// and for the box, which is only for small expenses.
 pub fn method(placeholder: &str) -> String {
+    usable(placeholder, "active AND NOT box")
+}
+
+/// The same for an expense.
+pub fn method_or_box(placeholder: &str) -> String {
+    usable(placeholder, "active")
+}
+
+fn usable(placeholder: &str, allowed: &str) -> String {
     format!(
         "(SELECT id FROM payment_methods WHERE CASE WHEN {placeholder}::BIGINT IS NULL
-              THEN cash ELSE active AND id = {placeholder} END)"
+              THEN cash ELSE {allowed} AND id = {placeholder} END)"
     )
 }
 
@@ -77,7 +87,7 @@ pub async fn methods(State(app): State<App>, _: Session) -> ApiResult<Json<Value
     app.db
         .read(|db| {
             let rows: Vec<Value> = db.query(
-                "SELECT id, name, cash, active FROM payment_methods ORDER BY NOT cash, id",
+                "SELECT id, name, cash, box, active FROM payment_methods ORDER BY NOT cash, id",
                 (),
                 object,
             )?;
@@ -92,6 +102,9 @@ pub struct Method {
     name: String,
     #[serde(default = "yes")]
     active: bool,
+    /// Only for a new method. It stays what it is.
+    #[serde(default, rename = "box")]
+    is_box: bool,
 }
 
 fn yes() -> bool {
@@ -107,8 +120,8 @@ pub async fn add_method(
     let name = required(&input.name, "name_required")?;
     app.write_as(session, move |db, _| {
         let id = db.insert(
-            "INSERT INTO payment_methods (name, active) VALUES ($1, $2) RETURNING id",
-            params![name, input.active],
+            "INSERT INTO payment_methods (name, active, box) VALUES ($1, $2, $3) RETURNING id",
+            params![name, input.active, input.is_box],
         )?;
         Ok(Json(json!({ "id": id })))
     })
@@ -124,15 +137,19 @@ pub async fn update_method(
     session.require_owner()?;
     let name = required(&input.name, "name_required")?;
     app.write_as(session, move |db, _| {
-        let cash: bool = db
+        let (cash, is_box): (bool, bool) = db
             .query_opt(
-                "UPDATE payment_methods SET name = $2, active = $3 WHERE id = $1 RETURNING cash",
+                "UPDATE payment_methods SET name = $2, active = $3 WHERE id = $1
+                 RETURNING cash, box",
                 params![id, name, input.active],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?
             .ok_or_else(ApiError::not_found)?;
         if cash && !input.active {
             return Err(ApiError::invalid("cash_is_always_there"));
+        }
+        if input.is_box && !is_box {
+            return Err(ApiError::invalid("box_is_new"));
         }
         Ok(Json(json!({ "id": id })))
     })
@@ -153,6 +170,9 @@ struct NewCashMove {
     amount_cents: i64,
     /// The other shop. Left out: the owner, the bank or the safe.
     other_shop_id: Option<i64>,
+    /// The other side is this shop's own box for small expenses.
+    #[serde(default, rename = "box")]
+    with_box: bool,
     #[serde(default)]
     note: String,
 }
@@ -176,6 +196,14 @@ pub async fn move_cash(
         if input.other_shop_id == Some(shop) {
             return Err(ApiError::invalid("same_shop"));
         }
+        if input.with_box {
+            if input.other_shop_id.is_some() {
+                return Err(ApiError::invalid("invalid_request"));
+            }
+            if !db.exists("SELECT 1 FROM payment_methods WHERE box AND active", ())? {
+                return Err(ApiError::invalid("no_box"));
+            }
+        }
         if matches!(input.direction, Direction::In) && input.other_shop_id.is_some() {
             // The shop that gives it away writes it down, or it would count twice.
             return Err(ApiError::invalid("sender_enters_it"));
@@ -188,8 +216,8 @@ pub async fn move_cash(
         let number = next_number(db, shop, "C")?;
         let id = db.insert(
             "INSERT INTO cash_moves (number, shop_id, from_shop_id, to_shop_id, user_id,
-                                     business_date, amount_cents, note)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
+                                     business_date, amount_cents, note, box)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id",
             params![
                 number,
                 shop,
@@ -198,7 +226,8 @@ pub async fn move_cash(
                 session.user_id,
                 clock::text(clock::today()),
                 amount,
-                note
+                note,
+                input.with_box
             ],
         )?;
         Ok(json!({ "id": id, "number": number }))
@@ -223,7 +252,7 @@ pub async fn cash_moves(
             let own = session.only_own(session.may(Right::SeeAllVouchers));
             let rows: Vec<Value> = db.query(
                 "SELECT v.id, v.number, v.business_date AS date, v.from_shop_id, f.name AS from_shop,
-                        v.to_shop_id, t.name AS to_shop, v.amount_cents, v.note, v.voided,
+                        v.to_shop_id, t.name AS to_shop, v.box, v.amount_cents, v.note, v.voided,
                         u.username AS entered_by
                  FROM cash_moves v JOIN users u ON u.id = v.user_id
                  LEFT JOIN shops f ON f.id = v.from_shop_id LEFT JOIN shops t ON t.id = v.to_shop_id
@@ -236,6 +265,55 @@ pub async fn cash_moves(
                 object,
             )?;
             Ok(Json(json!(rows)))
+        })
+        .await
+}
+
+/// What a shop's box for small expenses holds after a day, and what that day changed. It has
+/// no count: whoever refills it compares this with what is in it.
+pub async fn small_box(
+    State(app): State<App>,
+    session: Session,
+    Query(which): Query<Which>,
+) -> ApiResult<Json<Value>> {
+    session.require(Right::EnterExpenses)?;
+    app.db
+        .read(move |db| {
+            let shop = session.readable_shop(which.shop_id)?;
+            let today = clock::text(clock::today());
+            let date = checked_date(which.date.as_deref(), today.clone())?;
+            if date > today || date < session.earliest_visible(db, shop)? {
+                return Err(ApiError::invalid("invalid_date"));
+            }
+            let held: Value = db
+                .query_opt(
+                    "SELECT m.id AS method_id, m.name, put_in - spent AS balance_cents,
+                            put_in_today AS put_in_cents, spent_today AS spent_cents
+                     FROM payment_methods m,
+                     LATERAL (
+                         SELECT COALESCE(SUM(signed), 0) AS put_in,
+                                COALESCE(SUM(signed) FILTER (WHERE business_date = $2), 0)
+                                    AS put_in_today
+                         FROM (SELECT business_date, CASE WHEN from_shop_id IS NULL
+                                          THEN -amount_cents ELSE amount_cents END AS signed
+                               FROM cash_moves
+                               WHERE box AND NOT voided AND shop_id = $1
+                                 AND business_date <= $2) moves
+                     ) filled,
+                     LATERAL (
+                         SELECT COALESCE(SUM(amount_cents), 0) AS spent,
+                                COALESCE(SUM(amount_cents) FILTER (WHERE business_date = $2), 0)
+                                    AS spent_today
+                         FROM expenses
+                         WHERE method_id = m.id AND NOT voided AND shop_id = $1
+                           AND business_date <= $2
+                     ) used
+                     WHERE m.box",
+                    params![shop, date],
+                    object,
+                )?
+                .ok_or_else(|| ApiError::invalid("no_box"))?;
+            Ok(Json(held))
         })
         .await
 }

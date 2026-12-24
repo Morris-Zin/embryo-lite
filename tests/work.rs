@@ -372,3 +372,63 @@ async fn only_the_owner_sees_pay() {
             .await;
     }
 }
+
+#[tokio::test]
+async fn the_small_box_is_filled_from_the_drawer_and_pays_small_expenses() {
+    let t = Shops::open().await;
+    let keeper = t.staff("keeper", t.a, &["can_move_cash"]).await;
+    let fill = |amount: i64| json!({ "direction": "out", "amount_cents": amount, "box": true });
+    t.refused("POST", "/cash-moves", &keeper, fill(1), "no_box")
+        .await;
+    t.refused("GET", "/box", &keeper, Value::Null, "no_box")
+        .await;
+    let method = json!({ "name": "Small box", "box": true });
+    let method = id(&t.post("/payment-methods", &t.owner, method).await);
+    let second = json!({ "name": "Another box", "box": true });
+    let (status, _) = t
+        .send("POST", "/payment-methods", &t.owner, &new_key(), second)
+        .await;
+    assert!(status.is_client_error());
+
+    let tea =
+        |amount: i64| json!({ "category": "Tea", "amount_cents": amount, "method_id": method });
+    t.post("/cash-moves", &keeper, fill(500_000)).await;
+    let first = id(&t.post("/expenses", &t.till_a, tea(120_000)).await);
+    t.post("/expenses", &t.till_a, tea(30_000)).await;
+    let in_box = async || {
+        let held = t.get("/box", &t.till_a).await;
+        ["balance_cents", "put_in_cents", "spent_cents"].map(|name| held[name].as_i64().unwrap())
+    };
+    assert_eq!(in_box().await, [350_000, 500_000, 150_000]);
+
+    // The drawer gave the money away when the box was filled, not when it was spent, and the
+    // expenses count as expenses once.
+    let day = format!("/cash-day?shop_id={}", t.a);
+    let drawer = async || t.get(&day, &t.owner).await["expected_cents"].clone();
+    assert_eq!(drawer().await, -500_000);
+    let today = format!("/reports/today?shop_id={}", t.a);
+    let today = t.get(&today, &t.owner).await;
+    assert_eq!(today["expenses_cents"], 150_000);
+
+    // Some goes back, and an expense is undone.
+    let back = json!({ "direction": "in", "amount_cents": 50_000, "box": true });
+    let back = id(&t.post("/cash-moves", &keeper, back).await);
+    assert_eq!(in_box().await, [300_000, 450_000, 150_000]);
+    assert_eq!(drawer().await, -450_000);
+    let reason = json!({ "reason": "Wrong" });
+    t.post(&format!("/expenses/{first}/void"), &t.owner, reason.clone())
+        .await;
+    t.post(&format!("/cash-moves/{back}/void"), &t.owner, reason)
+        .await;
+    assert_eq!(in_box().await, [470_000, 500_000, 30_000]);
+    assert_eq!(drawer().await, -500_000);
+
+    // Shop B has a box of its own, and customers cannot pay into any.
+    assert_eq!(t.get("/box", &t.till_b).await["balance_cents"], 0);
+    let to_shop = json!({ "direction": "out", "amount_cents": 1, "box": true,
+                          "other_shop_id": t.b });
+    t.refused("POST", "/cash-moves", &keeper, to_shop, "invalid_request")
+        .await;
+    let by_method = &t.get(&day, &t.owner).await["methods"][1];
+    assert_eq!(by_method["total_cents"], 470_000);
+}

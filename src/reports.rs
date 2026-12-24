@@ -37,7 +37,7 @@ static EXPENSE: LazyLock<String> = LazyLock::new(|| {
         "INSERT INTO expenses (number, shop_id, user_id, business_date, category, note, amount_cents,
                                method_id)
          VALUES ($1, $2, $3, $4, $5, $6, $7, {}) RETURNING id",
-        cash::method("$8")
+        cash::method_or_box("$8")
     )
 });
 
