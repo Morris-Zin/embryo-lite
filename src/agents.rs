@@ -31,8 +31,11 @@ const OLD: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 
 const DAY: i64 = 24 * 60 * 60;
 /// A connection that nobody renews ends by itself.
-const LASTS: i64 = 90 * DAY;
+pub const LASTS: i64 = 90 * DAY;
+/// For the whole server. The tills use the same connections to the database.
+pub const AT_ONCE: usize = 2;
 const CALLS_A_MINUTE: i64 = 60;
+const MOST_LINES: usize = 200;
 /// How much of a question is written down.
 const MOST_WRITTEN: usize = 2000;
 /// Assistants take answers of up to about 25,000 tokens, and Burmese needs many.
@@ -208,17 +211,14 @@ pub async fn answer(
     if headers.contains_key(header::ORIGIN) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    // First, so that nobody is let in and then takes their time.
-    let asked = to_bytes(body, 64 * 1024).await.ok();
-    let found = match auth::token_of(&headers) {
-        Ok(token) => {
-            let hash = auth::token_hash(token);
-            app.db
-                .look_up(move |db| Session::of_agent(db, hash.clone()))
-                .await
-        }
-        Err(error) => Err(error),
-    };
+    // Before the body, so that strangers cannot fill the memory with it. Again after it, so that
+    // nobody is let in and then takes their time.
+    let mut found = who_asks(&app, &headers).await;
+    let mut asked = None;
+    if found.is_ok() {
+        asked = to_bytes(body, 64 * 1024).await.ok();
+        found = who_asks(&app, &headers).await;
+    }
     let (session, agent) = match found {
         Ok(found) => found,
         Err(error) if error.status == StatusCode::UNAUTHORIZED => {
@@ -293,6 +293,13 @@ pub async fn answer(
         result["_meta"] = json!({ "io.modelcontextprotocol/serverInfo": who });
     }
     Json(json!({ "jsonrpc": "2.0", "id": id, "result": result })).into_response()
+}
+
+async fn who_asks(app: &App, headers: &HeaderMap) -> ApiResult<(Session, Agent)> {
+    let hash = auth::token_hash(auth::token_of(headers)?);
+    app.db
+        .look_up(move |db| Session::of_agent(db, hash.clone()))
+        .await
 }
 
 fn told(text: String, wrong: bool) -> Value {
@@ -424,7 +431,7 @@ fn tools(agent: &Agent) -> Vec<Value> {
             &["kind", "lines", "why", "ref"],
             json!({
                 "kind": { "type": "string", "enum": ["sale", "purchase"] },
-                "lines": { "type": "array", "minItems": 1, "maxItems": 200, "items": {
+                "lines": { "type": "array", "minItems": 1, "maxItems": MOST_LINES, "items": {
                     "type": "object", "required": ["product_id", "qty"], "additionalProperties": false,
                     "properties": {
                         "product_id": number("The `id` from `find_goods`."),
@@ -519,6 +526,7 @@ pub fn escaped(text: &str) -> String {
 
 async fn call(app: &App, desk: &Desk, tool: &str, input: Value) -> ApiResult<Value> {
     write_down(app, desk.agent.id, tool, &input).await?;
+    let _turn = app.assistants.acquire().await.map_err(ApiError::internal)?;
     let one = |name: &str| input.get(name).unwrap_or(&Value::Null).clone();
     let kind = one("kind").as_str().unwrap_or_default().to_owned();
     let (from, to, shop) = (one("from"), one("to"), one("shop_id"));
@@ -576,34 +584,61 @@ async fn call(app: &App, desk: &Desk, tool: &str, input: Value) -> ApiResult<Val
     }
 }
 
-/// Leaves out the last rows of the longest list until the rest fits.
+/// Leaves out the last rows of the longest lists until the rest fits.
 fn shortened(answer: Value) -> ApiResult<Value> {
     let too_much = || ApiError::invalid("too_much").with("Ask for fewer days or one shop.".into());
     let mut answer = match answer {
         Value::Array(rows) => json!({ "rows": rows }),
         other => other,
     };
-    let fields = answer.as_object_mut().ok_or_else(too_much)?;
-    let mut size = json!(fields).to_string().len();
-    let rows = (fields.values_mut())
-        .filter_map(Value::as_array_mut)
-        .max_by_key(|rows| rows.len())
-        .ok_or_else(too_much)?;
-    let mut left_out = 0;
-    // Room for the note below.
-    while size + 200 > MOST_TEXT {
-        let row = rows.pop().ok_or_else(too_much)?;
-        size -= row.to_string().len();
-        left_out += 1;
+    let mut size = answer.to_string().len();
+    let mut lists = Vec::new();
+    lists_in(&answer, "", &mut lists);
+    // Room for the notes below.
+    while size + 200 + 40 * lists.len() > MOST_TEXT {
+        let longest = lists.iter_mut().max_by_key(|list| list.size);
+        let list = longest.filter(|list| list.size > 0).ok_or_else(too_much)?;
+        let rows = answer.pointer_mut(&format!("{}/{}", list.parent, list.name));
+        let row = rows.and_then(Value::as_array_mut).and_then(Vec::pop);
+        let row = row.ok_or_else(too_much)?.to_string().len();
+        list.size -= row;
+        list.left_out += 1;
+        size -= row;
     }
-    fields.insert("left_out".into(), json!(left_out));
-    fields.insert(
-        "note".into(),
-        json!(
-            "The list was too long, so its last rows are missing. Tell the person, or ask for less."
-        ),
+    for list in lists.iter().filter(|list| list.left_out > 0) {
+        if let Some(parent) = answer.pointer_mut(&list.parent) {
+            let before = parent["left_out"].as_u64().unwrap_or(0);
+            parent["left_out"] = json!(before + list.left_out);
+        }
+    }
+    answer["note"] = json!(
+        "This was too long. `left_out` says how many of the last rows are missing. Tell the \
+         person, or ask for less."
     );
     Ok(answer)
+}
+
+/// A list of rows, and where it is.
+struct Rows {
+    parent: String,
+    name: String,
+    size: usize,
+    left_out: u64,
+}
+
+/// Lists inside a row belong to that row and stay whole.
+fn lists_in(value: &Value, path: &str, found: &mut Vec<Rows>) {
+    for (name, value) in value.as_object().into_iter().flatten() {
+        match value {
+            Value::Array(rows) => found.push(Rows {
+                parent: path.to_owned(),
+                name: name.clone(),
+                size: rows.iter().map(|row| row.to_string().len()).sum(),
+                left_out: 0,
+            }),
+            value => lists_in(value, &format!("{path}/{name}"), found),
+        }
+    }
 }
 
 /// First, so that nobody can look without leaving a trace.
@@ -628,10 +663,6 @@ async fn write_down(app: &App, agent: i64, tool: &str, input: &Value) -> ApiResu
                 "INSERT INTO agent_calls (agent_id, at, tool, arguments) VALUES ($1, $2, $3, $4)",
                 params![agent, now, tool, input],
             )?;
-            db.execute(
-                "DELETE FROM agent_calls WHERE agent_id = $1 AND at < $2",
-                params![agent, now - LASTS],
-            )?;
             Ok(())
         })
         .await
@@ -639,6 +670,11 @@ async fn write_down(app: &App, agent: i64, tool: &str, input: &Value) -> ApiResu
 
 async fn needs_attention(desk: &Desk) -> ApiResult<Value> {
     let open = json!(true);
+    // Some lists show every shop to whoever may see them. An assistant for one shop asks for that.
+    let shop = match desk.session.is_owner() {
+        true => Value::Null,
+        false => json!(desk.session.shop().ok()),
+    };
     let mut found = Map::new();
     for (name, path) in [
         ("goods_below_zero", "/stock-below-zero"),
@@ -648,7 +684,7 @@ async fn needs_attention(desk: &Desk) -> ApiResult<Value> {
         ("sales_made_without_the_server", "/offline-sales"),
         ("open_orders", "/orders"),
     ] {
-        match desk.get(path, &[("open", &open)]).await {
+        match desk.get(path, &[("open", &open), ("shop_id", &shop)]).await {
             Ok(Value::Array(rows)) => {
                 let first: Vec<Value> = rows.iter().take(20).cloned().collect();
                 found.insert(
@@ -687,6 +723,9 @@ struct DraftLine {
 
 async fn prepare(desk: &Desk, input: &Value) -> ApiResult<Value> {
     let draft: Draft = crate::vouchers::parse(input)?;
+    if draft.lines.is_empty() || draft.lines.len() > MOST_LINES {
+        return Err(ApiError::invalid("invalid_lines"));
+    }
     let ids: Vec<String> = (draft.lines.iter())
         .map(|line| line.product_id.to_string())
         .collect();
@@ -702,6 +741,11 @@ async fn prepare(desk: &Desk, input: &Value) -> ApiResult<Value> {
             .ok_or_else(|| ApiError::unknown_product(line.product_id))?;
         if line.qty < 1 || line.qty > 1_000_000 {
             return Err(ApiError::invalid("invalid_quantity"));
+        }
+        if let Some(level) = line.price_level
+            && product["prices"][level.to_string()].is_null()
+        {
+            return Err(ApiError::invalid("invalid_price_level"));
         }
         let price = line.unit_price_kyat.map(|kyat| kyat.checked_mul(100));
         let price = match price {
@@ -770,5 +814,27 @@ fn kyat(value: &mut Value) {
             0 => json!(cents / 100),
             _ => json!(cents as f64 / 100.0),
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_lists_inside_a_part_are_shortened_too() {
+        let row = json!({ "remark": "x".repeat(2000), "lines": [1, 2] });
+        let part = |rows: usize| json!({ "how_many": rows, "first": vec![row.clone(); rows] });
+        let long = json!({ "orders": part(20), "broken": part(18), "few": part(1) });
+        let Ok(short) = shortened(long) else {
+            panic!("it was refused")
+        };
+        assert!(short.to_string().len() <= MOST_TEXT);
+        assert_eq!(short["few"], part(1));
+        for (name, rows) in [("orders", 20), ("broken", 18)] {
+            let kept = short[name]["first"].as_array().map_or(0, Vec::len);
+            assert!(kept > 5 && short[name]["first"][0] == row);
+            assert_eq!(short[name]["left_out"], rows - kept);
+        }
     }
 }

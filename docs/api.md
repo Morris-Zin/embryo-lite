@@ -732,7 +732,7 @@ These routes are for the owner.
 
 | Route | Notes |
 |---|---|
-| `GET /agents`, `POST /agents` | `name` and `user_id` say who may connect an assistant. That person then signs in. `sees_vouchers`, `sees_money` and `prepares` are off when left out. It ends after 90 days, or when the same person is allowed again. With `key`, the answer has a `token` for a program instead, which is told only once, and `shop_id` is its shop |
+| `GET /agents`, `POST /agents` | `name` and `user_id` say who may connect an assistant. That person then signs in. `sees_vouchers`, `sees_money` and `prepares` are off when left out. It ends after 90 days, or when the same person is allowed again. With `key`, the answer has a `token` for a program instead, which is told only once, and `shop_id` is the only shop it reads. It is needed unless the owner's program sees everything and prepares nothing |
 | `POST /agents/{id}/end` | Its next question is refused |
 | `GET /agents/{id}/calls` | The last 100 things it asked for |
 
@@ -748,7 +748,7 @@ The person gives their assistant the address `https://shop.example.com/mcp`. The
 | `GET /authorize`, `POST /authorize` | The page, and the way back to the app with a code that works once, for a minute |
 | `POST /token` | A form. Gives a token for an hour, and a refresh token that works once. An error has only `error`, as OAuth says |
 
-A new password, ending the permission, or switching the person off ends the assistant's tokens at once.
+A new password, ending the permission, or switching the person off ends the assistant's tokens at once. Switching off also ends keys.
 
 An assistant that prepares vouchers, or does not see everything, needs a shop, also for the owner. It can have 20 parked vouchers that nobody has opened and removed yet, apart from the person's own.
 

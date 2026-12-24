@@ -5,8 +5,9 @@
 //! token of its own. That token opens `/mcp` and nothing else.
 
 use axum::Json;
-use axum::extract::{Form, Query, State};
+use axum::extract::{Form, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -47,6 +48,16 @@ fn known(client: &str, target: &str) -> bool {
 
 fn address(app: &App) -> ApiResult<&str> {
     app.address.as_deref().ok_or_else(ApiError::not_found)
+}
+
+/// Before anything of the request is read.
+pub async fn only_with_address(
+    State(app): State<App>,
+    request: Request,
+    next: Next,
+) -> ApiResult<Response> {
+    address(&app)?;
+    Ok(next.run(request).await)
 }
 
 /// Tells an app without a token where to begin.
@@ -189,7 +200,6 @@ pub async fn allow(
             if shop_id.is_none() && !all_shops {
                 return Err(ApiError::invalid("choose_a_shop"));
             }
-            db.execute("DELETE FROM agent_codes WHERE expires_at <= $1", [now])?;
             db.execute(
                 "INSERT INTO agent_codes (code_hash, agent_id, shop_id, client_id, redirect_uri,
                                           challenge, expires_at)
@@ -465,9 +475,10 @@ fn next(db: &Connection, input: &Exchange) -> ApiResult<Option<SignIn>> {
     if input.client_id.as_ref() != Some(&sign_in.client) {
         return Ok(None);
     }
-    // The app has gone on from a later token, so it did get the answer.
+    // Somebody has gone on from a later token, or from another one that came from the same.
     let went_on = db.exists(
-        "SELECT 1 FROM agent_tokens WHERE follows = $1 AND refreshed_at IS NOT NULL",
+        "SELECT 1 FROM agent_tokens WHERE refreshed_at IS NOT NULL AND refresh_hash <> $1
+         AND (follows = $1 OR follows = (SELECT follows FROM agent_tokens WHERE refresh_hash = $1))",
         [&hash],
     )?;
     if went_on || refreshed_at.is_some_and(|at| at + AGAIN_SECONDS < now) {
@@ -479,6 +490,40 @@ fn next(db: &Connection, input: &Exchange) -> ApiResult<Option<SignIn>> {
         params![hash, now],
     )?;
     Ok(Some(sign_in))
+}
+
+/// Stops everything that this person's assistants could still use. The caller has already changed
+/// what lets them in. Waits for a token that is being given out right now, to delete it too.
+pub fn end_all(db: &Connection, user: i64, also_keys: bool) -> ApiResult<()> {
+    let agents: Vec<i64> = db.query(
+        "SELECT id FROM agents WHERE user_id = $1 AND ($2 OR NOT has_key)
+         ORDER BY id FOR NO KEY UPDATE",
+        params![user, also_keys],
+        |row| row.get(0),
+    )?;
+    for table in ["agent_codes", "agent_tokens"] {
+        db.execute(
+            &format!("DELETE FROM {table} WHERE agent_id = ANY($1)"),
+            params![agents],
+        )?;
+    }
+    Ok(())
+}
+
+/// Deletes what nobody can use or needs any more.
+pub fn tidy(db: &Connection) -> ApiResult<()> {
+    let now = clock::now();
+    db.execute("DELETE FROM agent_codes WHERE expires_at <= $1", [now])?;
+    db.execute(
+        "DELETE FROM agent_tokens t USING agents a
+         WHERE a.id = t.agent_id AND (a.ended_at IS NOT NULL OR a.expires_at <= $1)",
+        [now],
+    )?;
+    db.execute(
+        "DELETE FROM agent_calls WHERE at < $1",
+        [now - crate::agents::LASTS],
+    )?;
+    Ok(())
 }
 
 fn base64url(bytes: &[u8]) -> String {

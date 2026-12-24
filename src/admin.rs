@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use crate::App;
 use crate::auth::{Session, hash_password, password_job, password_matches};
 use crate::clock;
+use crate::connect;
 use crate::error::{ApiError, ApiResult};
 use crate::guesses::Client;
 use crate::history::{Filter, object};
@@ -319,6 +320,7 @@ pub async fn update_staff(
         save_rights(db, input.user_id, &rights)?;
         if !input.active {
             db.execute("DELETE FROM sessions WHERE user_id = $1", [input.user_id])?;
+            connect::end_all(db, input.user_id, true)?;
         }
         db.execute("DELETE FROM user_shops WHERE user_id = $1", [input.user_id])?;
         for shop in &shops {
@@ -417,22 +419,8 @@ fn store_password(db: &Connection, user: i64, hash: &str) -> ApiResult<()> {
         params![user, hash],
     )?;
     db.execute("DELETE FROM sessions WHERE user_id = $1", [user])?;
-    // Waits for a token that is being given out right now, so that it is deleted too.
-    let _: Vec<i64> = db.query(
-        "SELECT id FROM agents WHERE user_id = $1 ORDER BY id FOR NO KEY UPDATE",
-        [user],
-        |row| row.get(0),
-    )?;
-    for table in ["agent_codes", "agent_tokens"] {
-        // A program's key was given by the owner and has nothing to do with the password.
-        db.execute(
-            &format!(
-                "DELETE FROM {table} WHERE agent_id IN
-                     (SELECT id FROM agents WHERE user_id = $1 AND NOT has_key)"
-            ),
-            [user],
-        )?;
-    }
+    // A program's key was given by the owner and has nothing to do with the password.
+    connect::end_all(db, user, false)?;
     Ok(())
 }
 

@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 
 use crate::App;
 use crate::clock;
+use crate::connect;
 use crate::error::{ApiError, ApiResult};
 use crate::guesses::Client;
 use crate::rights::{self, Right, Rights};
@@ -195,7 +196,7 @@ impl Session {
         static SELECT: LazyLock<String> = LazyLock::new(|| {
             format!(
                 "SELECT u.id, u.role, t.shop_id, a.id, a.name, a.sees_vouchers, a.sees_money,
-                        a.prepares, {}
+                        a.prepares, a.has_key, {}
                  FROM agent_tokens t JOIN agents a ON a.id = t.agent_id
                  JOIN users u ON u.id = a.user_id
                  WHERE t.token_hash = $1 AND t.expires_at > $2 AND a.expires_at > $2
@@ -217,7 +218,7 @@ impl Session {
             };
             let mut rights = match owner {
                 true => Rights::every(),
-                false => Rights::from_row(row, 8)?,
+                false => Rights::from_row(row, 9)?,
             };
             if !agent.sees_vouchers {
                 rights.take_away(&[Right::SeeAllVouchers]);
@@ -230,16 +231,20 @@ impl Session {
                     Right::PaySuppliers,
                 ]);
             }
+            // A key for one shop stays in that shop. Whoever signs in also chooses one, but may
+            // look at the others as in the shop app.
+            let shop_id: Option<i64> = row.get(2)?;
+            let one_shop = row.get(8)? && shop_id.is_some();
             let session = Session {
                 user_id: row.get(0)?,
                 // The owner sees costs and profit without any right, so an assistant that may
                 // not see them is never the owner.
-                role: match owner && agent.sees_money && agent.sees_vouchers {
+                role: match owner && agent.sees_money && agent.sees_vouchers && !one_shop {
                     true => Role::Owner,
                     false => Role::Staff,
                 },
                 rights,
-                shop_id: row.get(2)?,
+                shop_id,
                 token_hash: token_hash.clone(),
                 agent: Some(agent.id),
             };
@@ -448,6 +453,7 @@ pub async fn login(
                 "DELETE FROM sessions WHERE expires_at <= $1",
                 [clock::now()],
             )?;
+            connect::tidy(db)?;
             // Re-checks the password hash, in case it changed while this login was running.
             let created = db.execute(
                 "INSERT INTO sessions (token_hash, user_id, shop_id, expires_at)

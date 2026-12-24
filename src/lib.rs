@@ -49,7 +49,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, State};
-use axum::middleware::{from_fn, map_response};
+use axum::middleware::{from_fn, from_fn_with_state, map_response};
 use axum::response::IntoResponse;
 use axum::routing::{get, post, put};
 use tokio::sync::Semaphore;
@@ -72,6 +72,8 @@ pub struct App {
     lookups: Arc<guesses::Lookups>,
     /// Checked when a username does not exist, so both cases take equally long.
     decoy_hash: Arc<str>,
+    /// Few assistants look things up at once, so that a till never waits for them.
+    assistants: Arc<Semaphore>,
     /// Where the internet finds this server. Without it, no assistant can sign in.
     address: Option<Arc<str>>,
 }
@@ -113,6 +115,7 @@ impl App {
             guesses: Arc::default(),
             lookups: Arc::default(),
             decoy_hash: decoy.into(),
+            assistants: Arc::new(Semaphore::new(agents::AT_ONCE)),
             address: None,
         })
     }
@@ -130,6 +133,10 @@ pub fn router(app: App) -> Router {
     // Tools ask the same routes as the apps do, so they meet the same rules.
     let assistants = Router::new()
         .route("/mcp", post(agents::answer))
+        .layer(axum::Extension(shops.clone()))
+        .layer(DefaultBodyLimit::max(64 * 1024));
+    // Strangers may write here, so there is little to read, and nothing without an address.
+    let sign_in = Router::new()
         .route("/authorize", get(connect::page).post(connect::allow))
         .route("/token", post(connect::token))
         .route(
@@ -144,9 +151,11 @@ pub fn router(app: App) -> Router {
             "/.well-known/oauth-authorization-server",
             get(connect::server),
         )
-        .layer(axum::Extension(shops.clone()))
+        .layer(DefaultBodyLimit::max(8 * 1024))
+        .layer(from_fn_with_state(app.clone(), connect::only_with_address));
+    let assistants = assistants
+        .merge(sign_in)
         .layer(from_fn(serve::body_in_time))
-        .layer(DefaultBodyLimit::max(64 * 1024))
         .with_state(app);
     shops
         .merge(assistants)

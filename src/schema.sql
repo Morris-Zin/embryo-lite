@@ -835,6 +835,7 @@ CREATE TABLE agent_calls (
     arguments TEXT NOT NULL
 );
 CREATE INDEX agent_calls_agent ON agent_calls(agent_id, at);
+CREATE INDEX agent_calls_at ON agent_calls(at);
 
 -- What reports add up, for each shop and day. Only the triggers below write here, so no
 -- voucher can forget to. `check` compares it with the vouchers.
