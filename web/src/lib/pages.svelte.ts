@@ -1,6 +1,6 @@
 /** The order pages that somebody is checking. They stay while other pages of the app are open. */
 import { Failure } from './api.ts'
-import { choose, prepare, ready, toSave, type Choice, type Line, type ReadOrder, type Suggested } from './order.ts'
+import { choose, prepare, ready, toSave, typedOrder, type Choice, type Line, type ReadOrder, type Suggested } from './order.ts'
 import { session } from './session.svelte.ts'
 
 export type Customer = { id: number; name: string; phone: string }
@@ -71,6 +71,8 @@ export class Order {
 
 class Pages {
   #person = ''
+  /** What is being looked up. Anything else that ends then is too late. */
+  #work: object | null = null
   /** Orders without an answer, for whoever comes back to them. */
   readonly #left = new Map<string, Order[]>()
   photo = $state('')
@@ -94,10 +96,26 @@ class Pages {
   }
 
   clear(): void {
+    this.#work = null
     if (this.photo) URL.revokeObjectURL(this.photo)
     this.photo = ''
     this.busy = false
     this.orders = null
+  }
+
+  /** An order that somebody typed or copied. No model sees it. */
+  async write(value: string): Promise<void> {
+    const order = typedOrder(value)
+    if (!order.lines.length) return
+    this.clear()
+    const mine = (this.#work = {})
+    this.busy = true
+    try {
+      const checked = await check([order])
+      if (this.#work === mine) this.orders = checked
+    } finally {
+      if (this.#work === mine) this.busy = false
+    }
   }
 
   async read(file: File): Promise<void> {
@@ -107,14 +125,19 @@ class Pages {
     this.busy = true
     try {
       const { orders } = await session.post<{ orders: ReadOrder[] }>('/order-page', photo, { patience: READING })
-      const found = await look(orders.flatMap(({ lines }) => lines.map(({ text }) => text)))
-      if (this.photo !== address) return
-      let key = 0
-      this.orders = orders.map(({ customer, lines }) => new Order(customer ?? '', lines.map((line) => prepare(key, line, found[key++]!))))
+      const checked = await check(orders)
+      if (this.photo === address) this.orders = checked
     } finally {
       if (this.photo === address) this.busy = false
     }
   }
+}
+
+/** The products are looked up, so that a person can check the orders. */
+async function check(orders: ReadOrder[]): Promise<Order[]> {
+  const found = await look(orders.flatMap(({ lines }) => lines.map(({ text }) => text)))
+  let key = 0
+  return orders.map(({ customer, lines }) => new Order(customer ?? '', lines.map((line) => prepare(key, line, found[key++]!))))
 }
 
 /** Likely products for each text. */
@@ -125,7 +148,7 @@ export async function look(texts: string[]): Promise<Choice[][]> {
     while (next < texts.length) {
       const at = next++
       try {
-        found[at] = await find(texts[at]!)
+        found[at] = texts[at] ? await find(texts[at]) : []
       } catch (error) {
         if (!(error instanceof Failure) || error.status === 401 || error.code === 'left') throw error
         // The page was read and paid for. The person can still search for this one.
