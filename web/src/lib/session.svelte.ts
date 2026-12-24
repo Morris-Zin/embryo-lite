@@ -174,6 +174,7 @@ class Session {
   async #ask<T>(method: 'GET' | 'POST', path: string, body?: unknown, more?: More): Promise<T> {
     await this.#changing
     const token = this.token
+    if (more?.token !== undefined && more.token !== token) throw new Failure('left')
     if (!token) throw new Failure('unauthorized', 401)
     try {
       const answer = await ask<T>(method, path, token, body, more)
