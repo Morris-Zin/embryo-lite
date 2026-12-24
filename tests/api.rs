@@ -6056,3 +6056,40 @@ async fn an_app_can_ask_what_the_server_offers() {
     let body = to_bytes(reply.into_body(), 100).await.unwrap();
     assert_eq!(body, "ok");
 }
+
+#[tokio::test]
+async fn a_shop_can_hold_goods_worth_more_than_one_voucher_may_be() {
+    let t = Shops::open().await;
+    let gold = t.product("GOLD", json!({ "1": 100 })).await;
+    // Each of these is worth the most that one voucher may be.
+    for held in [100, 200, 300] {
+        t.opening(t.retail, gold, 100, 10_000_000_000).await;
+        assert_eq!(t.stock(gold, t.retail).await, held);
+    }
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn staff_never_see_goods_on_the_way_between_other_shops() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100 })).await;
+    t.opening(t.wholesale, pen, 5, 60).await;
+    let elsewhere = json!({ "code": "C", "name": "Shop C" });
+    let elsewhere = t.ok("POST", "/shops", &t.owner, elsewhere).await["id"]
+        .as_i64()
+        .unwrap();
+    let sender = t.staff("b", &[t.wholesale], false).await;
+    let send = json!({ "to_shop_id": t.retail, "lines": [{ "product_id": pen, "qty": 1 }] });
+    t.ok("POST", "/transfers", &sender, send).await;
+    let stranger = t.staff("c", &[elsewhere], false).await;
+    for (who, seen) in [(&sender, 1), (&stranger, 0), (&t.owner, 1)] {
+        for list in ["/transfers?open=true", "/transfers"] {
+            // The owner is signed in to no shop here, and one day is always of one shop.
+            if who == &t.owner && list == "/transfers" {
+                continue;
+            }
+            let shown = t.ok("GET", list, who, Value::Null).await;
+            assert_eq!(shown.as_array().unwrap().len(), seen, "{list}");
+        }
+    }
+}
