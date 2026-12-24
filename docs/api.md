@@ -50,7 +50,7 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `returned_more_than_sold` | | `sale_line_id`, `returnable`, unless it is someone else's sale |
 | `cost_unknown` | A return without its sale, of goods that never had a cost | `product_id` |
 | `possible_duplicate` | The phone number is on file | The matching records |
-| `already_exists` | A code, barcode or name is taken | `product_id` and `name`, or `field` |
+| `already_exists` | A code, barcode, name or old number is taken | `product_id` and `name`, or `field`, with `numbers` for old debts |
 | `count_missing` | A product that was sent has no count | `product_ids` |
 | `already_received` | A new count is below what is already in stock | `product_id` |
 | `more_than_the_difference` | Settling more than is open | `product_id`, `open_qty` |
@@ -175,11 +175,11 @@ An arrival and its purchase must be of the same supplier, and an order and its s
 
 ### Debts from before
 
-When a shop begins to use this system, its customers may already owe it something. The owner enters each unpaid voucher with `POST /old-debts` **key**: `shop_id` and up to 500 `debts`, each with `customer_id`, the `number` of the old voucher, its `date`, and `due_cents`, what is still owed for it. All of them are saved or none. The reply has their `ids`. An old number can be entered once (`already_exists`, with `numbers`).
+When a shop begins to use this system, its customers may already owe it something. The owner enters each unpaid voucher with `POST /old-debts` **key**: `shop_id` and up to 500 `debts`, each with `customer_id`, the `number` of the old voucher, its `date`, and `due_cents`, what is still owed for it. All of them are saved or none. The reply has their `ids`. A number can be used once in all shops together (`already_exists`, with `numbers`), also when its debt is 0 by now. Then add something to it, such as a letter. A request with the same number twice gets `same_number_twice`, and an empty number or one of more than 40 letters gets `invalid_number`.
 
-An old debt is then a sale with `"old_debt": true`, no lines, and the number `OLD` and a space before the old one. Payments and returns clear it like any other, the oldest first. It is not in the sales, vouchers or profit of any day. Money that comes in for it counts on the day it comes.
+An old debt is then a sale with `"old_debt": true`, no lines, and the number `OLD` and a space before the old one. Payments and returns clear it like any other, the oldest first. It is not in the sales, vouchers or profit of any day. `GET /sales` does list it on its own date, so leave it out when adding up that list, and `sold_by` is who entered it. Money that comes in for it counts on the day it comes.
 
-`GET /old-debts?shop_id=&before_id=` lists them, 100 at a time, with all `changes`. If an amount was copied wrong, `POST /old-debts/{id}/correct` **key** sets `due_cents`, what is really owed now, with `seen_due_cents`. 0 takes the debt away. All three are only for the owner.
+`GET /old-debts?shop_id=&before_id=` lists them, 100 at a time, the newest first: `id`, `number`, `shop_id`, `shop`, `customer_id`, `customer`, `phone`, `date`, `total_cents`, `paid_cents`, `credited_cents`, `due_cents`, `created_at`, `entered_by`, and `changes` with `created_at`, `changed_by`, `due_before_cents` and `due_cents`. The first change is the entry itself. If an amount was copied wrong, `POST /old-debts/{id}/correct` **key** sets `due_cents`, what is really owed now, with `seen_due_cents`. 0 takes the debt away. Voiding a payment that was made for it before still makes that amount due again. All three are only for the owner.
 
 ### Selling below zero
 

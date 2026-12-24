@@ -312,11 +312,12 @@ const CHECKS: &[(&str, &str)] = &[
              (COALESCE(l.amount, 0), COALESCE(l.discount, 0))",
     ),
     (
-        "an old debt has goods, or its amount is not what was last corrected",
+        "an old debt has goods, or its total is not what the owner entered and corrected",
         "SELECT COUNT(*) FROM sales s WHERE old_debt AND (
              EXISTS (SELECT 1 FROM sale_lines WHERE sale_id = s.id)
              OR EXISTS (SELECT 1 FROM sale_returns WHERE sale_id = s.id)
-             OR EXISTS (SELECT 1 FROM receipts WHERE sale_id = s.id AND business_date < s.business_date))",
+             OR total_cents IS DISTINCT FROM (SELECT SUM(due_cents - due_before_cents)
+                                              FROM old_debt_changes WHERE sale_id = s.id))",
     ),
     (
         "sale lines are not quantity times price minus discount",

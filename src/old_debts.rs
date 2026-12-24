@@ -23,6 +23,8 @@ use crate::vouchers::{parse, post_once};
 const MOST: usize = 500;
 /// Letters in the number of an old voucher.
 const NUMBER: usize = 40;
+/// A date before this was typed wrong, and would be paid first.
+const EARLIEST: &str = "1990-01-01";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,7 +67,7 @@ pub async fn create(
         }
         let date = clock::parse(&debt.date)
             .map(clock::text)
-            .filter(|date| *date <= today)
+            .filter(|date| (EARLIEST..=today.as_str()).contains(&date.as_str()))
             .ok_or_else(|| ApiError::invalid("invalid_date"))?;
         if money::check_cents(debt.due_cents)? == 0 {
             return Err(ApiError::invalid("invalid_amount"));
@@ -113,6 +115,12 @@ pub async fn create(
                     dues
                 ],
                 |row| row.get(0),
+            )?;
+            db.execute(
+                "INSERT INTO old_debt_changes (sale_id, user_id, created_at, due_before_cents, due_cents)
+                 SELECT id, user_id, created_at, 0, total_cents FROM sales
+                 WHERE id = ANY($1) ORDER BY id",
+                [ids.clone()],
             )?;
             Ok(json!({ "ids": ids }))
         },

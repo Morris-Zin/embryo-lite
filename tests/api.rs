@@ -1492,6 +1492,7 @@ async fn debts_from_before_are_cleared_first_and_count_in_no_day() {
         (json!([old(" ", "2024-05-01", 5)]), "invalid_number"),
         (json!([old("X", "2024-13-01", 5)]), "invalid_date"),
         (json!([old("X", "2999-01-01", 5)]), "invalid_date"),
+        (json!([old("X", "0000-05-01", 5)]), "invalid_date"),
         (json!([old("X", "2024-05-01", 0)]), "invalid_amount"),
         (
             json!([old("x", "2024-05-01", 5), old("X", "2024-05-01", 5)]),
@@ -1538,7 +1539,9 @@ async fn debts_from_before_are_cleared_first_and_count_in_no_day() {
     assert_eq!(dues(&t), [2_000, 500, 0]);
     let shown = t.ok("GET", "/old-debts", &t.owner, Value::Null).await;
     assert_eq!(shown[1]["due_cents"], 500);
-    assert_eq!(shown[1]["changes"][0]["due_before_cents"], 3_000);
+    let changes = shown[1]["changes"].as_array().unwrap().iter();
+    let changes = changes.map(|it| [it["due_before_cents"].clone(), it["due_cents"].clone()]);
+    assert_eq!(changes.collect::<Vec<_>>(), [[0, 3_000], [3_000, 2_000]]);
     let shown = t
         .ok("GET", &format!("/sales/{}", ids[0]), &t.owner, Value::Null)
         .await;
