@@ -213,6 +213,8 @@ pub async fn today(
                 report["paid_to_suppliers_cents"] = json!(suppliers::paid(db, shop, &day, &day)?);
                 report["received_from_suppliers_cents"] =
                     json!(suppliers::refunded(db, shop, &day, &day)?);
+                report["freight_paid_cents"] =
+                    json!(suppliers::freight_paid(db, shop, &day, &day)?);
             }
             Ok(Json(report))
         })
@@ -258,6 +260,7 @@ pub async fn profit(
                     "net_received_cents": t.receipts - t.refunds,
                     "paid_to_suppliers_cents": suppliers::paid(db, shop, &from, &to)?,
                     "received_from_suppliers_cents": suppliers::refunded(db, shop, &from, &to)?,
+                    "freight_paid_cents": suppliers::freight_paid(db, shop, &from, &to)?,
                 }));
             }
             Ok(Json(json!({ "from": from, "to": to, "shops": rows })))

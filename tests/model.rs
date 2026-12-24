@@ -18,8 +18,9 @@ use tower::ServiceExt;
 /// were taken back. 8007 sells at the shop's price where the customer's level has none.
 /// 1234 refuses to write off goods that the sender has already sold. 147 and 151 reach rare
 /// returns of broken and of loose goods. 105 and 114 reach goods found good after the cost
-/// changed, and 1001 an added payment made like the newest.
-const SEEDS: [u64; 15] = [
+/// changed, and 1001 an added payment made like the newest. 213 reaches that too, and 203 an old
+/// version of what is as sent.
+const SEEDS: [u64; 17] = [
     6,
     13,
     42,
@@ -35,6 +36,8 @@ const SEEDS: [u64; 15] = [
     105,
     114,
     1001,
+    203,
+    213,
 ];
 const STEPS: usize = 500;
 const FULL_CHECK_EVERY: usize = 80;
@@ -273,6 +276,40 @@ fn split(total: i64, weights: &[i64]) -> Vec<i64> {
     shares
 }
 
+/// A voucher's discount is split in whole kyat if it and every line are whole, else in cents.
+/// Says which it was.
+fn split_discount(discount: i64, amounts: &[i64]) -> (Vec<i64>, bool) {
+    if discount % 100 != 0 || amounts.iter().any(|a| a % 100 != 0) {
+        return (split(discount, amounts), false);
+    }
+    let kyat: Vec<i64> = amounts.iter().map(|a| a / 100).collect();
+    let shares = split(discount / 100, &kyat);
+    (shares.iter().map(|share| share * 100).collect(), true)
+}
+
+/// What `r` of `qty` pieces are worth, in whole kyat if all of them are.
+fn worth_of(net: i64, r: i64, qty: i64) -> i64 {
+    if net % 100 == 0 {
+        net / 100 * r / qty * 100
+    } else {
+        net * r / qty
+    }
+}
+
+/// The next whole kyat, in cents.
+fn whole_kyat(cents: i64) -> i64 {
+    (cents + 99) / 100 * 100
+}
+
+impl Item {
+    /// The same line typed in whole kyat. A discount stays on its side of the amount.
+    fn in_kyat(mut self, list: Option<i64>) -> Self {
+        self.price = self.price.or(list.filter(|_| !self.foc)).map(whole_kyat);
+        self.discount = self.discount.map(whole_kyat);
+        self
+    }
+}
+
 #[derive(Clone)]
 struct Line {
     id: i64,
@@ -302,6 +339,11 @@ struct Line {
 impl Line {
     fn net(&self) -> i64 {
         self.amount - self.share
+    }
+
+    /// What is left to refund.
+    fn refundable(&self) -> i64 {
+        self.net() - worth_of(self.net(), self.returned, self.qty)
     }
 }
 
@@ -1546,7 +1588,7 @@ impl Model {
                 return None;
             }
             let (before, after) = (line.returned, line.returned + qty);
-            worth += line.net() * after / line.qty - line.net() * before / line.qty;
+            worth += worth_of(line.net(), after, line.qty) - worth_of(line.net(), before, line.qty);
             line.returned = after;
         }
         Some(worth)
@@ -2913,8 +2955,15 @@ impl Model {
             .map(|debt| format!("OLD {}", debt.1.to_uppercase()))
             .collect();
         let entered = |number: &String| self.sales.iter().any(|s| &s.number == number);
+        let mut broken = Vec::new();
         if numbers.iter().any(entered) {
-            return Err(vec!["already_exists"]);
+            broken.push("already_exists");
+        }
+        if numbers.iter().collect::<BTreeSet<_>>().len() < numbers.len() {
+            broken.push("same_number_twice");
+        }
+        if !broken.is_empty() {
+            return Err(broken);
         }
         for (&(who, _, date, due), number) in debts.iter().zip(numbers) {
             let theirs = |s: &Sale| s.customer == Some(who) && s.old.is_none() && s.due() > 0;
@@ -2994,7 +3043,7 @@ impl Model {
         if !lines_wrong && discount > subtotal {
             broken.push("discount_too_large");
         }
-        let shares = split(discount.min(subtotal), &amounts);
+        let (shares, in_kyat) = split_discount(discount.min(subtotal), &amounts);
         let total = subtotal - discount;
         // A line a strict shop cannot fill is refused before the total is looked at.
         let strict = self.strict[shop];
@@ -3102,6 +3151,9 @@ impl Model {
         }
         if discount > 0 {
             self.noted.insert("voucher discount on a sale");
+            if in_kyat {
+                self.noted.insert("sale discount split in kyat");
+            }
         }
         let totals = &mut self.totals[shop];
         totals.vouchers += 1;
@@ -3136,7 +3188,14 @@ impl Model {
             let (before, after) = (line.returned, line.returned + qty);
             let part = |whole: i64| whole * after / line.qty - whole * before / line.qty;
             let back = part(line.cost);
-            total += part(line.net());
+            let net = line.net();
+            total += worth_of(net, after, line.qty) - worth_of(net, before, line.qty);
+            if [before, after]
+                .iter()
+                .any(|&r| worth_of(net, r, line.qty) != net * r / line.qty)
+            {
+                self.noted.insert("whole kyat line returned unevenly");
+            }
             line.returned = after;
             // The sale keeps the cost of broken goods, and nothing comes back.
             if broken {
@@ -3292,7 +3351,7 @@ impl Model {
             broken.push("discount_too_large");
             return Err(broken);
         }
-        let shares = split(discount, &amounts);
+        let (shares, in_kyat) = split_discount(discount, &amounts);
         let pieces: Vec<i64> = items
             .iter()
             .map(|i| i.qty * UNITS[i.product] * self.stock_of(i.product).1)
@@ -3351,6 +3410,9 @@ impl Model {
         }
         if discount > 0 {
             self.noted.insert("voucher discount on a purchase");
+            if in_kyat {
+                self.noted.insert("purchase discount split in kyat");
+            }
         }
         let lines = items.iter().enumerate().map(|(i, item)| Bought {
             id: 0,
@@ -3588,7 +3650,7 @@ impl Model {
                         broken.push("more_than_bought");
                         continue;
                     }
-                    let share = |k: i64| bought.net * k / bought.units;
+                    let share = |k: i64| worth_of(bought.net, k, bought.units);
                     let rest = bought.net - given;
                     if typed.is_some_and(|amount| amount > rest) {
                         broken.push("more_than_paid");
@@ -3597,6 +3659,11 @@ impl Model {
                     let fair = share(before + units) - share(before);
                     if typed.is_none() && fair > rest {
                         self.noted.insert("return capped at what is left");
+                    }
+                    if typed.is_none()
+                        && share(before + units) != bought.net * (before + units) / bought.units
+                    {
+                        self.noted.insert("supplier return rounded to whole kyat");
                     }
                     if typed.is_none() && bought.net == 0 {
                         self.noted.insert("free goods sent back");
@@ -3919,6 +3986,12 @@ impl Model {
     fn paid_to_suppliers(&self, shop: usize) -> i64 {
         let own = self.purchases.iter().filter(|p| p.shop == shop);
         own.map(Purchase::paid).sum()
+    }
+
+    fn freight_paid(&self, shop: usize) -> i64 {
+        let own = self.purchases.iter();
+        let own = own.filter(|p| p.shop == shop && !p.voided);
+        own.map(|p| p.freight).sum()
     }
 
     fn received_from_suppliers(&self, shop: usize) -> i64 {
@@ -4248,6 +4321,23 @@ impl Model {
     }
 
     /// Usually fully paid, sometimes in part or too much.
+    /// On a voucher in whole kyat the discount is whole too, and there more often.
+    fn voucher_in_kyat(
+        rng: &mut Rng,
+        whole: bool,
+        voucher: Option<i64>,
+        subtotal: i64,
+    ) -> Option<i64> {
+        if !whole {
+            return voucher;
+        }
+        let more = || {
+            rng.chance(50)
+                .then(|| rng.pick(&[subtotal / 7, subtotal / 3]))
+        };
+        voucher.or_else(more).map(whole_kyat)
+    }
+
     fn generate_paid(rng: &mut Rng, goods: i64) -> Option<i64> {
         rng.chance(65).then(|| {
             let goods = goods.max(0);
@@ -4280,6 +4370,8 @@ impl Model {
 
     fn generate_purchase(&self, rng: &mut Rng) -> Buying {
         let same = rng.pick(&[3, 7, 11]);
+        // Half the vouchers are typed in whole kyat, with several pieces and more discounts.
+        let whole = rng.chance(50);
         let mut items: Vec<Item> = Vec::new();
         for _ in 0..1 + rng.below(4) {
             let qty = if rng.chance(60) {
@@ -4288,7 +4380,9 @@ impl Model {
                 rng.pick(&[1, 3, 7, 11])
             };
             let product = self.some_code(rng, items.first().map(|i| i.product));
-            items.push(self.generate_item(rng, product, qty, None, None));
+            let qty = if whole && qty == 1 { 3 } else { qty };
+            let item = self.generate_item(rng, product, qty, None, None);
+            items.push(if whole { item.in_kyat(None) } else { item });
         }
         if rng.chance(6) {
             items[0].qty = 0;
@@ -4308,6 +4402,7 @@ impl Model {
         }
         let subtotal: i64 = items.iter().map(|i| i.amount(None).unwrap_or(0)).sum();
         let voucher = Self::generate_voucher_discount(rng, subtotal);
+        let voucher = Self::voucher_in_kyat(rng, whole, voucher, subtotal);
         let paid = Self::generate_paid(rng, subtotal - voucher.unwrap_or(0));
         Buying {
             supplier: usize::from(rng.chance(25)),
@@ -4628,6 +4723,7 @@ impl Model {
                 };
                 let named = who == Some(0);
                 let sale_level = rng.chance(15).then(|| 1 + rng.below(3));
+                let whole = rng.chance(50);
                 let mut items: Vec<Item> = Vec::new();
                 for _ in 0..1 + rng.below(3) {
                     let mut product = self.some_code(rng, items.first().map(|i| i.product));
@@ -4641,15 +4737,18 @@ impl Model {
                     let qty = if rng.chance(self.short_percent) {
                         held.max(0) + rng.pick(&[1, 11])
                     } else {
-                        rng.pick(&[1, 3, 7, 11]).min(held.max(1))
+                        let qtys: &[i64] = if whole { &[3, 7, 11] } else { &[1, 3, 7, 11] };
+                        qtys[rng.below(qtys.len())].min(held.max(1))
                     };
                     let level = rng.chance(8).then(|| 1 + rng.below(3));
                     let chosen = self.level_of(shop, product, level, sale_level, named).0;
                     let list = self.list_price(product, chosen);
-                    items.push(self.generate_item(rng, product, qty, list, level));
+                    let item = self.generate_item(rng, product, qty, list, level);
+                    items.push(if whole { item.in_kyat(list) } else { item });
                 }
                 let subtotal = self.amounts(shop, &items, sale_level, named).1;
                 let voucher = Self::generate_voucher_discount(rng, subtotal);
+                let voucher = Self::voucher_in_kyat(rng, whole, voucher, subtotal);
                 let total = (subtotal - voucher.unwrap_or(0)).max(0);
                 let part = total * (1 + rng.below(6) as i64) / 7;
                 let paid = rng.pick(&[total, total, 0, part, part, total + 1]);
@@ -6311,7 +6410,8 @@ impl Server {
                     net - t.cost - expenses + t.counts + t.corrections + t.supplier_returns,
                 "received_from_suppliers_cents": model.received_from_suppliers(s),
                 "net_received_cents": t.received - t.refunded,
-                "paid_to_suppliers_cents": model.paid_to_suppliers(s) });
+                "paid_to_suppliers_cents": model.paid_to_suppliers(s),
+                "freight_paid_cents": model.freight_paid(s) });
             assert_subset(&row, &profit["shops"][s]);
         }
     }
@@ -6429,7 +6529,7 @@ impl Server {
                 "sale {}",
                 sale.id
             );
-            let refundable = line.net() - line.net() * line.returned / line.qty;
+            let refundable = line.refundable();
             let expected = json!({ "product_id": self.products[line.product],
                 "amount_cents": line.amount, "discount_cents": line.discount,
                 "voucher_discount_cents": line.share, "refundable_cents": refundable,
@@ -6633,7 +6733,7 @@ impl Server {
                 if model.stock_of(line.product).0 != base && line.stock != base {
                     continue;
                 }
-                let refundable = line.net() - line.net() * line.returned / line.qty;
+                let refundable = line.refundable();
                 expected.push(json!({ "sale_id": sale.id, "sale_line_id": line.id,
                     "number": sale.number, "date": model.today,
                     "product_id": self.products[line.product], "qty": line.qty,
@@ -6753,8 +6853,19 @@ impl Server {
                 "net_received_cents": t.received - t.refunded, "due_from_today_cents": due,
                 "expenses_cents": expenses,
                 "paid_to_suppliers_cents": model.paid_to_suppliers(s),
+                "freight_paid_cents": model.freight_paid(s),
                 "received_from_suppliers_cents": model.received_from_suppliers(s) });
             assert_subset(&today, &self.get(s, "/reports/today").await);
+            // Staff see the transport where they see what went to suppliers.
+            let (_, seen) = self
+                .send("GET", "/reports/today", &self.staff[s], None)
+                .await;
+            let shown = |field| seen.get(field).is_some();
+            assert_eq!(
+                shown("freight_paid_cents"),
+                shown("paid_to_suppliers_cents"),
+                "{seen}"
+            );
         }
         for transfer in &model.transfers {
             self.check_transfer(transfer).await;
@@ -7859,6 +7970,10 @@ fn the_server_agrees_with_the_reference_model() {
         "voucher discount on a sale",
         "line discount on a purchase",
         "voucher discount on a purchase",
+        "sale discount split in kyat",
+        "purchase discount split in kyat",
+        "whole kyat line returned unevenly",
+        "supplier return rounded to whole kyat",
         "free goods on a sale",
         "free goods on a purchase",
         "free goods that paid freight",

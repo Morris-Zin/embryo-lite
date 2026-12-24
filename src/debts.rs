@@ -389,7 +389,10 @@ pub async fn bought(
             let mut rows: Vec<Value> = db.query(
                 "SELECT s.id AS sale_id, s.number, s.business_date AS date, l.id AS sale_line_id,
                         l.product_id, p.code, p.sale_unit AS unit, l.qty, l.returned_qty,
-                        l.unit_price_cents, l.foc, l.amount_cents, s.user_id
+                        l.unit_price_cents, l.foc, s.user_id,
+                        l.amount_cents - (SELECT COALESCE(SUM(b.amount_cents), 0)::BIGINT
+                            FROM sale_return_lines b WHERE b.sale_line_id = l.id)
+                            AS refundable_cents
                  FROM sales s JOIN sale_lines l ON l.sale_id = s.id
                  JOIN products p ON p.id = l.product_id
                  WHERE s.customer_id = $1 AND s.shop_id = $2 AND s.business_date >= $3
@@ -401,15 +404,8 @@ pub async fn bought(
             )?;
             let mut others = false;
             for row in &mut rows {
-                let number = |field: &str| row[field].as_i64().unwrap_or_default();
-                let amount = number("amount_cents");
-                let back = money::share(amount, number("returned_qty"), number("qty"));
-                others |= only_own(&session).is_some_and(|user| user != number("user_id"));
-                if let Some(fields) = row.as_object_mut() {
-                    fields.remove("user_id");
-                    fields.remove("amount_cents");
-                    fields.insert("refundable_cents".to_owned(), json!(amount - back));
-                }
+                let user = row.as_object_mut().and_then(|row| row.remove("user_id"));
+                others |= only_own(&session).is_some_and(|own| user != Some(json!(own)));
             }
             if others {
                 // Going through all products would show everything a customer bought.

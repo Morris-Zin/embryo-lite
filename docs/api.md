@@ -160,7 +160,7 @@ An arrival and its purchase must be of the same supplier, and an order and its s
 - `paid_cents` is money taken now, all of it in cash. If some of it is not cash, send `payments` instead: `[{"method_id", "amount_cents"}]`, with each method once. See [Payment methods](#payment-methods). Every part gets a receipt of its own. Sending both gives `paid_twice`.
 - What is paid plus `due_cents` must equal the total the server calculates. If not, the reply is `total_changed` with the right total. This stops a price change from becoming a debt nobody noticed. Leave out `due_cents` for a fully paid sale.
 - `discount_cents` on a line comes off that line, and on the sale off the whole voucher. `"foc": true` gives a line away: its amount is 0 and it needs no price. Both need `can_discount`.
-- A line's `amount_cents` is after its own discount, so lines add up to `subtotal_cents`. The total is that minus the sale's `discount_cents`. `voucher_discount_cents` is the line's share of it, and `refundable_cents` is what is left to refund.
+- A line's `amount_cents` is after its own discount, so lines add up to `subtotal_cents`. The total is that minus the sale's `discount_cents`. `voucher_discount_cents` is the line's share of it, in whole kyat if the discount and all lines are, and `refundable_cents` is what is left to refund.
 - A sale with money due needs a customer.
 - Stock comes from the shop the person signed in to. See [Selling below zero](#selling-below-zero).
 - `remark` is free text of up to 500 characters, shown on the sale and in the list.
@@ -260,7 +260,7 @@ A parked voucher holds no stock and has no number. Send its id as `parked_id` wh
 ```
 
 - Use the first form whenever the sale is known. It uses the original price and refuses more than was sold.
-- Returning `qty` pays back `floor(net * (returned + qty) / sold) - floor(net * returned / sold)`, where `net` is `amount_cents - voucher_discount_cents`.
+- Returning `qty` pays back `floor(net * (returned + qty) / sold)`, less what was already given for this line, where `net` is `amount_cents - voucher_discount_cents`. If `net` is in whole kyat, `floor` rounds down to whole kyat, otherwise to cents. The last pieces give the rest, so a sale that comes back completely gives back exactly what it cost.
 - The value of a return comes off the customer's oldest unpaid sale first, then the next, whichever sale the goods are from. These are the sales in `GET /customers/{id}/unpaid`. `refund_cents` in the reply is what is left, to hand back. `credits` in `GET /returns/{id}` lists the sales, with `sale_id`, `number`, `date` and `amount_cents`, for people with `can_collect_debts`.
 - Before a return is saved, `GET /customers/{id}/due` gives the `due_cents` that it comes off first. Send what the person was told would be handed back as `seen_refund_cents`. If it is not that any more, the answer is `refund_changed` with the right `seen_refund_cents`, and nothing is saved. It can be left out, because the reply says how much to hand back before anybody does.
 - `GET /customers/{id}/products/{product}` helps to decide whether to accept goods without a voucher, and gives what the first form needs: `sale_id`, `number`, `date`, `sale_line_id`, `product_id`, `code`, `unit`, `qty`, `returned_qty`, `unit_price_cents`, `foc` and `refundable_cents`, newest first, up to 100 lines. Packs and single pieces are found by either code, if they share their stock now or did when they were sold. Without `can_take_old_returns` it shows the days in the shop's history.
@@ -489,7 +489,7 @@ Use `/parties/suppliers` for suppliers. Suppliers need `can_purchase`, and addin
 - With a `purchase_id`, every line names a `purchase_line_id` of it. It has to be a purchase of the caller's shop that they find in `GET /purchases`. In `GET /purchases/{id}` each line has `returned_stock_qty`, to compare with `stock_qty`, and `returnable_cents`, the most the supplier can still give for it.
 - Without one, `supplier_id` is needed, and every line has a `product_id` and a `unit_price_cents`.
 - `qty` and the price are per purchase unit. With `"unit": "sale"` they are per sale unit, such as single pieces from a box.
-- Left out, the price is what was paid after discounts, so free goods go back for nothing. Transport does not come back.
+- Left out, the price is what was paid after discounts, so free goods go back for nothing. Part of a line gives whole kyat if the whole line does, and its last pieces give the rest of what was paid for them. Transport does not come back.
 - The oldest goods leave stock, as with a sale. What the supplier gives, minus what those goods cost, is `supplier_returns_cents` in the profit report of that day. If the shop holds too little, the answer is always `not_enough_stock`, so enter the purchase first.
 - `total_cents` is what the supplier gives. `received_cents` is the part that comes as money at once, and 0 if left out.
 - The rest is taken off what the shop owes this supplier: first that purchase, then the oldest ones. That is `credited_cents`. What is still left is `open_cents`. It is taken off the next purchase from this supplier that is not fully paid, by itself, or comes as money later. Both amounts, `credits` and `unpaid=true` need `can_pay_suppliers`, because they tell what the shop owes.
@@ -559,13 +559,13 @@ The owner can also settle missing goods before anyone has counted. Lists show a 
 | `GET /expenses` | |
 | `GET /expenses/categories` | Needs `can_enter_expenses`. The names used before, the most used first |
 | `POST /expenses/{id}/void` **key** | `{"reason"}` |
-| `GET /reports/today` | Needs `can_see_totals`. Sales, returns, money received and money due for one shop. `paid_to_suppliers_cents` and `received_from_suppliers_cents` are left out without `can_see_costs` or `can_pay_suppliers` |
+| `GET /reports/today` | Needs `can_see_totals`. Sales, returns, money received and money due for one shop. `paid_to_suppliers_cents` and `received_from_suppliers_cents` are left out without `can_see_costs` or `can_pay_suppliers`, and so is `freight_paid_cents` |
 | `GET /reports/profit?from=&to=&shop_id=` | Needs `can_see_profit`. Profit per shop. Staff only get their own |
 | `GET /reports/sales-profit?from=&to=&shop_id=&before_id=` | What each sale voucher earned. Needs `can_see_profit`, `can_see_all_vouchers` and `can_see_costs`. Staff only get their own shop, within its `history_days` |
 | `GET /reports/supplier-debts` | Needs `can_pay_suppliers`. What each shop owes each supplier, as `due_cents`, and what the supplier owes for returned goods, as `open_cents`. Staff only get their own shop |
 | `GET /reports/debts` | Needs `can_see_profit`. Who owes what, to which shop. Staff only get their own |
 
-Today's report has `vouchers`, `sales_cents`, `returns_cents`, `net_sales_cents`, `received_cents`, `refunded_cents`, `net_received_cents`, `due_from_today_cents` and `expenses_cents`. `paid_to_suppliers_cents` is money that went to suppliers, and `received_from_suppliers_cents` money they gave back for returned goods. None of these three is part of `net_received_cents`. What the drawer should hold is in [Counting the drawer](#counting-the-drawer).
+Today's report has `vouchers`, `sales_cents`, `returns_cents`, `net_sales_cents`, `received_cents`, `refunded_cents`, `net_received_cents`, `due_from_today_cents` and `expenses_cents`. `paid_to_suppliers_cents` is money that went to suppliers, and `received_from_suppliers_cents` money they gave back for returned goods. `freight_paid_cents` is money paid for transport, on the day it was paid. None of these four is part of `net_received_cents`. What the drawer should hold is in [Counting the drawer](#counting-the-drawer).
 
 The profit report has one row per shop in `shops`:
 
@@ -582,6 +582,7 @@ The profit report has one row per shop in `shops`:
 | `net_received_cents` | Money received minus refunds |
 | `paid_to_suppliers_cents` | Money that went to suppliers. It is not a cost: the goods are |
 | `received_from_suppliers_cents` | Money that suppliers gave back for returned goods |
+| `freight_paid_cents` | Money paid for transport. It is already in the cost of the goods, once they are sold |
 
 The report of sale vouchers has `totals` for the whole period and `vouchers`, the newest 100 of them. For the next page, send the last one's `id` as `before_id`.
 

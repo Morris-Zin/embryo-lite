@@ -8,7 +8,7 @@ All of it uses made-up shops. None of it says that a rule is the right one for a
 
 | What | How sure | Where |
 |---|---|---|
-| Sharing an amount gives every part its share, less than one cent off, and never loses or adds a cent. Returns of a line add up to the line. When an amount is split over lines, the leftover cents are never more than the lines that lost some | Proved for whole numbers of any size | `proofs/share.smt2` |
+| Sharing an amount gives every part its share, less than one cent off, and never loses or adds a cent. Shares in whole kyat follow the same rule, counted in kyat. Returns of a line add up to the line. When an amount is split over lines, the leftover cents are never more than the lines that lost some | Proved for whole numbers of any size | `proofs/share.smt2` |
 | That division never overflows, up to the largest stock value the program accepts and for any quantity | Proved | `src/proofs.rs` |
 | Quantity times price, and packs times pieces, are exact or refused. Packs of up to 10,000 pieces | Proved | `src/proofs.rs` |
 | The oldest goods leave first, goods sold below zero get their real cost later, and every cent is accounted for | Tried in full: 3.4 million histories of up to five steps, with up to 4 units and 4 cents a step, against a second and simpler version of the rule | `src/layers_every_case.rs` |
