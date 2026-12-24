@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Failure } from '../src/lib/api.ts'
 import { prepare, type Choice } from '../src/lib/order.ts'
-import { look, Order, pages } from '../src/lib/pages.svelte.ts'
+import { look, Order, Page, pages } from '../src/lib/pages.svelte.ts'
 import { session } from '../src/lib/session.svelte.ts'
 
-const pen: Choice = { id: 7, code: 'P7', name: 'Pen A', sale_unit: 'ခု', purchase_unit: 'ခု', units_per_purchase_unit: 1, active: true, exact: false }
+const pen: Choice = { id: 7, code: 'P7', name: 'Pen A', sale_unit: 'ခု', purchase_unit: 'ခု', units_per_purchase_unit: 1, active: true, exact: false, points: 1000 }
 const order = () => new Order('Shop A', [prepare(1, { text: 'Pen A', qty: 2, unit: null, available: null, crossed_out: false }, [pen])])
 const answers = (...all: (Failure | { id: number })[]) => {
   const post = vi.spyOn(session, 'post')
@@ -55,9 +55,66 @@ describe('an order without an answer', () => {
   })
 })
 
-it('keeps what was read when one search fails, but not for somebody who has left', async () => {
-  const get = vi.spyOn(session, 'get').mockRejectedValueOnce(new Failure('offline')).mockResolvedValueOnce([pen])
-  expect(await look(['a', 'b'])).toEqual([[], [pen]])
-  get.mockRejectedValue(new Failure('left'))
-  await expect(look(['a'])).rejects.toThrow('left')
+describe('the photo of the page', () => {
+  const from = (page: Page) => new Order('Shop A', order().lines, page)
+  const sent = (post: ReturnType<typeof answers>) => post.mock.calls.map(([path, body]) => [path, (body as { photos?: number[] }).photos])
+
+  it('goes once and is named by every order on it', async () => {
+    const page = new Page(new Blob())
+    const post = answers({ id: 40 }, { id: 5 }, { id: 6 })
+    await from(page).save()
+    await from(page).save()
+    expect(sent(post)).toEqual([['/photos', undefined], ['/orders', [40]], ['/orders', [40]]])
+  })
+
+  it('does not hold up the order, which stays the same when it is sent again', async () => {
+    const post = answers(new Failure('busy', 503), new Failure('offline'), { id: 5 })
+    const saving = from(new Page(new Blob()))
+    await expect(saving.save()).rejects.toThrow()
+    await saving.save()
+    expect(saving.state).toBe('saved')
+    expect(sent(post)).toEqual([['/photos', undefined], ['/orders', undefined], ['/orders', undefined]])
+  })
+
+  it('is left out when the server no longer has it', async () => {
+    const post = answers({ id: 40 }, new Failure('unknown_photo', 422), { id: 5 })
+    const saving = from(new Page(new Blob()))
+    await expect(saving.save()).rejects.toThrow()
+    await saving.save()
+    expect(sent(post)).toEqual([['/photos', undefined], ['/orders', [40]], ['/orders', undefined]])
+  })
+
+  it('saves nothing for somebody who has left meanwhile', async () => {
+    const post = answers(new Failure('left'))
+    const saving = from(new Page(new Blob()))
+    await expect(saving.save()).rejects.toThrow('left')
+    expect([post.mock.calls.length, saving.state]).toEqual([1, 'sent'])
+  })
+
+  it('is not waited for by every order when it cannot be sent', async () => {
+    const busy = new Failure('busy', 503)
+    const page = new Page(new Blob())
+    const post = answers(busy, { id: 5 }, busy, { id: 6 }, { id: 7 })
+    for (let times = 0; times < 3; times++) await from(page).save()
+    expect(sent(post).map(([path]) => path)).toEqual(['/photos', '/orders', '/photos', '/orders', '/orders'])
+  })
+})
+
+describe('looking up what was read', () => {
+  const line = (text: string, code: string | null = null) => ({ text, qty: 1, unit: null, available: null, crossed_out: false, code })
+  const book = { ...pen, id: 8, code: 'B8' }
+
+  it('puts what the reader recognised first', async () => {
+    const post = vi.spyOn(session, 'post').mockResolvedValueOnce([[book, pen], [book], [], [{ ...pen, exact: true }]])
+    expect(await look([line('a', 'P7'), line('b'), line('c', 'P7')])).toEqual([[pen, book], [book], [{ ...pen, points: 0 }]])
+    expect(post).toHaveBeenCalledExactlyOnceWith('/products/likely', { texts: ['a', 'b', 'c', 'P7'], most: 5 })
+  })
+
+  it('keeps the lines when a search fails, but not for somebody who has left', async () => {
+    const post = vi.spyOn(session, 'post').mockRejectedValueOnce(new Failure('no_answer')).mockResolvedValueOnce([[pen]])
+    const many = Array.from({ length: 101 }, () => line('a'))
+    expect((await look(many)).map((found) => found.length)).toEqual([...Array(100).fill(0), 1])
+    post.mockRejectedValue(new Failure('left'))
+    await expect(look([line('a')])).rejects.toThrow('left')
+  })
 })

@@ -29,7 +29,10 @@ jobs:
             run: cargo test --locked --test model --test crash -- --include-ignored
           - part: broken connections
             run: cargo test --locked --test faults -- --ignored
-          - part: overlaps
+          - part: overlaps, first half
+            run: cargo test --locked --test overlap -- --ignored
+          - part: overlaps, second half
+            half: 40
             run: cargo test --locked --test overlap -- --ignored
     services:
       postgres:
@@ -54,8 +57,9 @@ jobs:
         run: cargo fmt --check
       - if: matrix.part == 'main'
         run: cargo clippy --all-targets --locked -- -D warnings
-      # Another fortieth of the overlaps each time. The log says which.
-      - run: echo "OVERLAP_PART=$((GITHUB_RUN_NUMBER % 40 + 1))/40" | tee -a "$GITHUB_ENV"
+      # Another fortieth of the overlaps each time, in two halves: of 80 parts, one and the
+      # one that is 40 further. The log says which.
+      - run: echo "OVERLAP_PART=$((GITHUB_RUN_NUMBER % 40 + 1 + ${{ matrix.half || 0 }}))/80" | tee -a "$GITHUB_ENV"
       - run: ${{ matrix.run }}
 
   web:

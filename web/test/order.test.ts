@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { choose, matches, pieces, prepare, ready, shared, take, taken, toSave, typedOrder, type Choice, type ReadLine } from '../src/lib/order.ts'
 
-const pen: Choice = { id: 7, code: 'P7', name: 'Pen A', sale_unit: 'ချောင်း', purchase_unit: 'ဘူး', units_per_purchase_unit: 36, active: true, exact: false }
-const book: Choice = { ...pen, id: 8, code: 'B8', name: 'Book', sale_unit: 'အုပ်', purchase_unit: 'အုပ်', units_per_purchase_unit: 1 }
+const pen: Choice = { id: 7, code: 'P7', name: 'Pen A', sale_unit: 'ချောင်း', purchase_unit: 'ဘူး', units_per_purchase_unit: 36, active: true, exact: false, points: 1000 }
+const book: Choice = { ...pen, points: 950, id: 8, code: 'B8', name: 'Book', sale_unit: 'အုပ်', purchase_unit: 'အုပ်', units_per_purchase_unit: 1 }
 const read = (more: Partial<ReadLine> = {}): ReadLine => ({ text: 'Pen A', qty: 2, unit: null, available: null, crossed_out: false, ...more })
 
 describe('how many', () => {
@@ -11,7 +11,8 @@ describe('how many', () => {
     expect(pieces(read({ unit: 'ဒါဇင်' }), book)).toEqual({ qty: null, doubt: 'pack' })
   })
   it('takes single ones as they are', () => {
-    for (const unit of [null, 'ချောင်း', 'စုံ', 'pcs']) expect(pieces(read({ unit }), pen)).toEqual({ qty: 2, doubt: null })
+    for (const unit of [null, 'ချောင်း', 'စုံ', 'စီ', 'pcs']) expect(pieces(read({ unit }), pen)).toEqual({ qty: 2, doubt: null })
+    expect(pieces(read({ unit: 'စီ' }), { ...pen, sale_unit: 'ထုပ်' })).toEqual({ qty: 2, doubt: null })
     // The product's own unit wins over what the word usually means.
     expect(pieces(read({ unit: 'ဘူး' }), { ...pen, sale_unit: 'ဘူး' })).toEqual({ qty: 2, doubt: null })
   })
@@ -27,7 +28,7 @@ describe('how many', () => {
 })
 
 describe('which product', () => {
-  it('is filled in only when one fits', () => {
+  it('is filled in only when one is clearly the likeliest', () => {
     expect(prepare(1, read(), [pen])).toMatchObject({ product: pen, qty: 2, doubt: null })
     expect(prepare(1, read(), [pen, book])).toMatchObject({ product: null, qty: null, doubt: 'product' })
     expect(prepare(1, read(), [])).toMatchObject({ product: null, doubt: 'product' })
@@ -43,11 +44,35 @@ describe('which product', () => {
     // A number that the person typed stays when the product changes.
     expect(choose({ ...line, qty: 5, typed: true }, book).qty).toBe(5)
   })
+  it('needs enough points, and more than the next one', () => {
+    const got = (...points: number[]) => prepare(1, read(), points.map((points, id) => ({ ...pen, id, points }))).product?.id ?? null
+    expect([got(850), got(849), got(1000, 900), got(1000, 901), got(1550, 0)]).toEqual([0, null, 0, null, null])
+    expect(prepare(1, read(), [{ ...pen, points: undefined }]).product).toBeNull()
+    // Two products can have the same barcode.
+    expect(prepare(1, read(), [{ ...pen, exact: true }, { ...book, exact: true }]).product).toBeNull()
+  })
   it('is not one that only looks like it', () => {
     const twelve = { ...book, name: 'Book Grade 12' }
     expect(prepare(1, read({ text: 'Book Grade 2' }), [twelve])).toMatchObject({ product: null, choices: [twelve] })
     expect(prepare(1, read({ text: 'grade ၁၂ book' }), [twelve]).product).toBe(twelve)
     expect(prepare(1, read({ text: 'B8' }), [{ ...twelve, exact: true }]).product).not.toBeNull()
+    // The beginning of a code gives many points.
+    expect(prepare(1, read({ text: 'A4' }), [{ ...pen, code: 'A4017', name: 'Clip 4', points: 1550 }]).product).toBeNull()
+  })
+  it('is left to a person when the reader and the text disagree', () => {
+    const weak = { ...pen, points: 0 }
+    expect(prepare(1, read({ text: 'Book', code: 'P7' }), [weak, book]).product).toBeNull()
+    expect(prepare(1, read({ text: 'B8', code: 'P7' }), [weak, { ...book, exact: true }]).product).toBeNull()
+    const [two, words] = [{ ...weak, name: 'Reader 2' }, { ...weak, name: 'Reader two' }]
+    expect(prepare(1, read({ text: 'Reader ③', code: 'P7' }), [two]).product).toBeNull()
+    expect(prepare(1, read({ text: 'Reader ②', code: 'P7' }), [two]).product).toBe(two)
+    expect(prepare(1, read({ text: 'Reader 2', code: 'P7' }), [words]).product).toBe(words)
+  })
+  it('is what the reader recognised, if it is on sale', () => {
+    const weak = { ...pen, points: 300 }
+    expect(prepare(1, read({ code: 'P7' }), [weak, { ...book, points: 500 }])).toMatchObject({ product: weak, qty: 2 })
+    expect(prepare(1, read({ code: 'X9' }), [weak]).product).toBeNull()
+    expect(prepare(1, read({ code: 'P7' }), [{ ...weak, active: false }, book]).product).toBeNull()
   })
 })
 
@@ -71,6 +96,9 @@ it('makes an order of the goods that a person chose for an assortment', () => {
   expect([matches(fewer), ready(fewer), ready({ ...fewer, agreed: true })]).toEqual([false, false, true])
   expect(take({ ...fewer, agreed: true }, pen, 2).agreed).toBe(false)
   expect(ready(take(prepare(1, read({ text: 'Star အစုံ', qty: 2, unit: 'ဒါဇင်' }), []), pen, 2))).toBe(false)
+  const each = prepare(1, read({ text: 'Star အစုံ', qty: 5, unit: 'စီ' }), [])
+  expect(ready(take(take(each, pen, 5), book, 5))).toBe(true)
+  expect(ready(take(take(each, pen, 2), book, 3))).toBe(false)
   line = take(take(line, pen, null), book, null)
   expect(ready(line)).toBe(false)
 })

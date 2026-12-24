@@ -16,8 +16,11 @@ export class Failure extends Error {
 /** Weak phone internet is slow but not dead, so this is generous. */
 const PATIENCE = 25_000
 
-/** `key` lets the server save something once, however often it is sent. */
-export type More = { key?: string; patience?: number }
+/**
+ * `key` lets the server save something once, however often it is sent. With `token` it only goes
+ * if that one is still signed in, in the same shop.
+ */
+export type More = { key?: string; patience?: number; token?: string | null }
 
 export async function ask<T>(method: 'GET' | 'POST', path: string, token?: string | null, body?: unknown, more: More = {}): Promise<T> {
   const stop = new AbortController()

@@ -152,6 +152,9 @@
             စာရွက်နှင့် မတူပါ။ {count(taken(line))} ခုဖြင့် ယူမည်
           </button>
         {/if}
+        {#if line.kept && line.doubt === 'product' && !line.product && order.state === 'open' && searching?.line?.key !== line.key}
+          <div class="options">{#each line.choices.slice(0, 3) as product (product.id)}{@render option(product, () => pick(order, line, product))}{/each}</div>
+        {/if}
         {#if line.kept && searching?.line?.key === line.key}
           <div class="options">
             {#if line.doubt === 'assorted'}

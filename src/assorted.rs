@@ -95,3 +95,35 @@ pub async fn suggest(
         })
         .await
 }
+
+/// Days back that say what sells lately, and after how many a sale counts half.
+const LATELY: i64 = 30;
+const HALF: i64 = 7;
+
+/// The products that sell most lately, the first ones first, so that whoever reads a
+/// handwritten order knows what its words can be. Most lines are something of the season.
+pub async fn lately(State(app): State<App>, session: Session) -> ApiResult<Json<Value>> {
+    session.require(Right::HandleOrders)?;
+    app.db
+        .read(move |db| {
+            let found: Vec<Value> = db.query(
+                "SELECT p.code, p.name
+                 FROM (SELECT l.product_id,
+                              SUM(0.5 ^ (($3::DATE - s.business_date)::DOUBLE PRECISION / $4::BIGINT)) AS weight
+                       FROM sales s JOIN sale_lines l ON l.sale_id = s.id
+                       WHERE s.shop_id = $1 AND s.business_date >= $2 AND l.qty > l.returned_qty
+                       GROUP BY l.product_id) sold
+                 JOIN products p ON p.id = sold.product_id AND p.active
+                 ORDER BY sold.weight DESC, p.id LIMIT 200",
+                params![
+                    session.shop()?,
+                    clock::window_start(LATELY),
+                    clock::text(clock::today()),
+                    HALF
+                ],
+                object,
+            )?;
+            Ok(Json(json!(found)))
+        })
+        .await
+}
