@@ -179,9 +179,12 @@ pub struct Hours {
 fn minute(text: &str) -> ApiResult<i64> {
     let wrong = || ApiError::invalid("invalid_time");
     let (hours, minutes) = text.split_once(':').ok_or_else(wrong)?;
-    let part = |digits: &str, most: i64| match digits.parse::<i64>() {
-        Ok(value) if digits.len() == 2 && (0..=most).contains(&value) => Ok(value),
-        _ => Err(wrong()),
+    let part = |digits: &str, most: i64| {
+        let plain = digits.len() == 2 && digits.bytes().all(|digit| digit.is_ascii_digit());
+        match digits.parse::<i64>() {
+            Ok(value) if plain && value <= most => Ok(value),
+            _ => Err(wrong()),
+        }
     };
     Ok(part(hours, 23)? * 60 + part(minutes, 59)?)
 }

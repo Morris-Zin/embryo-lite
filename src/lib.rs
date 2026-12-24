@@ -1,6 +1,7 @@
 pub mod admin;
 mod arrivals;
 mod auth;
+mod bank;
 mod broken;
 mod cash;
 mod catalog;
@@ -100,6 +101,7 @@ pub fn router(app: App) -> Router {
         .merge(money_out_and_reports())
         .merge(drawer())
         .merge(everyday_work())
+        .merge(checking_the_bank())
         .layer(from_fn(serve::body_in_time))
         .layer(DefaultBodyLimit::max(serve::MAX_BODY))
         .layer(map_response(error::always_json))
@@ -249,4 +251,24 @@ fn everyday_work() -> Router<App> {
         .route("/owed-goods/{id}", put(arrivals::change_owed))
         .route("/owed-goods/{id}/deliver", post(arrivals::deliver))
         .route("/owed-goods/{id}/cancel", post(arrivals::cancel_owed))
+}
+
+/// Finding electronic payments in the bank's statements.
+fn checking_the_bank() -> Router<App> {
+    Router::new()
+        .route(
+            "/bank-accounts",
+            get(bank::accounts).post(bank::add_account),
+        )
+        .route("/bank-accounts/{id}", put(bank::change_account))
+        .route("/bank-statements", post(bank::add_statement))
+        .route("/bank-days", get(bank::days))
+        .route("/bank-day", get(bank::day))
+        .route("/receipts/{id}/likely-lines", get(bank::likely))
+        .route(
+            "/bank-matches",
+            get(bank::matches).post(bank::match_by_hand),
+        )
+        .route("/bank-matches/find", post(bank::find_again))
+        .route("/bank-matches/{id}/undo", post(bank::undo_match))
 }

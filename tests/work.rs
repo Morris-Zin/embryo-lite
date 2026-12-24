@@ -614,3 +614,285 @@ async fn goods_owed_to_a_customer_are_listed_until_they_are_delivered() {
     assert_eq!(rows[1]["receipt_back"], true);
     assert_eq!(rows[1]["delivered_by"], "till-a");
 }
+
+/// The first second of 6 January 2026 in the shops.
+const JANUARY_6: i64 = 1_767_634_200;
+const DAY: i64 = 24 * 60 * 60;
+
+/// A shop that sells to customers who pay by a wallet, and the wallet's account.
+struct Wallet {
+    t: Shops,
+    checker: String,
+    method: i64,
+    account: i64,
+    pen: i64,
+    customer: i64,
+}
+
+impl Wallet {
+    async fn open() -> Self {
+        let t = Shops::open().await;
+        let checker = t.staff("checker", t.a, &["can_check_bank"]).await;
+        let method = json!({ "name": "Wallet" });
+        let method = id(&t.post("/payment-methods", &t.owner, method).await);
+        let account = json!({ "method_id": method, "name": "Account 1", "since": "2026-01-01" });
+        let account = id(&t.post("/bank-accounts", &t.owner, account).await);
+        let pen = t.product("PEN").await;
+        let customer = t.party("customers", "Customer").await;
+        Self {
+            t,
+            checker,
+            method,
+            account,
+            pen,
+            customer,
+        }
+    }
+
+    /// Sells pens for `qty` times 10,000 on 6 January and gives the number of the payment.
+    async fn paid(&self, till: &str, qty: i64) -> i64 {
+        let sale = json!({ "customer_id": self.customer,
+                           "lines": [{ "product_id": self.pen, "qty": qty }],
+                           "payments": [{ "method_id": self.method, "amount_cents": qty * 10_000 }] });
+        self.t.post("/sales", till, sale).await;
+        self.t
+            .db
+            .run("UPDATE receipts SET business_date = '2026-01-06'");
+        let newest = "SELECT MAX(id) FROM receipts";
+        self.t.db.query(newest, |row| row.get::<_, i64>(0))[0]
+    }
+
+    fn statement(&self, from: i64, to: i64, lines: &[(i64, i64)]) -> Value {
+        let lines = lines.iter().map(|(second, amount)| {
+            json!({ "at": JANUARY_6 + second, "amount_cents": amount, "sender": "Someone" })
+        });
+        json!({ "account_id": self.account, "from_at": JANUARY_6 + from, "to_at": JANUARY_6 + to,
+                "lines": lines.collect::<Vec<_>>() })
+    }
+
+    async fn add(&self, statement: Value) -> [i64; 3] {
+        let added = self
+            .t
+            .post("/bank-statements", &self.checker, statement)
+            .await;
+        ["new", "known", "found"].map(|name| added[name].as_i64().unwrap())
+    }
+
+    async fn day(&self) -> Value {
+        let path = format!("/bank-day?method_id={}&date=2026-01-06", self.method);
+        self.t.get(&path, &self.checker).await
+    }
+
+    /// Payments found, payments not found, and lines without a payment.
+    async fn counts(&self) -> [i64; 3] {
+        let path = format!(
+            "/bank-days?method_id={}&from=2026-01-06&to=2026-01-06",
+            self.method
+        );
+        let days = self.t.get(&path, &self.checker).await;
+        ["found", "not_in_bank", "only_in_bank"].map(|name| days[0][name].as_i64().unwrap())
+    }
+
+    fn lines(&self) -> Vec<i64> {
+        let lines = "SELECT id FROM bank_lines ORDER BY id";
+        self.t.db.query(lines, |row| row.get(0))
+    }
+}
+
+#[tokio::test]
+async fn payments_are_found_in_the_banks_statement() {
+    let w = Wallet::open().await;
+    let t = &w.t;
+    // Two payments of 20,000 in different shops, one of 30,000 and one of 50,000.
+    for (till, qty) in [
+        (&t.till_a, 2),
+        (&t.till_b, 2),
+        (&t.till_a, 3),
+        (&t.till_a, 5),
+    ] {
+        w.paid(till, qty).await;
+    }
+    let morning = w.statement(0, DAY / 2 - 1, &[(100, 20_000), (200, 30_000)]);
+    // One line cannot say which of the two payments of 20,000 it is.
+    assert_eq!(w.add(morning).await, [2, 0, 1]);
+    assert_eq!(w.day().await["covered"], false);
+
+    // The whole day repeats the morning. Two lines that say the same are two payments.
+    let whole = [(100, 20_000), (100, 20_000), (200, 30_000), (300, 70_000)];
+    let whole = w.statement(0, DAY - 1, &whole);
+    assert_eq!(w.add(whole.clone()).await, [2, 2, 2]);
+    assert_eq!(w.add(whole).await, [0, 4, 0]);
+    let day = w.day().await;
+    assert_eq!(day["covered"], true);
+    assert_eq!(day["payments"][0]["amount_cents"], 50_000);
+    assert_eq!(day["payments"][0]["match_id"], Value::Null);
+    assert_eq!(day["only_in_bank"].as_array().unwrap().len(), 1);
+    assert_eq!(day["only_in_bank"][0]["amount_cents"], 70_000);
+    assert_eq!(w.counts().await, [3, 1, 1]);
+
+    // A payment that is entered after the statement is found when somebody looks again.
+    w.paid(&t.till_b, 7).await;
+    assert_eq!(w.counts().await, [3, 2, 1]);
+    let find = "/bank-matches/find?from=2026-01-06&to=2026-01-06";
+    assert_eq!(t.post(find, &w.checker, Value::Null).await["found"], 1);
+    assert_eq!(w.counts().await, [4, 1, 0]);
+}
+
+#[tokio::test]
+async fn a_second_account_must_be_covered_too() {
+    let w = Wallet::open().await;
+    w.paid(&w.t.till_a, 1).await;
+    w.add(w.statement(0, DAY - 1, &[])).await;
+    assert_eq!(w.day().await["covered"], true);
+    let account =
+        |since: &str| json!({ "method_id": w.method, "name": "Account 2", "since": since });
+    w.t.post("/bank-accounts", &w.t.owner, account("2026-01-07"))
+        .await;
+    assert_eq!(w.day().await["covered"], true);
+    let second = id(&w
+        .t
+        .post("/bank-accounts", &w.t.owner, account("2026-01-06"))
+        .await);
+    assert_eq!(w.day().await["covered"], false);
+    let ended = json!({ "name": "Account 2", "since": "2026-01-01", "until": "2026-01-05" });
+    let path = format!("/bank-accounts/{second}");
+    w.t.ok("PUT", &path, &w.t.owner, ended).await;
+    assert_eq!(w.day().await["covered"], true);
+    // Cash is in the drawer, not in an account.
+    let cash = json!({ "method_id": 1, "name": "Drawer", "since": "2026-01-01" });
+    w.t.refused(
+        "POST",
+        "/bank-accounts",
+        &w.t.owner,
+        cash,
+        "unknown_reference",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn the_owner_matches_what_differs_and_says_why() {
+    let w = Wallet::open().await;
+    let t = &w.t;
+    let payment = w.paid(&t.till_a, 5).await;
+    // The bank kept a part of it, and it arrived just after midnight.
+    let statement = w.statement(0, 2 * DAY - 1, &[(DAY + 5, 49_840), (DAY + 6, 700_000)]);
+    assert_eq!(w.add(statement).await, [2, 0, 0]);
+    let likely = format!("/receipts/{payment}/likely-lines");
+    let likely = t.get(&likely, &w.checker).await;
+    assert_eq!(likely.as_array().unwrap().len(), 1);
+    assert_eq!(likely[0]["difference_cents"], -160);
+
+    let path = "/bank-matches";
+    let line = likely[0]["id"].clone();
+    let pair =
+        |reason: Value| json!({ "receipt_ids": [payment], "line_ids": [line], "reason": reason });
+    let fee = pair(json!("Fee"));
+    t.refused("POST", path, &w.checker, fee.clone(), "forbidden")
+        .await;
+    t.refused("POST", path, &t.owner, pair(Value::Null), "reason_required")
+        .await;
+    let made = t.post(path, &t.owner, fee.clone()).await;
+    assert_eq!(made["difference_cents"], -160);
+    t.refused("POST", path, &t.owner, fee, "already_matched")
+        .await;
+    assert_eq!(w.counts().await[..2], [1, 0]);
+
+    let undo = format!("/bank-matches/{}/undo", made["id"]);
+    let reason = json!({ "reason": "Someone else's" });
+    t.refused("POST", &undo, &w.checker, reason.clone(), "forbidden")
+        .await;
+    t.post(&undo, &t.owner, reason.clone()).await;
+    t.refused("POST", &undo, &t.owner, reason, "already_undone")
+        .await;
+    assert_eq!(w.counts().await[..2], [0, 1]);
+
+    // Without any line, the owner can still say that it is fine.
+    let alone =
+        |reason: Value| json!({ "receipt_ids": [payment], "line_ids": [], "reason": reason });
+    t.refused(
+        "POST",
+        path,
+        &t.owner,
+        alone(Value::Null),
+        "reason_required",
+    )
+    .await;
+    t.post(path, &t.owner, alone(json!("Seen on the phone")))
+        .await;
+    let history = t.get(path, &w.checker).await;
+    assert_eq!(history[0]["kind"], "explained");
+    assert_eq!(history[1]["undone_reason"], "Someone else's");
+    assert_eq!(history[1]["paid_cents"], 50_000);
+    assert_eq!(history[1]["came_cents"], 49_840);
+}
+
+#[tokio::test]
+async fn what_the_owner_took_apart_is_not_matched_again() {
+    let w = Wallet::open().await;
+    let t = &w.t;
+    let payment = w.paid(&t.till_a, 1).await;
+    let statement = w.statement(0, DAY - 1, &[(1, 10_000)]);
+    assert_eq!(w.add(statement).await, [1, 0, 1]);
+    let made = t.get("/bank-matches", &t.owner).await[0]["id"].clone();
+    let undo = format!("/bank-matches/{made}/undo");
+    t.post(&undo, &t.owner, json!({ "reason": "Another customer" }))
+        .await;
+    let find = "/bank-matches/find?from=2026-01-06&to=2026-01-06";
+    assert_eq!(t.post(find, &w.checker, Value::Null).await["found"], 0);
+    // By hand it can be.
+    let pair = json!({ "receipt_ids": [payment], "line_ids": w.lines() });
+    t.post("/bank-matches", &t.owner, pair).await;
+    assert_eq!(w.counts().await, [1, 0, 0]);
+}
+
+#[tokio::test]
+async fn undoing_a_payment_frees_the_lines_it_was_matched_with() {
+    let w = Wallet::open().await;
+    let t = &w.t;
+    let first = w.paid(&t.till_a, 1).await;
+    w.paid(&t.till_a, 1).await;
+    let statement = w.statement(0, DAY - 1, &[(1, 10_000), (2, 10_000)]);
+    assert_eq!(w.add(statement).await, [2, 0, 2]);
+    let void = format!("/receipts/{first}/void");
+    t.post(&void, &t.owner, json!({ "reason": "Entered twice" }))
+        .await;
+    // One payment and two lines are left, so nobody can tell which line it is.
+    assert_eq!(w.counts().await, [0, 1, 2]);
+    let history = t.get("/bank-matches", &t.owner).await;
+    assert_eq!(history[0]["undone_reason"], "payment_undone");
+    let voided = json!({ "receipt_ids": [first], "line_ids": [w.lines()[0]] });
+    t.refused(
+        "POST",
+        "/bank-matches",
+        &t.owner,
+        voided,
+        "unknown_reference",
+    )
+    .await;
+    // The payment that came in instead of the undone one is found again.
+    w.paid(&t.till_a, 1).await;
+    let find = "/bank-matches/find?from=2026-01-06&to=2026-01-06";
+    assert_eq!(t.post(find, &w.checker, Value::Null).await["found"], 2);
+}
+
+#[tokio::test]
+async fn a_statement_cannot_promise_more_than_it_shows() {
+    let w = Wallet::open().await;
+    let t = &w.t;
+    for (wrong, code) in [
+        (w.statement(0, 10, &[(11, 100)]), "outside_the_statement"),
+        (w.statement(0, 10, &[(1, 0)]), "invalid_amount"),
+        (w.statement(10, 0, &[]), "invalid_time"),
+        (w.statement(0, 400 * 365 * DAY, &[]), "invalid_time"),
+    ] {
+        t.refused("POST", "/bank-statements", &w.checker, wrong, code)
+            .await;
+    }
+    let right = w.statement(0, 10, &[]);
+    t.refused("POST", "/bank-statements", &t.till_a, right, "forbidden")
+        .await;
+    let day = format!("/bank-day?method_id={}", w.method);
+    t.refused("GET", &day, &t.till_a, Value::Null, "forbidden")
+        .await;
+}

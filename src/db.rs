@@ -1048,6 +1048,7 @@ pub mod lock {
     const PRODUCT_LIST: i64 = -2;
     const TABLES: i64 = -3;
     const PARTIES: i64 = -4;
+    const BANK: i64 = -5;
     /// Undoing a purchase of product 7 is this plus 7.
     const UNDOING: i64 = i64::MIN;
 
@@ -1070,6 +1071,12 @@ pub mod lock {
     /// One new customer or supplier at a time, so that a phone number is noticed twice.
     pub fn parties(db: &Connection) -> Result<()> {
         exclusive(db, PARTIES)
+    }
+
+    /// One change to what was found in the bank's statements at a time. Taken before any
+    /// receipt is locked.
+    pub fn bank(db: &Connection) -> Result<()> {
+        exclusive(db, BANK)
     }
 
     /// One program at a time creates the tables.

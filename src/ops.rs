@@ -336,6 +336,17 @@ const CHECKS: &[(&str, &str)] = &[
              (SELECT COALESCE(SUM(amount_cents), 0) FROM supplier_payments WHERE purchase_id = p.id AND NOT voided)",
     ),
     (
+        "payments and bank lines are matched although their amounts differ",
+        "SELECT COUNT(*) FROM (
+             SELECT i.match_id FROM bank_match_items i JOIN bank_matches m ON m.id = i.match_id
+             LEFT JOIN receipts r ON r.id = i.receipt_id LEFT JOIN bank_lines l ON l.id = i.line_id
+             WHERE i.active
+             GROUP BY i.match_id, m.kind, m.undone_at
+             HAVING m.undone_at IS NOT NULL OR BOOL_OR(r.voided)
+                 OR (m.kind <> 'explained' AND COALESCE(SUM(r.amount_cents), 0)
+                                               <> COALESCE(SUM(l.amount_cents), 0)))",
+    ),
+    (
         "broken goods do not match what was decided about them",
         "SELECT COUNT(*) FROM sale_return_lines l WHERE broken AND cost_cents <> 0
              OR broken_left <> CASE WHEN broken THEN qty ELSE 0 END -
