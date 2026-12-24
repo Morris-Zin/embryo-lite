@@ -468,19 +468,20 @@ fn find(db: &Connection, from: &str, to: &str) -> ApiResult<usize> {
 /// the payments that were found until now.
 fn look_again(db: &Connection, from: &str, to: &str) -> ApiResult<HashSet<i64>> {
     let old: Vec<(i64, i64)> = db.query(
-        "WITH new AS (
-             SELECT DISTINCT r.method_id, r.business_date, r.amount_cents
+        // One pass over the payments. Joining them with the new ones took many seconds when the
+        // database had not counted a new statement yet.
+        "SELECT id, match_id FROM (
+             SELECT r.id, b.id AS match_id, b.kind,
+                    BOOL_OR(NOT r.voided AND b.id IS NULL AND r.id <> ALL(ARRAY(
+                        SELECT u.receipt_id FROM bank_matches n JOIN bank_match_items u ON u.match_id = n.id
+                        WHERE n.undone_by IS NOT NULL AND u.receipt_id IS NOT NULL)))
+                    OVER (PARTITION BY r.method_id, r.business_date, r.amount_cents) AS has_new
              FROM receipts r JOIN payment_methods m ON m.id = r.method_id AND NOT m.cash
-             WHERE r.shop_id = ANY(ARRAY(SELECT id FROM shops))
-               AND r.business_date BETWEEN $1 AND $2 AND NOT r.voided
-               AND NOT EXISTS (SELECT 1 FROM bank_match_items i JOIN bank_matches b ON b.id = i.match_id
-                               WHERE i.receipt_id = r.id AND (i.active OR b.undone_by IS NOT NULL))
-         )
-         SELECT r.id, b.id FROM receipts r
-         JOIN new USING (method_id, business_date, amount_cents)
-         JOIN bank_match_items i ON i.receipt_id = r.id AND i.active
-         JOIN bank_matches b ON b.id = i.match_id AND b.kind = 'exact'
-         WHERE r.shop_id = ANY(ARRAY(SELECT id FROM shops)) AND r.business_date BETWEEN $1 AND $2",
+             LEFT JOIN bank_match_items i ON i.receipt_id = r.id AND i.active
+             LEFT JOIN bank_matches b ON b.id = i.match_id
+             WHERE r.shop_id = ANY(ARRAY(SELECT id FROM shops)) AND r.business_date BETWEEN $1 AND $2
+         ) paid
+         WHERE has_new AND kind = 'exact'",
         [from, to],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
