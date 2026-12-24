@@ -27,6 +27,7 @@ mod rights;
 mod sales;
 pub mod serve;
 mod stock;
+mod stock_checks;
 mod suppliers;
 mod text;
 mod transfers;
@@ -104,6 +105,7 @@ pub fn router(app: App) -> Router {
         .merge(everyday_work())
         .merge(checking_the_bank())
         .merge(orders_and_deliveries())
+        .merge(checking_the_shelves())
         .layer(from_fn(serve::body_in_time))
         .layer(DefaultBodyLimit::max(serve::MAX_BODY))
         .layer(map_response(error::always_json))
@@ -280,6 +282,20 @@ fn orders_and_deliveries() -> Router<App> {
         )
         .route("/deliveries/{id}/deliver", post(orders::deliver))
         .route("/deliveries/{id}/cancel", post(orders::cancel_delivery))
+}
+
+/// Counting goods on the shelf, and what the owner says about differences.
+fn checking_the_shelves() -> Router<App> {
+    Router::new()
+        .route(
+            "/stock-checks",
+            get(stock_checks::list).post(stock_checks::create),
+        )
+        .route(
+            "/stock-check-lines/{id}/correct",
+            post(stock_checks::correct),
+        )
+        .route("/stock-check-lines/{id}/accept", post(stock_checks::accept))
 }
 
 /// Finding electronic payments in the bank's statements.

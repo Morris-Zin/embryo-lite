@@ -572,7 +572,8 @@ pub async fn correct(
         if input.left_at.is_some() && input.left_at < input.came_at.or(Some(i64::MAX)) {
             return Err(ApiError::invalid("invalid_time"));
         }
-        if let Some(before) = record(db, input.person_id, &date)? {
+        let before = record(db, input.person_id, &date)?;
+        if let Some(before) = &before {
             // Another shop's day is for that shop's manager or the owner.
             session.readable_shop(Some(before.shop))?;
         }
@@ -580,6 +581,13 @@ pub async fn correct(
             // Someone who did not come was missed where they usually work.
             shop = usual_shop(db, input.person_id)?;
             session.readable_shop(Some(shop))?;
+        }
+        let asked_for = (shop, input.came_at, input.left_at, None);
+        if let Some(before) = before
+            && (before.shop, before.came, before.left, before.asked) == asked_for
+        {
+            // Sent again after its answer got lost. It was corrected once.
+            return Ok(Json(json!({ "id": before.id })));
         }
         let id = db.insert(
             "INSERT INTO attendance (person_id, business_date, shop_id, came_at, left_at)

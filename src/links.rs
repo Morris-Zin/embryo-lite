@@ -19,6 +19,7 @@ use crate::money;
 use crate::products;
 use crate::rights::Right;
 use crate::stock::{Source, Stock};
+use crate::stock_checks;
 
 const MAX_UNITS: i64 = 10_000;
 
@@ -136,6 +137,7 @@ pub fn set(db: &Connection, session: &Session, id: i64, base: i64, units: i64) -
         return Err(ApiError::conflict("goods_on_the_way").with(json!({ "product_id": id })));
     }
     turn_into_pieces(db, session, id, base, units)?;
+    stock_checks::overtake(db, None, &[id, base])?;
     db.execute(
         "UPDATE products SET base_product_id = $2, base_units = $3,
              linked_after_move = (SELECT COALESCE(MAX(id), 0) FROM stock_moves)

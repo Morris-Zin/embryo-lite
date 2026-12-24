@@ -65,6 +65,8 @@ rights! {
     ReceiveGoods "can_receive_goods" true,
     /// Write down what customers ordered, who prepares it, and who brings it to them.
     HandleOrders "can_handle_orders" true,
+    /// Count goods on the shelf and write down what differs.
+    CheckStock "can_check_stock" true,
     /// Add bank statements and see which electronic payments of every shop came in.
     CheckBank "can_check_bank" false,
 }

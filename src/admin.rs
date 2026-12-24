@@ -23,6 +23,7 @@ use crate::parties::{optional, required};
 use crate::rights::{self, Rights};
 use crate::sales::checked_date;
 use crate::stock::{Source, Stock};
+use crate::stock_checks;
 use crate::text;
 use crate::vouchers::{parse, post_once, require_all};
 
@@ -420,7 +421,7 @@ pub async fn reset_password(app: &App, username: &str, password: &str) -> ApiRes
 
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum Reason {
+pub enum Reason {
     /// Stock that was there before this system. Never counted as profit.
     Opening,
     /// A difference found by counting. Counted in profit.
@@ -429,15 +430,15 @@ enum Reason {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Adjustment {
-    shop_id: i64,
-    product_id: i64,
-    reason: Reason,
-    qty_change: i64,
+pub struct Adjustment {
+    pub shop_id: i64,
+    pub product_id: i64,
+    pub reason: Reason,
+    pub qty_change: i64,
     /// Needed when stock is added.
-    unit_cost_cents: Option<i64>,
+    pub unit_cost_cents: Option<i64>,
     #[serde(default)]
-    note: String,
+    pub note: String,
 }
 
 pub async fn adjust_stock(
@@ -459,7 +460,7 @@ pub async fn adjust_stock(
     .await
 }
 
-fn post_adjustment(db: &Connection, session: &Session, input: &Adjustment) -> ApiResult<Value> {
+pub fn post_adjustment(db: &Connection, session: &Session, input: &Adjustment) -> ApiResult<Value> {
     let date = clock::text(clock::today());
     lock::keep_links(db)?;
     let reason = match input.reason {
@@ -487,6 +488,7 @@ fn post_adjustment(db: &Connection, session: &Session, input: &Adjustment) -> Ap
         stock.take(source, holder.id, pieces)?;
     }
     stock.save()?;
+    stock_checks::overtake(db, Some(source.shop), &[holder.id])?;
     db.execute(
         "INSERT INTO stock_adjustments (shop_id, product_id, user_id, business_date, created_at,
                                         reason, qty_change, unit_cost_cents, note)

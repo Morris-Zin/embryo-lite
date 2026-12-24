@@ -111,8 +111,8 @@ pub async fn arrive(
 #[derive(Deserialize)]
 pub struct Filter {
     pub shop_id: Option<i64>,
-    from: Option<String>,
-    to: Option<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
     pub before_id: Option<i64>,
     /// Only what still waits for something, of any day.
     #[serde(default)]
