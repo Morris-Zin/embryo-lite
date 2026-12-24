@@ -212,8 +212,9 @@ fn find(db: &Connection, kind: Kind, clause: &str, args: impl Params) -> ApiResu
     Ok(rows)
 }
 
-/// Like `find`, with what is still owed in `shop`. A shop that takes payments for all shops
-/// sees what is owed to any of them, and so does an owner who is in none.
+/// Like `find`, with what is still owed in `shop`, as in the debts report. An owner who is in
+/// none sees what is owed to any of them. A shop that takes payments for all shops looks up one
+/// customer at a time in `sales::unpaid`, which counts the looks.
 fn find_with_debts(
     db: &Connection,
     shop: Option<i64>,
@@ -225,11 +226,7 @@ fn find_with_debts(
     let mut shops = "true".to_owned();
     if let Some(shop) = shop {
         args.push(shop.to_string());
-        let own = format!("${}::TEXT::BIGINT", args.len());
-        shops = format!("shop_id = {own}");
-        if matches!(kind, Kind::Customers) {
-            shops = format!("({shops} OR (SELECT takes_all_payments FROM shops WHERE id = {own}))");
-        }
+        shops = format!("shop_id = ${}::TEXT::BIGINT", args.len());
     }
     let (fields, vouchers, party, due, open) = match kind {
         Kind::Customers => (

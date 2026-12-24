@@ -4734,6 +4734,13 @@ async fn only_who_may_see_debts_finds_customers_by_what_they_owe() {
         .await;
     assert_eq!(found[0]["due_cents"], 1_000);
 
+    // Taking payments for all shops does not open the other shops' debts as a list.
+    t.sql("UPDATE shops SET takes_all_payments = true");
+    assert_eq!(
+        debts(&staff).await,
+        [(customers[1], 5_000), (customers[0], 1_000)]
+    );
+
     // Vouchers are found by the amount that staff remember, and only by the whole of it.
     let list = async |path: &str| {
         let rows = t.ok("GET", path, &staff, Value::Null).await;
