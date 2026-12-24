@@ -1,0 +1,1024 @@
+//! Made-up shops in which every kind of voucher can be posted, and a gate between the server
+//! and its database that can stop or cut a voucher at every step it takes.
+
+use std::fmt::Write as _;
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::Request;
+use embryo_lite::{App, admin, router};
+use postgres::Client;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use super::{Database, apart};
+
+/// How long anything may take before the test counts as stuck.
+const STUCK: Duration = Duration::from_secs(20);
+
+// ------------------------------------------------------------------ requests
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Answer {
+    pub status: u16,
+    pub body: Value,
+}
+
+impl Answer {
+    pub fn worked(&self) -> bool {
+        self.status == 200
+    }
+}
+
+/// One request. `who` is an index into `World::tokens`.
+#[derive(Clone, Debug)]
+pub struct Ask {
+    pub name: &'static str,
+    pub who: usize,
+    pub method: &'static str,
+    pub path: String,
+    pub body: Value,
+}
+
+pub async fn send(app: &Router, token: &str, key: &str, ask: &Ask) -> Answer {
+    let body = match (&ask.body, ask.method) {
+        (Value::Null, "GET" | "POST" | "DELETE") => Body::empty(),
+        (body, _) => Body::from(body.to_string()),
+    };
+    let request = Request::builder()
+        .method(ask.method)
+        .uri(&ask.path)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .header("idempotency-key", format!("lab-key-{key}"))
+        .body(body)
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    Answer { status, body }
+}
+
+// ------------------------------------------------------------------ the shops
+
+/// Shops A and B sell below zero, C does not. B is where most happens.
+pub const OWNER_IN: [usize; 3] = [0, 1, 2];
+pub const CLERK: usize = 3;
+
+/// The numbers that vouchers got while the shops were set up.
+#[derive(Clone, Debug, Default)]
+pub struct Ids {
+    pub credit_sale: i64,
+    pub credit_line: i64,
+    pub paid_sale: i64,
+    pub paid_line: i64,
+    pub receipt: i64,
+    pub purchase: i64,
+    pub debt_purchase: i64,
+    pub supplier_payment: i64,
+    pub sent: i64,
+    pub different: i64,
+    pub broken_line: i64,
+    pub expense: i64,
+    pub cash_move: i64,
+    pub parked: i64,
+    pub parked_purchase: i64,
+    pub count: i64,
+    pub expected: i64,
+}
+
+pub struct World {
+    pub db: Database,
+    pub tokens: Vec<String>,
+    pub ids: Ids,
+}
+
+pub const PEN: i64 = 1;
+pub const CUP: i64 = 2;
+/// Ten pens.
+pub const PEN_BOX: i64 = 3;
+/// Can become a box of cups.
+pub const CUP_BOX: i64 = 4;
+
+pub fn id(answer: &Value) -> i64 {
+    answer["id"].as_i64().unwrap()
+}
+
+/// Asks for things that have to work.
+pub struct Setup<'a> {
+    app: &'a Router,
+    next: AtomicU64,
+}
+
+impl<'a> Setup<'a> {
+    pub fn new(app: &'a Router) -> Self {
+        let next = AtomicU64::new(0);
+        Self { app, next }
+    }
+
+    pub async fn ok(&self, token: &str, method: &'static str, path: &str, body: Value) -> Value {
+        let key = self.next.fetch_add(1, Ordering::Relaxed);
+        let ask = Ask {
+            name: "setup",
+            who: 0,
+            method,
+            path: path.to_owned(),
+            body,
+        };
+        let answer = send(self.app, token, &format!("setup-{key}"), &ask).await;
+        assert!(answer.worked(), "{method} {path}: {answer:?}");
+        answer.body
+    }
+
+    pub async fn login(&self, name: &str, shop: Option<i64>) -> String {
+        let body = json!({ "username": name, "password": "long-password", "shop_id": shop });
+        let answer = self.ok("", "POST", "/login", body).await;
+        answer["token"].as_str().unwrap().to_owned()
+    }
+}
+
+impl World {
+    pub async fn open() -> Self {
+        let db = Database::new();
+        let state = App::open(&db.address).unwrap();
+        admin::create_owner(&state, "owner", "long-password")
+            .await
+            .unwrap();
+        let app = router(state);
+        let setup = Setup::new(&app);
+        let owner = setup.login("owner", None).await;
+        for (code, below_zero) in [("A", true), ("B", true), ("C", false)] {
+            let body = json!({ "code": code, "name": format!("Shop {code}"), "history_days": 4,
+                               "sell_without_stock": below_zero });
+            setup.ok(&owner, "POST", "/shops", body).await;
+        }
+        for (code, name) in [
+            ("PEN", "Pen"),
+            ("CUP", "Cup"),
+            ("PENBOX", "Pens"),
+            ("CUPBOX", "Cups"),
+        ] {
+            let body = json!({ "code": code, "name": name, "sale_unit": "pcs",
+                               "prices": { "1": 1_000, "2": 900 } });
+            setup.ok(&owner, "POST", "/products", body).await;
+        }
+        let link = json!({ "base_product_id": PEN, "units": 10 });
+        setup
+            .ok(&owner, "PUT", &format!("/products/{PEN_BOX}/link"), link)
+            .await;
+        for kind in ["customers", "suppliers"] {
+            let body = json!({ "name": "Someone", "phone": "0912345678" });
+            setup
+                .ok(&owner, "POST", &format!("/parties/{kind}"), body)
+                .await;
+        }
+        let bank = json!({ "name": "Bank", "active": true });
+        setup.ok(&owner, "POST", "/payment-methods", bank).await;
+        let clerk = json!({ "username": "clerk", "password": "long-password", "shop_ids": [2],
+                            "can_fix_recent_vouchers": true });
+        setup.ok(&owner, "POST", "/staff", clerk).await;
+
+        let mut tokens = Vec::new();
+        for shop in 1..=3 {
+            tokens.push(setup.login("owner", Some(shop)).await);
+        }
+        tokens.push(setup.login("clerk", None).await);
+        let ids = Self::vouchers(&setup, &tokens).await;
+        drop(app);
+        Self { db, tokens, ids }
+    }
+
+    /// A little of everything, for others to change.
+    async fn vouchers(setup: &Setup<'_>, tokens: &[String]) -> Ids {
+        let mut ids = Ids::default();
+        let [a, b, c] = OWNER_IN.map(|shop| tokens[shop].as_str());
+        for (shop, qty) in [(1, 7), (3, 3)] {
+            let body = json!({ "shop_id": shop, "product_id": PEN, "reason": "opening",
+                               "qty_change": qty, "unit_cost_cents": 301 });
+            setup.ok(a, "POST", "/stock-adjustments", body).await;
+        }
+        let buy = |qty: i64, price: i64, paid: Option<i64>| {
+            json!({ "supplier_id": 1, "freight_cents": 7, "paid_cents": paid,
+                    "lines": [{ "product_id": PEN, "qty": qty, "unit_price_cents": price },
+                              { "product_id": CUP, "qty": 3, "unit_price_cents": 211 }] })
+        };
+        ids.purchase = id(&setup.ok(b, "POST", "/purchases", buy(11, 333, None)).await);
+        ids.debt_purchase = id(&setup
+            .ok(b, "POST", "/purchases", buy(5, 401, Some(0)))
+            .await);
+        let path = format!("/purchases/{}/payments", ids.debt_purchase);
+        setup
+            .ok(b, "POST", &path, json!({ "amount_cents": 500 }))
+            .await;
+        let payments = setup.ok(b, "GET", "/supplier-payments", Value::Null).await;
+        ids.supplier_payment = id(&payments[0]);
+
+        let sell = |paid: i64, due: i64| {
+            json!({ "customer_id": 1, "paid_cents": paid, "due_cents": due,
+                    "lines": [{ "product_id": PEN, "qty": 4 }, { "product_id": CUP, "qty": 1 }] })
+        };
+        ids.credit_sale = id(&setup.ok(b, "POST", "/sales", sell(1_000, 4_000)).await);
+        ids.paid_sale = id(&setup.ok(b, "POST", "/sales", sell(5_000, 0)).await);
+        for (sale, line) in [
+            (ids.credit_sale, &mut ids.credit_line),
+            (ids.paid_sale, &mut ids.paid_line),
+        ] {
+            let shown = setup
+                .ok(b, "GET", &format!("/sales/{sale}"), Value::Null)
+                .await;
+            *line = id(&shown["lines"][0]);
+        }
+        let path = format!("/sales/{}/receipts", ids.credit_sale);
+        setup
+            .ok(
+                b,
+                "POST",
+                &path,
+                json!({ "amount_cents": 700, "method_id": 2 }),
+            )
+            .await;
+        let receipts = setup.ok(b, "GET", "/receipts", Value::Null).await;
+        ids.receipt = id(&receipts[0]);
+        let back = json!({ "sale_id": ids.paid_sale,
+                           "lines": [{ "sale_line_id": ids.paid_line, "qty": 1, "broken": true }] });
+        let back = setup.ok(b, "POST", "/returns", back).await;
+        let back = setup
+            .ok(b, "GET", &format!("/returns/{}", id(&back)), Value::Null)
+            .await;
+        ids.broken_line = id(&back["lines"][0]);
+
+        let goods = json!({ "to_shop_id": 1, "lines": [{ "product_id": PEN, "qty": 2 },
+                                                       { "product_id": CUP, "qty": 1 }] });
+        ids.sent = id(&setup.ok(b, "POST", "/transfers", goods.clone()).await);
+        ids.different = id(&setup.ok(b, "POST", "/transfers", goods).await);
+        let path = format!("/transfers/{}/count", ids.different);
+        let counted = json!({ "lines": [{ "product_id": PEN, "qty": 1 },
+                                        { "product_id": CUP, "qty": 2 }] });
+        setup.ok(a, "POST", &path, counted).await;
+
+        let rent = json!({ "category": "Rent", "amount_cents": 90 });
+        setup.ok(b, "POST", "/expenses", rent).await;
+        ids.expense = id(&setup.ok(b, "GET", "/expenses", Value::Null).await[0]);
+        let cash = json!({ "direction": "out", "amount_cents": 50, "other_shop_id": 1 });
+        setup.ok(b, "POST", "/cash-moves", cash).await;
+        ids.cash_move = id(&setup.ok(b, "GET", "/cash-moves", Value::Null).await[0]);
+        for (kind, kept) in [
+            ("sale", &mut ids.parked),
+            ("purchase", &mut ids.parked_purchase),
+        ] {
+            let body = json!({ "kind": kind, "body": { "note": "unfinished" } });
+            *kept = id(&setup.ok(b, "POST", "/parked", body).await);
+        }
+        let count = json!({ "counted_cents": 1 });
+        let day = setup.ok(b, "POST", "/cash-counts", count).await;
+        ids.count = id(day["counts"].as_array().unwrap().last().unwrap());
+        ids.expected = day["expected_cents"].as_i64().unwrap();
+        setup.ok(c, "GET", "/me", Value::Null).await;
+        ids
+    }
+
+    /// One of every kind of change, chosen so that they want the same goods, debts and days.
+    pub fn changes(&self) -> Vec<Ask> {
+        let ids = &self.ids;
+        let (a, b, c) = (OWNER_IN[0], OWNER_IN[1], OWNER_IN[2]);
+        let post = |name, who, path: String, body| Ask {
+            name,
+            who,
+            method: "POST",
+            path,
+            body,
+        };
+        let reason = json!({ "reason": "typed wrong" });
+        let sale = |product: i64, qty: i64, parked: Option<i64>| {
+            json!({ "paid_cents": qty * 1_000, "parked_id": parked,
+                    "lines": [{ "product_id": product, "qty": qty }] })
+        };
+        let purchase = |replaces: Option<i64>, parked: Option<i64>| {
+            json!({ "supplier_id": 1, "freight_cents": 13, "replaces_id": replaces,
+                    "parked_id": parked, "reason": replaces.map(|_| "typed wrong"),
+                    "lines": [{ "product_id": CUP, "qty": 2, "unit_price_cents": 199 },
+                              { "product_id": PEN, "qty": 9, "unit_price_cents": 350,
+                                "new_prices": { "2": 950 } }] })
+        };
+        let back = |line: i64, sale: i64, qty: i64| json!({ "sale_id": sale, "lines": [{ "sale_line_id": line, "qty": qty }] });
+        vec![
+            post("sell the last ones", c, "/sales".into(), sale(PEN, 3, None)),
+            post("sell below zero", b, "/sales".into(), sale(PEN, 12, None)),
+            post(
+                "sell a box, as staff",
+                CLERK,
+                "/sales".into(),
+                sale(PEN_BOX, 1, None),
+            ),
+            post(
+                "finish a parked sale",
+                b,
+                "/sales".into(),
+                sale(CUP, 1, Some(ids.parked)),
+            ),
+            post(
+                "take back all",
+                b,
+                "/returns".into(),
+                back(ids.credit_line, ids.credit_sale, 4),
+            ),
+            post(
+                "take back some",
+                b,
+                "/returns".into(),
+                back(ids.paid_line, ids.paid_sale, 2),
+            ),
+            post(
+                "collect a debt",
+                b,
+                format!("/sales/{}/receipts", ids.credit_sale),
+                json!({ "amount_cents": 3_300 }),
+            ),
+            post(
+                "void a receipt",
+                b,
+                format!("/receipts/{}/void", ids.receipt),
+                reason.clone(),
+            ),
+            post(
+                "buy",
+                b,
+                "/purchases".into(),
+                purchase(None, Some(ids.parked_purchase)),
+            ),
+            post(
+                "replace a purchase",
+                b,
+                "/purchases".into(),
+                purchase(Some(ids.purchase), None),
+            ),
+            post(
+                "void a purchase",
+                b,
+                format!("/purchases/{}/void", ids.purchase),
+                reason.clone(),
+            ),
+            post(
+                "void a purchase with a debt",
+                b,
+                format!("/purchases/{}/void", ids.debt_purchase),
+                reason.clone(),
+            ),
+            post(
+                "pay a supplier",
+                b,
+                format!("/purchases/{}/payments", ids.debt_purchase),
+                json!({ "amount_cents": 2_138 }),
+            ),
+            post(
+                "void a supplier payment",
+                b,
+                format!("/supplier-payments/{}/void", ids.supplier_payment),
+                reason.clone(),
+            ),
+            post(
+                "send goods",
+                a,
+                "/transfers".into(),
+                json!({ "to_shop_id": 2, "lines": [{ "product_id": PEN, "qty": 8 }] }),
+            ),
+            post(
+                "count a transfer",
+                a,
+                format!("/transfers/{}/count", ids.sent),
+                json!({ "lines": [{ "product_id": PEN, "qty": 2 }, { "product_id": CUP, "qty": 1 }] }),
+            ),
+            post(
+                "correct a transfer",
+                b,
+                format!("/transfers/{}/correct", ids.sent),
+                json!({ "lines": [{ "product_id": PEN, "qty": 1 }] }),
+            ),
+            post(
+                "correct a counted transfer",
+                b,
+                format!("/transfers/{}/correct", ids.different),
+                json!({ "lines": [{ "product_id": CUP, "qty": 2 }] }),
+            ),
+            post(
+                "settle a transfer",
+                b,
+                format!("/transfers/{}/settle", ids.different),
+                json!({ "reason": "looked for", "lines": [
+                    { "product_id": PEN, "qty": 1, "outcome": "back_to_sender" },
+                    { "product_id": CUP, "qty": 1, "outcome": "also_sent" }] }),
+            ),
+            post(
+                "find broken goods good",
+                a,
+                format!("/broken/{}/check", ids.broken_line),
+                json!({ "qty": 1, "outcome": "good" }),
+            ),
+            post(
+                "count stock",
+                b,
+                "/stock-adjustments".into(),
+                json!({ "shop_id": 1, "product_id": PEN, "reason": "count", "qty_change": -7 }),
+            ),
+            post(
+                "spend",
+                b,
+                "/expenses".into(),
+                json!({ "category": "Tea", "amount_cents": 40 }),
+            ),
+            post(
+                "void an expense",
+                b,
+                format!("/expenses/{}/void", ids.expense),
+                reason.clone(),
+            ),
+            post(
+                "move cash",
+                b,
+                "/cash-moves".into(),
+                json!({ "direction": "out", "amount_cents": 30, "other_shop_id": 1 }),
+            ),
+            post(
+                "void moved cash",
+                b,
+                format!("/cash-moves/{}/void", ids.cash_move),
+                reason,
+            ),
+            post(
+                "count the drawer",
+                CLERK,
+                "/cash-counts".into(),
+                json!({ "counted_cents": ids.expected }),
+            ),
+            post(
+                "accept a count",
+                b,
+                "/cash-counts/accept".into(),
+                json!({ "shop_id": 2, "date": self.today(), "reason": "fine",
+                        "count_id": ids.count, "expected_cents": ids.expected }),
+            ),
+            Ask {
+                name: "link a box",
+                who: a,
+                method: "PUT",
+                path: format!("/products/{CUP_BOX}/link"),
+                body: json!({ "base_product_id": CUP, "units": 6 }),
+            },
+            Ask {
+                name: "unlink a box",
+                who: a,
+                method: "PUT",
+                path: format!("/products/{PEN_BOX}/link"),
+                body: Value::Null,
+            },
+            Ask {
+                name: "change a price",
+                who: a,
+                method: "PUT",
+                path: format!("/products/{PEN}/prices"),
+                body: json!({ "1": 1_100 }),
+            },
+            Ask {
+                name: "take rights away",
+                who: a,
+                method: "PUT",
+                path: "/staff".into(),
+                body: self.clerk_without_rights(),
+            },
+        ]
+    }
+
+    /// Reports that would show a voucher that is only half there.
+    pub fn looks(&self) -> Vec<Ask> {
+        let look = |name, path: String| Ask {
+            name,
+            who: OWNER_IN[1],
+            method: "GET",
+            path,
+            body: Value::Null,
+        };
+        vec![
+            look("see profit", "/reports/profit".into()),
+            look("see the drawer", "/cash-day".into()),
+            look("see stock", format!("/products/{PEN}/stock")),
+        ]
+    }
+
+    fn today(&self) -> String {
+        self.db
+            .query("SELECT MAX(business_date)::TEXT FROM sales", |row| {
+                row.get(0)
+            })
+            .remove(0)
+    }
+
+    fn clerk_without_rights(&self) -> Value {
+        let mut body = json!({ "user_id": 2, "shop_ids": [2], "active": true });
+        for name in rights(&self.db) {
+            body[name] = json!(false);
+        }
+        body
+    }
+
+    /// A copy of these shops, with a server of its own behind a gate.
+    pub fn copy(&self) -> Copy {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let name = format!("{}_c{}", self.db.name, NEXT.fetch_add(1, Ordering::Relaxed));
+        let mut server = apart(|| super::connect(&super::server()));
+        let made = format!(
+            "CREATE DATABASE {name} TEMPLATE {} STRATEGY FILE_COPY",
+            self.db.name
+        );
+        apart(|| server.batch_execute(&made)).unwrap();
+        let direct = super::address_of(&name);
+        let gate = Gate::before(&direct);
+        let app = router(App::open(&gate.address(&direct)).unwrap());
+        Copy {
+            name,
+            address: direct,
+            app: Some(app),
+            gate,
+            tokens: self.tokens.clone(),
+            server: Some(server),
+        }
+    }
+
+    /// `copy` needs that nobody is connected to the original.
+    pub fn close(&self) {
+        self.db.disconnect();
+    }
+}
+
+/// The names of all rights.
+pub fn rights(db: &Database) -> Vec<String> {
+    db.query(
+        "SELECT column_name::TEXT FROM information_schema.columns
+         WHERE table_name = 'users' AND column_name LIKE 'can\\_%' ORDER BY ordinal_position",
+        |row| row.get(0),
+    )
+}
+
+pub struct Copy {
+    name: String,
+    pub address: String,
+    app: Option<Router>,
+    pub gate: Arc<Gate>,
+    tokens: Vec<String>,
+    server: Option<Client>,
+}
+
+impl Copy {
+    /// The same `key` means the same voucher sent again.
+    pub fn send(&self, key: &str, ask: &Ask) -> impl Future<Output = Answer> + Send + 'static {
+        let app = self.app.clone().unwrap();
+        let (token, key, ask) = (self.tokens[ask.who].clone(), key.to_owned(), ask.clone());
+        async move { send(&app, &token, &key, &ask).await }
+    }
+
+    /// True once some voucher here waits for another one.
+    pub fn someone_waits(&mut self) -> bool {
+        let sql = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                                  WHERE datname = $1 AND wait_event_type = 'Lock')";
+        let name = self.name.clone();
+        let server = self.server.as_mut().unwrap();
+        apart(|| server.query_one(sql, &[&name]).unwrap().get(0))
+    }
+
+    /// Everything in the database, except numbers that depend on the order in which things
+    /// were tried, and times.
+    pub fn content(&self) -> String {
+        let address = self.address.clone();
+        apart(move || content(&mut super::connect(&address)))
+    }
+}
+
+impl Drop for Copy {
+    fn drop(&mut self) {
+        self.app = None;
+        self.gate.close();
+        let sql = format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.name);
+        let server = self.server.take();
+        // On another thread to the end, because a client cannot stop inside an async test.
+        let _ = apart(|| server.map(|mut server| server.batch_execute(&sql)));
+    }
+}
+
+/// Columns that name another row by its internal number. What they mean stays visible: who,
+/// where and which product.
+const KEPT: &[&str] = &[
+    "shop_id",
+    "from_shop_id",
+    "to_shop_id",
+    "product_id",
+    "stock_product_id",
+    "base_product_id",
+    "customer_id",
+    "supplier_id",
+    "user_id",
+    "method_id",
+    "refund_method_id",
+    "freight_method_id",
+];
+const LEFT_OUT: &[&str] = &[
+    "id",
+    "created_at",
+    "accepted_at",
+    "expires_at",
+    "revision",
+    "linked_after_move",
+    // Holds internal numbers.
+    "response",
+];
+
+fn content(client: &mut Client) -> String {
+    let columns = client
+        .query(
+            "SELECT c.table_name::TEXT, c.column_name::TEXT FROM information_schema.columns c
+             JOIN information_schema.tables t USING (table_schema, table_name)
+             WHERE t.table_schema = 'public' AND t.table_type = 'BASE TABLE'
+               AND t.table_name NOT IN ('sessions', 'schema_version')
+             ORDER BY 1, c.ordinal_position",
+            &[],
+        )
+        .unwrap();
+    let mut tables: Vec<(String, Vec<String>)> = Vec::new();
+    for row in &columns {
+        let (table, column): (String, String) = (row.get(0), row.get(1));
+        if tables.last().is_none_or(|(last, _)| *last != table) {
+            tables.push((table, Vec::new()));
+        }
+        let internal = column.ends_with("_id") && !KEPT.contains(&column.as_str());
+        if !internal && !LEFT_OUT.contains(&column.as_str()) {
+            tables.last_mut().unwrap().1.push(column);
+        }
+    }
+    let parts: Vec<String> = tables
+        .iter()
+        .map(|(table, columns)| {
+            format!(
+                "SELECT '{table}' AS t, ROW({})::TEXT AS r FROM {table}",
+                columns.join(", ")
+            )
+        })
+        .collect();
+    let sql = format!(
+        "SELECT t, r FROM ({}) x ORDER BY t, r",
+        parts.join(" UNION ALL ")
+    );
+    let mut text = String::new();
+    for row in client.query(&sql, &[]).unwrap() {
+        writeln!(
+            text,
+            "{} {}",
+            row.get::<_, String>(0),
+            row.get::<_, String>(1)
+        )
+        .unwrap();
+    }
+    text
+}
+
+/// The lines that only one of two contents has.
+pub fn difference(one: &str, other: &str) -> String {
+    let mut text = String::new();
+    for (mark, from, without) in [('-', one, other), ('+', other, one)] {
+        let mut rest: Vec<&str> = without.lines().collect();
+        for line in from.lines() {
+            match rest.iter().position(|other| *other == line) {
+                Some(found) => drop(rest.swap_remove(found)),
+                None => writeln!(text, "{mark} {line}").unwrap(),
+            }
+        }
+    }
+    text
+}
+
+// ------------------------------------------------------------------ the gate
+
+/// What happens to the first voucher that comes by after `Gate::set`. Steps count from 0.
+/// Preparing a statement changes nothing and is not a step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Plan {
+    Pass,
+    /// Waits before this step until `Gate::release`.
+    StopBefore(u64),
+    /// The connection breaks, and the database never hears of this step.
+    CutBefore(u64),
+    /// The database does this step, and the connection breaks before the server hears of it.
+    CutAfter(u64),
+}
+
+struct State {
+    plan: Plan,
+    /// The connection of the voucher that the plan is for.
+    chosen: Option<u64>,
+    steps: u64,
+    /// The plan's step was reached.
+    reached: bool,
+    released: bool,
+    closed: bool,
+    streams: Vec<TcpStream>,
+}
+
+pub struct Gate {
+    port: u16,
+    target: String,
+    state: Mutex<State>,
+    changed: Condvar,
+    connections: AtomicU64,
+}
+
+enum Order {
+    Send,
+    Cut,
+    SendAndCut,
+}
+
+impl Gate {
+    fn before(direct: &str) -> Arc<Self> {
+        let host = direct.split('@').nth(1).unwrap().split('/').next().unwrap();
+        let target = match host.contains(':') {
+            true => host.to_owned(),
+            false => format!("{host}:5432"),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let gate = Arc::new(Self {
+            port: listener.local_addr().unwrap().port(),
+            target,
+            state: Mutex::new(State {
+                plan: Plan::Pass,
+                chosen: None,
+                steps: 0,
+                reached: false,
+                released: false,
+                closed: false,
+                streams: Vec::new(),
+            }),
+            changed: Condvar::new(),
+            connections: AtomicU64::new(0),
+        });
+        let accepting = gate.clone();
+        thread::spawn(move || {
+            for client in listener.incoming() {
+                if accepting.state.lock().unwrap().closed {
+                    return;
+                }
+                let (Ok(client), gate) = (client, accepting.clone()) else {
+                    return;
+                };
+                thread::spawn(move || drop(gate.carry(client)));
+            }
+        });
+        gate
+    }
+
+    fn address(&self, direct: &str) -> String {
+        let (user, rest) = direct.split_once('@').unwrap();
+        let path = rest.split_once('/').unwrap().1;
+        format!("{user}@127.0.0.1:{}/{path}", self.port)
+    }
+
+    pub fn set(&self, plan: Plan) {
+        let mut state = self.state.lock().unwrap();
+        state.plan = plan;
+        state.chosen = None;
+        state.steps = 0;
+        state.reached = false;
+        state.released = false;
+    }
+
+    pub fn release(&self) {
+        self.state.lock().unwrap().released = true;
+        self.changed.notify_all();
+    }
+
+    pub fn was_reached(&self) -> bool {
+        self.state.lock().unwrap().reached
+    }
+
+    fn close(&self) {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.closed = true;
+            state.released = true;
+            for stream in state.streams.drain(..) {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
+        self.changed.notify_all();
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+    }
+
+    /// Carries one connection, both ways, until either side ends it.
+    fn carry(self: Arc<Self>, mut client: TcpStream) -> io::Result<()> {
+        let number = self.connections.fetch_add(1, Ordering::Relaxed);
+        let mut length = [0; 4];
+        client.read_exact(&mut length)?;
+        let mut hello = vec![0; u32::from_be_bytes(length) as usize - 4];
+        client.read_exact(&mut hello)?;
+        // The connections that save vouchers do not wait for the disk when they commit.
+        let writes = String::from_utf8_lossy(&hello).contains("synchronous_commit=off");
+        let mut database = TcpStream::connect(&self.target)?;
+        client.set_nodelay(true)?;
+        database.set_nodelay(true)?;
+        {
+            let mut state = self.state.lock().unwrap();
+            state.streams.push(client.try_clone()?);
+            state.streams.push(database.try_clone()?);
+        }
+        database.write_all(&[&length[..], &hello].concat())?;
+
+        let line = Arc::new(Line::default());
+        let back = {
+            let (from, to, line) = (database.try_clone()?, client.try_clone()?, line.clone());
+            thread::spawn(move || drop(bring_back(from, to, &line)))
+        };
+        let done = self.send_on(number, writes, &mut client, &mut database, &line);
+        let _ = client.shutdown(Shutdown::Both);
+        let _ = database.shutdown(Shutdown::Both);
+        line.end();
+        let _ = back.join();
+        done
+    }
+
+    /// Groups what the server says into steps that the database answers one by one.
+    fn send_on(
+        &self,
+        number: u64,
+        writes: bool,
+        client: &mut TcpStream,
+        database: &mut TcpStream,
+        line: &Line,
+    ) -> io::Result<()> {
+        let mut from = io::BufReader::new(client);
+        let (mut step, mut prepares) = (Vec::new(), false);
+        loop {
+            let kind = message(&mut from, &mut step)?;
+            prepares |= kind == b'P';
+            if !matches!(kind, b'S' | b'Q' | b'X') {
+                continue;
+            }
+            let order = match writes && !prepares && kind != b'X' {
+                true => self.ask(number, line),
+                false => Order::Send,
+            };
+            match order {
+                Order::Send => {
+                    line.sent();
+                    database.write_all(&step)?;
+                }
+                Order::Cut => return Ok(()),
+                Order::SendAndCut => {
+                    line.sent_and_hide();
+                    database.write_all(&step)?;
+                    line.wait_for_all();
+                    return Ok(());
+                }
+            }
+            step.clear();
+            prepares = false;
+        }
+    }
+
+    fn ask(&self, number: u64, line: &Line) -> Order {
+        let mut state = self.state.lock().unwrap();
+        if state.plan == Plan::Pass || state.released {
+            return Order::Send;
+        }
+        if *state.chosen.get_or_insert(number) != number {
+            return Order::Send;
+        }
+        let step = state.steps;
+        state.steps += 1;
+        match state.plan {
+            Plan::StopBefore(at) if at == step => {
+                drop(state);
+                // Everything before it has taken effect.
+                line.wait_for_all();
+                state = self.state.lock().unwrap();
+                state.reached = true;
+                while !state.released {
+                    state = self.changed.wait(state).unwrap();
+                }
+                Order::Send
+            }
+            Plan::CutBefore(at) if at == step => {
+                state.reached = true;
+                state.released = true;
+                Order::Cut
+            }
+            Plan::CutAfter(at) if at == step => {
+                state.reached = true;
+                state.released = true;
+                Order::SendAndCut
+            }
+            _ => Order::Send,
+        }
+    }
+}
+
+/// How many steps the database still has to answer.
+#[derive(Default)]
+struct Line {
+    open: Mutex<(u64, Option<u64>, bool)>,
+    answered: Condvar,
+}
+
+impl Line {
+    fn sent(&self) {
+        self.open.lock().unwrap().0 += 1;
+    }
+
+    /// The answer to this step and later ones stays here.
+    fn sent_and_hide(&self) {
+        let mut open = self.open.lock().unwrap();
+        open.1 = Some(open.0);
+        open.0 += 1;
+    }
+
+    /// Whether the answer that comes now may be passed on.
+    fn shows(&self) -> bool {
+        self.open.lock().unwrap().1 != Some(0)
+    }
+
+    fn one_answered(&self) {
+        let mut open = self.open.lock().unwrap();
+        open.0 = open.0.saturating_sub(1);
+        open.1 = open.1.map(|before| before.saturating_sub(1));
+        self.answered.notify_all();
+    }
+
+    fn end(&self) {
+        self.open.lock().unwrap().2 = true;
+        self.answered.notify_all();
+    }
+
+    fn wait_for_all(&self) {
+        let mut open = self.open.lock().unwrap();
+        while open.0 > 0 && !open.2 {
+            open = self.answered.wait(open).unwrap();
+        }
+    }
+}
+
+fn bring_back(from: TcpStream, mut to: TcpStream, line: &Line) -> io::Result<()> {
+    let mut from = io::BufReader::new(from);
+    let (mut waiting, mut greeted) = (Vec::new(), false);
+    let result = loop {
+        let kind = match message(&mut from, &mut waiting) {
+            Ok(kind) => kind,
+            Err(error) => break Err(error),
+        };
+        if line.shows() {
+            // Whole answers travel at once, unless they are long.
+            if (kind == b'Z' || waiting.len() > 8_192 || !greeted)
+                && to.write_all(&waiting).is_err()
+            {
+                break Ok(());
+            }
+            if kind == b'Z' || waiting.len() > 8_192 || !greeted {
+                waiting.clear();
+            }
+        } else {
+            waiting.clear();
+        }
+        if kind == b'Z' {
+            // The first one only says that the connection is ready.
+            if greeted {
+                line.one_answered();
+            }
+            greeted = true;
+        }
+    };
+    line.end();
+    let _ = to.shutdown(Shutdown::Both);
+    result
+}
+
+/// Adds one message to `into` and returns its kind.
+fn message(from: &mut impl Read, into: &mut Vec<u8>) -> io::Result<u8> {
+    let mut head = [0; 5];
+    from.read_exact(&mut head)?;
+    let length = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize - 4;
+    into.extend_from_slice(&head);
+    let start = into.len();
+    into.resize(start + length, 0);
+    from.read_exact(&mut into[start..])?;
+    Ok(head[0])
+}
+
+/// Waits until `done` says so, and complains when that never happens.
+pub async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let began = Instant::now();
+    while !done() {
+        assert!(began.elapsed() < STUCK, "stuck: {what}");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
