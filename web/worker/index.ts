@@ -1,18 +1,28 @@
+import { readPage } from './reader.ts'
+
 /**
  * Passes the app's questions on to the server. Cloudflare answers the phone from close by and
  * keeps its line to the server open, so a phone does not have to open one across the sea.
  *
- * Only what the app needs passes: reading, and signing in and out. Every one of them can be
- * asked twice, which is why it may go to the other server when the first does not answer.
+ * Only what the app needs passes: reading, signing in and out, and writing down an order. Every
+ * one of them can be asked twice, which is why it may go to the other server when the first does
+ * not answer. An order carries a key, so the server saves it once.
  */
 export interface Env {
   /** Set in wrangler.jsonc, with a comma between two addresses. */
   SERVERS: string
   /** Shows our server that a visitor's address comes from here. `wrangler secret put WEB_KEY`. */
   WEB_KEY?: string
+  /** Who reads photos of order pages, in the way of OpenAI's chat completions. Without these three nobody does. */
+  READER_URL?: string
+  READER_MODEL?: string
+  /** `wrangler secret put READER_KEY`. */
+  READER_KEY?: string
 }
 
-const POSTS = new Set(['/login', '/logout', '/switch-shop'])
+const POSTS = new Set(['/login', '/logout', '/switch-shop', '/orders'])
+/** Answered here, and not by the server. */
+const READ_PAGE = '/order-page'
 /** After this the other server is asked. */
 const PATIENCE = 8_000
 /** Nobody else can be asked. The app itself waits a little longer than this. */
@@ -28,14 +38,14 @@ export default {
     const url = new URL(request.url)
     if (!url.pathname.startsWith('/api/')) return told(404, 'not_found')
     const path = url.pathname.slice(4)
-    if (request.method !== 'GET' && !(request.method === 'POST' && POSTS.has(path))) return told(405, 'method_not_allowed')
+    if (request.method !== 'GET' && !(request.method === 'POST' && (POSTS.has(path) || path === READ_PAGE))) return told(405, 'method_not_allowed')
     // A page of somebody else must not send anything in a visitor's name.
     const from = request.headers.get('origin')
     if (from && from !== url.origin) return told(403, 'forbidden')
 
     const servers = env.SERVERS.split(',').map((server) => server.trim().replace(/\/+$/, '')).filter(Boolean)
     const headers = new Headers()
-    for (const name of ['authorization', 'content-type', 'accept-encoding']) {
+    for (const name of ['authorization', 'content-type', 'accept-encoding', 'idempotency-key']) {
       const value = request.headers.get(name)
       if (value) headers.set(name, value)
     }
@@ -43,23 +53,31 @@ export default {
       headers.set('x-web-key', env.WEB_KEY)
       headers.set('x-web-client', request.headers.get('cf-connecting-ip') ?? '')
     }
-    const body = request.method === 'POST' ? await request.arrayBuffer() : undefined
-    const ask = (server: string) =>
-      within(servers.length > 1 ? PATIENCE : ALONE, (signal) => fetch(server + path + url.search, { method: request.method, headers, body, signal, redirect: 'manual' }))
-
-    const first = servers.includes(usual.server) ? usual.server : servers[0]
-    if (!first) return told(503, 'no_answer')
-    let reply = await ask(first)
-    if (!answered(reply) && servers.length > 1) {
-      const main = await findMain(servers)
-      if (main) reply = await ask(main)
+    if (path === READ_PAGE) {
+      if (request.method !== 'POST') return told(405, 'method_not_allowed')
+      headers.delete('content-type')
+      return readPage(request, env, await askServers(servers, '/me', { headers }))
     }
+    const body = request.method === 'POST' ? await request.arrayBuffer() : undefined
+    const reply = await askServers(servers, path + url.search, { method: request.method, headers, body })
     // A server that says it is busy is passed on, so that the app does not blame the internet.
     if (!reply || reply.status === 502) return told(503, 'no_answer')
     const passed = new Response(reply.body, reply)
     passed.headers.set('cache-control', 'no-store')
     return passed
   },
+}
+
+/** Asks the usual server, and the main one if that has changed. */
+async function askServers(servers: string[], path: string, init: RequestInit): Promise<Response | null> {
+  const ask = (server: string) =>
+    within(servers.length > 1 ? PATIENCE : ALONE, (signal) => fetch(server + path, { ...init, signal, redirect: 'manual' }))
+  const first = servers.includes(usual.server) ? usual.server : servers[0]
+  if (!first) return null
+  const reply = await ask(first)
+  if (answered(reply) || servers.length < 2) return reply
+  const main = await findMain(servers)
+  return main ? ask(main) : reply
 }
 
 function answered(reply: Response | null): boolean {
