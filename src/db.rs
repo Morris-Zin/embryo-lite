@@ -1076,7 +1076,7 @@ pub mod lock {
         exclusive(db, LINKS)
     }
 
-    /// One change to the product list at a time, so that its newest revision always tells
+    /// One change to the product list at a time, so that its newest version always tells
     /// whether names in memory are complete.
     pub fn product_list(db: &Connection) -> Result<()> {
         exclusive(db, PRODUCT_LIST)

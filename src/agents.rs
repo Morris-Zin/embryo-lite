@@ -81,8 +81,9 @@ pub async fn create(
             session.require_owner()?;
             let now = clock::now();
             let owner: bool = db
+                // Allowed twice at the same moment, the later one counts.
                 .query_opt(
-                    "SELECT role = 'owner' FROM users WHERE id = $1",
+                    "SELECT role = 'owner' FROM users WHERE id = $1 FOR NO KEY UPDATE",
                     [input.user_id],
                     |row| row.get(0),
                 )?

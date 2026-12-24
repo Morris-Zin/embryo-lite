@@ -26,6 +26,7 @@ use crate::parties::{optional, required};
 use crate::people::scanned;
 use crate::rights::Right;
 use crate::sales::checked_date;
+use crate::stock::newest_moves;
 use crate::vouchers::{parse, post_once};
 
 const MOST_LINES: usize = 200;
@@ -36,6 +37,8 @@ const MOST_PEOPLE: usize = 20;
 struct Counted {
     product_id: i64,
     qty: i64,
+    /// The product's newest movement before they counted it.
+    last_move: i64,
 }
 
 #[derive(Deserialize)]
@@ -81,6 +84,7 @@ pub async fn create(
             let products: Vec<i64> = counted.keys().copied().collect();
             // Nothing moves these goods between reading what should be there and saving.
             lock::stock(db, products.iter().copied())?;
+            not_moved(db, shop, &input.lines, &products)?;
             let mut people = BTreeSet::new();
             for badge in &badges {
                 people.insert(scanned(db, session, Some(badge), None)?.0);
@@ -136,6 +140,25 @@ pub async fn create(
         },
     )
     .await
+}
+
+/// Goods that were sold or came in while someone counted would look like a difference.
+fn not_moved(db: &Connection, shop: i64, lines: &[Counted], held: &[i64]) -> ApiResult<()> {
+    let products: Vec<i64> = lines.iter().map(|line| line.product_id).collect();
+    let codes = links::codes(db, &products)?;
+    let newest = newest_moves(db, shop, held.iter().copied())?;
+    let moved: BTreeSet<i64> = (lines.iter())
+        .filter(|line| {
+            let holder = codes.get(&line.product_id).map(|code| code.holder.id);
+            let now = holder.and_then(|id| newest.get(&id)).copied();
+            now.unwrap_or(0) != line.last_move
+        })
+        .map(|line| line.product_id)
+        .collect();
+    match moved.is_empty() {
+        true => Ok(()),
+        false => Err(ApiError::conflict("moved_since").with(json!({ "product_ids": moved }))),
+    }
 }
 
 /// What was counted, by the code that holds the stock. Boxes and pieces are added up.
@@ -323,6 +346,7 @@ pub async fn correct(
                 reason: Reason::Count,
                 qty_change: difference,
                 unit_cost_cents: input.unit_cost_cents,
+                seen_qty: None,
                 note: input.note.clone(),
             },
         )

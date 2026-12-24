@@ -738,3 +738,25 @@ async fn an_owner_chooses_a_shop_unless_it_only_looks() {
         assert_eq!(found.0, 303, "{may:?}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_who_is_allowed_twice_at_once_has_one_permission() {
+    let trial = Trial::open().await;
+    let user: i64 = trial
+        .world
+        .db
+        .query("SELECT id FROM users WHERE username = 'clerk'", |row| {
+            row.get(0)
+        })[0];
+    let body = json!({ "name": "Phone", "user_id": user, "sees_vouchers": true });
+    let allow = || trial.app(0, "POST", "/agents", body.clone());
+    let all = tokio::join!(allow(), allow(), allow(), allow(), allow(), allow());
+    for (status, body) in [all.0, all.1, all.2, all.3, all.4, all.5] {
+        assert_eq!(status, 200, "{body}");
+    }
+    let open: i64 = trial.world.db.query(
+        "SELECT COUNT(*) FROM agents WHERE ended_at IS NULL",
+        |row| row.get(0),
+    )[0];
+    assert_eq!(open, 1);
+}

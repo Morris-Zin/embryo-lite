@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::sync::LazyLock;
 
 use crate::App;
+use crate::arrivals;
 use crate::auth::Session;
 use crate::cash;
 use crate::clock;
@@ -44,6 +45,8 @@ struct NewPurchase {
     remark: Option<String>,
     /// The parked voucher that this one finishes.
     parked_id: Option<i64>,
+    /// The arrival of these goods, if it was written down. Entered once.
+    arrival_id: Option<i64>,
     /// A wrong purchase that this one takes the place of, and why.
     replaces_id: Option<i64>,
     reason: Option<String>,
@@ -109,7 +112,7 @@ struct Arrival {
     free: bool,
 }
 
-fn arrivals(lines: &[Costed]) -> ApiResult<Vec<Arrival>> {
+fn coming_in(lines: &[Costed]) -> ApiResult<Vec<Arrival>> {
     let mut merged: Vec<Arrival> = Vec::with_capacity(lines.len());
     for line in lines {
         let (pieces, landed) = (line.pieces(), line.net() + line.freight);
@@ -235,11 +238,11 @@ pub async fn preview(
     app.db
         .read(move |db| {
             let lines = cost_lines(db, &input)?;
-            let arrivals = arrivals(&lines)?;
+            let goods_in = coming_in(&lines)?;
             let subtotal = money::sum(lines.iter().map(|line| line.amount))?;
             let mut rows = Vec::with_capacity(lines.len());
             for line in &lines {
-                let mut row = shown(line, &arrivals);
+                let mut row = shown(line, &goods_in);
                 row["current_prices"] = json!(products::prices(db, line.product)?);
                 row["base_prices"] = match line.holder.stored(line.product) {
                     Some(base) => json!(products::prices(db, base)?),
@@ -333,15 +336,18 @@ fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> Api
         }
         None => None,
     };
+    if let Some(arrival) = input.arrival_id {
+        arrivals::to_buy(db, session, arrival, input.supplier_id, input.replaces_id)?;
+    }
     lock::keep_links(db)?;
     parked::finish(db, session, parked::Kind::Purchase, input.parked_id)?;
     let remark = optional(input.remark.as_deref(), 500)?;
     let lines = cost_lines(db, input)?;
-    let arrivals = arrivals(&lines)?;
+    let goods_in = coming_in(&lines)?;
     let subtotal = money::sum(lines.iter().map(|line| line.amount))?;
     let goods = subtotal - input.discount_cents;
     let date = clock::text(clock::today());
-    let coming: Vec<i64> = arrivals.iter().map(|arrival| arrival.holder).collect();
+    let coming: Vec<i64> = goods_in.iter().map(|arrival| arrival.holder).collect();
     let going = undo.iter().flat_map(PurchaseUndo::products);
     lock::stock(db, coming.iter().copied().chain(going))?;
     let mut stock = Stock::lock(db, session.user_id, &date, &[shop], coming)?;
@@ -392,7 +398,7 @@ fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> Api
         ref_id: Some(id),
         line: None,
     };
-    for arrival in &arrivals {
+    for arrival in &goods_in {
         let goods = Layers::one(arrival.pieces, arrival.landed);
         stock.put_layers(source, arrival.holder, &goods, !arrival.free)?;
     }
@@ -418,7 +424,10 @@ fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> Api
         input.replaces_id,
     )?;
     if let Some(replaced) = input.replaces_id {
-        crate::arrivals::purchase_replaced(db, replaced, id)?;
+        arrivals::purchase_replaced(db, replaced, id)?;
+    }
+    if let Some(arrival) = input.arrival_id {
+        arrivals::bought(db, arrival, id)?;
     }
     if let Some(undo) = undo {
         // The right goods are in first, so the wrong ones can go even if some were sold.
@@ -440,6 +449,6 @@ fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> Api
         "id": id, "number": number, "subtotal_cents": subtotal,
         "discount_cents": input.discount_cents, "goods_cents": goods, "freight_cents": input.freight_cents,
         "paid_cents": paid, "credited_cents": credited, "due_cents": goods - paid - credited,
-        "lines": lines.iter().map(|line| shown(line, &arrivals)).collect::<Vec<_>>(),
+        "lines": lines.iter().map(|line| shown(line, &goods_in)).collect::<Vec<_>>(),
     }))
 }

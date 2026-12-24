@@ -24,7 +24,7 @@ use crate::money;
 use crate::parties::{optional, required};
 use crate::rights::Right;
 use crate::sales::checked_date;
-use crate::vouchers::{parse, post_once, require_all};
+use crate::vouchers::{Edit, Replaced, parse, post_once, require_all};
 
 /// Days that one question about attendance may cover.
 const MOST_DAYS: i64 = 366;
@@ -51,7 +51,7 @@ pub async fn list(State(app): State<App>, session: Session) -> ApiResult<Json<Va
         .read(move |db| {
             let mut people: Vec<Value> = db.query(
                 "SELECT p.id, p.name, p.shop_id, s.name AS shop, p.joined, p.monthly_pay_cents,
-                        p.badge_hash IS NOT NULL AS has_badge, p.active
+                        p.badge_hash IS NOT NULL AS has_badge, p.active, p.version
                  FROM people p JOIN shops s ON s.id = p.shop_id
                  ORDER BY p.active DESC, p.shop_id, p.name, p.id",
                 (),
@@ -109,7 +109,7 @@ pub async fn update(
     State(app): State<App>,
     session: Session,
     Path(id): Path<i64>,
-    Json(body): Json<Value>,
+    Edit { seen, new: body }: Edit<Value>,
 ) -> ApiResult<Json<Value>> {
     session.require_owner()?;
     require_all(
@@ -121,7 +121,8 @@ pub async fn update(
         let (Some(joined), Some(active)) = (&input.joined, input.active) else {
             return Err(ApiError::invalid("invalid_request"));
         };
-        let changed = db.execute(
+        let replaced = Replaced::lock(db, "people", id, seen)?;
+        db.execute(
             "UPDATE people SET name = $2, shop_id = $3, joined = $4, monthly_pay_cents = $5,
                                active = $6
              WHERE id = $1",
@@ -137,9 +138,7 @@ pub async fn update(
                 active
             ],
         )?;
-        if changed == 0 {
-            return Err(ApiError::not_found());
-        }
+        replaced.finish(db)?;
         Ok(Json(json!({ "id": id })))
     })
     .await

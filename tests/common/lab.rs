@@ -18,7 +18,7 @@ use postgres::Client;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use super::{Database, apart};
+use super::{Database, apart, seen};
 
 /// How long anything may take before the test counts as stuck.
 const STUCK: Duration = Duration::from_secs(20);
@@ -144,16 +144,24 @@ pub fn id(answer: &Value) -> i64 {
 /// Asks for things that have to work.
 pub struct Setup<'a> {
     app: &'a Router,
+    db: &'a Database,
     next: AtomicU64,
 }
 
 impl<'a> Setup<'a> {
-    pub fn new(app: &'a Router) -> Self {
+    pub fn new(app: &'a Router, db: &'a Database) -> Self {
         let next = AtomicU64::new(0);
-        Self { app, next }
+        Self { app, db, next }
     }
 
-    pub async fn ok(&self, token: &str, method: &'static str, path: &str, body: Value) -> Value {
+    pub async fn ok(
+        &self,
+        token: &str,
+        method: &'static str,
+        path: &str,
+        mut body: Value,
+    ) -> Value {
+        seen::look(self.db, method, path, &mut body);
         let key = self.next.fetch_add(1, Ordering::Relaxed);
         let ask = Ask {
             name: "setup",
@@ -182,7 +190,7 @@ impl World {
             .await
             .unwrap();
         let app = router(state);
-        let setup = Setup::new(&app);
+        let setup = Setup::new(&app, &db);
         let owner = setup.login("owner", None).await;
         for (code, below_zero) in [("A", true), ("B", true), ("C", false)] {
             let body = json!({ "code": code, "name": format!("Shop {code}"), "history_days": 4,
@@ -418,7 +426,8 @@ impl World {
         setup.ok(b, "POST", &path, begin).await;
         let bring = json!({ "order_ids": [on_the_way], "person_id": 1 });
         ids.delivery = id(&setup.ok(b, "POST", "/deliveries", bring).await);
-        let counted = json!({ "lines": [{ "product_id": PEN, "qty": 1 }] });
+        let mut counted = json!({ "lines": [{ "product_id": PEN, "qty": 1 }] });
+        seen::look_at_shelf(setup.db, 2, &mut counted);
         setup.ok(b, "POST", "/stock-checks", counted).await;
         let open = setup
             .ok(b, "GET", "/stock-checks?open=true", Value::Null)
@@ -427,13 +436,32 @@ impl World {
     }
 
     /// One of every kind of change, chosen so that they want the same goods, debts and days.
+    /// Whoever asks for one saw the shops as they are in the original.
     pub fn changes(&self) -> Vec<Ask> {
+        let mut changes = self.wanted();
+        for ask in &mut changes {
+            seen::look(&self.db, ask.method, &ask.path, &mut ask.body);
+            if ask.path == "/stock-checks" {
+                seen::look_at_shelf(&self.db, 2, &mut ask.body);
+            }
+        }
+        changes
+    }
+
+    fn wanted(&self) -> Vec<Ask> {
         let ids = &self.ids;
         let (a, b, c) = (OWNER_IN[0], OWNER_IN[1], OWNER_IN[2]);
         let post = |name, who, path: String, body| Ask {
             name,
             who,
             method: "POST",
+            path,
+            body,
+        };
+        let put = |name, path: String, body| Ask {
+            name,
+            who: b,
+            method: "PUT",
             path,
             body,
         };
@@ -523,6 +551,20 @@ impl World {
                 b,
                 "/purchases".into(),
                 purchase(None, Some(ids.parked_purchase)),
+            ),
+            post(
+                "buy what arrived",
+                b,
+                "/purchases".into(),
+                json!({ "supplier_id": 1, "paid_cents": 0, "arrival_id": ids.other_arrival,
+                        "lines": [{ "product_id": CUP, "qty": 5, "unit_price_cents": 200 }] }),
+            ),
+            post(
+                "sell an order",
+                b,
+                "/sales".into(),
+                json!({ "customer_id": 1, "paid_cents": 2_000, "order_id": ids.order,
+                        "lines": [{ "product_id": PEN, "qty": 2 }] }),
             ),
             post(
                 "replace a purchase",
@@ -851,7 +893,59 @@ impl World {
                 path: format!("/parked/{}", ids.parked),
                 body: Value::Null,
             },
+            put(
+                "change a parked sale",
+                format!("/parked/{}", ids.parked),
+                json!({ "body": { "note": "more" }, "version": self.version("parked", ids.parked) }),
+            ),
+            put(
+                "take goods off sale",
+                format!("/products/{CUP}"),
+                json!({ "code": "CUP", "barcode": null, "name": "Cup", "brand": null,
+                        "group": null, "subgroup": null, "sale_unit": "pcs",
+                        "purchase_unit": "pcs", "units_per_purchase_unit": 1,
+                        "photo_url": null, "active": false,
+                        "version": self.version("products", CUP) }),
+            ),
+            put(
+                "change a customer",
+                "/parties/customers/1".into(),
+                json!({ "name": "Someone", "phone": "0912345678", "address": "Here",
+                        "version": self.version("customers", 1) }),
+            ),
+            put(
+                "change a shop",
+                "/shops/2".into(),
+                json!({ "code": "B", "name": "Shop B", "history_days": 4,
+                        "default_price_level": 2, "scan_asks_qty": true,
+                        "sell_without_stock": false, "takes_all_payments": true,
+                        "uses_customer_prices": false, "version": self.version("shops", 2) }),
+            ),
+            put(
+                "change an order",
+                format!("/orders/{}", ids.order),
+                json!({ "destination": null, "note": "", "photo": null, "urgent": true,
+                        "sale_id": ids.paid_sale, "version": self.version("orders", ids.order) }),
+            ),
+            put(
+                "change owed goods",
+                format!("/owed-goods/{}", ids.owed),
+                json!({ "note": "Two chairs", "photo": null, "receipt_back": true,
+                        "version": self.version("owed_goods", ids.owed) }),
+            ),
+            put(
+                "change a person",
+                "/people/2".into(),
+                json!({ "name": "At home", "shop_id": 1, "joined": "2020-01-01",
+                        "monthly_pay_cents": 200, "active": true,
+                        "version": self.version("people", 2) }),
+            ),
         ]
+    }
+
+    /// What a window that was opened now would send with a change.
+    fn version(&self, table: &str, id: i64) -> i64 {
+        seen::version(&self.db, table, id).unwrap()
     }
 
     /// Reports that would show a voucher that is only half there.
@@ -1026,7 +1120,8 @@ const LEFT_OUT: &[&str] = &[
     "created_at",
     "accepted_at",
     "expires_at",
-    "revision",
+    "version",
+    "last_move",
     "linked_after_move",
     // Holds internal numbers.
     "response",

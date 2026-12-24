@@ -10,7 +10,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::history::object;
 use crate::rights::Right;
 use crate::text;
-use crate::vouchers::{parse, require_all};
+use crate::vouchers::{Edit, Replaced, parse, require_all};
 
 #[derive(Clone, Copy)]
 pub enum Kind {
@@ -205,7 +205,7 @@ fn find(db: &Connection, kind: Kind, clause: &str, args: impl Params) -> ApiResu
         Kind::Suppliers => "",
     };
     let sql = format!(
-        "SELECT id, name, phone, address{level} FROM {} WHERE {clause} ORDER BY name, id LIMIT 30",
+        "SELECT id, name, phone, address, version{level} FROM {} WHERE {clause} ORDER BY name, id LIMIT 30",
         kind.table()
     );
     let rows = db.query(&sql, args, object)?;
@@ -230,14 +230,14 @@ fn find_with_debts(
     }
     let (fields, vouchers, party, due, open) = match kind {
         Kind::Customers => (
-            "id, name, phone, address, price_level",
+            "id, name, phone, address, version, price_level",
             "sales",
             "customer_id",
             "total_cents - returned_cents - paid_cents",
             "paid_cents < total_cents - returned_cents",
         ),
         Kind::Suppliers => (
-            "id, name, phone, address",
+            "id, name, phone, address, version",
             "purchases",
             "supplier_id",
             "goods_cents - paid_cents - credited_cents",
@@ -302,7 +302,7 @@ pub async fn update(
     State(app): State<App>,
     session: Session,
     Path((kind, id)): Path<(String, i64)>,
-    Json(body): Json<Value>,
+    Edit { seen, new: body }: Edit<Value>,
 ) -> ApiResult<Json<Value>> {
     require_all(&body, &["name", "phone", "address"])?;
     let input: NewParty = parse(&body)?;
@@ -314,7 +314,8 @@ pub async fn update(
             lock::parties(db)?;
             party.check_new(db, kind, id)?;
         }
-        let changed = db.execute(
+        let replaced = Replaced::lock(db, kind.table(), id, seen)?;
+        db.execute(
             &format!(
                 "UPDATE {} SET name = $2, phone = $3, address = $4, search_text = $5 WHERE id = $1",
                 kind.table()
@@ -327,10 +328,8 @@ pub async fn update(
                 text::search_text([&*party.name])
             ],
         )?;
-        if changed == 0 {
-            return Err(ApiError::not_found());
-        }
         set_price_level(db, session, kind, id, input.price_level)?;
+        replaced.finish(db)?;
         Ok(Json(json!({ "id": id })))
     })
     .await

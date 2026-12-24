@@ -29,7 +29,7 @@ use crate::rights::Right;
 use crate::sales::check_lines;
 use crate::stock::{Source, Stock};
 use crate::suppliers::{self, Side};
-use crate::vouchers::{next_number, parse, post_once};
+use crate::vouchers::{next_number, parse, post_once, still};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,6 +54,8 @@ struct NewLine {
     purchase_line_id: Option<i64>,
     product_id: Option<i64>,
     qty: i64,
+    /// How many had gone back when they looked, in sale units. Only for the line of a purchase.
+    seen_returned_stock_qty: Option<i64>,
     #[serde(default)]
     unit: Unit,
     /// What the supplier gives for one unit. Left out: what was paid for it.
@@ -179,6 +181,24 @@ fn bought(
     Ok(lines.into_iter().collect())
 }
 
+/// Refuses when someone else sent some of the same goods back meanwhile.
+fn not_returned_since(bought: &HashMap<i64, Bought>, lines: &[NewLine]) -> ApiResult<()> {
+    for line in lines {
+        let Some((id, from)) = line
+            .purchase_line_id
+            .and_then(|id| bought.get_key_value(&id))
+        else {
+            continue;
+        };
+        if line.seen_returned_stock_qty != Some(from.returned_qty) {
+            return Err(ApiError::conflict("returned_changed").with(json!({
+                "purchase_line_id": id, "seen_returned_stock_qty": from.returned_qty,
+            })));
+        }
+    }
+    Ok(())
+}
+
 /// Works out what goes back, and for how much.
 fn lines(
     db: &Connection,
@@ -192,6 +212,9 @@ fn lines(
         products.extend(line.stored);
     }
     let codes = links::codes(db, &products)?;
+    if let Some(bought) = &bought {
+        not_returned_since(bought, &input.lines)?;
+    }
     let mut lines = Vec::with_capacity(input.lines.len());
     for line in &input.lines {
         let qty = money::check_qty(line.qty)?;
@@ -431,6 +454,8 @@ fn receive_money(
 #[serde(deny_unknown_fields)]
 struct Received {
     amount_cents: i64,
+    /// What the supplier still had to give when they looked.
+    seen_open_cents: i64,
     /// How it came. Left out: in cash.
     method_id: Option<i64>,
 }
@@ -462,6 +487,12 @@ pub async fn receive(
         if amount == 0 {
             return Err(ApiError::invalid("invalid_amount"));
         }
+        still(
+            "due_changed",
+            "seen_open_cents",
+            input.seen_open_cents,
+            open,
+        )?;
         if amount > open {
             return Err(more_than_due(open));
         }

@@ -160,6 +160,22 @@ fn part() -> (usize, usize) {
     (this.parse::<usize>().unwrap() - 1, all.parse().unwrap())
 }
 
+/// A change that is refused even when nobody is in the way would prove nothing below.
+#[tokio::test]
+async fn every_kind_of_change_works_when_it_is_alone() {
+    let world = World::open().await;
+    let changes = world.changes();
+    world.close();
+    let mut refused = Vec::new();
+    for ask in &changes {
+        let answer = world.copy().send("alone", ask).await;
+        if !answer.worked() {
+            refused.push(format!("{}: {answer:?}", ask.name));
+        }
+    }
+    assert!(refused.is_empty(), "{}", refused.join("\n"));
+}
+
 #[tokio::test]
 #[ignore = "takes long: cargo test --test overlap -- --ignored"]
 async fn vouchers_at_the_same_moment_end_as_if_they_came_in_turn() {

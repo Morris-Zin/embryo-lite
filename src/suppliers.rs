@@ -18,7 +18,7 @@ use crate::history::object;
 use crate::money;
 use crate::reports::report_shop;
 use crate::rights::Right;
-use crate::vouchers::{next_number, parse, post_once};
+use crate::vouchers::{next_number, parse, post_once, still};
 
 /// Records what was paid when the purchase was entered, and returns it.
 ///
@@ -201,6 +201,8 @@ pub fn owe_again(db: &Connection, payment: i64) -> ApiResult<()> {
 #[serde(deny_unknown_fields)]
 struct NewPayment {
     amount_cents: i64,
+    /// What was still owed when they looked.
+    seen_due_cents: i64,
     /// How it was paid. Left out: in cash.
     method_id: Option<i64>,
 }
@@ -231,6 +233,7 @@ pub async fn pay(
         if amount == 0 {
             return Err(ApiError::invalid("invalid_amount"));
         }
+        still("due_changed", "seen_due_cents", input.seen_due_cents, due)?;
         if amount > due {
             return Err(more_than_due(due));
         }
