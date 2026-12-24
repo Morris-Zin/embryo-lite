@@ -29,7 +29,9 @@ fn without_times(value: &mut Value) {
         Value::Object(fields) => {
             for (name, value) in fields {
                 match name.as_str() {
-                    "created_at" | "accepted_at" | "at" => *value = json!(!value.is_null()),
+                    "created_at" | "accepted_at" | "recorded_at" | "seen_at" | "at" => {
+                        *value = json!(!value.is_null())
+                    }
                     _ => without_times(value),
                 }
             }

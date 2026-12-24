@@ -24,8 +24,10 @@ enum For {
     /// Staff with any one of these rights, and the owner.
     AnyOf(&'static [&'static str]),
     Owner,
+    /// Nobody who is signed in. tests/offline.rs looks at the passes that open it.
+    PassOnly,
 }
-use For::{AnyOf, Everyone, Owner, SignedIn, Staff};
+use For::{AnyOf, Everyone, Owner, PassOnly, SignedIn, Staff};
 
 type Line = (&'static str, &'static str, For, &'static str, Value);
 
@@ -702,6 +704,37 @@ fn routes(world: &World) -> Vec<Line> {
             "/customers/1/unpaid",
             null.clone(),
         ),
+        (
+            "POST",
+            "/offline-pass",
+            Staff(&["can_sell"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/offline-sales",
+            PassOnly,
+            "",
+            json!({ "place": 1, "sold_at": 0, "paid_cents": 1_000, "lines": [{ "product_id": 1,
+                    "qty": 1, "price_level": 1, "unit_price_cents": 1_000 }] }),
+        ),
+        ("GET", "/offline-sales", Owner, "", null.clone()),
+        (
+            "POST",
+            "/offline-sales/{id}/seen",
+            Owner,
+            "/offline-sales/1/seen",
+            null.clone(),
+        ),
+        ("GET", "/offline-missing", Owner, "", null.clone()),
+        (
+            "POST",
+            "/offline-missing/{pass_id}/seen",
+            Owner,
+            "/offline-missing/1/seen",
+            json!({ "last": 1 }),
+        ),
         ("GET", "/receipts", SignedIn, "", null.clone()),
         (
             "POST",
@@ -1039,6 +1072,7 @@ fn is_refused(answer: &Answer) -> bool {
 #[tokio::test(flavor = "multi_thread")]
 async fn every_route_asks_for_its_rights_and_no_others() {
     let world = World::open().await;
+    world.db.run("UPDATE shops SET sells_offline = true");
     let mut table = routes(&world);
     table.extend(work_routes());
     table.extend(order_routes());
@@ -1132,7 +1166,17 @@ async fn every_route_asks_for_its_rights_and_no_others() {
             )
             .await;
         }
+        if matches!(who, PassOnly) {
+            for token in [owner, &trusted] {
+                let answer = send(&app, token, "no-pass", &ask).await;
+                if answer.status != 401 {
+                    wrong.push(format!("{method} {} without a pass: {answer:?}", ask.path));
+                }
+            }
+            continue;
+        }
         match who {
+            PassOnly => {}
             Owner => check(&trusted, "staff with every right", false, None).await,
             Staff(_) => {
                 check(

@@ -72,6 +72,9 @@ pub async fn send(app: &Router, token: &str, key: &str, ask: &Ask) -> Answer {
 /// Shops A and B sell below zero, C does not. B is where most happens.
 pub const OWNER_IN: [usize; 3] = [0, 1, 2];
 pub const CLERK: usize = 3;
+/// Not people who are signed in: what they were given to sell with while the server is away.
+pub const CLERK_OFFLINE: usize = 4;
+pub const OWNER_OFFLINE_IN_C: usize = 5;
 
 /// The numbers that vouchers got while the shops were set up.
 #[derive(Clone, Debug, Default)]
@@ -107,6 +110,7 @@ pub struct Ids {
     pub order: i64,
     pub packed: i64,
     pub counted_line: i64,
+    pub offline_differs: i64,
 }
 
 pub struct World {
@@ -214,7 +218,21 @@ impl World {
             tokens.push(setup.login("owner", Some(shop)).await);
         }
         tokens.push(setup.login("clerk", None).await);
-        let ids = Self::vouchers(&setup, &tokens).await;
+        let mut ids = Self::vouchers(&setup, &tokens).await;
+        db.run("UPDATE shops SET sells_offline = true");
+        for who in [CLERK, OWNER_IN[2]] {
+            let pass = setup
+                .ok(&tokens[who], "POST", "/offline-pass", Value::Null)
+                .await;
+            tokens.push(pass["token"].as_str().unwrap().to_owned());
+        }
+        // Neither the time nor the price is right.
+        let odd = json!({ "place": 9, "sold_at": 5, "paid_cents": 700, "lines": [
+            { "product_id": CUP, "qty": 1, "price_level": 1, "unit_price_cents": 700 }] });
+        let odd = setup
+            .ok(&tokens[OWNER_OFFLINE_IN_C], "POST", "/offline-sales", odd)
+            .await;
+        ids.offline_differs = id(&odd);
         drop(app);
         Self {
             db,
@@ -417,7 +435,36 @@ impl World {
                                 "new_prices": { "2": 950 } }] })
         };
         let back = |line: i64, sale: i64, qty: i64| json!({ "sale_id": sale, "lines": [{ "sale_line_id": line, "qty": qty }] });
+        let offline = |product: i64, qty: i64, price: i64| {
+            json!({ "place": 1, "sold_at": self.made, "paid_cents": qty * price, "lines": [
+                { "product_id": product, "qty": qty, "price_level": 1,
+                  "unit_price_cents": price }] })
+        };
         vec![
+            post(
+                "sold offline by staff",
+                CLERK_OFFLINE,
+                "/offline-sales".into(),
+                offline(PEN, 12, 1_000),
+            ),
+            post(
+                "sold offline with the same number",
+                CLERK_OFFLINE,
+                "/offline-sales".into(),
+                offline(CUP, 2, 950),
+            ),
+            post(
+                "sold offline below zero",
+                OWNER_OFFLINE_IN_C,
+                "/offline-sales".into(),
+                offline(PEN, 5, 1_000),
+            ),
+            post(
+                "see what differs in an offline sale",
+                a,
+                format!("/offline-sales/{}/seen", ids.offline_differs),
+                Value::Null,
+            ),
             post("sell the last ones", c, "/sales".into(), sale(PEN, 3, None)),
             post("sell below zero", b, "/sales".into(), sale(PEN, 12, None)),
             post(
@@ -910,6 +957,8 @@ const TIMES: &[&str] = &[
     "asked_at",
     "delivered_at",
     "undone_at",
+    "recorded_at",
+    "seen_at",
     "started_at",
     "finished_at",
     "answered_at",
