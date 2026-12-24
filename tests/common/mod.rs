@@ -5,6 +5,8 @@
 // No test needs all of it.
 #![allow(dead_code)]
 
+pub mod lab;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::{env, process, thread};
@@ -24,12 +26,7 @@ impl Database {
         let name = format!("embryo_test_{}_{number}", process::id());
         run(&server(), &format!("DROP DATABASE IF EXISTS {name}"));
         run(&server(), &format!("CREATE DATABASE {name}"));
-        let mut address = server();
-        let end = address.rfind('/').unwrap();
-        let options = address[end..]
-            .find('?')
-            .map_or(address.len(), |found| end + found);
-        address.replace_range(end + 1..options, &name);
+        let address = address_of(&name);
         let client = Mutex::new(Some(apart(|| connect(&address))));
         Self {
             name,
@@ -39,11 +36,20 @@ impl Database {
     }
 
     fn with<T: Send>(&self, work: impl FnOnce(&mut Client) -> T + Send) -> T {
-        apart(|| work(self.client.lock().unwrap().as_mut().unwrap()))
+        apart(|| {
+            let mut client = self.client.lock().unwrap();
+            work(client.get_or_insert_with(|| connect(&self.address)))
+        })
     }
 
     pub fn run(&self, statements: &str) {
         self.with(|client| client.batch_execute(statements).unwrap());
+    }
+
+    /// Lets go of the database, so that it can be copied. `query` works again afterwards.
+    fn disconnect(&self) {
+        let client = self.client.lock().unwrap().take();
+        apart(|| drop(client));
     }
 
     pub fn query<T: Send>(&self, sql: &str, read: impl Fn(&postgres::Row) -> T + Send) -> Vec<T> {
@@ -69,6 +75,17 @@ impl Drop for Database {
 fn server() -> String {
     env::var("EMBRYO_TEST_DB")
         .unwrap_or_else(|_| "postgresql://embryo@localhost/postgres".to_owned())
+}
+
+/// The address of another database on that server.
+fn address_of(name: &str) -> String {
+    let mut address = server();
+    let end = address.rfind('/').unwrap();
+    let options = address[end..]
+        .find('?')
+        .map_or(address.len(), |found| end + found);
+    address.replace_range(end + 1..options, name);
+    address
 }
 
 fn connect(address: &str) -> Client {
