@@ -24,7 +24,7 @@ pub struct Filter {
     pub before_id: Option<i64>,
     q: Option<String>,
     #[serde(default)]
-    unpaid: bool,
+    pub unpaid: bool,
 }
 
 impl Filter {

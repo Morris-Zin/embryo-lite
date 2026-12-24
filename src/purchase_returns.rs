@@ -22,7 +22,7 @@ use crate::db::{Connection, lock, params};
 use crate::error::{ApiError, ApiResult};
 use crate::history::{self, Filter, PURCHASE_RETURNS};
 use crate::layers::Layers;
-use crate::links::{self, Holder};
+use crate::links::{self, Code, Holder};
 use crate::money;
 use crate::parties::optional;
 use crate::rights::Right;
@@ -79,6 +79,8 @@ struct Bought {
     amount: i64,
     returned_qty: i64,
     returned: i64,
+    /// Its code became a packing code after these goods came in, and its stock pieces.
+    became_pieces: bool,
 }
 
 struct Line {
@@ -90,6 +92,24 @@ struct Line {
 }
 
 impl Bought {
+    /// Where the goods are now. They still have as many pieces as when they came, and went along
+    /// if the code that held them was linked to another one.
+    fn holder(&self, codes: &HashMap<i64, Code>) -> ApiResult<Holder> {
+        let then = self.stored.unwrap_or(self.product);
+        let now = codes
+            .get(&then)
+            .ok_or_else(|| ApiError::unknown_product(then))?
+            .holder;
+        if now.id == then && self.became_pieces {
+            // The link is gone again, and nobody knows what the pieces belong to.
+            return Err(linked_since(then));
+        }
+        Ok(Holder {
+            id: now.id,
+            units: money::check_qty(self.units.saturating_mul(now.units))?,
+        })
+    }
+
     /// Takes `qty` off what can still go back, and returns what the supplier gives for it.
     fn give_back(&mut self, id: i64, qty: i64, asked: Option<i64>) -> ApiResult<i64> {
         let left = self.qty - self.returned_qty;
@@ -134,8 +154,12 @@ fn bought(
     }
     let lines = db.query(
         "SELECT id, product_id, stock_product_id, units, stock_qty / purchase_qty, stock_qty,
-                amount_cents, returned_stock_qty, returned_cents
-         FROM purchase_lines WHERE purchase_id = $1",
+                amount_cents, returned_stock_qty, returned_cents,
+                EXISTS (SELECT 1 FROM stock_moves m JOIN products p ON p.id = m.product_id
+                        WHERE m.kind = 'purchase' AND m.ref_id = $1
+                          AND m.product_id = COALESCE(l.stock_product_id, l.product_id)
+                          AND m.id <= p.linked_after_move)
+         FROM purchase_lines l WHERE purchase_id = $1",
         [purchase],
         |row| {
             let line = Bought {
@@ -147,6 +171,7 @@ fn bought(
                 amount: row.get(6)?,
                 returned_qty: row.get(7)?,
                 returned: row.get(8)?,
+                became_pieces: row.get(9)?,
             };
             Ok((row.get(0)?, line))
         },
@@ -185,21 +210,10 @@ fn lines(
                         ApiError::invalid("unknown_line").with(json!({ "purchase_line_id": id }))
                     })?;
                     let stock_qty = stock_qty(from.per_purchase_unit)?;
-                    // The goods still have as many pieces as when they came.
-                    let same = from
-                        .stored
-                        .filter(|base| codes.get(base).is_some_and(|code| code.holder.id == *base))
-                        .map(|id| Holder {
-                            id,
-                            units: from.units,
-                        });
-                    let now = codes.get(&from.product).map(|code| code.holder);
                     Line {
                         purchase_line: Some(id),
                         product: from.product,
-                        holder: same
-                            .or(now)
-                            .ok_or_else(|| ApiError::unknown_product(from.product))?,
+                        holder: from.holder(&codes)?,
                         stock_qty,
                         amount: from.give_back(id, stock_qty, asked)?,
                     }
@@ -293,11 +307,6 @@ fn post(db: &Connection, session: &Session, input: &NewReturn) -> ApiResult<Valu
             remark
         ],
     )?;
-    let may_go_below: bool = db.query_one(
-        "SELECT sell_without_stock FROM shops WHERE id = $1",
-        [shop],
-        |row| row.get(0),
-    )?;
     for (line, asked) in lines.iter().zip(&input.lines) {
         let line_id = add_line(db, id, line, asked)?;
         let source = Source {
@@ -307,10 +316,7 @@ fn post(db: &Connection, session: &Session, input: &NewReturn) -> ApiResult<Valu
             line: Some(line_id),
         };
         let pieces = line.holder.pieces(line.stock_qty)?;
-        let taken = match may_go_below {
-            true => stock.take_below_zero(source, line.holder.id, pieces)?,
-            false => stock.take(source, line.holder.id, pieces)?,
-        };
+        let taken = stock.take(source, line.holder.id, pieces)?;
         db.execute(
             "UPDATE purchase_return_lines SET cost_cents = $2, right_cost_cents = $2
              WHERE id = $1",
@@ -327,14 +333,16 @@ fn post(db: &Connection, session: &Session, input: &NewReturn) -> ApiResult<Valu
         [id],
         |row| row.get(0),
     )?;
-    Ok(json!({
+    let mut answer = json!({
         "id": id,
         "number": number,
         "total_cents": total,
         "received_cents": received,
         "credited_cents": credited,
         "open_cents": total - received - credited,
-    }))
+    });
+    hide_debts(session, &mut answer);
+    Ok(answer)
 }
 
 fn add_line(db: &Connection, id: i64, line: &Line, asked: &NewLine) -> ApiResult<i64> {
@@ -363,6 +371,19 @@ fn add_line(db: &Connection, id: i64, line: &Line, asked: &NewLine) -> ApiResult
             line.holder.units
         ],
     )?)
+}
+
+fn linked_since(product: i64) -> ApiError {
+    ApiError::conflict("code_linked_since").with(json!({ "product_id": product }))
+}
+
+/// What was taken off the shop's debts tells how much it owes, which needs a right of its own.
+fn hide_debts(session: &Session, voucher: &mut Value) {
+    if let (false, Some(fields)) = (session.may(Right::PaySuppliers), voucher.as_object_mut()) {
+        for name in ["credited_cents", "open_cents", "credits"] {
+            fields.remove(name);
+        }
+    }
 }
 
 fn more_than_due(due: i64) -> ApiError {
@@ -455,7 +476,14 @@ pub async fn list(
     session: Session,
     Query(filter): Query<Filter>,
 ) -> ApiResult<Json<Value>> {
-    history::list(app, session, filter, &PURCHASE_RETURNS).await
+    if filter.unpaid {
+        session.require(Right::PaySuppliers)?;
+    }
+    let Json(mut rows) = history::list(app, session.clone(), filter, &PURCHASE_RETURNS).await?;
+    for row in rows.as_array_mut().into_iter().flatten() {
+        hide_debts(&session, row);
+    }
+    Ok(Json(rows))
 }
 
 pub async fn show(
@@ -496,6 +524,7 @@ pub async fn show(
                  WHERE c.return_id = $1 ORDER BY c.purchase_id",
                 id,
             )?;
+            hide_debts(&session, &mut voucher);
             Ok(Json(voucher))
         })
         .await
@@ -546,11 +575,16 @@ pub struct Undo {
 impl Undo {
     /// Locks the stock.
     pub fn prepare(db: &Connection, id: i64) -> ApiResult<Self> {
-        let shop = db.query_one(
-            "SELECT shop_id FROM purchase_returns WHERE id = $1",
-            [id],
-            |row| row.get(0),
-        )?;
+        let (shop, voided): (i64, bool) = db
+            .query_opt(
+                "SELECT shop_id, voided FROM purchase_returns WHERE id = $1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+            .ok_or_else(ApiError::not_found)?;
+        if voided {
+            return Err(ApiError::conflict("already_voided"));
+        }
         let lines: Vec<(i64, i64)> = db.query(
             "SELECT id, COALESCE(stock_product_id, product_id) FROM purchase_return_lines
              WHERE return_id = $1 ORDER BY id",
@@ -567,9 +601,7 @@ impl Undo {
             |row| row.get(0),
         )?;
         if let Some(product) = became_pieces {
-            return Err(
-                ApiError::conflict("code_linked_since").with(json!({ "product_id": product }))
-            );
+            return Err(linked_since(product));
         }
         lock::stock(db, products)?;
         Ok(Self { id, shop, lines })
