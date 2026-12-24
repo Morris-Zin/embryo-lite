@@ -1,7 +1,8 @@
 //! Goods moving between shops: sent, on the way, counted by the receiver, and settled.
 //!
-//! The receiver counts without being shown what was sent. Any difference stays open
-//! until a later count explains it or the owner decides what happened.
+//! The receiver sees what was sent and writes down what arrived. Any difference stays open
+//! until a later count explains it, the sender corrects the voucher, or the owner decides
+//! what happened.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,6 +24,7 @@ use crate::parties::{optional, required};
 use crate::products::{self, Source};
 use crate::rights::Right;
 use crate::sales::{check_lines, checked_date, current_cost};
+use crate::voids::check_recent;
 use crate::vouchers::{next_number, parse, post_once};
 
 #[derive(Deserialize)]
@@ -155,6 +157,7 @@ struct Transfer {
     id: i64,
     from: i64,
     to: i64,
+    date: String,
     /// The later of the day it was sent and the day it was last touched.
     last_date: String,
     open: bool,
@@ -167,7 +170,7 @@ const OPEN: &str = "EXISTS (SELECT 1 FROM transfer_lines l WHERE l.transfer_id =
 impl Transfer {
     fn load(db: &Connection, id: i64) -> ApiResult<Self> {
         let sql = format!(
-            "SELECT t.id, t.shop_id, t.to_shop_id, t.last_date, {OPEN} FROM transfers t WHERE t.id = ?1"
+            "SELECT t.id, t.shop_id, t.to_shop_id, t.business_date, t.last_date, {OPEN} FROM transfers t WHERE t.id = ?1"
         );
         db.prepare_cached(&sql)?
             .query_row([id], |row| {
@@ -175,8 +178,9 @@ impl Transfer {
                     id: row.get(0)?,
                     from: row.get(1)?,
                     to: row.get(2)?,
-                    last_date: row.get(3)?,
-                    open: row.get(4)?,
+                    date: row.get(3)?,
+                    last_date: row.get(4)?,
+                    open: row.get(5)?,
                 })
             })
             .optional()?
@@ -191,12 +195,6 @@ impl Transfer {
         Ok(())
     }
 
-    /// The receiving shop's staff are told that a line differs, never by how much, until
-    /// it is explained. Otherwise a first count of 0 would show them the right answer.
-    fn hides_quantities(&self, session: &Session, seen_by: i64) -> bool {
-        self.open && seen_by == self.to && !session.is_owner()
-    }
-
     fn touch(&self, db: &Connection, date: &str) -> ApiResult<()> {
         db.execute(
             "UPDATE transfers SET last_date = ?2 WHERE id = ?1",
@@ -208,6 +206,7 @@ impl Transfer {
 
 struct Line {
     id: i64,
+    sent: i64,
     left: i64,
     left_cents: i64,
     counted: Option<i64>,
@@ -219,20 +218,31 @@ impl Line {
     fn find(db: &Connection, transfer: i64, product: i64) -> ApiResult<Option<Self>> {
         Ok(db
             .prepare_cached(
-                "SELECT id, left_qty, left_cents, counted_qty, received_qty, ignored_qty
+                "SELECT id, qty, left_qty, left_cents, counted_qty, received_qty, ignored_qty
                  FROM transfer_lines WHERE transfer_id = ?1 AND product_id = ?2",
             )?
             .query_row([transfer, product], |row| {
                 Ok(Self {
                     id: row.get(0)?,
-                    left: row.get(1)?,
-                    left_cents: row.get(2)?,
-                    counted: row.get(3)?,
-                    received: row.get(4)?,
-                    ignored: row.get(5)?,
+                    sent: row.get(1)?,
+                    left: row.get(2)?,
+                    left_cents: row.get(3)?,
+                    counted: row.get(4)?,
+                    received: row.get(5)?,
+                    ignored: row.get(6)?,
                 })
             })
             .optional()?)
+    }
+
+    /// Goods that are not on the voucher yet get a line of their own.
+    fn find_or_add(db: &Connection, transfer: i64, product: i64) -> ApiResult<Self> {
+        db.prepare_cached(
+            "INSERT INTO transfer_lines (transfer_id, product_id, qty, left_qty, left_cents)
+             VALUES (?1, ?2, 0, 0, 0) ON CONFLICT DO NOTHING",
+        )?
+        .execute([transfer, product])?;
+        Self::find(db, transfer, product)?.ok_or_else(ApiError::not_found)
     }
 
     /// Counted goods that are not in stock yet and that nobody has explained.
@@ -250,13 +260,9 @@ impl Line {
         (self.left - self.claimed()).max(0)
     }
 
-    /// Puts counted goods into stock. A count above what was sent moves nothing until it
-    /// is explained: the rise in stock would tell the receiver how many were sent.
+    /// Puts counted goods into stock, up to what was sent.
     fn arrive_counted(&mut self, db: &Connection, here: Source, product: i64) -> ApiResult<()> {
-        if self.extra() > 0 {
-            return Ok(());
-        }
-        let qty = self.claimed();
+        let qty = self.claimed().min(self.left);
         self.arrive(db, here, product, qty)?;
         self.received += qty;
         Ok(())
@@ -273,10 +279,18 @@ impl Line {
         products::stock_in(db, to, product, qty, cost)
     }
 
+    /// Takes more goods out of the sender's stock and puts them on the way.
+    fn send(&mut self, db: &Connection, from: Source, product: i64, qty: i64) -> ApiResult<()> {
+        self.left_cents += products::stock_out(db, from, product, qty)?;
+        self.left += qty;
+        self.sent += qty;
+        Ok(())
+    }
+
     fn save(&self, db: &Connection) -> ApiResult<()> {
         db.prepare_cached(
             "UPDATE transfer_lines SET left_qty = ?2, left_cents = ?3, counted_qty = ?4,
-                 received_qty = ?5, ignored_qty = ?6 WHERE id = ?1",
+                 received_qty = ?5, ignored_qty = ?6, qty = ?7 WHERE id = ?1",
         )?
         .execute(params![
             self.id,
@@ -284,7 +298,8 @@ impl Line {
             self.left_cents,
             self.counted,
             self.received,
-            self.ignored
+            self.ignored,
+            self.sent
         ])?;
         Ok(())
     }
@@ -330,6 +345,25 @@ struct CountLine {
     qty: i64,
 }
 
+/// Checks counted quantities and turns them into pieces, one line for each piece code.
+fn counted_in_pieces(db: &Connection, lines: &[CountLine]) -> ApiResult<Vec<CountLine>> {
+    check_lines(lines)?;
+    each_product_once(lines.iter().map(|line| line.product_id))?;
+    let mut merged: Vec<CountLine> = Vec::with_capacity(lines.len());
+    for line in lines {
+        let holder = Holder::of(db, line.product_id)?;
+        let qty = check_count(check_count(line.qty)? * holder.units)?;
+        match merged.iter_mut().find(|seen| seen.product_id == holder.id) {
+            Some(seen) => seen.qty = check_count(seen.qty + qty)?,
+            None => merged.push(CountLine {
+                product_id: holder.id,
+                qty,
+            }),
+        }
+    }
+    Ok(merged)
+}
+
 /// The receiving shop says what arrived. It can be sent again when goods turn up later.
 pub async fn count(
     State(app): State<App>,
@@ -347,8 +381,7 @@ pub async fn count(
             return Err(ApiError::not_found());
         }
         transfer.check_visible(db, session, transfer.to)?;
-        check_lines(&input.lines)?;
-        each_product_once(input.lines.iter().map(|line| line.product_id))?;
+        let counted = counted_in_pieces(db, &input.lines)?;
         let note = optional(Some(&input.note), 500)?.unwrap_or_default();
         let date = clock::text(clock::today());
         let here = Source {
@@ -358,18 +391,6 @@ pub async fn count(
             kind: "transfer",
             ref_id: Some(id),
         };
-        let mut counted: Vec<CountLine> = Vec::with_capacity(input.lines.len());
-        for line in &input.lines {
-            let holder = Holder::of(db, line.product_id)?;
-            let qty = check_count(check_count(line.qty)? * holder.units)?;
-            match counted.iter_mut().find(|seen| seen.product_id == holder.id) {
-                Some(seen) => seen.qty = check_count(seen.qty + qty)?,
-                None => counted.push(CountLine {
-                    product_id: holder.id,
-                    qty,
-                }),
-            }
-        }
         for line in &counted {
             post_count(db, session, here, line, &note)?;
         }
@@ -387,8 +408,7 @@ pub async fn count(
             );
         }
         transfer.touch(db, &date)?;
-        let hide = Transfer::load(db, id)?.hides_quantities(session, transfer.to);
-        Ok(json!({ "id": id, "lines": lines(db, id, hide)? }))
+        Ok(json!({ "id": id, "lines": lines(db, id)? }))
     })
     .await
 }
@@ -402,18 +422,7 @@ fn post_count(
 ) -> ApiResult<()> {
     let transfer = here.ref_id.unwrap_or_default();
     let product = input.product_id;
-    let mut line = match Line::find(db, transfer, product)? {
-        Some(line) => line,
-        None => {
-            // Goods that are not on the voucher at all.
-            db.prepare_cached(
-                "INSERT INTO transfer_lines (transfer_id, product_id, qty, left_qty, left_cents)
-                 VALUES (?1, ?2, 0, 0, 0)",
-            )?
-            .execute([transfer, product])?;
-            Line::find(db, transfer, product)?.ok_or_else(ApiError::not_found)?
-        }
-    };
+    let mut line = Line::find_or_add(db, transfer, product)?;
     if input.qty < line.received {
         // They are in stock and may be sold. A stock count corrects that instead.
         return Err(ApiError::conflict("already_received").with(json!({ "product_id": product })));
@@ -425,6 +434,85 @@ fn post_count(
     line.arrive_counted(db, here, product)?;
     line.save(db)?;
     record(db, session, transfer, product, "counted", input.qty, note)
+}
+
+/// The sending shop corrects how many it sent. More leave its stock today, and those that
+/// never left go back into it.
+pub async fn correct(
+    State(app): State<App>,
+    session: Session,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let input: NewCount = parse(&body)?;
+    let route = format!("transfer-correct/{id}");
+    post_once(&app, session, &headers, &route, body, move |db, session| {
+        session.require(Right::Transfer)?;
+        let transfer = Transfer::load(db, id)?;
+        if transfer.from != session.shop()? {
+            return Err(ApiError::not_found());
+        }
+        transfer.check_visible(db, session, transfer.from)?;
+        let date = clock::text(clock::today());
+        if !transfer.open && transfer.date != date {
+            // Both shops agreed on it, so it is an old voucher like any other.
+            session.require(Right::FixRecentVouchers)?;
+            check_recent(session, &transfer.date)?;
+        }
+        let note = optional(Some(&input.note), 500)?.unwrap_or_default();
+        for line in &counted_in_pieces(db, &input.lines)? {
+            post_correction(db, session, &transfer, &date, line, &note)?;
+        }
+        transfer.touch(db, &date)?;
+        Ok(json!({ "id": id, "lines": lines(db, id)? }))
+    })
+    .await
+}
+
+fn post_correction(
+    db: &Connection,
+    session: &Session,
+    transfer: &Transfer,
+    date: &str,
+    input: &CountLine,
+    note: &str,
+) -> ApiResult<()> {
+    let product = input.product_id;
+    let mut line = Line::find_or_add(db, transfer.id, product)?;
+    let moving = |shop| Source {
+        shop,
+        user: session.user_id,
+        date,
+        kind: "transfer",
+        ref_id: Some(transfer.id),
+    };
+    if input.qty >= line.sent {
+        let more = input.qty - line.sent;
+        if more > 0 {
+            line.send(db, moving(transfer.from), product, more)?;
+            line.arrive_counted(db, moving(transfer.to), product)?;
+        }
+    } else {
+        let fewer = line.sent - input.qty;
+        if fewer > line.left {
+            // The other shop has them already, or the owner decided what happened.
+            return Err(ApiError::conflict("already_received")
+                .with(json!({ "product_id": product, "lowest_qty": line.sent - line.left })));
+        }
+        line.arrive(db, moving(transfer.from), product, fewer)?;
+        line.sent = input.qty;
+    }
+    line.save(db)?;
+    record(
+        db,
+        session,
+        transfer.id,
+        product,
+        "corrected",
+        input.qty,
+        note,
+    )
 }
 
 #[derive(Deserialize)]
@@ -490,7 +578,7 @@ pub async fn settle(
             post_settlement(db, session, &transfer, line, &reason)?;
         }
         transfer.touch(db, &clock::text(clock::today()))?;
-        Ok(json!({ "id": id, "lines": lines(db, id, false)? }))
+        Ok(json!({ "id": id, "lines": lines(db, id)? }))
     })
     .await
 }
@@ -538,9 +626,7 @@ fn post_settlement(
             products::stock_out(db, counted(shop), product, qty)?;
         }
         Outcome::AlsoSent => {
-            let cost = products::stock_out(db, moving(transfer.from), product, qty)?;
-            products::stock_in(db, moving(transfer.to), product, qty, cost)?;
-            line.received += qty;
+            line.send(db, moving(transfer.from), product, qty)?;
         }
         Outcome::Found => {
             let cost = current_cost(db, transfer.to, product, qty)?;
@@ -549,16 +635,15 @@ fn post_settlement(
         }
         Outcome::Miscounted => line.ignored += qty,
     }
-    // With the last extra goods explained, the rest of a high count can go into stock.
     line.arrive_counted(db, moving(transfer.to), product)?;
     line.save(db)?;
     let kind = input.outcome.name();
     record(db, session, transfer.id, product, kind, qty, reason)
 }
 
-/// Lines with their open differences. `hide` leaves out how much was sent.
-fn lines(db: &Connection, transfer: i64, hide: bool) -> ApiResult<Vec<Value>> {
-    let mut lines: Vec<Value> = db
+/// Lines with their open differences.
+fn lines(db: &Connection, transfer: i64) -> ApiResult<Vec<Value>> {
+    Ok(db
         .prepare_cached(
             "SELECT l.product_id, p.code, p.name, p.sale_unit AS unit, l.requested_qty,
                     l.qty AS sent_qty, l.counted_qty,
@@ -571,15 +656,7 @@ fn lines(db: &Connection, transfer: i64, hide: bool) -> ApiResult<Vec<Value>> {
              JOIN products p ON p.id = l.product_id ORDER BY l.id",
         )?
         .query_map([transfer], object)?
-        .collect::<Result<_, _>>()?;
-    if hide {
-        for line in &mut lines {
-            for field in ["requested_qty", "sent_qty", "missing_qty", "extra_qty"] {
-                line[field] = Value::Null;
-            }
-        }
-    }
-    Ok(lines)
+        .collect::<Result<_, _>>()?)
 }
 
 #[derive(Deserialize)]
@@ -670,19 +747,16 @@ pub async fn show(
             let mut shown = db
                 .prepare_cached(&format!("{} WHERE t.id = ?1", select()))?
                 .query_row([id], object)?;
-            let hide = transfer.hides_quantities(&session, mine);
-            shown["lines"] = json!(lines(db, id, hide)?);
-            if !hide {
-                let mut events = events(db, id)?;
-                if !session.is_owner() {
-                    // Staff see what was counted and decided, not who did it or why.
-                    for event in &mut events {
-                        event["username"] = Value::Null;
-                        event["note"] = Value::Null;
-                    }
+            shown["lines"] = json!(lines(db, id)?);
+            let mut events = events(db, id)?;
+            if !session.is_owner() {
+                // Staff see what was counted and decided, not who did it or why.
+                for event in &mut events {
+                    event["username"] = Value::Null;
+                    event["note"] = Value::Null;
                 }
-                shown["events"] = json!(events);
             }
+            shown["events"] = json!(events);
             Ok(Json(shown))
         })
         .await

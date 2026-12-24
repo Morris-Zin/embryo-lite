@@ -63,7 +63,6 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `too_many_lookups` | Within an hour, 30 looks at sales of other people or other shops: by number, by a customer's unpaid sales, or by a refused return or payment | |
 | `invalid_link`, `link_too_deep` | A code linked to itself, or to or from another packing code | |
 | `goods_on_the_way` | A code to be linked is in an unfinished transfer | `product_id` |
-| `price_follows_base` | A price set on a packing code | `product_id` |
 | `all_fields_required` | A change left fields out | `missing` |
 
 ## Posting vouchers safely
@@ -189,7 +188,7 @@ A line can be decided in parts. `left_qty` is what still waits. Both lists take 
 | `PUT /products/{id}` | The same fields, all given. `null` empties one. Only `prices` can be left out. Needs `can_change_prices` |
 | `PUT /products/{id}/prices` | `{"1": 50000, "4": null}`. Only the levels given change. `null` or `0` removes one. Needs `can_change_prices` |
 | `GET /products/{id}/prices` | Owner. Who changed which price, and when |
-| `GET /products/{id}/stock` | Quantity in the caller's shop, and with `can_see_other_shops_stock` in every shop. `unit_cost_cents` needs `can_see_costs`. The owner also gets `on_the_way_qty` |
+| `GET /products/{id}/stock` | Quantity in the caller's shop, and with `can_see_other_shops_stock` in every shop. `unit_cost_cents` needs `can_see_costs`. `on_the_way_qty` is on its way to that shop |
 | `GET /products/{id}/recent-sales?customer_id=` | The latest sales of this product that the caller can see, up to 30 lines. `customer_id` is optional |
 | `POST /stock-adjustments` **key** | Owner. `shop_id`, `product_id`, `reason`, `qty_change`, `unit_cost_cents` |
 
@@ -208,7 +207,7 @@ Do not sell a result with `"active": false`: it is off sale. Do not pick a resul
 `PUT /products/{id}/link` with `{"base_product_id": 7, "units": 12}` makes a code a packing code: one dozen is 12 of product 7. The body `null` takes the link away. Needs `can_change_prices`.
 
 - Stock is held in pieces only. Sales, returns, purchases, transfers and stock adjustments accept either code. `stock_here` and `qty` of a packing code are the full packs its pieces make.
-- A packing code costs as much as its pieces. Its `prices` follow the piece's and cannot be set. `replaced_prices` in the reply lists its own prices that this changed.
+- A packing code can have its own prices, such as a dozen that is cheaper than twelve pieces. At a price number it has none for, it costs as much as its pieces and changes with them. `prices` holds both kinds, and `own_prices` lists the numbers of its own ones. Setting a price to `null` makes it follow the piece again. Setting one to what it already is changes nothing, so a form can send all five back.
 - Stock the code still held becomes pieces at the same cost. Its earlier purchases can no longer be voided.
 - Products show `base` with `id`, `code`, `name`, `sale_unit`, `units` and `stock_here`, or `null`, and `packs` with the codes linked to them.
 - `GET /products/{id}/stock` of a packing code adds `loose_qty` and `base_qty`.
@@ -292,30 +291,29 @@ Prices set with `new_prices` stay as they are. Change them back by hand.
 | `GET /transfers?open=true` | Only those that still need someone, however old. An owner signed in without a shop sees every shop's |
 | `GET /transfers/{id}` | One transfer with its lines and `events` |
 | `POST /transfers/{id}/count` **key** | `lines` with `product_id` and `qty`, and an optional `note`. The receiving shop posts it |
+| `POST /transfers/{id}/correct` **key** | `lines` with `product_id` and `qty`, and an optional `note`. The sending shop posts how many it really sent |
 | `POST /transfers/{id}/settle` **key** | Owner. `reason`, and `lines` with `product_id`, `qty` and `outcome` |
 
 1. **Send.** Goods leave the sender's stock and are on the way. They join the receiver's stock when counted. Where `sell_without_stock` is `true`, the receiver can sell them before that, and its stock is below zero until the count. `requested_qty` records what was asked for. With it, `qty` can be `0` when there was none to send.
-2. **Count.** The receiving shop counts what arrived. Until then its staff see which products are coming, but not how many. Every product sent needs a count, and `0` must be typed. A forgotten one gives `count_missing` with `product_ids`. Products that are not on the voucher can be added.
-3. **Compare.** What arrived goes into the receiver's stock, up to the quantity sent, at the sender's cost. The rest shows as `missing_qty` or `extra_qty`. A count above the quantity sent puts nothing of that product into stock until the shop counts again or the owner settles the extra. Otherwise typing a very high number would show how many were sent. The receiving staff only see `"different": true` on the line, so that they look again instead of typing the expected number.
-4. **Explain.** If goods turn up later, the shop counts again with the new total for that product. Otherwise the owner settles the difference.
+2. **Count.** The receiving shop sees what was sent and writes down what arrived. Every product sent needs a count, and `0` must be typed. A forgotten one gives `count_missing` with `product_ids`. Products that are not on the voucher can be added.
+3. **Compare.** What arrived goes into the receiver's stock, up to the quantity sent, at the sender's cost. The rest shows as `missing_qty` or `extra_qty`.
+4. **Explain.** If goods turn up later or are sent afterwards, the receiving shop counts again with the new total for that product. If the voucher was wrong, the sending shop corrects it. Otherwise the owner settles the difference.
+
+A correction gives the new `qty` of a product, not the change. Lines left out stay as they are, and products that were forgotten can be added. More goods leave the sender's stock today, and fewer go back into it. If the receiver had already counted the extra goods, they go into its stock at once. `qty` cannot go below what was received or settled: that gives `already_received` with `lowest_qty`. A transfer that is `done` can be corrected on the day it was sent, and with `can_fix_recent_vouchers` for 3 days after that.
 
 A count cannot go below what is already in stock. That gives `already_received`, and a stock count corrects it instead. Every count and decision stays in `events`. Only the owner sees who made them, and the reasons.
 
 `status` is `on_the_way`, `different` or `done`. `recounted` is true when a product was counted more than once. The owner can look there for counts that were changed to fit.
 
-While a transfer is open, `sent_qty`, `requested_qty`, `missing_qty` and `extra_qty` are `null` for the receiving shop's staff, and `events` is left out. Someone who works in both shops can still see them when signed in to the sending shop.
-
-The owner can also settle missing goods before anyone has counted. Lists show a transfer on the day it was sent and the day it was last counted or settled.
+The owner can also settle missing goods before anyone has counted. Lists show a transfer on the day it was sent and the day it was last counted, corrected or settled.
 
 | `outcome` | For | What happens |
 |---|---|---|
 | `back_to_sender` | Missing | Returns to the sender's stock |
 | `lost_by_sender`, `lost_by_receiver` | Missing | That shop bears the loss, as a stock count change |
-| `also_sent` | Extra | Leaves the sender's stock and joins the receiver's |
+| `also_sent` | Extra | Leaves the sender's stock and joins the receiver's. `sent_qty` grows |
 | `found` | Extra | For goods settled as lost that turned up. They join the receiver's stock as a stock count change |
 | `miscounted` | Extra | No stock changes |
-
-For the owner, `GET /products/{id}/stock` also has `on_the_way_qty` per shop.
 
 ## Expenses and reports
 
@@ -402,6 +400,6 @@ The first row must hold these exact column names. Columns can be in any order. A
 
 | File | Needed | Optional |
 |---|---|---|
-| products | `code`, `name`, `sale_unit` | `barcode`, `brand`, `group`, `subgroup`, `purchase_unit`, `units_per_purchase_unit`, `photo_url`, `price1` to `price5`, or `pack_of` with `pack_units` |
+| products | `code`, `name`, `sale_unit` | `barcode`, `brand`, `group`, `subgroup`, `purchase_unit`, `units_per_purchase_unit`, `photo_url`, `price1` to `price5`, `pack_of` with `pack_units` |
 | customers, suppliers | `name`, `phone` | `address` |
 | stock | `code`, `qty`, `unit_cost` | |

@@ -94,7 +94,7 @@ CREATE TABLE products (
     active INTEGER NOT NULL DEFAULT 1,
     -- Name, code and brand in one spelling, without spaces.
     search_text TEXT NOT NULL,
-    -- For a packing code: the piece code that holds its stock and prices, and how many
+    -- For a packing code: the piece code that holds its stock, and how many
     -- pieces are in it.
     base_product_id INTEGER REFERENCES products(id),
     base_units INTEGER NOT NULL DEFAULT 1 CHECK (base_units BETWEEN 1 AND 10000),
@@ -344,7 +344,7 @@ CREATE TABLE transfers (
     to_shop_id INTEGER NOT NULL REFERENCES shops(id),
     user_id INTEGER NOT NULL REFERENCES users(id),
     business_date TEXT NOT NULL,
-    -- When it was last counted or settled.
+    -- When it was last counted, corrected or settled.
     last_date TEXT NOT NULL,
     CHECK (shop_id <> to_shop_id)
 ) STRICT;
@@ -383,7 +383,8 @@ CREATE TABLE transfer_events (
     transfer_id INTEGER NOT NULL REFERENCES transfers(id),
     product_id INTEGER NOT NULL REFERENCES products(id),
     kind TEXT NOT NULL CHECK (kind IN ('counted', 'back_to_sender', 'lost_by_sender',
-                                       'lost_by_receiver', 'also_sent', 'found', 'miscounted')),
+                                       'lost_by_receiver', 'also_sent', 'found', 'miscounted',
+                                       'corrected')),
     qty INTEGER NOT NULL CHECK (qty >= 0),
     note TEXT NOT NULL DEFAULT '',
     user_id INTEGER NOT NULL REFERENCES users(id),

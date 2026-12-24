@@ -185,7 +185,6 @@ fn add_link(db: &Connection, owner: &Session, link: &PackRow) -> Result<(), Stri
         )
     })?;
     links::set(db, owner, link.id, base, link.units)
-        .map(drop)
         .map_err(|error| format!("{}: {}", link.code, error.code))
 }
 
@@ -202,7 +201,6 @@ fn add_product(
             prices.insert(level, Some(kyat(&price)?));
         }
     }
-    let has_prices = !prices.is_empty();
     let pack_of = row.pack_of.filter(|code| !code.is_empty());
     let code = row.code.clone();
     let product = NewProduct {
@@ -223,17 +221,12 @@ fn add_product(
         products::insert(db, owner, product).map_err(|error| format!("{code}: {}", error.code))?;
     match (pack_of, row.pack_units) {
         (None, None) => {}
-        (Some(pack_of), Some(units)) if !has_prices => links.push(PackRow {
+        (Some(pack_of), Some(units)) => links.push(PackRow {
             code,
             id,
             pack_of,
             units,
         }),
-        (Some(_), Some(_)) => {
-            return Err(format!(
-                "{code}: a packing code takes its prices from the piece"
-            ));
-        }
         _ => return Err(format!("{code}: pack_of and pack_units belong together")),
     }
     Ok(())
@@ -375,7 +368,6 @@ const CHECKS: &[(&str, &str)] = &[
         "a packing code holds stock of its own",
         "SELECT COUNT(*) FROM products p WHERE base_product_id IS NOT NULL
              AND (EXISTS (SELECT 1 FROM stock WHERE product_id = p.id AND qty <> 0)
-                  OR EXISTS (SELECT 1 FROM prices WHERE product_id = p.id)
                   OR EXISTS (SELECT 1 FROM products b WHERE b.id = p.base_product_id
                              AND b.base_product_id IS NOT NULL))",
     ),
@@ -456,13 +448,16 @@ const CHECKS: &[(&str, &str)] = &[
     (
         "transfers do not match stock movements",
         "SELECT COUNT(*) FROM transfer_lines l JOIN transfers t ON t.id = l.transfer_id
-         LEFT JOIN (SELECT ref_id, product_id, SUM(qty) AS moved,
-                           SUM(qty) FILTER (WHERE qty < 0) AS sent
-                    FROM stock_moves WHERE kind = 'transfer' GROUP BY ref_id, product_id) m
+         LEFT JOIN (SELECT m.ref_id, m.product_id, SUM(m.qty) AS moved,
+                           SUM(m.qty) FILTER (WHERE m.shop_id = t.shop_id) AS sent
+                    FROM stock_moves m JOIN transfers t ON t.id = m.ref_id
+                    WHERE m.kind = 'transfer' GROUP BY m.ref_id, m.product_id) m
              ON m.ref_id = l.transfer_id AND m.product_id = l.product_id
          WHERE COALESCE(m.moved, 0) <> -l.left_qty
-            OR COALESCE(m.sent, 0) <> -l.qty - (SELECT COALESCE(SUM(qty), 0) FROM transfer_events
-                WHERE transfer_id = l.transfer_id AND product_id = l.product_id AND kind = 'also_sent')",
+            OR COALESCE(m.sent, 0) <> -l.qty +
+                (SELECT COALESCE(SUM(qty), 0) FROM transfer_events
+                 WHERE transfer_id = l.transfer_id AND product_id = l.product_id
+                   AND kind IN ('back_to_sender', 'lost_by_sender'))",
     ),
     (
         "received quantities do not match stock movements",

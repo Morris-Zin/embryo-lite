@@ -675,7 +675,7 @@ async fn staff_see_only_their_shop_and_their_history() {
             Value::Null
         )
         .await,
-        json!([{ "shop_id": t.retail, "shop": "Shop A", "qty": 4 }])
+        json!([{ "shop_id": t.retail, "shop": "Shop A", "qty": 4, "on_the_way_qty": 0 }])
     );
 }
 
@@ -1314,15 +1314,14 @@ async fn a_transfer_moves_stock_at_cost_and_both_shops_see_it() {
         (&json!(0), &json!(3))
     );
     assert_eq!(shown[1]["qty"], 7);
-    // The receiver must count for themselves, so nothing tells them what was sent.
     let shown = t.ok("GET", &everywhere, &receiver, Value::Null).await;
-    assert_eq!(shown[0].get("on_the_way_qty"), None);
+    assert_eq!(shown[0]["on_the_way_qty"], 3);
     let shown = t
         .ok("GET", &format!("/transfers/{sent}"), &receiver, Value::Null)
         .await;
     assert_eq!(shown["status"], "on_the_way");
     assert_eq!(shown["lines"][0]["product_id"], pen);
-    assert_eq!(shown["lines"][0]["sent_qty"], Value::Null);
+    assert_eq!(shown["lines"][0]["sent_qty"], 3);
     assert_adds_up(&t);
 
     let count = json!({ "lines": [{ "product_id": pen, "qty": 3 }] });
@@ -1706,9 +1705,8 @@ async fn a_short_delivery_stays_open_until_it_is_explained() {
     // One pen is missing, and two caps nobody wrote down came along.
     let counted = json!({ "lines": [line(pen, 6), line(cap, 2)] });
     let answer = t.ok("POST", &count, &receiver, counted).await;
-    // They learn that something differs, not what the right number was.
     assert_eq!(answer["lines"][0]["different"], true);
-    assert_eq!(answer["lines"][0]["missing_qty"], Value::Null);
+    assert_eq!(answer["lines"][0]["missing_qty"], 2);
     let shown = t
         .ok("GET", &format!("/transfers/{sent}"), &t.owner, Value::Null)
         .await;
@@ -1786,7 +1784,7 @@ async fn a_short_delivery_stays_open_until_it_is_explained() {
 }
 
 #[tokio::test]
-async fn a_count_that_is_too_high_does_not_show_what_was_sent() {
+async fn a_count_that_is_too_high_takes_in_what_was_sent() {
     let t = Shops::open().await;
     let pen = t.product("PEN", json!({ "1": 1_000 })).await;
     t.opening(t.wholesale, pen, 17, 100).await;
@@ -1799,8 +1797,8 @@ async fn a_count_that_is_too_high_does_not_show_what_was_sent() {
     let count = format!("/transfers/{sent}/count");
     let answer = t.ok("POST", &count, &receiver, line(999)).await;
     assert_eq!(answer["lines"][0]["different"], true);
-    assert_eq!(answer["lines"][0]["extra_qty"], Value::Null);
-    assert_eq!(t.stock(pen, t.retail).await, 0);
+    assert_eq!(answer["lines"][0]["extra_qty"], 982);
+    assert_eq!(t.stock(pen, t.retail).await, 17);
     let path = format!("/transfers/{sent}");
     let shown = t.ok("GET", &path, &t.owner, Value::Null).await;
     assert_eq!(shown["lines"][0]["extra_qty"], 982);
@@ -1811,7 +1809,7 @@ async fn a_count_that_is_too_high_does_not_show_what_was_sent() {
     assert_eq!(t.stock(pen, t.retail).await, 17);
     assert_adds_up(&t);
 
-    // Otherwise the owner settles the extra, and the rest goes into stock.
+    // Otherwise the owner settles the extra.
     t.opening(t.wholesale, pen, 17, 100).await;
     let sent = t.ok("POST", "/transfers", &sender, send).await["id"].clone();
     t.opening(t.wholesale, pen, 1, 999).await;
@@ -1825,10 +1823,10 @@ async fn a_count_that_is_too_high_does_not_show_what_was_sent() {
     let lost = decide(1, "lost_by_sender");
     t.refused("POST", &settle, &t.owner, lost, "more_than_the_difference")
         .await;
-    // One more was sent, at its own cost, while the others are still held.
+    // One more was sent, at its own cost.
     t.ok("POST", &settle, &t.owner, decide(1, "also_sent"))
         .await;
-    assert_eq!(t.stock(pen, t.retail).await, 18);
+    assert_eq!(t.stock(pen, t.retail).await, 35);
     assert_adds_up(&t);
     t.ok("POST", &settle, &t.owner, decide(2, "miscounted"))
         .await;
@@ -1977,7 +1975,9 @@ async fn packing_codes_can_be_imported_before_their_pieces() {
     let file = t.dir.path().join("products.csv");
     let state = App::open(&t.dir.path().join("test.db")).unwrap();
     let rows = |last: &str| {
-        format!("code,name,sale_unit,price1,pack_of,pack_units\nDOZ,Dozen,doz,,BOOK,12\n{last}\n")
+        format!(
+            "code,name,sale_unit,price1,pack_of,pack_units\nDOZ,Dozen,doz,110,BOOK,12\n{last}\n"
+        )
     };
     std::fs::write(&file, rows("BOOK,Book,pcs,10,,5")).unwrap();
     let error = ops::import(&state, "products", None, &file)
@@ -1987,7 +1987,7 @@ async fn packing_codes_can_be_imported_before_their_pieces() {
     std::fs::write(&file, rows("BOOK,Book,pcs,10,,")).unwrap();
     assert_eq!(ops::import(&state, "products", None, &file).await, Ok(2));
     let found = t.ok("GET", "/products?q=DOZ", &t.owner, Value::Null).await;
-    assert_eq!(found[0]["prices"]["1"], 12_000);
+    assert_eq!(found[0]["prices"]["1"], 11_000);
     std::fs::write(&file, "code,qty,unit_cost\nDOZ,1,5\n").unwrap();
     let error = ops::import(&state, "stock", Some("A"), &file)
         .await
@@ -1996,7 +1996,7 @@ async fn packing_codes_can_be_imported_before_their_pieces() {
 }
 
 #[tokio::test]
-async fn a_dozen_and_its_books_share_one_stock_and_one_price() {
+async fn a_dozen_and_its_books_share_one_stock() {
     let t = Shops::open().await;
     t.sql("UPDATE shops SET sell_without_stock = 0");
     let book = t.product("BOOK", json!({ "1": 1_000, "2": 900 })).await;
@@ -2019,8 +2019,7 @@ async fn a_dozen_and_its_books_share_one_stock_and_one_price() {
     let itself = json!({ "base_product_id": dozen, "units": 12 });
     t.refused("PUT", &path, &first, itself, "invalid_link")
         .await;
-    let answer = t.ok("PUT", &path, &first, link).await;
-    assert_eq!(answer["replaced_prices"], json!({ "1": 11_500 }));
+    t.ok("PUT", &path, &first, link).await;
     let deeper = json!({ "base_product_id": dozen, "units": 2 });
     let up = format!("/products/{book}/link");
     t.refused("PUT", &up, &first, deeper, "link_too_deep").await;
@@ -2028,7 +2027,9 @@ async fn a_dozen_and_its_books_share_one_stock_and_one_price() {
     let shown = t
         .ok("GET", &format!("/products/{dozen}"), &staff, Value::Null)
         .await;
-    assert_eq!(shown["prices"], json!({ "1": 12_000, "2": 10_800 }));
+    // Its own price stays, and the one it lacks is that of twelve books.
+    assert_eq!(shown["prices"], json!({ "1": 11_500, "2": 10_800 }));
+    assert_eq!(shown["own_prices"], json!([1]));
     assert_eq!(shown["stock_here"], 1);
     assert_eq!(shown["base"]["code"], "BOOK");
     assert_eq!(shown["base"]["units"], 12);
@@ -2050,10 +2051,21 @@ async fn a_dozen_and_its_books_share_one_stock_and_one_price() {
     assert_eq!(stock[0]["loose_qty"], 5);
     assert_eq!(stock[0]["base_qty"], 17);
     assert_eq!(stock[0]["unit_cost_cents"], 6_000);
-    let own = json!({ "1": 11_000 });
     let prices = format!("/products/{dozen}/prices");
-    t.refused("PUT", &prices, &first, own, "price_follows_base")
+    let own = json!({ "1": null, "2": 10_000 });
+    let answer = t.ok("PUT", &prices, &first, own).await;
+    assert_eq!(answer, json!({ "1": 12_000, "2": 10_000 }));
+    let answer = t.ok("PUT", &prices, &first, json!({ "2": null })).await;
+    assert_eq!(answer, json!({ "1": 12_000, "2": 10_800 }));
+    let history = t
+        .ok(
+            "GET",
+            &format!("/products/{dozen}/prices"),
+            &first,
+            Value::Null,
+        )
         .await;
+    assert_eq!(history[0]["new_cents"], 10_800);
     assert_adds_up(&t);
 
     // Only the dozen's price is typed. The cost of one book follows.
@@ -2744,7 +2756,7 @@ async fn staff_only_do_and_see_what_the_owner_allows() {
     let rows = t.ok("GET", &stock, &bob, Value::Null).await;
     assert_eq!(rows.as_array().unwrap().len(), 2);
     assert_eq!(rows[0]["unit_cost_cents"], 60);
-    assert!(rows[0].get("on_the_way_qty").is_none());
+    assert_eq!(rows[0]["on_the_way_qty"], 0);
 }
 
 #[tokio::test]
@@ -3608,4 +3620,68 @@ async fn debts_of_other_shops_are_counted_as_lookups() {
         "paid_cents": 100 });
     t.sql("UPDATE shops SET default_price_level = 1");
     t.ok("POST", "/sales", &bob, sale).await;
+}
+
+#[tokio::test]
+async fn the_sender_can_correct_a_transfer() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 1_000 })).await;
+    let ink = t.product("INK", json!({ "1": 1_000 })).await;
+    t.opening(t.wholesale, pen, 10, 100).await;
+    t.opening(t.wholesale, ink, 10, 50).await;
+    let sender = t.staff("b", &[t.wholesale], false).await;
+    let receiver = t.staff("a", &[t.retail], false).await;
+    let line = |product: i64, qty: i64| json!({ "lines": [{ "product_id": product, "qty": qty }] });
+    let mut send = line(pen, 5);
+    send["to_shop_id"] = json!(t.retail);
+    let sent = t.ok("POST", "/transfers", &sender, send).await["id"].clone();
+    let path = format!("/transfers/{sent}");
+    let [count, correct] = ["count", "correct"].map(|act| format!("{path}/{act}"));
+    t.opening(t.wholesale, pen, 5, 220).await;
+
+    // Seven came. Two were forgotten on the voucher, and they left at today's cost.
+    let answer = t.ok("POST", &count, &receiver, line(pen, 7)).await;
+    assert_eq!(answer["lines"][0]["extra_qty"], 2);
+    assert_eq!(t.stock(pen, t.retail).await, 5);
+    t.refused("POST", &correct, &receiver, line(pen, 7), "not_found")
+        .await;
+    t.refused("POST", &correct, &sender, line(pen, 99), "not_enough_stock")
+        .await;
+    t.ok("POST", &correct, &sender, line(pen, 7)).await;
+    assert_eq!(t.stock(pen, t.retail).await, 7);
+    assert_eq!(t.stock(pen, t.wholesale).await, 8);
+    assert_eq!(
+        t.number("SELECT value_cents FROM stock WHERE shop_id = 1 AND product_id = 1"),
+        500 + 2 * 160
+    );
+    let shown = t.ok("GET", &path, &receiver, Value::Null).await;
+    assert_eq!(shown["status"], "done");
+    assert_eq!(shown["events"][1]["kind"], "corrected");
+    let detail = t
+        .refused("POST", &correct, &sender, line(pen, 6), "already_received")
+        .await;
+    assert_eq!(detail["lowest_qty"], 7);
+
+    // A forgotten product joins the voucher. Three of its four never left after all.
+    t.ok("POST", &correct, &sender, line(ink, 4)).await;
+    assert_eq!(t.stock(ink, t.wholesale).await, 6);
+    t.ok("POST", &count, &receiver, line(ink, 1)).await;
+    t.ok("POST", &correct, &sender, line(ink, 1)).await;
+    assert_eq!(t.stock(ink, t.wholesale).await, 9);
+    let shown = t.ok("GET", &path, &sender, Value::Null).await;
+    assert_eq!(shown["status"], "done");
+    assert_adds_up(&t);
+
+    // Finished on another day, it is closed to staff who are not trusted with that.
+    t.sql("UPDATE transfers SET business_date = date(business_date, '-1 day')");
+    t.refused("POST", &correct, &sender, line(ink, 2), "forbidden")
+        .await;
+    t.trust("b", t.wholesale, &["fix_recent_vouchers", "transfer"])
+        .await;
+    t.ok("POST", &correct, &sender, line(ink, 2)).await;
+    t.ok("POST", &count, &receiver, line(ink, 2)).await;
+    t.sql("UPDATE transfers SET business_date = '2020-01-01'");
+    t.refused("POST", &correct, &sender, line(ink, 3), "too_late")
+        .await;
+    assert_adds_up(&t);
 }

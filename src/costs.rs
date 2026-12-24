@@ -106,8 +106,6 @@ struct History {
     changed: HashMap<i64, i64>,
     /// Goods on the way, by transfer.
     on_the_way: HashMap<i64, Cost>,
-    /// Goods that go straight into the next movement.
-    handed_over: Option<i64>,
     /// The latest goods that came in anywhere, free ones only if there are no others.
     last_in: Option<Cost>,
     last_in_known: bool,
@@ -181,21 +179,15 @@ impl History {
     }
 
     /// Takes goods out and returns what they cost.
-    fn goods_out(&mut self, step: &Move, next: Option<&Move>) -> ApiResult<i64> {
+    fn goods_out(&mut self, step: &Move) -> ApiResult<i64> {
         let known = self.known_cost(step);
         let shop = self.shops.entry(step.shop).or_default();
         let cost = shop.held.take(-step.qty, || known)?;
         if step.kind == Kind::Transfer {
             shop.transferred -= cost;
-            // Extra goods the owner settled as also sent go straight from one shop
-            // to the other, past whatever is still on the way.
-            if next.is_some_and(|next| step.hands_over_to(next)) {
-                self.handed_over = Some(cost);
-            } else {
-                let goods = self.on_the_way.entry(step.voucher()?).or_default();
-                goods.0 -= step.qty;
-                goods.1 += cost;
-            }
+            let goods = self.on_the_way.entry(step.voucher()?).or_default();
+            goods.0 -= step.qty;
+            goods.1 += cost;
         }
         Ok(cost)
     }
@@ -205,18 +197,13 @@ impl History {
         let shop = self.shops.entry(step.shop).or_default();
         let value = match step.kind {
             Kind::Transfer => {
-                let cost = if let Some(cost) = self.handed_over.take() {
-                    cost
-                } else {
-                    let goods = self.on_the_way.entry(step.voucher()?).or_default();
-                    if goods.0 < step.qty {
-                        return Err(missing());
-                    }
-                    let cost = money::share(goods.1, step.qty, goods.0);
-                    goods.0 -= step.qty;
-                    goods.1 -= cost;
-                    cost
-                };
+                let goods = self.on_the_way.entry(step.voucher()?).or_default();
+                if goods.0 < step.qty {
+                    return Err(missing());
+                }
+                let cost = money::share(goods.1, step.qty, goods.0);
+                goods.0 -= step.qty;
+                goods.1 -= cost;
                 shop.transferred += cost;
                 cost
             }
@@ -256,14 +243,6 @@ impl Move {
     fn voucher(&self) -> ApiResult<i64> {
         self.ref_id
             .ok_or_else(|| ApiError::internal("a transfer has no voucher"))
-    }
-
-    /// True when the next movement takes in exactly what this one sent.
-    fn hands_over_to(&self, next: &Self) -> bool {
-        next.kind == self.kind
-            && next.product == self.product
-            && next.ref_id == self.ref_id
-            && next.qty == -self.qty
     }
 }
 
@@ -418,7 +397,7 @@ fn play(
          WHERE {} AND m.qty <> 0 AND m.kind <> 'void' AND NOT {UNDONE} ORDER BY m.id",
         scope.moves
     ))?;
-    let mut moves = moves.query_map(which, move_row)?.peekable();
+    let mut moves = moves.query_map(which, move_row)?;
 
     while let Some(mut step) = moves.next().transpose()? {
         let history = histories.get_mut(&step.product).ok_or_else(missing)?;
@@ -437,9 +416,7 @@ fn play(
             history.goods_in(&step, line)?;
             continue;
         }
-        // An error there comes up when its turn comes.
-        let next = moves.peek().and_then(|next| next.as_ref().ok());
-        let cost = history.goods_out(&step, next)?;
+        let cost = history.goods_out(&step)?;
         if step.kind == Kind::Sale {
             let line = sold
                 .next()

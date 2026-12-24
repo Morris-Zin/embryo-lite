@@ -22,8 +22,8 @@ const SHOPS: usize = 3;
 const UNITS: [i64; 5] = [1, 3, 1, 7, 1];
 const PRICES: [i64; 6] = [97, 101, 1_009, 7_919, 10_007, 99_991];
 const MISSING: i64 = 999_999;
-/// Prices of product 0, which is never linked, at levels 1 to 3. No other product has a list
-/// price. Level 2 is also one of the typed prices.
+/// Prices of product 0, which is never linked, at levels 1 to 3 as a run starts. The others
+/// start without a list price. Level 2 is also one of the typed prices.
 const LIST_PRICES: Levels = [Some(503), Some(1_009), None];
 /// A price at each of the levels used here.
 type Levels = [Option<i64>; 3];
@@ -295,6 +295,10 @@ struct Carried {
     lost: bool,
     /// A recount has taken back units put down to miscounting.
     shrunk: bool,
+    /// The sender has corrected how many it sent.
+    corrected: bool,
+    /// Pieces the latest correction added to goods still on the way.
+    added: i64,
 }
 
 impl Carried {
@@ -310,6 +314,8 @@ impl Carried {
             counts: 0,
             lost: false,
             shrunk: false,
+            corrected: false,
+            added: 0,
         }
     }
 
@@ -326,11 +332,6 @@ impl Carried {
     /// On the way and not claimed.
     fn missing(&self) -> i64 {
         (self.way.0 - self.claimed()).max(0)
-    }
-
-    /// A count too high keeps the goods on the way.
-    fn is_held(&self) -> bool {
-        self.way.0 > 0 && self.extra() > 0
     }
 
     fn is_uncounted(&self) -> bool {
@@ -436,8 +437,6 @@ enum Kind {
     Sent(usize),
     /// Off the way into this shop, by transfer index.
     Arrived(usize),
-    /// Straight to this shop: extra goods the owner says were also sent.
-    Direct(usize),
     /// Sale index and line index.
     Sold((usize, usize)),
     /// The sale line, and how much of it had been returned before.
@@ -528,13 +527,6 @@ impl Replay {
                     replay.put(shop, qty, value);
                     replay.moved[shop] += value;
                     value
-                }
-                Kind::Direct(to) => {
-                    let cost = replay.take(moves, i);
-                    replay.put(to, qty, cost);
-                    replay.moved[shop] -= cost;
-                    replay.moved[to] += cost;
-                    cost
                 }
                 Kind::Sold(line) => {
                     let cost = replay.take(moves, i);
@@ -672,6 +664,10 @@ enum Op {
     Count(usize, Vec<(usize, i64)>),
     /// Transfer index and lines of (product, quantity, explanation).
     Settle(usize, Vec<(usize, i64, Fate)>),
+    /// Transfer index and lines of (product, how many were really sent).
+    Correct(usize, Vec<(usize, i64)>),
+    /// Code and lines of (price level, its own price, or nothing or 0 to remove it).
+    Prices(usize, Vec<(usize, Option<i64>)>),
     /// A return without its sale: lines of (product, quantity, unit price, whether broken), and
     /// whether it is by the customer who buys on credit.
     Loose(Vec<(usize, i64, i64, bool)>, bool),
@@ -707,6 +703,8 @@ impl Op {
             Op::Transfer(..) => "transfer",
             Op::Count(..) => "transfer count",
             Op::Settle(..) => "settlement",
+            Op::Correct(..) => "correction",
+            Op::Prices(..) => "price change",
             Op::Loose(..) => "loose return",
             Op::Link(..) => "link",
         }
@@ -714,7 +712,10 @@ impl Op {
 
     /// Settings take no key.
     fn takes_key(&self) -> bool {
-        !matches!(self, Op::Link(..) | Op::Switch(..) | Op::CustomerPrice(_))
+        !matches!(
+            self,
+            Op::Link(..) | Op::Switch(..) | Op::CustomerPrice(_) | Op::Prices(..)
+        )
     }
 }
 
@@ -735,8 +736,8 @@ struct Model {
     moved: [[i64; UNITS.len()]; SHOPS],
     /// Base and pieces of each packing code.
     links: [Option<(usize, i64)>; UNITS.len()],
-    /// The prices a code has of its own since it was unlinked.
-    kept: [Levels; UNITS.len()],
+    /// The prices each code has of its own.
+    own: [Levels; UNITS.len()],
     /// Shops that refuse a sale of what they do not have.
     strict: [bool; SHOPS],
     takes_all: [bool; SHOPS],
@@ -793,12 +794,8 @@ impl Model {
 
     fn list_price(&self, code: usize, level: usize) -> Option<i64> {
         let (stock, units) = self.stock_of(code);
-        let own = if stock == 0 {
-            LIST_PRICES
-        } else {
-            self.kept[stock]
-        };
-        own[level - 1].map(|price| price * units)
+        let follows = || self.own[stock][level - 1].map(|price| price * units);
+        self.own[code][level - 1].or_else(follows)
     }
 
     /// The level a line sells at: its own, the sale's, the customer's where the shop uses it
@@ -951,6 +948,11 @@ impl Model {
             if correction != 0 && replay.good_recosted.contains(&shop) {
                 self.noted.insert("void re-costing goods found good");
             }
+            let mut carried = self.transfers.iter().flat_map(|t| &t.lines);
+            if correction != 0 && carried.any(|l| l.product == product && l.corrected) {
+                self.noted
+                    .insert("void with a cost correction after a corrected transfer");
+            }
             self.totals[shop].corrections += correction;
             self.stock[shop][product].1 = worth;
             self.moved[shop][product] = replay.moved[shop];
@@ -1005,17 +1007,89 @@ impl Model {
         self.record(shop, product, qty, Kind::Arrived(transfer), value);
     }
 
-    /// The claimed units reach the receiver, unless the count claims more than is on the way.
+    /// The claimed units reach the receiver, as far as they are on the way.
     fn let_in(&mut self, transfer: usize, line: usize) -> i64 {
         let to = self.transfers[transfer].to;
         let carried = &self.transfers[transfer].lines[line];
-        let qty = carried.claimed();
-        if carried.extra() > 0 || qty == 0 {
+        let qty = carried.claimed().min(carried.way.0);
+        if qty == 0 {
             return 0;
         }
         self.arrive(transfer, line, to, qty);
         self.transfers[transfer].lines[line].received += qty;
         qty
+    }
+
+    /// Goods leave the sender's stock and join what is on the way. `None` if it holds too few.
+    fn dispatch(&mut self, transfer: usize, line: usize, qty: i64) -> Option<()> {
+        let from = self.transfers[transfer].from;
+        let product = self.transfers[transfer].lines[line].product;
+        let cost = self.take_held(from, product, qty)?;
+        self.moved[from][product] -= cost;
+        self.record(from, product, qty, Kind::Sent(transfer), cost);
+        let way = &mut self.transfers[transfer].lines[line].way;
+        *way = (way.0 + qty, way.1 + cost);
+        Some(())
+    }
+
+    /// The sending shop says how many it really sent.
+    fn correct(&mut self, index: usize, lines: &[(usize, i64)]) -> Outcome {
+        let mut named = BTreeSet::new();
+        if !lines.iter().all(|line| named.insert(line.0)) {
+            return Err(vec!["product_repeated"]);
+        }
+        let lines = self.in_pieces(lines);
+        let from = self.transfers[index].from;
+        let mut broken = Vec::new();
+        for &(product, qty) in &lines {
+            let transfer = &self.transfers[index];
+            let line = transfer.line_of(product).map(|i| &transfer.lines[i]);
+            let (sent, way) = line.map_or((0, 0), |line| (line.sent, line.way.0));
+            if qty > sent && qty - sent > self.stock[from][product].0 {
+                broken.push("not_enough_stock");
+            }
+            if sent - qty > way {
+                broken.push("already_received");
+            }
+        }
+        if !broken.is_empty() {
+            return Err(broken);
+        }
+        for (product, qty) in lines {
+            let found = self.transfers[index].line_of(product);
+            let i = found.unwrap_or_else(|| {
+                self.noted.insert("new product added by a correction");
+                let lines = &mut self.transfers[index].lines;
+                lines.push(Carried::new(product, 0, 0));
+                lines.len() - 1
+            });
+            let line = &mut self.transfers[index].lines[i];
+            let (more, way, extra) = (qty - line.sent, line.way.0, line.extra());
+            let (counted, sent) = (line.counted, line.sent);
+            line.sent = qty;
+            line.added = 0;
+            line.corrected |= more != 0;
+            if more > 0 {
+                if extra > 0 {
+                    self.noted.insert("correction upwards resolving an extra");
+                }
+                if way > 0 {
+                    self.noted
+                        .insert("correction upwards on goods still on the way");
+                    self.transfers[index].lines[i].added = more;
+                }
+                self.dispatch(index, i, more).unwrap();
+                self.let_in(index, i);
+            } else if more < 0 {
+                self.noted.insert(match counted {
+                    None => "correction downwards before counting",
+                    Some(counted) if counted < sent => "correction downwards after a short count",
+                    Some(_) => "correction downwards after a full count",
+                });
+                self.arrive(index, i, from, -more);
+            }
+        }
+        Ok(json!({}))
     }
 
     /// Lines in pieces of the code that holds the stock, a pack and its piece as one.
@@ -1127,7 +1201,7 @@ impl Model {
                 self.noted
                     .insert("higher recount after miscounted units were taken back");
             }
-            let (again, held) = (line.counted.is_some(), line.is_held());
+            let (again, over) = (line.counted.is_some(), line.extra() > 0);
             line.counted = Some(qty);
             line.counts += 1;
             // Measured against what had arrived and was on the way before this count.
@@ -1137,15 +1211,30 @@ impl Model {
                 line.ignored = beyond;
                 line.shrunk = true;
             }
+            let line = &self.transfers[index].lines[i];
+            let beyond_way = line.way.0 > 0 && line.claimed() > line.way.0;
+            if beyond_way {
+                self.noted
+                    .insert("count above what was sent with goods on the way");
+            }
+            let last = self.log[product].last();
+            if line.added > 0
+                && line.claimed() == line.added
+                && last.is_some_and(|m| {
+                    matches!(m.kind, Kind::Sent(t) if t == index) && m.qty == line.added
+                })
+            {
+                self.noted
+                    .insert("count of exactly what a correction added");
+            }
             let arrived = self.let_in(index, i);
             if again && arrived > 0 {
                 self.noted.insert("second count bringing more goods");
             }
             let line = &self.transfers[index].lines[i];
-            if line.is_held() {
-                self.noted.insert("count too high holds the goods");
-            } else if held && lower {
-                self.noted.insert("hold ended by a lower recount");
+            assert!(line.extra() == 0 || line.way.0 == 0);
+            if over && lower && line.extra() == 0 {
+                self.noted.insert("extra ended by a lower recount");
             }
         }
         if self.transfers[index].recounted() {
@@ -1168,7 +1257,7 @@ impl Model {
                 continue;
             };
             let line = &self.transfers[index].lines[i];
-            let held = line.is_held();
+            let over = line.extra();
             let open = if fate.is_for_missing() {
                 line.missing()
             } else {
@@ -1221,16 +1310,12 @@ impl Model {
                     self.transfers[index].lines[i].received += qty;
                 }
                 Fate::AlsoSent => {
-                    let Some(cost) = self.take_held(from, product, qty) else {
+                    if self.dispatch(index, i, qty).is_none() {
                         broken.push("not_enough_stock");
                         continue;
-                    };
+                    }
+                    self.transfers[index].lines[i].sent += qty;
                     self.noted.insert("extra goods also sent");
-                    self.put(to, product, qty, cost);
-                    self.moved[from][product] -= cost;
-                    self.moved[to][product] += cost;
-                    self.record(from, product, qty, Kind::Direct(to), cost);
-                    self.transfers[index].lines[i].received += qty;
                 }
                 Fate::Miscounted => {
                     self.noted.insert("extra goods miscounted");
@@ -1238,13 +1323,11 @@ impl Model {
                 }
             }
             self.let_in(index, i);
-            if held {
+            let line = &self.transfers[index].lines[i];
+            assert!(line.extra() == 0 || line.way.0 == 0);
+            if over > 0 && line.extra() > 0 {
                 self.noted
-                    .insert(if self.transfers[index].lines[i].is_held() {
-                        "a partial settlement leaves the goods held"
-                    } else {
-                        "hold ended by settling the extra"
-                    });
+                    .insert("a partial settlement leaves something extra");
             }
         }
         if !broken.is_empty() {
@@ -1464,6 +1547,25 @@ impl Model {
             Op::Transfer(to, lines) => self.send_out(shop, *to, lines),
             Op::Count(index, lines) => self.count_in(*index, lines),
             Op::Settle(index, lines) => self.settle(*index, lines),
+            Op::Correct(index, lines) => self.correct(*index, lines),
+            Op::Prices(code, lines) => {
+                for &(level, price) in lines {
+                    let price = price.filter(|&p| p != 0);
+                    if price == self.list_price(*code, level) {
+                        // A form sends every price back, also those that follow the piece.
+                        continue;
+                    }
+                    if self.links[*code].is_some() {
+                        self.noted.insert(if price.is_some() {
+                            "packing code given its own price"
+                        } else {
+                            "packing code's own price removed"
+                        });
+                    }
+                    self.own[*code][level - 1] = price;
+                }
+                Ok(json!({}))
+            }
             Op::Loose(lines, debtor) => {
                 let mut broken = Vec::new();
                 let owes = |s: &Sale| s.shop == shop && s.named && s.due() > 0;
@@ -1664,8 +1766,15 @@ impl Model {
             if self.links[line.product].is_some() {
                 self.noted.insert("pack sold");
             }
-            if line.level.is_some() && line.units > 1 && !line.foc {
-                self.noted.insert("pack sold at the list price");
+            if let Some(level) = line.level.filter(|_| !line.foc)
+                && self.links[line.product].is_some()
+            {
+                self.noted
+                    .insert(if self.own[line.product][level - 1].is_some() {
+                        "pack sold at its own price"
+                    } else {
+                        "pack sold at the price that follows"
+                    });
             }
         }
         if fell_back {
@@ -1941,8 +2050,8 @@ impl Model {
         let Some((base, units)) = to else {
             let prices = [1, 2, 3].map(|level| self.list_price(code, level));
             if self.links[code].take().is_some() {
-                // The rules do not say; the server leaves the pack's prices on the code.
-                self.kept[code] = prices;
+                // All the prices it showed stay, as its own.
+                self.own[code] = prices;
                 self.noted.insert("unlink");
             }
             return Ok(json!({}));
@@ -2163,9 +2272,11 @@ impl Model {
             }
             let whole = line.sent.max(line.received);
             let counted = line.counted.unwrap_or(0);
-            let qty = if line.is_held() && rng.chance(40) {
-                // Low enough to let the goods in.
-                line.received + rng.below(line.way.0 as usize + 1) as i64
+            let qty = if line.extra() > 0 && rng.chance(20) {
+                // Lower, down to what is already in stock.
+                line.received + rng.below((counted - line.received) as usize) as i64
+            } else if line.added > 0 && rng.chance(50) {
+                line.received + line.added
             } else if line.ignored > 0 && rng.chance(60) {
                 // Fewer than before, down to what is already in stock.
                 line.received + rng.below((counted - line.received) as usize) as i64
@@ -2219,8 +2330,8 @@ impl Model {
                 let line = open[(first + i) % open.len()];
                 let fate = if rng.chance(8) || !line.is_open() {
                     rng.pick(&FATES)
-                } else if line.is_held() && rng.chance(15) {
-                    // Refused: nothing is missing while the goods are held.
+                } else if line.extra() > 0 && rng.chance(8) {
+                    // Refused: nothing is missing while something is extra.
                     rng.pick(&FATES[..3])
                 } else if line.extra() > 0
                     && (line.lost
@@ -2262,6 +2373,68 @@ impl Model {
             }
         }
         Op::Settle(index, lines)
+    }
+
+    /// The sending shop puts right how many it sent: more, fewer, too few, too many, or a
+    /// product that was left off.
+    fn generate_correct(&self, rng: &mut Rng) -> (usize, Op) {
+        let index = self.some_transfer(rng, |t| t.status() != "done");
+        let transfer = &self.transfers[index];
+        let from = transfer.from;
+        let mut lines = Vec::new();
+        let mut named = BTreeSet::new();
+        for _ in 0..1 + rng.below(2) {
+            let known = &transfer.lines[rng.below(transfer.lines.len())];
+            let product = if rng.chance(25) {
+                self.stock_of(rng.below(UNITS.len())).0
+            } else {
+                known.product
+            };
+            // A code linked since would be read as a pack.
+            if (self.links[product].is_some() && rng.chance(80)) || !named.insert(product) {
+                continue;
+            }
+            let line = transfer.line_of(product).map(|i| &transfer.lines[i]);
+            let (sent, way, extra) = line.map_or((0, 0, 0), |l| (l.sent, l.way.0, l.extra()));
+            let held = self.stock[from][self.stock_of(product).0].0.max(0);
+            let choice = rng.below(100);
+            let qty = match choice {
+                0..25 if extra > 0 => sent + rng.pick(&[extra, extra.min(1), extra + 3]),
+                0..35 => sent + rng.pick(&[1, 3, 7, held.max(1)]).min(held.max(1)),
+                35..75 if way > 0 => sent - 1 - rng.below(way.min(sent).max(1) as usize) as i64,
+                75..85 => sent - way - 1,
+                85..92 => sent + held + 1,
+                92..96 => 0,
+                _ => sent,
+            };
+            lines.extend(self.in_packs(rng, product, qty.max(0)));
+        }
+        if lines.is_empty() {
+            let first = &transfer.lines[0];
+            lines.push((first.product, first.sent + 1));
+        }
+        if rng.chance(3) {
+            lines.push(lines[0]);
+        }
+        (from, Op::Correct(index, lines))
+    }
+
+    fn generate_prices(&self, rng: &mut Rng) -> Op {
+        let packs: Vec<usize> = (0..UNITS.len())
+            .filter(|&p| self.links[p].is_some())
+            .collect();
+        let code = if !packs.is_empty() && rng.chance(70) {
+            rng.pick(&packs)
+        } else {
+            rng.below(UNITS.len())
+        };
+        let level = 1 + rng.below(3);
+        let price = match rng.below(10) {
+            0..3 => None,
+            3 => Some(0),
+            _ => Some(rng.pick(&PRICES)),
+        };
+        Op::Prices(code, vec![(level, price)])
     }
 
     /// Usually fully paid, sometimes in part or too much.
@@ -2360,6 +2533,12 @@ impl Model {
         let product = rng.below(UNITS.len());
         if rng.chance(5) {
             return (shop, self.generate_link(rng));
+        }
+        if rng.chance(3) {
+            return (shop, self.generate_prices(rng));
+        }
+        if !self.transfers.is_empty() && rng.chance(5) {
+            return self.generate_correct(rng);
         }
         if rng.chance(2) {
             let strict = rng.chance(if shop == 2 { 70 } else { 30 });
@@ -2856,6 +3035,26 @@ impl Server {
                     json!({ "reason": "wrong", "lines": lines }),
                 )
             }
+            Op::Correct(index, lines) => {
+                let line = |&(p, qty): &(usize, i64)| json!({ "product_id": self.products[p], "qty": qty });
+                let lines: Vec<Value> = lines.iter().map(line).collect();
+                let id = model.transfers[*index].id;
+                (
+                    format!("/transfers/{id}/correct"),
+                    json!({ "lines": lines, "note": "wrong" }),
+                )
+            }
+            Op::Prices(code, lines) => {
+                method = "PUT";
+                let body: serde_json::Map<String, Value> = lines
+                    .iter()
+                    .map(|&(level, price)| (level.to_string(), json!(price)))
+                    .collect();
+                (
+                    format!("/products/{}/prices", self.products[*code]),
+                    body.into(),
+                )
+            }
             Op::Loose(lines, debtor) => {
                 let customer = if *debtor {
                     self.customer
@@ -3115,7 +3314,28 @@ impl Server {
         }
     }
 
+    /// Every code's prices, and which of a packing code's are its own.
+    async fn check_prices(&self, model: &Model) {
+        for (p, id) in self.products.iter().enumerate() {
+            let shown = self.get(0, &format!("/products/{id}")).await;
+            let prices: serde_json::Map<String, Value> = (1..=3)
+                .filter_map(|level| {
+                    let price = model.list_price(p, level)?;
+                    Some((level.to_string(), price.into()))
+                })
+                .collect();
+            assert_eq!(shown["prices"], Value::from(prices), "prices: product {p}");
+            if model.links[p].is_some() {
+                let own: Vec<usize> = (1..=3)
+                    .filter(|level| model.own[p][level - 1].is_some())
+                    .collect();
+                assert_eq!(shown["own_prices"], json!(own), "own prices: product {p}");
+            }
+        }
+    }
+
     async fn check_all(&self, model: &Model) {
+        self.check_prices(model).await;
         for (p, id) in self.products.iter().enumerate() {
             for s in 0..SHOPS {
                 let shown = self.get(s, &format!("/products/{id}")).await;
@@ -3253,16 +3473,94 @@ impl Drop for Trace {
 /// What happened at least once: an operation or rule, and whether it was accepted.
 type Seen = BTreeSet<(&'static str, bool)>;
 
-async fn run(seed: u64, seen: &mut Seen) {
+/// A shop's purchase at one price, fully paid.
+fn bought(product: usize, qty: i64, price: i64) -> Op {
+    let item = Item {
+        product,
+        qty,
+        price: Some(price),
+        discount: None,
+        foc: false,
+        level: None,
+    };
+    Op::Purchase(Buying {
+        items: vec![item],
+        voucher: None,
+        freight: 0,
+        paid: None,
+    })
+}
+
+/// Fixed steps for what random ones reach too seldom, above all a correction upwards on goods
+/// still on the way, a count of exactly the added number, and a void that re-costs both.
+async fn script(seen: &mut Seen) {
     let server = Server::open().await;
-    let mut rng = Rng(seed);
+    let mut model = starting_model(2);
+    let mut rng = Rng(0);
+    let mut posted = Vec::new();
+    // Product 2 has one piece in a purchase unit.
+    let steps = [
+        (0, bought(2, 7, 97)),
+        (0, bought(2, 11, 10_007)),
+        (0, Op::Transfer(1, vec![(2, 7, None)])),
+        (0, Op::Correct(0, vec![(2, 10)])),
+        (1, Op::Count(0, vec![(2, 3)])),
+        (0, Op::VoidPurchase(0)),
+        (1, Op::Count(0, vec![(2, 10)])),
+        // Extra goods that never had a cost cannot be found, and a count that rises again
+        // after miscounted units were taken back.
+        (0, bought(2, 11, 101)),
+        (0, Op::Transfer(1, vec![(2, 5, None)])),
+        (1, Op::Count(1, vec![(2, 8), (4, 3)])),
+        (0, Op::Settle(1, vec![(4, 3, Fate::Found)])),
+        (0, Op::Settle(1, vec![(2, 3, Fate::Miscounted)])),
+        (1, Op::Count(1, vec![(2, 6)])),
+        (1, Op::Count(1, vec![(2, 9)])),
+    ];
+    let trace_seed = u64::MAX;
+    let mut trace = Trace {
+        seed: trace_seed,
+        step: 0,
+        doing: String::new(),
+    };
+    for (step, (shop, op)) in steps.into_iter().enumerate() {
+        (trace.step, trace.doing) = (step, format!("shop {shop} {op:?}"));
+        let key = format!("script-{step:05}");
+        perform(
+            &server,
+            &mut model,
+            &mut rng,
+            shop,
+            op,
+            key,
+            true,
+            &mut posted,
+            seen,
+        )
+        .await;
+        server.check_stock(&model);
+        server.check_profit(&model).await;
+    }
+    server.check_all(&model).await;
+}
+
+/// A run as the server is set up.
+fn starting_model(short_percent: usize) -> Model {
     let mut model = Model {
         strict: [false, false, true],
         takes_all: [false, true, false],
         uses_customer_prices: [true, true, false],
-        short_percent: rng.pick(&[2, 8, 35]),
+        short_percent,
         ..Model::default()
     };
+    model.own[0] = LIST_PRICES;
+    model
+}
+
+async fn run(seed: u64, seen: &mut Seen) {
+    let server = Server::open().await;
+    let mut rng = Rng(seed);
+    let mut model = starting_model(rng.pick(&[2, 8, 35]));
     let mut posted: Vec<(Call, Value)> = Vec::new();
     let mut trace = Trace {
         seed,
@@ -3296,131 +3594,169 @@ async fn run(seed: u64, seen: &mut Seen) {
             }
         } else {
             let (shop, op) = model.generate(&mut rng);
-            let call = server.call(&model, shop, &op, format!("key-{seed}-{step:05}"));
+            let key = format!("key-{seed}-{step:05}");
             trace.doing = format!("shop {shop} {op:?}");
-            let mut next = model.clone();
-            let expected = next.apply(shop, &op);
-            // Whether a preview minds what is paid is not said, so it is not sent.
-            let overpaid = |codes: &Vec<_>| codes.contains(&"paid_more_than_due");
-            if matches!(op, Op::Purchase(..))
-                && !expected.as_ref().is_err_and(overpaid)
-                && rng.chance(25)
-            {
-                let mut preview = call.clone();
-                preview.path = "/purchases/preview".into();
-                preview.body.as_object_mut().unwrap().remove("paid_cents");
-                let (status, body) = server.post(&preview).await;
-                match &expected {
-                    Ok(fields) => {
-                        assert_eq!(status, 200, "preview: model accepts, server says {body}");
-                        assert_subset(&fields["lines"], &body["lines"]);
-                    }
-                    Err(codes) => {
-                        let code = body["error"].as_str().unwrap_or_default();
-                        assert!(codes.contains(&code), "preview {codes:?}: {status} {body}");
-                    }
-                }
-                seen.insert(("preview", expected.is_ok()));
-                server.check_stock(&model);
-            }
-            let (status, body) = server.post(&call).await;
-            seen.insert((op.kind(), expected.is_ok()));
-            match expected {
-                Ok(fields) => {
-                    assert_eq!(status, 200, "model accepts, server says {body}");
-                    assert_subset(&fields, &body);
-                    model = next;
-                    server.learn_ids(&mut model, &op, &body).await;
-                    let touched = match &op {
-                        Op::Transfer(..) => model.transfers.last(),
-                        Op::Count(index, _) | Op::Settle(index, _) => model.transfers.get(*index),
-                        _ => None,
-                    };
-                    if let Some(transfer) = touched {
-                        server.check_transfer(transfer).await;
-                    }
-                    // Often enough to catch a false alarm, without slowing every seed.
-                    let rechecked = matches!(
-                        op,
-                        Op::VoidPurchase(_)
-                            | Op::Replace(..)
-                            | Op::Loose(..)
-                            | Op::Count(..)
-                            | Op::Settle(..)
-                            | Op::Link(..)
-                            | Op::Check(..)
-                    );
-                    if rechecked && seed % 2 == 1 {
-                        server.check_stock(&model);
-                        server.check_books();
-                    }
-                    seen.extend(model.noted.iter().map(|&name| (name, true)));
-                    if op.takes_key() {
-                        posted.push((call, body));
-                    }
-                }
-                Err(codes) => {
-                    let code = body["error"].as_str().unwrap_or_default();
-                    assert!(
-                        (400..500).contains(&status) && codes.contains(&code),
-                        "model refuses with {codes:?}, server says {status} {body}"
-                    );
-                    if let Op::VoidPurchase(index) = &op
-                        && code == "goods_already_used"
-                    {
-                        assert_eq!(status, 409);
-                        seen.insert(if model.purchases[*index].frozen {
-                            ("void refused after a link", true)
-                        } else {
-                            ("void refused with the switch off", true)
-                        });
-                    }
-                    seen.extend(codes.iter().map(|&code| (code, false)));
-                    if matches!(op, Op::VoidPayment(..)) && code == "already_voided" {
-                        seen.insert(("payment voided twice", false));
-                    }
-                    if matches!(op, Op::Receipt(..)) && code == "not_found" {
-                        seen.insert(("receipt refused in another shop", false));
-                    }
-                    if matches!(op, Op::Sale(..)) && code == "not_enough_stock" {
-                        seen.insert(("short sale in a strict shop", false));
-                    }
-                    if let Op::Settle(index, lines) = &op {
-                        let transfer = &model.transfers[*index];
-                        let held = |product| {
-                            let line = transfer.line_of(product);
-                            line.is_some_and(|i| transfer.lines[i].is_held())
-                        };
-                        if lines.iter().any(|l| l.2.is_for_missing() && held(l.0)) {
-                            seen.insert(("missing settled while the goods are held", false));
-                        }
-                    }
-                    if let Op::Settle(_, lines) = &op
-                        && codes.contains(&"not_enough_stock")
-                    {
-                        let lost =
-                            |f: &Fate| matches!(f, Fate::LostBySender | Fate::LostByReceiver);
-                        for (_, _, fate) in lines {
-                            if matches!(fate, Fate::AlsoSent) {
-                                seen.insert(("also sent beyond the sender's stock", false));
-                            }
-                            if lost(fate) {
-                                seen.insert(("loss refused below zero", false));
-                            }
-                        }
-                    }
-                    if matches!(op, Op::Settle(..)) && codes.contains(&"cost_unknown") {
-                        seen.insert(("found goods that never had a cost", false));
-                    }
-                    assert_eq!(server.post(&call).await, (status, body), "refused retry");
-                }
-            }
+            perform(
+                &server,
+                &mut model,
+                &mut rng,
+                shop,
+                op,
+                key,
+                seed % 2 == 1,
+                &mut posted,
+                seen,
+            )
+            .await;
         }
         server.check_stock(&model);
         server.check_payments(&model);
         server.check_profit(&model).await;
         if (step + 1) % FULL_CHECK_EVERY == 0 || step + 1 == STEPS {
             server.check_all(&model).await;
+        }
+    }
+}
+
+/// Posts one operation and holds the server's answer against the model's.
+#[allow(clippy::too_many_arguments)]
+async fn perform(
+    server: &Server,
+    model: &mut Model,
+    rng: &mut Rng,
+    shop: usize,
+    op: Op,
+    key: String,
+    recheck: bool,
+    posted: &mut Vec<(Call, Value)>,
+    seen: &mut Seen,
+) {
+    let call = server.call(model, shop, &op, key);
+    let mut next = model.clone();
+    let expected = next.apply(shop, &op);
+    // Whether a preview minds what is paid is not said, so it is not sent.
+    let overpaid = |codes: &Vec<_>| codes.contains(&"paid_more_than_due");
+    if matches!(op, Op::Purchase(..)) && !expected.as_ref().is_err_and(overpaid) && rng.chance(25) {
+        let mut preview = call.clone();
+        preview.path = "/purchases/preview".into();
+        preview.body.as_object_mut().unwrap().remove("paid_cents");
+        let (status, body) = server.post(&preview).await;
+        match &expected {
+            Ok(fields) => {
+                assert_eq!(status, 200, "preview: model accepts, server says {body}");
+                assert_subset(&fields["lines"], &body["lines"]);
+            }
+            Err(codes) => {
+                let code = body["error"].as_str().unwrap_or_default();
+                assert!(codes.contains(&code), "preview {codes:?}: {status} {body}");
+            }
+        }
+        seen.insert(("preview", expected.is_ok()));
+        server.check_stock(model);
+    }
+    let (status, body) = server.post(&call).await;
+    seen.insert((op.kind(), expected.is_ok()));
+    match expected {
+        Ok(fields) => {
+            assert_eq!(status, 200, "model accepts, server says {body}");
+            assert_subset(&fields, &body);
+            *model = next;
+            server.learn_ids(model, &op, &body).await;
+            let touched = match &op {
+                Op::Transfer(..) => model.transfers.last(),
+                Op::Count(index, _) | Op::Settle(index, _) | Op::Correct(index, _) => {
+                    model.transfers.get(*index)
+                }
+                _ => None,
+            };
+            if let Some(transfer) = touched {
+                server.check_transfer(transfer).await;
+            }
+            // Often enough to catch a false alarm, without slowing every seed.
+            let rechecked = matches!(
+                op,
+                Op::VoidPurchase(_)
+                    | Op::Replace(..)
+                    | Op::Loose(..)
+                    | Op::Count(..)
+                    | Op::Settle(..)
+                    | Op::Correct(..)
+                    | Op::Link(..)
+                    | Op::Check(..)
+            );
+            if rechecked && recheck {
+                server.check_stock(model);
+                server.check_books();
+            }
+            if matches!(op, Op::Link(..) | Op::Prices(..)) {
+                server.check_prices(model).await;
+            }
+            seen.extend(model.noted.iter().map(|&name| (name, true)));
+            if op.takes_key() {
+                posted.push((call, body));
+            }
+        }
+        Err(codes) => {
+            let code = body["error"].as_str().unwrap_or_default();
+            assert!(
+                (400..500).contains(&status) && codes.contains(&code),
+                "model refuses with {codes:?}, server says {status} {body}"
+            );
+            if let Op::VoidPurchase(index) = &op
+                && code == "goods_already_used"
+            {
+                assert_eq!(status, 409);
+                seen.insert(if model.purchases[*index].frozen {
+                    ("void refused after a link", true)
+                } else {
+                    ("void refused with the switch off", true)
+                });
+            }
+            seen.extend(codes.iter().map(|&code| (code, false)));
+            if matches!(op, Op::VoidPayment(..)) && code == "already_voided" {
+                seen.insert(("payment voided twice", false));
+            }
+            if matches!(op, Op::Receipt(..)) && code == "not_found" {
+                seen.insert(("receipt refused in another shop", false));
+            }
+            if matches!(op, Op::Sale(..)) && code == "not_enough_stock" {
+                seen.insert(("short sale in a strict shop", false));
+            }
+            if let Op::Settle(index, lines) = &op {
+                let transfer = &model.transfers[*index];
+                let over = |product| {
+                    let line = transfer.line_of(product);
+                    line.is_some_and(|i| transfer.lines[i].extra() > 0)
+                };
+                if lines.iter().any(|l| l.2.is_for_missing() && over(l.0)) {
+                    seen.insert(("missing settled while something is extra", false));
+                }
+            }
+            if let Op::Settle(_, lines) = &op
+                && codes.contains(&"not_enough_stock")
+            {
+                let lost = |f: &Fate| matches!(f, Fate::LostBySender | Fate::LostByReceiver);
+                for (_, _, fate) in lines {
+                    if matches!(fate, Fate::AlsoSent) {
+                        seen.insert(("also sent beyond the sender's stock", false));
+                    }
+                    if lost(fate) {
+                        seen.insert(("loss refused below zero", false));
+                    }
+                }
+            }
+            if matches!(op, Op::Settle(..)) && codes.contains(&"cost_unknown") {
+                seen.insert(("found goods that never had a cost", false));
+            }
+            if matches!(op, Op::Correct(..)) {
+                if code == "already_received" {
+                    seen.insert(("correction below what arrived", false));
+                }
+                if code == "not_enough_stock" {
+                    seen.insert(("correction beyond the sender's stock", false));
+                }
+            }
+            assert_eq!(server.post(&call).await, (status, body), "refused retry");
         }
     }
 }
@@ -3457,7 +3793,12 @@ fn the_server_agrees_with_the_reference_model() {
         start.parse().unwrap()..end.parse().unwrap()
     });
     let seeds: Vec<u64> = SEEDS.into_iter().chain(extra).collect();
-    let seen = run_all(&seeds);
+    let mut seen = run_all(&seeds);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(script(&mut seen));
     let both = [
         "sale",
         "receipt",
@@ -3478,6 +3819,7 @@ fn the_server_agrees_with_the_reference_model() {
         "supplier payment",
         "void payment",
         "broken check",
+        "correction",
     ];
     let refusals = [
         "reused key",
@@ -3499,7 +3841,9 @@ fn the_server_agrees_with_the_reference_model() {
         "more_than_the_difference",
         "also sent beyond the sender's stock",
         "found goods that never had a cost",
-        "missing settled while the goods are held",
+        "missing settled while something is extra",
+        "correction below what arrived",
+        "correction beyond the sender's stock",
         "discount_too_large",
         "price_missing",
         "unit_price_required",
@@ -3549,10 +3893,16 @@ fn the_server_agrees_with_the_reference_model() {
         "loss borne by the receiver",
         "extra goods also sent",
         "extra goods miscounted",
-        "count too high holds the goods",
-        "hold ended by a lower recount",
-        "hold ended by settling the extra",
-        "a partial settlement leaves the goods held",
+        "count above what was sent with goods on the way",
+        "extra ended by a lower recount",
+        "a partial settlement leaves something extra",
+        "correction upwards resolving an extra",
+        "correction upwards on goods still on the way",
+        "count of exactly what a correction added",
+        "correction downwards after a short count",
+        "correction downwards before counting",
+        "new product added by a correction",
+        "void with a cost correction after a corrected transfer",
         "transfer counted again",
         "recount below the miscounted settlement",
         "higher recount after miscounted units were taken back",
@@ -3577,7 +3927,10 @@ fn the_server_agrees_with_the_reference_model() {
         "purchase lines merged",
         "pack and piece bought together",
         "pack sold",
-        "pack sold at the list price",
+        "pack sold at its own price",
+        "pack sold at the price that follows",
+        "packing code given its own price",
+        "packing code's own price removed",
         "pack bought",
         "pack returned",
         "pack returned without its sale",

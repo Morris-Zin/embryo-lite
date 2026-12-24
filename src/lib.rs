@@ -121,6 +121,7 @@ fn masters() -> Router<App> {
         .route("/transfers", get(transfers::list).post(transfers::create))
         .route("/transfers/{id}", get(transfers::show))
         .route("/transfers/{id}/count", post(transfers::count))
+        .route("/transfers/{id}/correct", post(transfers::correct))
         .route("/transfers/{id}/settle", post(transfers::settle))
 }
 
