@@ -14,7 +14,8 @@ concurrency:
 
 jobs:
   # Everything runs on every change. It is split over machines so that nobody waits for the
-  # sum of it. A new test file lands in `main` by itself.
+  # sum of it. A new test file lands in `main` by itself. The other parts share out what is
+  # left so that all take about as long: the connection cuts are 1/2, 2/4 and 4/4.
   test:
     name: ${{ matrix.part }}
     runs-on: ubuntu-latest
@@ -25,15 +26,19 @@ jobs:
         include:
           - part: main
             run: cargo test --locked -- --exact --skip the_server_agrees_with_the_reference_model
-          - part: model and a killed database
-            run: cargo test --locked --test model --test crash -- --include-ignored
-          - part: broken connections
-            run: cargo test --locked --test faults -- --ignored
+          - part: model
+            run: cargo test --locked --test model
+          - part: lints, broken connections and a killed database
+            cuts: 1/2
+            lints: true
+            run: cargo test --locked --no-fail-fast --test faults --test crash -- --ignored
           - part: overlaps, first half
-            run: cargo test --locked --test overlap -- --ignored
+            cuts: 2/4
+            run: cargo test --locked --no-fail-fast --test overlap --test faults -- --ignored
           - part: overlaps, second half
             half: 40
-            run: cargo test --locked --test overlap -- --ignored
+            cuts: 4/4
+            run: cargo test --locked --no-fail-fast --test overlap --test faults -- --ignored
     services:
       postgres:
         image: postgres:18
@@ -45,6 +50,7 @@ jobs:
           --health-cmd "pg_isready -U embryo" --health-interval 2s --health-timeout 5s --health-retries 30
     env:
       EMBRYO_TEST_DB: postgresql://embryo@localhost/postgres
+      FAULTS_PART: ${{ matrix.cuts || '1/1' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -53,9 +59,9 @@ jobs:
       # Thousands of databases are made and dropped. The test that kills PostgreSQL starts one
       # of its own, which does wait for the disk.
       - run: psql -h localhost -U embryo postgres -c 'ALTER SYSTEM SET fsync = off' -c 'SELECT pg_reload_conf()'
-      - if: matrix.part == 'main'
+      - if: matrix.lints
         run: cargo fmt --check
-      - if: matrix.part == 'main'
+      - if: matrix.lints
         run: cargo clippy --all-targets --locked -- -D warnings
       # Another fortieth of the overlaps each time, in two halves: of 80 parts, one and the
       # one that is 40 further. The log says which.

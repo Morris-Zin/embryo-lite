@@ -1696,6 +1696,18 @@ pub async fn until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// All of them, or with `OVERLAP_PART=2/5` every fifth one from the second on, to spread them
+/// over machines. `name` is that of the variable.
+pub fn share<T>(all: Vec<T>, name: &str) -> Vec<T> {
+    let Ok(part) = std::env::var(name) else {
+        return all;
+    };
+    let (this, parts) = part.split_once('/').unwrap();
+    let (this, parts): (usize, usize) = (this.parse().unwrap(), parts.parse().unwrap());
+    assert!((1..=parts).contains(&this), "{name}={part}");
+    all.into_iter().skip(this - 1).step_by(parts).collect()
+}
+
 /// How many copies of the shops are tried side by side. Each one mostly waits, so that is
 /// more than there are cores.
 pub fn at_a_time() -> usize {

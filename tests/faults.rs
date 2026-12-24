@@ -4,7 +4,6 @@
 
 mod common;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -92,7 +91,7 @@ fn cut_everywhere(world: &World, ask: &Ask) -> usize {
 #[ignore = "takes long: cargo test --test faults -- --ignored"]
 async fn a_broken_connection_never_loses_doubles_or_halves_a_voucher() {
     let world = World::open().await;
-    let changes = Arc::new(world.changes());
+    let changes = common::lab::share(world.changes(), "FAULTS_PART");
     world.close();
     let (next, cuts) = (AtomicUsize::new(0), AtomicUsize::new(0));
     std::thread::scope(|scope| {
