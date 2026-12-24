@@ -4539,6 +4539,8 @@ async fn a_sale_is_paid_in_parts_by_different_methods() {
     let off = json!({ "name": "Cash", "active": false });
     t.refused("PUT", &path, &t.owner, off, "cash_is_always_there")
         .await;
+    let renamed = json!({ "name": "Notes and coins", "active": true });
+    t.ok("PUT", &path, &t.owner, renamed).await;
     assert_adds_up(&t);
 }
 
