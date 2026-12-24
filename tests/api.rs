@@ -4173,7 +4173,18 @@ async fn staff_count_the_drawer_without_learning_what_it_should_hold() {
         35_000 + 10_000 - 10_000 - 9_000 - 5_000
     );
 
-    let accept = json!({ "shop_id": t.retail, "date": seen["date"], "reason": "Found in the bag" });
+    let accept = json!({ "shop_id": t.retail, "date": seen["date"], "reason": "Found in the bag",
+                         "count_id": seen["counts"][1]["id"], "expected_cents": right });
+    let mut unseen = accept.clone();
+    unseen["count_id"] = seen["counts"][0]["id"].clone();
+    t.refused(
+        "POST",
+        "/cash-counts/accept",
+        &t.owner,
+        unseen,
+        "day_changed",
+    )
+    .await;
     t.refused(
         "POST",
         "/cash-counts/accept",
@@ -4215,7 +4226,7 @@ async fn staff_count_the_drawer_without_learning_what_it_should_hold() {
         "/cash-counts/accept",
         &t.owner,
         accept,
-        "count_first",
+        "day_changed",
     )
     .await;
     let again = t
@@ -4335,4 +4346,138 @@ async fn a_corrected_purchase_keeps_the_day_its_transport_was_paid() {
     );
     assert_eq!(days.len(), 1, "{days:?}");
     assert_eq!(days[0].1, 5_400);
+}
+
+#[tokio::test]
+async fn changing_the_days_cash_does_not_let_staff_guess_what_the_drawer_holds() {
+    let t = Shops::open().await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    let owner = t.login("owner", "owner-password", Some(t.retail)).await;
+    let change = json!({ "direction": "in", "amount_cents": 100_000 });
+    t.ok("POST", "/cash-moves", &owner, change).await;
+    let count = |amount: i64| json!({ "counted_cents": amount });
+    let mut day = Value::Null;
+    for tries in [[50_000, 75_000], [60_000, 65_000]] {
+        for amount in tries {
+            day = t.ok("POST", "/cash-counts", &staff, count(amount)).await;
+        }
+        assert_eq!(day["status"], "for_owner");
+        let tea = json!({ "category": "Tea", "amount_cents": 1 });
+        t.ok("POST", "/expenses", &staff, tea).await;
+    }
+    t.refused(
+        "POST",
+        "/cash-counts",
+        &staff,
+        count(80_000),
+        "waiting_for_owner",
+    )
+    .await;
+
+    // The owner's own count is not a hint either, also not for someone who sends it again.
+    let key = "the-owners-count";
+    let counted = t
+        .send("POST", "/cash-counts", &owner, key, count(99_998))
+        .await
+        .1;
+    assert_eq!(counted["status"], "closed");
+    assert_eq!(counted["counts"][4]["difference_cents"], 0);
+    let copied = t
+        .send("POST", "/cash-counts", &staff, key, count(99_998))
+        .await
+        .1;
+    assert_eq!(copied["status"], "closed");
+    assert!(!copied.to_string().contains("99998"), "{copied}");
+    assert!(!copied.to_string().contains("expected_cents"), "{copied}");
+    assert_eq!(copied["counts"][4]["result"], Value::Null);
+}
+
+#[tokio::test]
+async fn new_change_in_the_drawer_counts_from_today() {
+    let t = Shops::open().await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    let open_with = async |amount: i64| {
+        let mut settings = t.ok("GET", "/shops", &t.owner, Value::Null).await[0].take();
+        settings.as_object_mut().unwrap().remove("id");
+        settings["opening_cash_cents"] = json!(amount);
+        let shop = format!("/shops/{}", t.retail);
+        t.ok("PUT", &shop, &t.owner, settings).await;
+    };
+    open_with(20_000).await;
+    let body = json!({ "counted_cents": 20_000 });
+    let day = t.ok("POST", "/cash-counts", &staff, body.clone()).await;
+    assert_eq!(day["status"], "closed");
+    t.sql("UPDATE cash_counts SET business_date = business_date - 1");
+    let mut yesterday = body.clone();
+    yesterday["date"] = json!(
+        t.db.query("SELECT business_date::TEXT FROM cash_counts", |row| row
+            .get::<_, String>(
+            0
+        ))[0]
+    );
+    t.ok("POST", "/cash-counts", &staff, body).await;
+    open_with(50_000).await;
+    let days = t
+        .ok("GET", "/cash-days?from=2000-01-01", &t.owner, Value::Null)
+        .await;
+    assert_eq!(days[0]["status"], "changed");
+    assert_eq!(days[0]["expected_cents"], 50_000);
+    assert_eq!(days[1]["status"], "closed");
+    assert_eq!(days[1]["expected_cents"], 20_000);
+    // Yesterday can be counted although staff see only today's vouchers.
+    t.refused("POST", "/cash-counts", &staff, yesterday, "already_closed")
+        .await;
+}
+
+#[tokio::test]
+async fn a_corrected_purchase_also_corrects_how_it_was_paid() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 10_000 })).await;
+    let supplier = t.party("suppliers", "09222222").await;
+    let buyer = t.staff("a", &[t.retail], false).await;
+    let wallet = json!({ "name": "Wallet" });
+    let wallet = t.ok("POST", "/payment-methods", &t.owner, wallet).await["id"].clone();
+    let bought = |price: i64, replaces: Value, method: Value| {
+        json!({ "supplier_id": supplier, "replaces_id": replaces, "reason": "Mistake",
+                "method_id": method,
+                "lines": [{ "product_id": pen, "qty": 1, "unit_price_cents": price }] })
+    };
+    let paid = async || {
+        let day = format!("/cash-day?shop_id={}", t.retail);
+        let day = t.ok("GET", &day, &t.owner, Value::Null).await;
+        let of = |method: usize| day["methods"][method]["paid_to_suppliers_cents"].clone();
+        (of(0), of(1))
+    };
+    let first = bought(5_000, Value::Null, Value::Null);
+    let first = t.ok("POST", "/purchases", &buyer, first).await["id"].clone();
+    assert_eq!(paid().await, (json!(5_000), json!(0)));
+    let unknown = bought(5_000, first.clone(), json!(999));
+    t.refused("POST", "/purchases", &buyer, unknown, "unknown_reference")
+        .await;
+    let second = bought(5_000, first, wallet);
+    let second = t.ok("POST", "/purchases", &buyer, second).await["id"].clone();
+    assert_eq!(paid().await, (json!(0), json!(5_000)));
+    // More to pay, and nothing said about how: like before.
+    let third = bought(6_000, second, Value::Null);
+    t.ok("POST", "/purchases", &buyer, third).await;
+    assert_eq!(paid().await, (json!(0), json!(6_000)));
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn transport_paid_long_ago_is_the_owners_to_undo() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 10_000 })).await;
+    let supplier = t.party("suppliers", "09222222").await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    let bought = json!({ "supplier_id": supplier, "freight_cents": 900, "paid_cents": 0,
+                         "lines": [{ "product_id": pen, "qty": 1, "unit_price_cents": 5_000 }] });
+    let bought = t.ok("POST", "/purchases", &staff, bought).await["id"].clone();
+    t.sql("UPDATE purchases SET freight_date = freight_date - 30");
+    t.trust("a", t.retail, &["fix_recent_vouchers"]).await;
+    let void = format!("/purchases/{bought}/void");
+    let reason = json!({ "reason": "Wrong" });
+    t.refused("POST", &void, &staff, reason.clone(), "too_late")
+        .await;
+    t.ok("POST", &void, &t.owner, reason).await;
 }

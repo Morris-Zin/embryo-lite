@@ -25,6 +25,9 @@ use crate::vouchers::{next_number, parse, post_once};
 /// How often staff may count a day before the owner has to look at it. With more tries they
 /// could find out what the drawer should hold.
 const TRIES: i64 = 2;
+/// How many wrong counts a day can have in all. A voucher that changes the day's cash gives
+/// new tries, and staff can enter one whenever they like.
+const WRONG_COUNTS: i64 = 4;
 
 /// The way money was paid: the one that was named, or cash. For use inside a statement.
 /// Gives nothing, which a statement then refuses, for one that is unknown or switched off.
@@ -226,7 +229,8 @@ pub async fn cash_moves(
                  LEFT JOIN shops f ON f.id = v.from_shop_id LEFT JOIN shops t ON t.id = v.to_shop_id
                  WHERE (v.from_shop_id = $1 OR v.to_shop_id = $1)
                    AND v.business_date BETWEEN $2 AND $3 AND v.id < $4
-                   AND ($5::BIGINT IS NULL OR v.user_id = $5 OR v.to_shop_id = $1)
+                   AND ($5::BIGINT IS NULL OR v.user_id = $5
+                        OR (v.to_shop_id = $1 AND v.from_shop_id IS NOT NULL))
                  ORDER BY v.id DESC LIMIT 100",
                 params![shop, from, to, filter.before_id.unwrap_or(i64::MAX), own],
                 object,
@@ -238,7 +242,7 @@ pub async fn cash_moves(
 
 /// What the drawer should have gained in one day: every cash voucher of that day, whatever
 /// day the sale it belongs to was. The change it was opened with comes on top.
-fn expected(db: &Connection, shop: i64, date: &str) -> ApiResult<i64> {
+fn gained(db: &Connection, shop: i64, date: &str) -> ApiResult<i64> {
     Ok(db.query_one(
         "SELECT COALESCE(SUM(m.amount_cents), 0) FROM money_moves m
          JOIN payment_methods p ON p.id = m.method_id
@@ -250,84 +254,100 @@ fn expected(db: &Connection, shop: i64, date: &str) -> ApiResult<i64> {
 
 /// One time that somebody counted.
 struct Count {
+    id: i64,
     counted: i64,
-    /// Without the change that was there in the morning.
     expected: i64,
     opening: i64,
     allowed: i64,
-    accepted: bool,
+    /// What the drawer should have held when the owner accepted this count.
+    accepted: Option<i64>,
 }
 
 impl Count {
     fn difference(&self) -> i64 {
-        self.counted - self.opening - self.expected
+        self.counted - self.expected
     }
 
     fn result(&self) -> &'static str {
         match self.difference() {
-            _ if self.difference().abs() <= self.allowed => "match",
+            _ if self.difference().abs() <= self.allowed => MATCH,
             0.. => "over",
             _ => "short",
         }
     }
 }
 
+const MATCH: &str = "match";
+
 /// A shop's day with every count so far, the newest last.
 struct Day {
-    expected: i64,
-    /// The change that is always in this drawer.
+    /// The change that was in the drawer in the morning.
     opening: i64,
+    /// With that change.
+    expected: i64,
     counts: Vec<Count>,
 }
 
 impl Day {
     fn load(db: &Connection, shop: i64, date: &str) -> ApiResult<Self> {
         let counts = db.query(
-            "SELECT counted_cents, expected_cents, opening_cents, allowed_cents, accepted_by IS NOT NULL
+            "SELECT id, counted_cents, expected_cents, opening_cents, allowed_cents, accepted_cents
              FROM cash_counts WHERE shop_id = $1 AND business_date = $2 ORDER BY id",
             params![shop, date],
             |row| {
                 Ok(Count {
-                    counted: row.get(0)?,
-                    expected: row.get(1)?,
-                    opening: row.get(2)?,
-                    allowed: row.get(3)?,
-                    accepted: row.get(4)?,
+                    id: row.get(0)?,
+                    counted: row.get(1)?,
+                    expected: row.get(2)?,
+                    opening: row.get(3)?,
+                    allowed: row.get(4)?,
+                    accepted: row.get(5)?,
                 })
             },
         )?;
-        Ok(Self {
-            expected: expected(db, shop, date)?,
-            opening: db
+        // A new setting is for today. Days that were counted before keep what they had.
+        let past = date < clock::text(clock::today()).as_str();
+        let opening = match counts.last() {
+            Some(last) if past => last.opening,
+            _ => db
                 .query_opt(
                     "SELECT opening_cash_cents FROM shops WHERE id = $1",
                     [shop],
                     |row| row.get(0),
                 )?
                 .ok_or_else(ApiError::not_found)?,
+        };
+        Ok(Self {
+            opening,
+            expected: opening + gained(db, shop, date)?,
             counts,
         })
     }
 
-    /// Counts made since the day's cash last changed.
-    fn tries(&self) -> i64 {
+    /// How often staff may still count.
+    fn tries_left(&self) -> i64 {
         let newest_first = self.counts.iter().rev();
-        newest_first
+        let since_change = newest_first
             .take_while(|count| count.expected == self.expected)
-            .count() as i64
+            .count() as i64;
+        let wrong = self.counts.iter().filter(|count| count.result() != MATCH);
+        (TRIES - since_change)
+            .min(WRONG_COUNTS - wrong.count() as i64)
+            .max(0)
     }
 
     fn status(&self) -> &'static str {
         let Some(last) = self.counts.last() else {
             return "open";
         };
-        if last.expected != self.expected {
-            return "changed";
+        let same = last.expected == self.expected;
+        if last.accepted == Some(self.expected) || (same && last.result() == MATCH) {
+            return "closed";
         }
-        match (last.accepted || last.result() == "match", self.tries()) {
-            (true, _) => "closed",
-            (false, TRIES..) => "for_owner",
-            (false, _) => "count_again",
+        match self.tries_left() {
+            0 => "for_owner",
+            _ if same => "count_again",
+            _ => "changed",
         }
     }
 }
@@ -346,7 +366,8 @@ struct NewCount {
     date: Option<String>,
 }
 
-/// Any day that has come and that this person can still look at.
+/// Any day that has come and that this person can still look at. Yesterday always is, because
+/// a drawer may be counted after midnight.
 fn countable(
     db: &Connection,
     session: &Session,
@@ -355,7 +376,8 @@ fn countable(
 ) -> ApiResult<String> {
     let today = clock::text(clock::today());
     let date = checked_date(date, today.clone())?;
-    if date > today || date < session.earliest_visible(db, shop)? {
+    let earliest = session.earliest_visible(db, shop)?;
+    if date > today || date < earliest.min(clock::window_start(2)) {
         return Err(ApiError::invalid("invalid_date"));
     }
     Ok(date)
@@ -370,45 +392,73 @@ pub async fn count(
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let input: NewCount = parse(&body)?;
-    post_once(&app, session, &headers, "cash-count", body, move |db, session| {
-        session.require(Right::CloseDay)?;
-        lock::keep_links(db)?;
-        let shop = session.shop()?;
-        // One count of a shop at a time, or two people would have twice the tries.
-        lock::row(db, "shops", shop)?;
-        let date = countable(db, session, shop, input.date.as_deref())?;
-        let day = Day::load(db, shop, &date)?;
-        match day.status() {
-            "closed" => return Err(ApiError::conflict("already_closed")),
-            "for_owner" if !session.is_owner() => {
-                return Err(ApiError::conflict("waiting_for_owner"));
+    let reader = session.clone();
+    let saved = post_once(
+        &app,
+        session,
+        &headers,
+        "cash-count",
+        body,
+        move |db, session| {
+            session.require(Right::CloseDay)?;
+            lock::keep_links(db)?;
+            let shop = session.shop()?;
+            // One count of a shop at a time, or two people would have twice the tries.
+            lock::row(db, "shops", shop)?;
+            let date = countable(db, session, shop, input.date.as_deref())?;
+            let day = Day::load(db, shop, &date)?;
+            match day.status() {
+                "closed" => return Err(ApiError::conflict("already_closed")),
+                "for_owner" if !session.is_owner() => {
+                    return Err(ApiError::conflict("waiting_for_owner"));
+                }
+                _ => {}
             }
-            _ => {}
-        }
-        db.execute(
-            "INSERT INTO cash_counts (shop_id, business_date, counted_cents, expected_cents,
+            db.execute(
+                "INSERT INTO cash_counts (shop_id, business_date, counted_cents, expected_cents,
                                       opening_cents, allowed_cents, user_id, created_at)
-             SELECT id, $2, $3, $4, opening_cash_cents, cash_difference_cents, $5, $6 FROM shops WHERE id = $1",
-            params![
-                shop,
-                date,
-                money::check_cents(input.counted_cents)?,
-                day.expected,
-                session.user_id,
-                clock::now()
-            ],
-        )?;
-        show(db, session, shop, &date)
-    })
-    .await
+             SELECT id, $2, $3, $4, $5, cash_difference_cents, $6, $7 FROM shops WHERE id = $1",
+                params![
+                    shop,
+                    date,
+                    money::check_cents(input.counted_cents)?,
+                    day.expected,
+                    day.opening,
+                    session.user_id,
+                    clock::now()
+                ],
+            )?;
+            Ok(json!({ "shop_id": shop, "date": date }))
+        },
+    )
+    .await?;
+    shown_to(&app, reader, saved.0).await
+}
+
+/// The day of a count that was just saved. It is not saved with the count, because whoever
+/// sends the same count again may be allowed to see less.
+async fn shown_to(app: &App, session: Session, saved: Value) -> ApiResult<Json<Value>> {
+    let place: Accepted = parse(&saved)?;
+    app.db
+        .read(move |db| show(db, &session, place.shop_id, &place.date).map(Json))
+        .await
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Accepted {
+struct NewAcceptance {
     shop_id: i64,
     date: String,
     reason: String,
+    /// The count that the owner looked at, and what the drawer should have held then.
+    count_id: i64,
+    expected_cents: i64,
+}
+
+#[derive(Deserialize)]
+struct Accepted {
+    shop_id: i64,
+    date: String,
 }
 
 /// The owner closes a day although its last count was wrong.
@@ -419,25 +469,40 @@ pub async fn accept(
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     session.require_owner()?;
-    let input: Accepted = parse(&body)?;
+    let input: NewAcceptance = parse(&body)?;
     let reason = required(&input.reason, "reason_required")?;
-    post_once(&app, session, &headers, "cash-accept", body, move |db, session| {
-        lock::row(db, "shops", input.shop_id)?;
-        let date = countable(db, session, input.shop_id, Some(&input.date))?;
-        match Day::load(db, input.shop_id, &date)?.status() {
-            "count_again" | "for_owner" => {}
-            "closed" => return Err(ApiError::conflict("already_closed")),
-            // The owner would accept a difference that nobody has seen.
-            _ => return Err(ApiError::conflict("count_first")),
-        }
-        db.execute(
-            "UPDATE cash_counts SET accepted_by = $3, accepted_reason = $4, accepted_at = $5
-             WHERE id = (SELECT MAX(id) FROM cash_counts WHERE shop_id = $1 AND business_date = $2)",
-            params![input.shop_id, date, session.user_id, reason, clock::now()],
-        )?;
-        show(db, session, input.shop_id, &date)
-    })
-    .await
+    let reader = session.clone();
+    let saved = post_once(
+        &app,
+        session,
+        &headers,
+        "cash-accept",
+        body,
+        move |db, session| {
+            lock::row(db, "shops", input.shop_id)?;
+            let date = countable(db, session, input.shop_id, Some(&input.date))?;
+            let day = Day::load(db, input.shop_id, &date)?;
+            let Some(last) = day.counts.last() else {
+                return Err(ApiError::conflict("count_first"));
+            };
+            if day.status() == "closed" {
+                return Err(ApiError::conflict("already_closed"));
+            }
+            if (last.id, day.expected) != (input.count_id, input.expected_cents) {
+                // The owner would accept a difference that they have not seen.
+                return Err(ApiError::conflict("day_changed"));
+            }
+            db.execute(
+                "UPDATE cash_counts SET accepted_by = $2, accepted_reason = $3, accepted_at = $4,
+                    accepted_cents = $5
+             WHERE id = $1",
+                params![last.id, session.user_id, reason, clock::now(), day.expected],
+            )?;
+            Ok(json!({ "shop_id": input.shop_id, "date": date }))
+        },
+    )
+    .await?;
+    shown_to(&app, reader, saved.0).await
 }
 
 pub async fn day(
@@ -459,7 +524,7 @@ pub async fn day(
 fn show(db: &Connection, session: &Session, shop: i64, date: &str) -> ApiResult<Value> {
     let day = Day::load(db, shop, date)?;
     let mut counts: Vec<Value> = db.query(
-        "SELECT c.counted_cents, u.username AS counted_by, c.created_at, a.username AS accepted_by,
+        "SELECT c.id, c.counted_cents, u.role = 'owner' AS by_owner, u.username AS counted_by, c.created_at, a.username AS accepted_by,
                 c.accepted_reason, c.accepted_at
          FROM cash_counts c JOIN users u ON u.id = c.user_id LEFT JOIN users a ON a.id = c.accepted_by
          WHERE c.shop_id = $1 AND c.business_date = $2 ORDER BY c.id",
@@ -468,20 +533,28 @@ fn show(db: &Connection, session: &Session, shop: i64, date: &str) -> ApiResult<
     )?;
     for (row, count) in counts.iter_mut().zip(&day.counts) {
         row["result"] = json!(count.result());
+        let by_owner = row["by_owner"] == true;
         if session.is_owner() {
-            row["expected_cents"] = json!(count.opening + count.expected);
+            row["expected_cents"] = json!(count.expected);
             row["difference_cents"] = json!(count.difference());
+        } else {
+            // The owner counts knowing what is right, and may write it in the reason.
+            row["accepted_reason"] = Value::Null;
+            if by_owner {
+                row["counted_cents"] = Value::Null;
+                row["result"] = Value::Null;
+            }
         }
     }
     let mut shown = json!({
         "shop_id": shop,
         "date": date,
         "status": day.status(),
-        "tries_left": (TRIES - day.tries()).max(0),
+        "tries_left": day.tries_left(),
         "counts": counts,
     });
     if session.is_owner() {
-        shown["expected_cents"] = json!(day.opening + day.expected);
+        shown["expected_cents"] = json!(day.expected);
         shown["methods"] = json!(by_method(db, shop, date)?);
     }
     Ok(shown)
@@ -523,7 +596,8 @@ pub async fn days(
             let to = checked_date(filter.to.as_deref(), today)?;
             let places: Vec<(i64, String, String)> = db.query(
                 "SELECT s.id, s.name, d.business_date FROM shops s
-                 JOIN (SELECT shop_id, business_date FROM day_totals WHERE business_date BETWEEN $2 AND $3
+                 JOIN (SELECT shop_id, business_date FROM day_totals
+                             WHERE business_date BETWEEN $2 AND $3 AND (vouchers > 0 OR returns_cents > 0)
                        UNION SELECT shop_id, business_date FROM money_moves
                              WHERE business_date BETWEEN $2 AND $3
                        UNION SELECT shop_id, business_date FROM cash_counts
@@ -542,9 +616,9 @@ pub async fn days(
                     "shop": name,
                     "date": date,
                     "status": day.status(),
-                    "expected_cents": day.opening + day.expected,
+                    "expected_cents": day.expected,
                     "counted_cents": last.map(|count| count.counted),
-                    "difference_cents": last.map(|count| count.counted - count.opening - day.expected),
+                    "difference_cents": last.map(|count| count.counted - day.expected),
                 }));
             }
             Ok(Json(json!(rows)))

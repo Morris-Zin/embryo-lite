@@ -89,12 +89,43 @@ struct CashMove {
     voided: bool,
 }
 
-/// One count of a drawer, and what it should have held at that moment.
+/// One count of a drawer, what it should have held at that moment, and the difference that was
+/// allowed then.
 #[derive(Clone)]
 struct Tally {
+    id: i64,
     counted: i64,
     expected: i64,
+    allowed: i64,
+    by_owner: bool,
+    /// The owner has accepted it.
     accepted: bool,
+}
+
+impl Tally {
+    fn matches(&self) -> bool {
+        (self.counted - self.expected).abs() <= self.allowed
+    }
+}
+
+/// What the owner sends to accept a day: what is there now, or something out of date.
+#[derive(Clone, Copy, Debug)]
+enum Seeing {
+    Now,
+    OlderCount,
+    OtherAmount,
+}
+
+/// Money taken for a sale, which can be voided.
+#[derive(Clone)]
+struct Receipt {
+    id: i64,
+    /// The shop that took the money.
+    shop: usize,
+    sale: usize,
+    amount: i64,
+    method: usize,
+    voided: bool,
 }
 
 struct Rng(u64);
@@ -787,7 +818,11 @@ enum Op {
     /// Whether staff count, and what they type.
     Drawer(bool, i64),
     /// The owner accepts today's last count.
-    Accept,
+    Accept(Seeing),
+    /// Receipt index.
+    VoidReceipt(usize),
+    /// The shop's opening cash and allowed difference. One that is left out stays.
+    CashAmounts(Option<i64>, Option<i64>),
     /// Product, quantity change, unit cost, and whether it is a count.
     Adjust(usize, i64, i64, bool),
     /// Receiving shop and lines of (product, quantity, requested quantity).
@@ -834,7 +869,9 @@ impl Op {
             Op::Move(..) => "cash move",
             Op::VoidMove(_) => "void cash move",
             Op::Drawer(..) => "drawer count",
-            Op::Accept => "accept",
+            Op::Accept(_) => "accept",
+            Op::VoidReceipt(_) => "void receipt",
+            Op::CashAmounts(..) => "cash amounts",
             Op::VoidExpense(_) => "void expense",
             Op::Adjust(.., true) => "count",
             Op::Adjust(.., false) => "opening",
@@ -852,7 +889,11 @@ impl Op {
     fn takes_key(&self) -> bool {
         !matches!(
             self,
-            Op::Link(..) | Op::Switch(..) | Op::CustomerPrice(_) | Op::Prices(..)
+            Op::Link(..)
+                | Op::Switch(..)
+                | Op::CashAmounts(..)
+                | Op::CustomerPrice(_)
+                | Op::Prices(..)
         )
     }
 }
@@ -886,6 +927,9 @@ struct Model {
     /// purchases, expenses and cash moves, so that undoing them takes it along.
     taken: Vec<Money>,
     cash_moves: Vec<CashMove>,
+    receipts: Vec<Receipt>,
+    /// What each drawer should have held when the owner last accepted the day.
+    accepted_at: [Option<i64>; SHOPS],
     /// Change that stays in each drawer, and how far a count may be off.
     opening: [i64; SHOPS],
     allowed: [i64; SHOPS],
@@ -957,27 +1001,34 @@ impl Model {
         self.opening[shop] + today.map(|m| m.amount).sum::<i64>()
     }
 
-    fn matches_count(&self, shop: usize, tally: &Tally) -> bool {
-        (tally.counted - tally.expected).abs() <= self.allowed[shop]
+    fn wrong_counts(&self, shop: usize) -> usize {
+        self.counts[shop].iter().filter(|t| !t.matches()).count()
+    }
+
+    /// Two counts since the cash last changed, and four wrong ones in the whole day.
+    fn tries_left(&self, shop: usize) -> usize {
+        let now = self.expected(shop);
+        let recent = self.counts[shop].iter().rev();
+        let recent = recent.take_while(|t| t.expected == now).count();
+        let wrong = self.wrong_counts(shop);
+        2usize
+            .saturating_sub(recent)
+            .min(4usize.saturating_sub(wrong))
     }
 
     /// The day's status. The cash counts as changed while it differs from what the drawer should
     /// have held at the last count, so it is unchanged again once it is back at that amount.
-    /// Tries are the latest counts in a row that were made against today's amount.
     fn day_status(&self, shop: usize) -> &'static str {
         let now = self.expected(shop);
         let Some(last) = self.counts[shop].last() else {
             return "open";
         };
-        if last.expected != now {
-            return "changed";
-        }
-        if last.accepted || self.matches_count(shop, last) {
-            return "closed";
-        }
-        let tries = self.counts[shop].iter().rev();
-        if tries.take_while(|t| t.expected == now).count() >= 2 {
+        if self.accepted_at[shop] == Some(now) || (last.expected == now && last.matches()) {
+            "closed"
+        } else if self.tries_left(shop) == 0 {
             "for_owner"
+        } else if last.expected != now {
+            "changed"
         } else {
             "count_again"
         }
@@ -989,23 +1040,28 @@ impl Model {
         let results: Vec<Value> = self.counts[shop]
             .iter()
             .map(|t| {
-                let result = if self.matches_count(shop, t) {
+                let result = if t.matches() {
                     "match"
                 } else if t.counted < t.expected {
                     "short"
                 } else {
                     "over"
                 };
-                json!({ "result": result })
+                let hidden = staff && t.by_owner;
+                let reason = (!staff && t.accepted).then_some("seen");
+                let mut count = json!({ "result": (!hidden).then_some(result),
+                    "counted_cents": (!hidden).then_some(t.counted), "accepted_reason": reason });
+                // The newest count has no id until the reply has been read.
+                if t.id != 0 {
+                    count["id"] = t.id.into();
+                }
+                count
             })
             .collect();
         let mut view = json!({ "status": status, "counts": results });
         // How many tries a closed day has left is not said.
-        match status {
-            "open" | "changed" => view["tries_left"] = 2.into(),
-            "count_again" => view["tries_left"] = 1.into(),
-            "for_owner" => view["tries_left"] = 0.into(),
-            _ => {}
+        if status != "closed" {
+            view["tries_left"] = self.tries_left(shop).into();
         }
         if !staff {
             view["expected_cents"] = self.expected(shop).into();
@@ -1019,6 +1075,19 @@ impl Model {
             let Some(last) = self.counts[shop].last() else {
                 continue;
             };
+            if let Some(accepted) = self.accepted_at[shop] {
+                if accepted != self.expected(shop) {
+                    self.noted.insert("accepted day opened again");
+                } else if last.expected != accepted {
+                    self.noted.insert("day closed at the accepted amount");
+                }
+            }
+            if self.wrong_counts(shop) >= 4
+                && last.expected != self.expected(shop)
+                && self.day_status(shop) == "for_owner"
+            {
+                self.noted.insert("changed day left to the owner");
+            }
             if last.expected != self.expected(shop) {
                 self.moved_on[shop] = true;
                 self.noted.insert("drawer changed after a count");
@@ -1042,31 +1111,97 @@ impl Model {
             _ => {}
         }
         let tally = Tally {
+            id: 0,
             counted,
             expected: self.expected(shop),
+            allowed: self.allowed[shop],
+            by_owner: !staff,
             accepted: false,
         };
-        let right = self.matches_count(shop, &tally);
+        let right = tally.matches();
         if right && counted != tally.expected {
             self.noted.insert("count right within the difference");
         }
         self.counts[shop].push(tally);
+        // A newer count takes the place of what the owner accepted.
+        self.accepted_at[shop] = None;
         self.moved_on[shop] = false;
         self.miscounted = (!right).then_some(shop);
         Ok(self.day_view(shop, staff))
     }
 
-    fn accept(&mut self, shop: usize) -> Outcome {
-        match self.day_status(shop) {
-            "open" | "changed" => Err(vec!["count_first"]),
-            "closed" => Err(vec!["already_closed"]),
-            _ => {
-                self.counts[shop].last_mut().unwrap().accepted = true;
-                self.noted.insert("day accepted by the owner");
-                self.miscounted = None;
-                Ok(json!({}))
-            }
+    fn accept(&mut self, shop: usize, seeing: Seeing) -> Outcome {
+        if self.counts[shop].is_empty() {
+            return Err(vec!["count_first"]);
         }
+        let status = self.day_status(shop);
+        let mut wrong = Vec::new();
+        if status == "closed" {
+            wrong.push("already_closed");
+        }
+        if !matches!(seeing, Seeing::Now) {
+            wrong.push("day_changed");
+        }
+        if !wrong.is_empty() {
+            return Err(wrong);
+        }
+        let now = self.expected(shop);
+        let last = self.counts[shop].last_mut().unwrap();
+        if last.expected != now {
+            self.noted.insert("changed day accepted");
+        }
+        last.accepted = true;
+        self.accepted_at[shop] = Some(now);
+        self.noted.insert("day accepted by the owner");
+        self.miscounted = None;
+        Ok(json!({}))
+    }
+
+    /// Money taken for a sale, kept as a receipt.
+    fn issue(&mut self, shop: usize, sale: usize, method: usize, amount: i64) {
+        if amount == 0 {
+            return;
+        }
+        self.receipts.push(Receipt {
+            id: 0,
+            shop,
+            sale,
+            amount,
+            method,
+            voided: false,
+        });
+        self.take_money(shop, method, Flow::Received, amount);
+    }
+
+    fn void_receipt(&mut self, index: usize) -> Outcome {
+        let receipt = self.receipts.get(index).ok_or(vec!["not_found"])?.clone();
+        if receipt.voided {
+            return Err(vec!["already_voided"]);
+        }
+        let sale = &mut self.sales[receipt.sale];
+        let mut wrong = Vec::new();
+        if !sale.named {
+            wrong.push("credit_needs_customer");
+        }
+        if receipt.amount > sale.paid {
+            wrong.push("money_already_refunded");
+        }
+        if !wrong.is_empty() {
+            return Err(wrong);
+        }
+        sale.paid -= receipt.amount;
+        if sale.shop != receipt.shop {
+            self.noted.insert("receipt of another shop's sale voided");
+        }
+        self.receipts[index].voided = true;
+        self.totals[receipt.shop].received -= receipt.amount;
+        self.take_money(
+            receipt.shop,
+            receipt.method,
+            Flow::Received,
+            -receipt.amount,
+        );
+        Ok(json!({}))
     }
 
     /// Every inflow: below zero it also books the cost correction.
@@ -1776,8 +1911,21 @@ impl Model {
                     .insert("replacement voiding a payment by lowering");
             }
         }
+        // A method that is named corrects all of them. An added payment is otherwise made like
+        // the newest.
+        if let Some(method) = buying.method {
+            if kept.iter().any(|p| p.method != method) {
+                self.noted
+                    .insert("replacement changing how payments were made");
+            }
+            kept.iter_mut().for_each(|p| p.method = method);
+        }
+        let added = buying.method.or(kept.last().map(|p| p.method));
+        if buying.method.is_none() && paid > before && added.is_some_and(|m| m != CASH) {
+            self.noted.insert("added payment made like the newest");
+        }
         self.purchases[new].payments = kept;
-        let fields = self.pay_for(new, paid, buying.method, fields);
+        let fields = self.pay_for(new, paid, added, fields);
         self.void(index);
         Ok(fields)
     }
@@ -1786,19 +1934,20 @@ impl Model {
         match op {
             Op::Sale(items, level, voucher, paid, customer, parts) => {
                 let fields = self.sell(shop, items, *level, *voucher, *paid, *customer)?;
+                let sale = self.sales.len() - 1;
                 if parts.is_empty() {
-                    self.take_money(shop, CASH, Flow::Received, *paid);
+                    self.issue(shop, sale, CASH, *paid);
                 }
                 for &(method, amount) in parts {
-                    self.take_money(shop, method, Flow::Received, amount);
+                    self.issue(shop, sale, method, amount);
                 }
                 if parts.len() > 1 {
                     self.noted.insert("sale paid in parts");
                 }
                 Ok(fields)
             }
-            Op::Receipt(sale, amount, method) => {
-                let sale = &mut self.sales[*sale];
+            Op::Receipt(index, amount, method) => {
+                let sale = &mut self.sales[*index];
                 if sale.shop != shop && !self.takes_all[shop] {
                     return Err(vec!["not_found"]);
                 }
@@ -1814,7 +1963,7 @@ impl Model {
                 }
                 self.totals[shop].received += amount;
                 let due = sale.due();
-                self.take_money(shop, method.unwrap_or(CASH), Flow::Received, *amount);
+                self.issue(shop, *index, method.unwrap_or(CASH), *amount);
                 Ok(json!({ "due_cents": due }))
             }
             Op::Return(sale, lines, method) => {
@@ -1955,7 +2104,16 @@ impl Model {
                 Ok(json!({}))
             }
             Op::Drawer(staff, counted) => self.count_drawer(shop, *staff, *counted),
-            Op::Accept => self.accept(shop),
+            Op::Accept(seeing) => self.accept(shop, *seeing),
+            Op::VoidReceipt(index) => self.void_receipt(*index),
+            Op::CashAmounts(opening, allowed) => {
+                self.opening[shop] = opening.unwrap_or(self.opening[shop]);
+                self.allowed[shop] = allowed.unwrap_or(self.allowed[shop]);
+                if !self.counts[shop].is_empty() {
+                    self.noted.insert("cash amounts changed after a count");
+                }
+                Ok(json!({}))
+            }
             Op::Transfer(to, lines) => self.send_out(shop, *to, lines),
             Op::Count(index, lines) => self.count_in(*index, lines),
             Op::Settle(index, lines) => self.settle(*index, lines),
@@ -2992,11 +3150,23 @@ impl Model {
         Op::Drawer(rng.chance(70), (self.expected(shop) + off).max(0))
     }
 
-    /// Cash moves and counts of the drawer.
+    fn generate_accept(rng: &mut Rng) -> Op {
+        let seeing = [
+            Seeing::Now,
+            Seeing::Now,
+            Seeing::Now,
+            Seeing::Now,
+            Seeing::OlderCount,
+            Seeing::OtherAmount,
+        ];
+        Op::Accept(rng.pick(&seeing))
+    }
+
+    /// Cash moves, counts of the drawer, its two amounts, and voided receipts.
     fn generate_drawer(&self, rng: &mut Rng, shop: usize) -> Option<(usize, Op)> {
         if let Some(shop) = self.miscounted.filter(|_| rng.chance(40)) {
             return Some(if rng.chance(20) {
-                (shop, Op::Accept)
+                (shop, Self::generate_accept(rng))
             } else {
                 (shop, self.generate_count_of_cash(rng, shop))
             });
@@ -3005,7 +3175,20 @@ impl Model {
             return Some((shop, self.generate_count_of_cash(rng, shop)));
         }
         if rng.chance(2) {
-            return Some((shop, Op::Accept));
+            return Some((shop, Self::generate_accept(rng)));
+        }
+        if rng.chance(1) {
+            let opening = rng.chance(70).then(|| rng.pick(&OPENINGS));
+            let allowed = rng.chance(70).then(|| rng.pick(&DIFFERENCES));
+            return Some((shop, Op::CashAmounts(opening, allowed)));
+        }
+        if !self.receipts.is_empty() && rng.chance(3) {
+            let index = rng.index(self.receipts.len());
+            let mut by = self.receipts[index].shop;
+            if rng.chance(20) {
+                by = shop;
+            }
+            return Some((by, Op::VoidReceipt(index)));
         }
         if rng.chance(4) {
             let incoming = rng.chance(30);
@@ -3573,10 +3756,52 @@ impl Server {
                 staff = *by_staff;
                 ("/cash-counts".into(), json!({ "counted_cents": counted }))
             }
-            Op::Accept => (
-                "/cash-counts/accept".into(),
-                json!({ "shop_id": self.shops[shop], "date": self.today, "reason": "seen" }),
-            ),
+            Op::Accept(seeing) => {
+                let counts = &model.counts[shop];
+                let now = model.expected(shop);
+                let newest = counts.last().map_or(MISSING, |t| t.id);
+                let (id, expected) = match seeing {
+                    Seeing::Now => (newest, now),
+                    Seeing::OlderCount => {
+                        let older = counts.iter().rev().nth(1);
+                        (older.map_or(MISSING, |t| t.id), now)
+                    }
+                    Seeing::OtherAmount => {
+                        let old = counts.last().map(|t| t.expected).filter(|&e| e != now);
+                        (newest, old.unwrap_or(now + 1))
+                    }
+                };
+                (
+                    "/cash-counts/accept".into(),
+                    json!({ "shop_id": self.shops[shop], "date": self.today, "reason": "seen",
+                        "count_id": id, "expected_cents": expected }),
+                )
+            }
+            Op::VoidReceipt(index) => {
+                let id = model.receipts.get(*index).map_or(MISSING, |r| r.id);
+                (format!("/receipts/{id}/void"), wrong)
+            }
+            Op::CashAmounts(opening, allowed) => {
+                method = "PUT";
+                let mut body = shop_body(
+                    model,
+                    shop,
+                    model.strict[shop],
+                    model.takes_all[shop],
+                    model.uses_customer_prices[shop],
+                );
+                let fields = body.as_object_mut().unwrap();
+                for (name, value) in [
+                    ("opening_cash_cents", opening),
+                    ("cash_difference_cents", allowed),
+                ] {
+                    match value {
+                        Some(value) => fields.insert(name.into(), (*value).into()),
+                        None => fields.remove(name),
+                    };
+                }
+                (format!("/shops/{}", self.shops[shop]), body)
+            }
             Op::VoidExpense(index) => {
                 let id = model.expenses.get(*index).map_or(MISSING, |e| e.id);
                 (format!("/expenses/{id}/void"), wrong)
@@ -3678,7 +3903,10 @@ impl Server {
                 for (i, line) in sale.lines.iter_mut().enumerate() {
                     line.id = shown["lines"][i]["id"].as_i64().unwrap();
                 }
+                self.learn_receipts(model, model.sales.len() - 1);
             }
+            Op::Receipt(sale, ..) => self.learn_receipts(model, *sale),
+
             Op::Purchase(..) | Op::Replace(..) => {
                 model.purchases.last_mut().unwrap().id = id.unwrap();
                 self.learn_payments(model.purchases.last_mut().unwrap());
@@ -3715,6 +3943,32 @@ impl Server {
         );
         for (payment, (_, _, id)) in kept.into_iter().zip(found) {
             payment.id = id;
+        }
+    }
+
+    /// The ids of the receipts of a sale that were just written, which are its newest.
+    fn learn_receipts(&self, model: &mut Model, sale: usize) {
+        let new: Vec<&mut Receipt> = model
+            .receipts
+            .iter_mut()
+            .filter(|r| r.sale == sale && r.id == 0)
+            .collect();
+        let mut found: Vec<(i64, i64, i64)> = self.db.query(
+            &format!(
+                "SELECT id, amount_cents, method_id FROM receipts WHERE sale_id = {}
+                 ORDER BY id DESC LIMIT {}",
+                model.sales[sale].id,
+                new.len()
+            ),
+            |row| (row.get(0), row.get(1), row.get(2)),
+        );
+        assert_eq!(found.len(), new.len(), "receipts");
+        // One sale's parts have each its own method.
+        for receipt in new {
+            let same =
+                |f: &(i64, i64, i64)| (f.1, f.2) == (receipt.amount, self.methods[receipt.method]);
+            let at = found.iter().position(same).expect("receipt");
+            receipt.id = found.remove(at).0;
         }
     }
 
@@ -3929,6 +4183,25 @@ impl Server {
                 "total_cents": sale.total, "returned_cents": sale.returned,
                 "paid_cents": sale.paid, "due_cents": sale.due() });
             assert_subset(&expected, &shown);
+            let mut paid: Vec<(i64, i64)> = shown["payments"]
+                .as_array()
+                .expect("payments")
+                .iter()
+                .map(|p| {
+                    let number = |name: &str| p[name].as_i64().unwrap();
+                    (number("method_id"), number("amount_cents"))
+                })
+                .collect();
+            paid.sort_unstable();
+            let index = model.sales.iter().position(|s| s.id == sale.id).unwrap();
+            let kept = model
+                .receipts
+                .iter()
+                .filter(|r| r.sale == index && !r.voided);
+            let mut expected: Vec<(i64, i64)> =
+                kept.map(|r| (self.methods[r.method], r.amount)).collect();
+            expected.sort_unstable();
+            assert_eq!(paid, expected, "payments of sale {}", sale.id);
             for (i, line) in sale.lines.iter().enumerate() {
                 assert_eq!(
                     shown["lines"][i]["returned_qty"], line.returned,
@@ -4015,8 +4288,11 @@ impl Server {
             let days = self.get(0, &path).await;
             let status = model.day_status(s);
             let rows = days.as_array().expect("days");
-            // Whether a day nobody counted is listed is not said.
+            // A day that was counted is listed. Whether another is, is not said.
             assert!(rows.len() <= 1, "{days}");
+            if !model.counts[s].is_empty() {
+                assert_eq!(rows.len(), 1, "counted day of shop {s} not listed: {days}");
+            }
             match rows.first() {
                 Some(row) => assert_eq!(row["status"], status, "shop {s}: {days}"),
                 None => assert_eq!(status, "open", "shop {s}: {days}, but its day is {shown}"),
@@ -4129,6 +4405,22 @@ fn bought(product: usize, qty: i64, price: i64) -> Op {
     })
 }
 
+/// Four of product 2 at 101, partly paid. New, it is paid into the wallet. As a correction of
+/// the purchase at `index`, no method is named.
+fn paid_by_wallet(index: Option<usize>, paid: i64) -> Op {
+    let Op::Purchase(mut buying) = bought(2, 4, 101) else {
+        unreachable!()
+    };
+    buying.paid = Some(paid);
+    match index {
+        None => {
+            buying.method = Some(1);
+            Op::Purchase(buying)
+        }
+        Some(index) => Op::Replace(index, Some("wrong"), buying),
+    }
+}
+
 /// A sale of product 2 on credit, at any price.
 fn sold(qty: i64) -> Op {
     let item = Item {
@@ -4215,6 +4507,15 @@ async fn script(seen: &mut Seen) {
         (0, Op::Settle(1, vec![(2, 3, Fate::Miscounted)])),
         (1, Op::Count(1, vec![(2, 6)])),
         (1, Op::Count(1, vec![(2, 9)])),
+        // A settlement in packs.
+        (0, Op::Link(1, Some((2, 3)))),
+        (0, bought(2, 30, 101)),
+        (0, Op::Transfer(1, vec![(1, 2, None)])),
+        (1, Op::Count(2, vec![(2, 3)])),
+        (0, Op::Settle(2, vec![(1, 1, Fate::BackToSender)])),
+        // A correction that pays more and names no method.
+        (0, paid_by_wallet(None, 100)),
+        (0, paid_by_wallet(Some(4), 300)),
     ];
     let mut steps = VecDeque::from(steps);
     let trace_seed = u64::MAX;
@@ -4258,15 +4559,16 @@ fn drawer_steps(start: i64) -> Vec<(usize, Op)> {
     let right = |more: i64| Op::Drawer(true, start + more);
     let wrong = |more: i64| Op::Drawer(true, start + more + 7);
     let give = |amount| Op::Move(true, None, amount);
+    let accept = || Op::Accept(Seeing::Now);
     [
         give(10_007),
         // Index 0 stays. From here the drawer holds `start + 10_007` more.
         right(10_007),
         give(97),
-        Op::Accept,
+        accept(),
         Op::VoidMove(1),
         right(10_007),
-        Op::Accept,
+        accept(),
         give(101),
         wrong(10_108),
         give(97),
@@ -4276,12 +4578,18 @@ fn drawer_steps(start: i64) -> Vec<(usize, Op)> {
         give(1_009),
         wrong(11_117),
         Op::VoidMove(4),
-        Op::Accept,
+        accept(),
         wrong(10_108),
         Op::Drawer(false, 0),
         Op::Drawer(false, 0),
-        Op::Accept,
+        accept(),
         give(503),
+        // The accepted day opens, and is accepted again as it now is.
+        Op::Accept(Seeing::OtherAmount),
+        Op::Accept(Seeing::OlderCount),
+        accept(),
+        Op::CashAmounts(Some(start), None),
+        Op::CashAmounts(None, Some(1)),
         Op::VoidMove(5),
     ]
     .into_iter()
@@ -4336,7 +4644,16 @@ async fn run(seed: u64, seen: &mut Seen) {
             } else {
                 trace.doing = format!("retry of {} {}", call.path, call.body);
                 other = call;
-                assert_eq!(server.post(&other).await, (200, answer));
+                let (status, again) = server.post(&other).await;
+                assert_eq!(status, 200);
+                if other.path.starts_with("/cash-counts") {
+                    // Answers with the day as it is now. The full check compares that day.
+                    for field in ["shop_id", "date"] {
+                        assert_eq!(again[field], answer[field]);
+                    }
+                } else {
+                    assert_eq!(again, answer);
+                }
                 seen.insert(("retry", true));
             }
         } else {
@@ -4416,6 +4733,11 @@ async fn perform(
             *model = next;
             model.watch_drawers();
             server.learn_ids(model, &op, &body).await;
+            if matches!(op, Op::Drawer(..)) {
+                let newest = body["counts"].as_array().and_then(|counts| counts.last());
+                let id = newest.and_then(|count| count["id"].as_i64());
+                model.counts[shop].last_mut().unwrap().id = id.expect("count id");
+            }
             let touched = match &op {
                 Op::Transfer(..) => model.transfers.last(),
                 Op::Count(index, _) | Op::Settle(index, _) | Op::Correct(index, _) => {
@@ -4578,6 +4900,7 @@ fn the_server_agrees_with_the_reference_model() {
         "void cash move",
         "drawer count",
         "accept",
+        "void receipt",
     ];
     let refusals = [
         "reused key",
@@ -4618,6 +4941,8 @@ fn the_server_agrees_with_the_reference_model() {
         "already_closed",
         "count_first",
         "sender_enters_it",
+        "day_changed",
+        "money_already_refunded",
     ];
     let situations = [
         "sale below zero with a known cost",
@@ -4736,6 +5061,13 @@ fn the_server_agrees_with_the_reference_model() {
         "counted again after a change",
         "owner counting after two wrong counts",
         "day accepted by the owner",
+        "changed day accepted",
+        "accepted day opened again",
+        "day closed at the accepted amount",
+        "changed day left to the owner",
+        "cash amounts changed after a count",
+        "replacement changing how payments were made",
+        "added payment made like the newest",
     ];
     let wanted = both
         .iter()
@@ -4746,6 +5078,7 @@ fn the_server_agrees_with_the_reference_model() {
             ("retry", true),
             ("shop switch", true),
             ("customer price", true),
+            ("cash amounts", true),
         ]);
     let missing: Vec<_> = wanted.filter(|item| !seen.contains(item)).collect();
     assert!(missing.is_empty(), "never exercised: {missing:?}");

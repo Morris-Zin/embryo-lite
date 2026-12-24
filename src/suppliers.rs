@@ -23,13 +23,13 @@ use crate::vouchers::{next_number, parse, post_once};
 /// Records what was paid when the purchase was entered, and returns it.
 ///
 /// A purchase that takes the place of another one also takes over its payments, because
-/// that money really went out on those days.
+/// that money really went out on those days. A method that is named goes for all of them.
 pub fn pay_new(
     db: &Connection,
     session: &Session,
     purchase: i64,
     goods: i64,
-    (asked, method): (Option<i64>, Option<i64>),
+    (asked, mut method): (Option<i64>, Option<i64>),
     replaces: Option<i64>,
 ) -> ApiResult<i64> {
     let replaced: Option<(i64, i64)> = replaces
@@ -58,6 +58,7 @@ pub fn pay_new(
         )?;
         db.execute("UPDATE purchases SET paid_cents = 0 WHERE id = $1", [id])?;
         missing -= before;
+        method = pay_differently(db, session, purchase, method)?;
     }
     if missing > 0 {
         record(db, session, purchase, method, missing)?;
@@ -67,6 +68,41 @@ pub fn pay_new(
         [purchase, paid],
     )?;
     Ok(paid)
+}
+
+/// Corrects how a purchase was paid if a method is named, and returns how the rest is paid:
+/// like the newest payment, if none is named.
+fn pay_differently(
+    db: &Connection,
+    session: &Session,
+    purchase: i64,
+    method: Option<i64>,
+) -> ApiResult<Option<i64>> {
+    let Some(named) = method else {
+        return Ok(db.query_opt(
+            "SELECT method_id FROM supplier_payments WHERE purchase_id = $1 AND NOT voided
+             ORDER BY id DESC LIMIT 1",
+            [purchase],
+            |row| row.get(0),
+        )?);
+    };
+    let others = db.exists(
+        "SELECT 1 FROM supplier_payments
+         WHERE purchase_id = $1 AND NOT voided AND method_id <> $2 AND user_id <> $3",
+        [purchase, named, session.user_id],
+    )?;
+    if others && !session.may(Right::FixRecentVouchers) {
+        session.require(Right::PaySuppliers)?;
+    }
+    db.execute(
+        &format!(
+            "UPDATE supplier_payments SET method_id = {}
+             WHERE purchase_id = $1 AND NOT voided AND method_id <> $2",
+            cash::method("$2")
+        ),
+        [purchase, named],
+    )?;
+    Ok(method)
 }
 
 /// Takes `amount` off the newest payments of a purchase that is being corrected.

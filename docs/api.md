@@ -56,6 +56,10 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `product_repeated` | One product on two transfer lines | `product_id` |
 | `goods_already_used` | A voided purchase's goods are gone, or their code was linked since | `product_id`, `on_hand`, `needed` |
 | `already_voided` | | |
+| `money_already_refunded` | A payment that is voided was already paid back in a return | |
+| `waiting_for_owner` | Staff counted the drawer wrong too often | |
+| `already_closed` | The day's cash is right or accepted | |
+| `day_changed` | The owner accepts a count that is no longer the newest, or the cash changed meanwhile | |
 | `too_late` | The voucher is too old for this person to replace or void | |
 | `more_than_waiting` | Deciding about more broken goods than are left | `left_qty` |
 | `reason_required` | A void or a replacement without a reason | |
@@ -270,11 +274,11 @@ Use `/parties/suppliers` for suppliers. Suppliers need `can_purchase`, and addin
 
 Post the right one with `replaces_id` and a `reason`. The server saves it and voids the old one together. With `can_correct_purchases`, staff can replace their own purchase until midnight. After that the answer is `too_late`. With `can_fix_recent_vouchers` they can replace anyone's from today and the three days before. The owner can replace any.
 
-The new purchase takes over the payments, on the days they were made. Left out, `paid_cents` is the same amount, or all of the goods if the old one was fully paid. A larger amount adds a payment today. A smaller one comes off the newest payments, and needs `can_pay_suppliers` if someone else made them. Transport also stays on the day it was first paid, with the same `freight_method_id` unless another one is given. That is also so for transport that was forgotten the first time.
+The new purchase takes over the payments, on the days they were made. Left out, `paid_cents` is the same amount, or all of the goods if the old one was fully paid. A larger amount adds a payment today. A smaller one comes off the newest payments, and needs `can_pay_suppliers` if someone else made them. A `method_id` corrects how all of these payments were made. Without one they stay as they are, and a payment added today is made like the newest of them. Transport also stays on the day it was first paid, with the same `freight_method_id` unless another one is given. That is also so for transport that was forgotten the first time.
 
 ### Undoing a voucher
 
-Purchases, expenses, receipts, payments to suppliers and cash moves can be voided. The owner can void any. Someone with `can_fix_recent_vouchers` can void those of their shop from today and the three days before. A purchase counts as old as its oldest payment. A sale is undone with a return.
+Purchases, expenses, receipts, payments to suppliers and cash moves can be voided. The owner can void any. Someone with `can_fix_recent_vouchers` can void those of their shop from today and the three days before. A purchase counts as old as the oldest payment for it or its transport. A sale is undone with a return.
 
 `GET /voids` shows the owner everything that was undone, newest first: `kind`, `number`, `date`, `amount_cents`, `entered_by`, `voided_by`, `reason` and `voided_at`. It takes `shop_id` and `before_id`.
 
@@ -395,7 +399,7 @@ This is for cash that was neither earned nor spent. With `direction` `out` it le
 | `POST /cash-counts` **key** | Needs `can_close_day`. `counted_cents`, and `date` for a day that was forgotten |
 | `GET /cash-day?date=&shop_id=` | Needs `can_close_day`. One day and its counts |
 | `GET /cash-days?from=&to=&shop_id=` | Owner. `status`, `expected_cents`, `counted_cents` and `difference_cents` of each shop and day, up to 200. Days on which nothing was sold, paid or counted are left out |
-| `POST /cash-counts/accept` **key** | Owner. `shop_id`, `date`, `reason`. Closes a day whose last count was wrong. A day that is `open` or `changed` gives `count_first` |
+| `POST /cash-counts/accept` **key** | Owner. `shop_id`, `date`, `reason`, and the `count_id` and `expected_cents` the owner sees. Closes a day although its last count is wrong. If either is no longer right, the answer is `day_changed`. A day without a count gives `count_first` |
 
 The drawer should hold:
 
@@ -404,15 +408,17 @@ The drawer should hold:
 3. minus cash paid back, cash expenses, cash paid to suppliers and transport paid in cash,
 4. plus and minus cash moves.
 
-Everything in the drawer is counted, and `0` must be typed. The count is saved first. The reply is the same as `GET /cash-day`: `status`, `tries_left` and `counts`, each with a `result` of `match`, `short` or `over`. A count matches when it is off by no more than the shop's `cash_difference_cents`. Only the owner also gets `expected_cents`, `difference_cents` and `methods`, which shows where the day's money came from and went. In `methods`, `total_cents` and `moved_cents` can be below zero, the other amounts never are, and the opening cash is in none of them.
+Everything in the drawer is counted, and `0` must be typed. The count is saved first. The reply is the same as `GET /cash-day`, also when a count is sent again: the day as it is now, as this person may see it. It has `status`, `tries_left` and `counts`, each with an `id` and a `result` of `match`, `short` or `over`. A count matches when it is off by no more than the shop's `cash_difference_cents`. Only the owner also gets `expected_cents`, `difference_cents` and `methods`, which shows where the day's money came from and went. In `methods`, `total_cents` and `moved_cents` can be below zero, the other amounts never are, and the opening cash is in none of them. Of the owner's own counts, staff see only that there was one.
+
+Staff can count today, yesterday, and any day within `history_days`. A new `opening_cash_cents` is for today and for days that were never counted. The next count of an older day still uses the one of its last count.
 
 | `status` | Meaning |
 |---|---|
 | `open` | Not counted yet |
 | `count_again` | The last count was wrong. Staff can count once more |
-| `for_owner` | Two counts were wrong. Staff get `waiting_for_owner`. The owner counts or accepts it |
-| `closed` | A count was right, or the owner accepted it. Another count gives `already_closed` |
-| `changed` | The day's cash changed after the last count, for example because a voucher was undone. It has to be counted again, with new tries. If the cash goes back to what it was, the day is again what it was before |
+| `for_owner` | Two counts were wrong, or four in all on a day that kept changing. Staff get `waiting_for_owner`. The owner counts or accepts it |
+| `closed` | A count was right, or the owner accepted it. Another count gives `already_closed`. If the cash changes, the day opens again, and a newer count replaces what was accepted |
+| `changed` | The day's cash changed after the last count, for example because a voucher was undone. It has to be counted again, with new tries, or the owner accepts the last count. If the cash goes back to what it was, the day is again what it was before |
 
 ## Setup
 
@@ -459,7 +465,7 @@ Dates always come from the server. Nobody can post or change a voucher for anoth
 
 ## Lists
 
-`GET /sales`, `/receipts`, `/returns`, `/purchases`, `/supplier-payments`, `/expenses`, `/cash-moves` and `/transfers` take `from`, `to`, `shop_id` and `before_id`. Without dates they show today. Staff see only what they entered themselves, within the shop's `history_days`, unless they have `can_see_all_vouchers`. They return up to 100 rows, newest first. For the next page, send the last row's `id` as `before_id`.
+`GET /sales`, `/receipts`, `/returns`, `/purchases`, `/supplier-payments`, `/expenses`, `/cash-moves` and `/transfers` take `from`, `to`, `shop_id` and `before_id`. Without dates they show today. Staff see only what they entered themselves, and cash that came from another shop, within the shop's `history_days`, unless they have `can_see_all_vouchers`. They return up to 100 rows, newest first. For the next page, send the last row's `id` as `before_id`.
 
 `q` finds part of the voucher's number, the customer's or supplier's name or phone, or the remark. Expenses are found by category and note, and receipts and supplier payments also by the number of the voucher they paid. Spaces and letter case make no difference. `/transfers` and `/cash-moves` have no `q`. With `unpaid=true`, `/sales` and `/purchases` show only vouchers that still have something owed.
 

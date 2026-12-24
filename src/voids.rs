@@ -123,7 +123,8 @@ pub fn check_recent(session: &Session, date: &str) -> ApiResult<()> {
     }
 }
 
-/// A purchase is as old as its oldest payment, because both are undone together.
+/// A purchase is as old as the oldest payment for it or its transport, because all are undone
+/// together.
 pub fn check_recent_purchase(
     db: &Connection,
     session: &Session,
@@ -131,7 +132,10 @@ pub fn check_recent_purchase(
     date: &str,
 ) -> ApiResult<()> {
     let oldest: Option<String> = db.query_one(
-        "SELECT MIN(business_date) FROM supplier_payments WHERE purchase_id = $1 AND NOT voided",
+        "SELECT MIN(paid_on) FROM (
+             SELECT business_date AS paid_on FROM supplier_payments
+             WHERE purchase_id = $1 AND NOT voided
+             UNION ALL SELECT freight_date FROM purchases WHERE id = $1 AND freight_cents > 0) d",
         [id],
         |row| row.get(0),
     )?;
