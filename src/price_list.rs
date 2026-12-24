@@ -598,8 +598,15 @@ impl Plan {
             params![ids, SHOWN as i64],
             object,
         )?;
+        let shown: HashSet<i64> = lines
+            .iter()
+            .filter_map(|it| it["product_id"].as_i64())
+            .collect();
         let mut prices: HashMap<i64, Vec<Value>> = HashMap::new();
         for it in &self.differences {
+            if !shown.contains(&it.product) {
+                continue;
+            }
             prices.entry(it.product).or_default().push(json!({
                 "level": level(it.at), "old_cents": it.old, "new_cents": it.new,
                 "follows": it.follows }));
