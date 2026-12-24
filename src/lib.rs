@@ -16,6 +16,7 @@ mod money;
 pub mod ops;
 mod parked;
 mod parties;
+mod people;
 mod products;
 mod purchases;
 mod reports;
@@ -97,6 +98,7 @@ pub fn router(app: App) -> Router {
         .merge(set_aside())
         .merge(money_out_and_reports())
         .merge(drawer())
+        .merge(everyday_work())
         .layer(from_fn(serve::body_in_time))
         .layer(DefaultBodyLimit::max(serve::MAX_BODY))
         .layer(map_response(error::always_json))
@@ -219,4 +221,23 @@ fn money_out_and_reports() -> Router<App> {
         .route("/reports/sales-profit", get(reports::sales_profit))
         .route("/reports/debts", get(reports::debts))
         .route("/reports/supplier-debts", get(suppliers::debts))
+}
+
+/// What people do in the shops beside vouchers.
+fn everyday_work() -> Router<App> {
+    Router::new()
+        .route("/people", get(people::list).post(people::create))
+        .route("/people/{id}", put(people::update))
+        .route("/people/{id}/badge", post(people::new_badge))
+        .route("/people/{id}/attendance", get(people::of_person))
+        .route(
+            "/shops/{id}/hours",
+            get(people::hours).put(people::set_hours),
+        )
+        .route("/attendance", get(people::day).put(people::correct))
+        .route("/attendance/scan", post(people::scan))
+        .route("/attendance/waiting", get(people::waiting))
+        .route("/attendance/absences", post(people::add_absences))
+        .route("/attendance/summary", get(people::summary))
+        .route("/attendance/{id}/answer", post(people::answer))
 }

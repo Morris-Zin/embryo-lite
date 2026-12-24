@@ -33,7 +33,7 @@ use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::unflushed::Unflushed;
 
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// Vouchers saved at the same time. More would only wait for the same disk.
 const WRITERS: usize = 8;
@@ -1144,6 +1144,7 @@ pub fn prepare(address: &str, create: bool) -> std::result::Result<Connection, S
                 return Err(ApiError::conflict("this is not a shop database"));
             }
             db.batch(include_str!("schema.sql"))?;
+            db.batch(include_str!("work.sql"))?;
             db.execute("INSERT INTO schema_version VALUES ($1)", [SCHEMA_VERSION])?;
             return Ok(Some(SCHEMA_VERSION));
         }

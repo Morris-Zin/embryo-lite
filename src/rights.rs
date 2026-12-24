@@ -57,6 +57,10 @@ rights! {
     CloseDay "can_close_day" true,
     /// Write down cash that went to another shop or the owner, or came from the owner.
     MoveCash "can_move_cash" false,
+    /// See who works in their shop and when, answer who asks to leave, and correct it.
+    ManagePeople "can_manage_people" false,
+    /// Scan badges when people come and leave.
+    RecordAttendance "can_record_attendance" true,
 }
 
 /// The rights as database columns, in a fixed order.
