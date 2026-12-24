@@ -310,7 +310,7 @@ Sending the same photo again gives the same `id`, so it needs no `Idempotency-Ke
 
 | Route | Body |
 |---|---|
-| `GET /products?q=` | An exact code or barcode comes back alone with `"exact": true`. Otherwise up to 30 similar products |
+| `GET /products?q=` | An exact code or barcode comes back alone with `"exact": true`. Otherwise up to 30 similar products, the likeliest first |
 | `GET /products?ids=1,2,3` | Up to 500 products by number, in that order. Numbers that do not exist are left out. Good for opening a voucher again |
 | `GET /products?group=&subgroup=&brand=&q=` | Products of a group or brand by name, 30 at a time. For the next page, send the last one's `id` as `after_id`. Every filter can be left out |
 | `GET /copy?after=` | For a copy on a shop's computer, to look goods up while the server cannot be reached. See [below](#a-copy-in-the-shop) |
@@ -331,7 +331,15 @@ A product has the fields above plus `id`, `prices` such as `{"1": 50000}`, and `
 
 `photo_url` is an `https://` address, or `photos/{id}` for one of the product's own [photos](#photos).
 
-Search looks in the name, code and brand. Every word must be there, in any order. Spaces, letter case, and Burmese or Latin digits make no difference. Only people with `can_change_prices` find products that are off sale by name.
+Search looks in the name, code and brand. Spaces, letter case, and Burmese or Latin digits make no difference. Only people with `can_change_prices` find products that are off sale by name.
+
+`GET /products?q=` also finds goods from a part of a name, a misspelling, the first letters of English words, or the letters that a code begins with. A word that few products have counts most. A number at the beginning is the grade of a school book, and books of another grade come far behind. With a group, a brand or `after_id`, every word must be in the name, code or brand as it was typed.
+
+| Route | Body |
+|---|---|
+| `POST /products/likely` | For the lines of an order. `texts`, at most 100, and `most`, how many products to give for each, at most 10. Gives a list for each text, the likeliest product first, with `points`: an exact code or barcode has 3000, a whole name about 900 and never 1000 without the code. Only the first 200 letters of a text count. One such request is answered at a time. Two products with nearly the same points need a person to choose |
+| `GET /short-names` | What staff call a maker or a title for short: `id`, `version`, `short`, `means` and `active` of each |
+| `POST /short-names`, `PUT /short-names/{id}` | Owner. `short`, one word, and `means`, what the search looks for as well when it is typed. `active` false takes it out of the search. `PUT` also needs `version` |
 
 Do not sell a result with `"active": false`: it is off sale. Do not pick a result with `"exact": false` without asking.
 
@@ -380,6 +388,7 @@ The preview has `seen`, the first 500 products as `lines` with their `prices` (`
 
 - `anew` true means: throw the old copy away, this is the start of a new one. That happens after a restart of the server, or when the person may see other shops than before.
 - `products` have the fields of `GET /products` without the stock and without empty fields, and `search_text`, which holds the name, code and brand in the spelling that searches use.
+- `short_names` has pairs of a word and what it stands for. It comes with a new copy and whenever one has changed, and then holds all of them.
 - `stock` has rows of product, shop, quantity and quantity on its way, in the units the stock is held in. A product or shop that is missing has none.
 - `as_of` is when it was read, in seconds since 1970. Show the age beside every figure from a copy.
 - Costs are never in it. Without `can_see_other_shops_stock` it holds the caller's shop only. An owner who signed in without a shop gets every shop.

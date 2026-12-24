@@ -19,6 +19,7 @@ mod history;
 mod layers;
 #[cfg(test)]
 mod layers_every_case;
+mod likely;
 mod links;
 mod money;
 mod offline;
@@ -39,6 +40,7 @@ mod reports;
 mod rights;
 mod sales;
 pub mod serve;
+mod short_names;
 pub mod standby;
 mod stock;
 mod stock_checks;
@@ -81,6 +83,8 @@ pub struct App {
     assistants: Arc<Semaphore>,
     /// Where the internet finds this server. Without it, no assistant can sign in.
     address: Option<Arc<str>>,
+    /// One long order is matched at a time, so that a scan never waits for them.
+    order_turn: Arc<Semaphore>,
     photos_arriving: Arc<Semaphore>,
     photos_from: photos::Senders,
     photo_turn: Arc<Semaphore>,
@@ -125,6 +129,7 @@ impl App {
             decoy_hash: decoy.into(),
             assistants: Arc::new(Semaphore::new(agents::AT_ONCE)),
             address: None,
+            order_turn: Arc::new(Semaphore::new(1)),
             photos_arriving: Arc::new(Semaphore::new(photos::ARRIVING)),
             photos_from: photos::Senders::default(),
             photo_turn: Arc::new(Semaphore::new(1)),
@@ -266,6 +271,12 @@ fn masters() -> Router<App> {
         .route("/products", get(products::search).post(products::create))
         .route("/copy", get(copies::changes))
         .route("/products/choices", get(products::choices))
+        .route("/products/likely", post(products::likely))
+        .route(
+            "/short-names",
+            get(short_names::list).post(short_names::add),
+        )
+        .route("/short-names/{id}", put(short_names::update))
         .route("/products/{id}", get(products::show).put(products::update))
         .route(
             "/products/{id}/prices",

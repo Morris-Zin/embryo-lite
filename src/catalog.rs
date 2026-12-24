@@ -6,9 +6,9 @@
 use std::sync::{Arc, Mutex};
 
 use crate::db::Connection;
-use memchr::memmem::Finder;
-
 use crate::error::{ApiError, ApiResult};
+use crate::likely::{self, Goods};
+use crate::short_names;
 
 #[derive(Default)]
 pub struct Catalog(Mutex<Arc<Names>>);
@@ -23,21 +23,48 @@ struct Names {
 
 struct Entry {
     id: i64,
+    goods: Goods,
     /// Where this product's text ends. It starts where the one before ends.
     end: usize,
     active: bool,
 }
 
-impl Catalog {
-    /// The first `limit` products, by name, whose text contains every word.
+/// The names as one request finds them, read only once and only if it has to look inside them.
+pub struct Reader<'a> {
+    catalog: &'a Catalog,
+    with_inactive: bool,
+    names: Option<Arc<Names>>,
+    short_names: Vec<(String, String)>,
+}
+
+impl Reader<'_> {
+    /// At most `limit` products for the words, the likeliest first, each with its points: about
+    /// 900 for a whole name, more if the code begins so. Without words, the first ones by name.
     pub fn find(
-        &self,
+        &mut self,
         db: &Connection,
-        words: &[String],
-        with_inactive: bool,
+        typed: &str,
         limit: usize,
-    ) -> ApiResult<Vec<i64>> {
-        Ok(self.names(db)?.find(words, with_inactive, limit))
+    ) -> ApiResult<Vec<(i64, i32)>> {
+        let names = match &self.names {
+            Some(names) => names,
+            None => {
+                self.short_names = short_names::all(db)?;
+                self.names.insert(self.catalog.names(db)?)
+            }
+        };
+        Ok(names.find(typed, &self.short_names, self.with_inactive, limit))
+    }
+}
+
+impl Catalog {
+    pub fn reader(&self, with_inactive: bool) -> Reader<'_> {
+        Reader {
+            catalog: self,
+            with_inactive,
+            names: None,
+            short_names: Vec::new(),
+        }
     }
 
     fn names(&self, db: &Connection) -> ApiResult<Arc<Names>> {
@@ -70,13 +97,19 @@ impl Names {
             revision,
             ..Self::default()
         };
-        let all = "SELECT id, search_text, active FROM products ORDER BY name, id";
+        let all = "SELECT id, search_text, active, code, name, COALESCE(brand, '')
+            FROM products ORDER BY name, id";
         db.stream(all, (), |row| {
             names.text.push_str(&row.get::<String>(1)?);
             names.products.push(Entry {
                 id: row.get(0)?,
                 end: names.text.len(),
                 active: row.get(2)?,
+                goods: Goods::new(
+                    &row.get::<String>(3)?,
+                    &row.get::<String>(4)?,
+                    &row.get::<String>(5)?,
+                ),
             });
             Ok(())
         })?;
@@ -85,105 +118,33 @@ impl Names {
         Ok(names)
     }
 
-    fn find(&self, words: &[String], with_inactive: bool, limit: usize) -> Vec<i64> {
-        let text = self.text.as_bytes();
-        let finders: Vec<Finder> = words.iter().map(Finder::new).collect();
-        // The longest word is in the fewest names, so it decides where to look.
-        let rarest = finders.iter().max_by_key(|finder| finder.needle().len());
-        let mut found = Vec::new();
-        let mut index = 0;
-        while index < self.products.len() && found.len() < limit {
-            let start = match index {
-                0 => 0,
-                _ => self.products[index - 1].end,
-            };
-            if let Some(rarest) = rarest {
-                let Some(at) = rarest.find(&text[start..]) else {
-                    break;
-                };
-                // The product this match begins in. The match may run on into the next one.
-                let at = start + at;
-                index += self.products[index..].partition_point(|product| product.end <= at);
-            }
-            let start = match index {
-                0 => 0,
-                _ => self.products[index - 1].end,
-            };
-            let product = &self.products[index];
-            let own = &text[start..product.end];
-            if (product.active || with_inactive)
-                && finders.iter().all(|finder| finder.find(own).is_some())
-            {
-                found.push(product.id);
-            }
-            index += 1;
-        }
-        found
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn names(texts: &[&str]) -> Names {
-        let mut names = Names::default();
-        for (id, text) in (1..).zip(texts) {
-            names.text.push_str(text);
-            names.products.push(Entry {
-                id,
-                end: names.text.len(),
-                active: !text.starts_with('-'),
-            });
-        }
-        names
-    }
-
-    #[test]
-    fn finds_what_looking_at_each_name_finds() {
-        let texts = [
-            "",
-            "abc",
-            "cab",
-            "-abab",
-            "",
-            "b",
-            "ba\nab",
-            "စာအုပ်",
-            "အုပ်စာ",
-            "aab",
-        ];
-        let names = names(&texts);
-        for query in [
-            "",
-            "a",
-            "ab",
-            "ca",
-            "bb",
-            "cc",
-            "ab b",
-            "b aa",
-            "စာ",
-            "ပ်စ",
-            "\n",
-            "zz",
-        ] {
-            let words: Vec<String> = query
-                .split(' ')
-                .filter(|word| !word.is_empty())
-                .map(str::to_owned)
-                .collect();
-            for (all, limit) in [(true, 99), (false, 99), (true, 2), (false, 0)] {
-                let expected: Vec<i64> = (1..)
-                    .zip(texts)
-                    .filter(|(_, text)| all || !text.starts_with('-'))
-                    .filter(|(_, text)| words.iter().all(|word| text.contains(word.as_str())))
-                    .map(|(id, _)| id)
-                    .take(limit)
-                    .collect();
-                assert_eq!(names.find(&words, all, limit), expected, "{query:?}");
+    fn find(
+        &self,
+        typed: &str,
+        short_names: &[(String, String)],
+        with_inactive: bool,
+        limit: usize,
+    ) -> Vec<(i64, i32)> {
+        let mut start = 0;
+        let mut ids = Vec::with_capacity(self.products.len());
+        let mut goods = Vec::with_capacity(self.products.len());
+        for product in &self.products {
+            let text = &self.text[start..product.end];
+            start = product.end;
+            if product.active || with_inactive {
+                ids.push(product.id);
+                goods.push((&product.goods, text));
             }
         }
-        assert_eq!(names.find(&[], true, 3), [1, 2, 3]);
+        if crate::text::words(typed).is_empty() {
+            return ids.into_iter().take(limit).map(|id| (id, 0)).collect();
+        }
+        // They are in the order of their names already.
+        likely::find(&goods, typed, short_names, limit, |one, other| {
+            one.cmp(&other)
+        })
+        .into_iter()
+        .map(|(at, points)| (ids[at], points))
+        .collect()
     }
 }
