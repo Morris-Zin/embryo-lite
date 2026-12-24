@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,6 +25,11 @@ const UPGRADES: [&str; (SCHEMA_VERSION - OLDEST_VERSION) as usize] = [
     include_str!("upgrade_8.sql"),
 ];
 const READERS: usize = 3;
+/// The log is copied into the main file this often while vouchers are being saved.
+const TIDY_SECONDS: i64 = 2;
+/// Pages in the log, 32 MB, after which saving a voucher copies it after all. Only a flood
+/// of vouchers, such as an import, gets there first.
+const LONGEST_LOG: i64 = 8192;
 
 struct Pool {
     connections: Mutex<Vec<Connection>>,
@@ -40,9 +46,16 @@ impl Pool {
     }
 }
 
+/// Copies the log of recent vouchers into the main file, so that saving never waits for it.
+struct Tidier {
+    connection: Mutex<Connection>,
+    last: AtomicI64,
+}
+
 /// One writer and a few readers over a single SQLite file.
 #[derive(Clone)]
 pub struct Db {
+    tidier: Arc<Tidier>,
     // Closed first: only the writer can tidy the log file away when it closes last.
     readers: Arc<Pool>,
     writer: Arc<Pool>,
@@ -61,6 +74,7 @@ impl Db {
         writer.pragma_update(None, "journal_mode", "WAL")?;
         // A confirmed voucher must survive a power cut.
         writer.pragma_update(None, "synchronous", "FULL")?;
+        writer.pragma_update(None, "wal_autocheckpoint", LONGEST_LOG)?;
         Ok(writer)
     }
 
@@ -74,7 +88,15 @@ impl Db {
             tune(&reader)?;
             readers.push(reader);
         }
+        let tidier = Connection::open(path)?;
+        tune(&tidier)?;
+        // Copying needs no memory of its own.
+        tidier.pragma_update(None, "cache_size", 16)?;
         Ok(Self {
+            tidier: Arc::new(Tidier {
+                connection: Mutex::new(tidier),
+                last: AtomicI64::new(0),
+            }),
             writer: Arc::new(Pool::new(vec![writer])),
             readers: Arc::new(Pool::new(readers)),
         })
@@ -86,13 +108,31 @@ impl Db {
         T: Send + 'static,
         F: FnOnce(&Transaction) -> ApiResult<T> + Send + 'static,
     {
-        run(self.writer.clone(), move |connection| {
+        let result = run(self.writer.clone(), move |connection| {
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let result = work(&tx)?;
             tx.commit()?;
             Ok(result)
         })
-        .await
+        .await;
+        self.tidy();
+        result
+    }
+
+    /// Starts copying the log if it is time to. Nobody waits for it, and other vouchers can
+    /// be saved meanwhile. A failure is harmless: the log is kept until a later try works.
+    fn tidy(&self) {
+        let (now, last) = (clock::now(), self.tidier.last.load(Ordering::Relaxed));
+        if now.abs_diff(last) < TIDY_SECONDS.unsigned_abs() {
+            return;
+        }
+        self.tidier.last.store(now, Ordering::Relaxed);
+        let tidier = self.tidier.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Ok(connection) = tidier.connection.try_lock() {
+                let _ = connection.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
+            }
+        });
     }
 
     /// Runs `work` against one consistent snapshot.
