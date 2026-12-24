@@ -458,6 +458,13 @@ impl World {
             path,
             body,
         };
+        let put = |name, path: String, body| Ask {
+            name,
+            who: b,
+            method: "PUT",
+            path,
+            body,
+        };
         let reason = json!({ "reason": "typed wrong" });
         let sale = |product: i64, qty: i64, parked: Option<i64>| {
             json!({ "paid_cents": qty * 1_000, "parked_id": parked,
@@ -872,7 +879,60 @@ impl World {
                 path: format!("/parked/{}", ids.parked),
                 body: Value::Null,
             },
+            put(
+                "change a parked sale",
+                format!("/parked/{}", ids.parked),
+                json!({ "body": { "note": "more" }, "version": self.version("parked", ids.parked) }),
+            ),
+            put(
+                "take goods off sale",
+                format!("/products/{CUP}"),
+                json!({ "code": "CUP", "barcode": null, "name": "Cup", "brand": null,
+                        "group": null, "subgroup": null, "sale_unit": "pcs",
+                        "purchase_unit": "pcs", "units_per_purchase_unit": 1,
+                        "photo_url": null, "active": false,
+                        "version": self.version("products", CUP) }),
+            ),
+            put(
+                "change a customer",
+                "/parties/customers/1".into(),
+                json!({ "name": "Someone", "phone": "0912345678", "address": "Here",
+                        "version": self.version("customers", 1) }),
+            ),
+            put(
+                "change a shop",
+                "/shops/2".into(),
+                json!({ "code": "B", "name": "Shop B", "history_days": 4,
+                        "default_price_level": 2, "scan_asks_qty": true,
+                        "sell_without_stock": false, "takes_all_payments": true,
+                        "uses_customer_prices": false, "version": self.version("shops", 2) }),
+            ),
+            put(
+                "change an order",
+                format!("/orders/{}", ids.order),
+                json!({ "destination": null, "note": "", "photo": null, "urgent": true,
+                        "sale_id": ids.paid_sale, "version": self.version("orders", ids.order) }),
+            ),
+            put(
+                "change owed goods",
+                format!("/owed-goods/{}", ids.owed),
+                json!({ "note": "Two chairs", "photo": null, "receipt_back": true,
+                        "version": self.version("owed_goods", ids.owed) }),
+            ),
+            put(
+                "change a person",
+                "/people/2".into(),
+                json!({ "name": "At home", "shop_id": 1, "joined": "2020-01-01",
+                        "monthly_pay_cents": 200, "active": true,
+                        "version": self.version("people", 2) }),
+            ),
         ]
+    }
+
+    /// What a window that was opened now would send with a change.
+    fn version(&self, table: &str, id: i64) -> i64 {
+        let sql = format!("SELECT version::BIGINT FROM {table} WHERE id = {id}");
+        self.db.query(&sql, |row| row.get(0)).remove(0)
     }
 
     /// Reports that would show a voucher that is only half there.

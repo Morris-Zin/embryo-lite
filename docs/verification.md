@@ -18,7 +18,7 @@ All of it uses made-up shops. None of it says that a rule is the right one for a
 
 ## Two people at the same moment
 
-`tests/overlap.rs` stops one change before each message it sends to the database. It lets a second one run in between, and lets the first one finish. The books, and what both people were told, must be the same as if one had come after the other. It takes 65 kinds of change, one example of each, and each of them with every other.
+`tests/overlap.rs` stops one change before each message it sends to the database. It lets a second one run in between, and lets the first one finish. The books, and what both people were told, must be the same as if one had come after the other. It takes 72 kinds of change, one example of each, and each of them with every other.
 
 - When the second one neither ends nor visibly waits within 0.3 seconds, the first one goes on. The test counts these as unclear. The server itself makes them wait when the first one is saved but not on the disk yet.
 - Not compared: internal numbers and which rows they link, times, stored replies, and the answer to a cash count.
@@ -27,14 +27,17 @@ All of it uses made-up shops. None of it says that a rule is the right one for a
 
 ## Acting on an old screen
 
-Two people can each do something that is allowed, one after the other, and still harm the shop together, because the second one has not seen what the first one did. Already noticed and refused: a price that changed while a sale is open, a parked voucher that is open in two windows, an order that moved on, goods that moved after a shelf was counted, and a cash count the owner accepts after the cash changed. A till that sells offline cannot notice in time, so the owner is told instead.
+Two people can each do something that is allowed, one after the other, and still harm the shop together, because the second one has not seen what the first one did. So whoever acts on something they read sends what they read. If it is no longer so, nothing is saved and the answer says what is true now. [Safe changes](safe-changes.md) has the rules for new code.
 
-Not noticed yet, and planned for the next version:
+| What happened | How sure |
+|---|---|
+| Goods were sold between counting a shelf and saving the count | Tried in full: every order of four steps, with counting and saving apart (`tests/shelf.rs`) |
+| Two people correct the same stock, write down the same part payment, or take back the same goods | Tested (`tests/people.rs`) |
+| Two people enter one delivery as a purchase, or sell one order | Tested (`tests/people.rs`) |
+| A window that was open for a while would undo what a colleague changed in the same record, such as a price or a right that was taken away | Tested for each kind of record (`tests/people.rs`) |
+| A new route forgets all this | A test reads the list of routes. Each needs a key, a version, or a written reason (`tests/rights.rs`) |
 
-- Goods sold between counting a shelf and saving the count look like a difference.
-- Two people correct the same stock by hand, write down the same part payment, or take back the same goods.
-- Two people enter one delivery as a purchase, or sell one order.
-- A window that was open for a while undoes what a colleague changed in the same record.
+A till that sells offline cannot notice in time, so the owner is told instead.
 
 Two people who both type in the same expense look like two expenses. No program can tell.
 
@@ -42,14 +45,14 @@ Two people who both type in the same expense look like two expenses. No program 
 
 | What breaks | What was checked | How sure |
 |---|---|---|
-| The connection to the database, before and after every message of 65 kinds of change. Not cut: messages that only prepare a statement, and the connection that checks who is signed in | Sent again, the change is there once: not lost, not twice, not half | Tried in full for one example of each kind (`tests/faults.rs`) |
+| The connection to the database, before and after every message of 72 kinds of change. Not cut: messages that only prepare a statement, and the connection that checks who is signed in | Sent again, the change is there once: not lost, not twice, not half | Tried in full for one example of each kind (`tests/faults.rs`) |
 | The server is killed in a rush of sales | Every confirmed sale is there once | Tested (`tests/crash.rs`) |
 | PostgreSQL is killed in a rush of sales, five times, and keeps in memory what it can | Every sale that was confirmed, or seen in a list, is there right after the restart, and once | Tested (`tests/crash.rs`) |
 | Somebody looks while a sale is not on the disk yet | They wait, or see the books without it | Tried at every step of a sale (`tests/faults.rs`) |
 
-### Kinds of change that are not among the 65
+### Kinds of change that are not among the 72
 
-Entering or changing an order. Writing down or changing owed goods. Parking a voucher, or changing a parked one. Adding or changing products, customers, suppliers, people, badges, working hours, payment methods, bank accounts, shops and staff. Looking for bank matches again. Passwords, signing in and out, and changing shops. The ordinary tests cover these, without cuts or overlaps at chosen steps.
+Entering an order. Writing down owed goods. Parking a voucher. Adding products, customers, suppliers, people, shops and staff. Badges, working hours, payment methods and bank accounts. Looking for bank matches again. Passwords, signing in and out, and changing shops. The ordinary tests cover these, without cuts or overlaps at chosen steps.
 
 ## Who may see and do what
 

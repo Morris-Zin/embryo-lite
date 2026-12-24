@@ -1,12 +1,14 @@
 //! A difference that was found on the shelf is never corrected twice.
 //!
-//! Tries every order of three steps of counting, correcting, selling and linking.
-//! `SHELF_STEPS=4` tries four, which takes two minutes. What is really on the shelf is known
+//! Tries every order of three steps of counting, correcting, selling and linking, and every
+//! order of four in which something can happen between counting and saving the count.
+//! `SHELF_STEPS=4` tries four of the first kind too, which takes two minutes. What is really on the shelf is known
 //! here, and everybody counts right. So whenever the owner may correct what a count found, the
 //! books must be right afterwards.
 
 mod common;
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::lab::{Ask, CUP, CUP_BOX, Copy, World, id};
@@ -22,9 +24,24 @@ const STEPS: [Step; 6] = [
     Step::CorrectOldest,
 ];
 
+/// The same, but counting and saving the count are two steps.
+const SLOWLY: [Step; 6] = [
+    Step::Look,
+    Step::Save,
+    Step::ByHand,
+    Step::Sell,
+    Step::Link,
+    Step::CorrectNewest,
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
+    /// Someone counts and saves it at once.
     Count,
+    /// Someone counts, and saves it later.
+    Look,
+    /// The oldest count that is not saved yet.
+    Save,
     /// The owner corrects the stock without looking at any count.
     ByHand,
     Sell,
@@ -41,6 +58,8 @@ struct Shelf {
     linked: bool,
     /// Every line of every count.
     lines: Vec<i64>,
+    /// How many there were, and the newest movement then.
+    counted: VecDeque<(i64, Value)>,
 }
 
 impl Shelf {
@@ -69,21 +88,40 @@ impl Shelf {
         here.next().map_or(0, |row| row["qty"].as_i64().unwrap())
     }
 
+    async fn look(&mut self) {
+        let path = format!("/products?ids={CUP}&counting=true");
+        let (_, shown) = self.ask("GET", &path, Value::Null).await;
+        let mark = shown[0]["last_move"].clone();
+        self.counted.push_back((self.really, mark));
+    }
+
+    async fn save(&mut self) {
+        let Some((qty, mark)) = self.counted.pop_front() else {
+            return;
+        };
+        let lines = json!([{ "product_id": CUP, "qty": qty, "last_move": mark }]);
+        let (worked, answer) = self
+            .ask("POST", "/stock-checks", json!({ "lines": lines }))
+            .await;
+        if !worked {
+            // Something moved, so it has to be counted again.
+            assert_eq!(answer["error"], "moved_since", "{answer}");
+            return;
+        }
+        assert_eq!(qty, self.really, "an old count was saved");
+        let (_, checks) = self.ask("GET", "/stock-checks", Value::Null).await;
+        self.lines.push(id(&checks[0]["lines"][0]));
+    }
+
     /// Returns whether the owner was allowed to correct a count.
     async fn step(&mut self, step: Step) -> bool {
         match step {
             Step::Count => {
-                let path = format!("/products?ids={CUP}&counting=true");
-                let (_, cups) = self.ask("GET", &path, Value::Null).await;
-                let lines = json!([{ "product_id": CUP, "qty": self.really,
-                                     "last_move": cups[0]["last_move"] }]);
-                let (worked, answer) = self
-                    .ask("POST", "/stock-checks", json!({ "lines": lines }))
-                    .await;
-                assert!(worked, "{answer}");
-                let (_, checks) = self.ask("GET", "/stock-checks", Value::Null).await;
-                self.lines.push(id(&checks[0]["lines"][0]));
+                self.look().await;
+                self.save().await;
             }
+            Step::Look => self.look().await,
+            Step::Save => self.save().await,
             Step::ByHand => {
                 let seen = self.in_the_books().await;
                 let difference = self.really - seen;
@@ -146,6 +184,7 @@ async fn try_out(world: &World, found: i64, steps: &[Step]) -> usize {
         really: 0,
         linked: false,
         lines: Vec::new(),
+        counted: VecDeque::new(),
     };
     // Enough cups to sell some and still miss some.
     let cups = json!({ "shop_id": 2, "product_id": CUP, "reason": "opening", "qty_change": 9,
@@ -166,12 +205,11 @@ async fn try_out(world: &World, found: i64, steps: &[Step]) -> usize {
     corrected
 }
 
-#[tokio::test]
-async fn one_difference_is_never_corrected_twice() {
+/// Tries every order of so many steps in which something can be corrected at all.
+async fn every_order(steps: &[Step], longest: u32, can_correct: fn(&[Step]) -> bool) {
     let world = World::open().await;
     world.close();
-    let longest = std::env::var("SHELF_STEPS").map_or(3, |steps| steps.parse().unwrap());
-    let orders = STEPS.len().pow(longest);
+    let orders = steps.len().pow(longest);
     let (next, corrected) = (AtomicUsize::new(0), AtomicUsize::new(0));
     std::thread::scope(|scope| {
         for _ in 0..4 {
@@ -187,16 +225,13 @@ async fn one_difference_is_never_corrected_twice() {
                         break;
                     }
                     let found = if number < orders { 3 } else { -1 };
-                    let steps: Vec<Step> = (0..longest)
-                        .map(|place| number / STEPS.len().pow(place) % STEPS.len())
-                        .map(|step| STEPS[step])
+                    let order: Vec<Step> = (0..longest)
+                        .map(|place| steps[number / steps.len().pow(place) % steps.len()])
                         .collect();
-                    // Without a count first there is nothing to correct.
-                    if !steps.contains(&Step::Count) {
-                        continue;
+                    if can_correct(&order) {
+                        let count = runtime.block_on(try_out(&world, found, &order));
+                        corrected.fetch_add(count, Ordering::Relaxed);
                     }
-                    let count = runtime.block_on(try_out(&world, found, &steps));
-                    corrected.fetch_add(count, Ordering::Relaxed);
                 }
             });
         }
@@ -204,4 +239,20 @@ async fn one_difference_is_never_corrected_twice() {
     let corrected = corrected.into_inner();
     println!("{corrected} corrections");
     assert!(corrected > 20, "only {corrected}");
+}
+
+#[tokio::test]
+async fn one_difference_is_never_corrected_twice() {
+    let longest = std::env::var("SHELF_STEPS").map_or(3, |steps| steps.parse().unwrap());
+    every_order(&STEPS, longest, |order| order.contains(&Step::Count)).await;
+}
+
+#[tokio::test]
+async fn nothing_that_moves_during_a_count_is_taken_for_a_difference() {
+    every_order(&SLOWLY, 4, |order| {
+        let look = order.iter().position(|step| *step == Step::Look);
+        let save = order.iter().rposition(|step| *step == Step::Save);
+        look.is_some_and(|look| save > Some(look)) && order.contains(&Step::CorrectNewest)
+    })
+    .await;
 }
