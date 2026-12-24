@@ -1,0 +1,23 @@
+[Unit]
+Description=One of the three witnesses of which server serves the shops
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=etcd
+Group=etcd
+StateDirectory=etcd
+StateDirectoryMode=0700
+EnvironmentFile=/etc/etcd.env
+ExecStart=/usr/local/bin/etcd
+Restart=always
+RestartSec=1
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target

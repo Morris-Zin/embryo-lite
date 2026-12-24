@@ -1,0 +1,80 @@
+# Keeps two PostgreSQL servers the same and decides which of them serves the shops.
+# See docs/standby.md. Copy to /etc/patroni/patroni.yml on both servers, owned by postgres and
+# readable by nobody else, and replace every word in capitals.
+scope: embryo
+name: NAME
+
+restapi:
+  listen: MY_ADDRESS:8008
+  connect_address: MY_ADDRESS:8008
+  authentication:
+    username: patroni
+    password: CONTROL_PASSWORD
+
+etcd3:
+  hosts: [FIRST_ADDRESS:2379, SECOND_ADDRESS:2379, WITNESS_ADDRESS:2379]
+
+# Only read when the very first server starts. Afterwards: patronictl edit-config.
+bootstrap:
+  dcs:
+    # A lost server is replaced after at most this many seconds, plus a few for taking over.
+    ttl: 20
+    loop_wait: 3
+    retry_timeout: 5
+    # A database that crashed gets this long to come back before the other one takes over.
+    primary_start_timeout: 10
+    primary_stop_timeout: 10
+    # Two healthy servers go on when the witnesses are out of reach.
+    failsafe_mode: true
+    # A sale is confirmed once both servers have it. A server that may lack a confirmed sale is
+    # never allowed to take over. If the standby is lost, the main one writes that down with the
+    # witnesses first and then goes on alone.
+    synchronous_mode: true
+    # Reopened for a standby that is back after this long, it has to be copied in full.
+    member_slots_ttl: 1h
+    postgresql:
+      use_pg_rewind: true
+      parameters:
+        max_connections: 40
+        # Notices a lost line soon.
+        wal_sender_timeout: 8s
+        wal_receiver_timeout: 8s
+        # A standby that is away may not fill the disk of the main server.
+        wal_keep_size: 2GB
+        max_slot_wal_keep_size: 8GB
+        # A backup made on the standby does not get in the way of the copying.
+        hot_standby_feedback: "on"
+  initdb:
+    - encoding: UTF8
+    - locale-provider: builtin
+    - builtin-locale: C.UTF-8
+    - locale: C.UTF-8
+    - data-checksums
+
+postgresql:
+  listen: MY_ADDRESS:5432
+  connect_address: MY_ADDRESS:5432
+  data_dir: /var/lib/postgresql/embryo
+  bin_dir: /usr/lib/postgresql/18/bin
+  # The settings of deploy/embryo.conf.
+  custom_conf: /etc/patroni/embryo.conf
+  use_unix_socket: true
+  parameters:
+    unix_socket_directories: /var/run/postgresql
+  authentication:
+    superuser:
+      username: postgres
+    replication:
+      username: replicator
+      password: COPY_PASSWORD
+    rewind:
+      username: rewinder
+      password: REWIND_PASSWORD
+  pg_hba:
+    - local all all peer
+    - host replication replicator NETWORK scram-sha-256
+    - host all rewinder NETWORK scram-sha-256
+
+# Restarts a server on which this program hangs. Without the device it does without.
+watchdog:
+  mode: automatic
