@@ -165,6 +165,7 @@ CREATE INDEX stock_moves_product ON stock_moves(product_id, id);
 CREATE INDEX stock_moves_ref ON stock_moves(kind, ref_id);
 CREATE INDEX stock_moves_count ON stock_moves(shop_id, business_date) WHERE kind = 'count';
 CREATE INDEX stock_moves_correction ON stock_moves(shop_id, business_date) WHERE kind = 'correction';
+CREATE INDEX stock_moves_void ON stock_moves(product_id, id) WHERE kind = 'void';
 
 CREATE TABLE sales (
     id INTEGER PRIMARY KEY,

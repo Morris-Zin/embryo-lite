@@ -15,6 +15,9 @@ DROP INDEX sales_unpaid;
 CREATE INDEX sales_unpaid ON sales(customer_id, shop_id, business_date, total_cents, returned_cents, paid_cents)
     WHERE paid_cents < total_cents - returned_cents;
 
+-- Voids are few, but a busy product has many movements.
+CREATE INDEX stock_moves_void ON stock_moves(product_id, id) WHERE kind = 'void';
+
 -- What reports add up, for each shop and day. Only the triggers below write here, so no
 -- voucher can forget to. `check` compares it with the vouchers.
 CREATE TABLE day_totals (
