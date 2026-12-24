@@ -28,13 +28,21 @@ pub struct Filter {
 }
 
 impl Filter {
-    /// A condition that one of `fields` contains what was typed, which is `$6`, and that
-    /// `owed` holds if only unpaid vouchers were asked for.
-    pub fn condition(&self, fields: &[&str], owed: Option<&str>) -> ApiResult<String> {
-        let found: Vec<String> = fields
+    /// A condition that one of `fields` contains what was typed, which is `$6`, or that `total`
+    /// is that amount, and that `owed` holds if only unpaid vouchers were asked for.
+    pub fn condition(
+        &self,
+        fields: &[&str],
+        total: Option<&str>,
+        owed: Option<&str>,
+    ) -> ApiResult<String> {
+        let mut found: Vec<String> = fields
             .iter()
             .map(|field| format!("STRPOS(LOWER(REPLACE({field}, ' ', '')), $6) > 0"))
             .collect();
+        found.extend(
+            total.map(|total| format!("({total} % 100 = 0 AND ({total} / 100)::TEXT = $6)")),
+        );
         let owed = match (self.unpaid, owed) {
             (false, _) => "true",
             (true, Some(owed)) => owed,
@@ -56,6 +64,8 @@ struct Kind {
     select: &'static str,
     /// Where a search looks.
     searched: &'static [&'static str],
+    /// The amount that a search can also name.
+    total: Option<&'static str>,
     /// The condition that something is still owed.
     owed: Option<&'static str>,
     shows_costs: bool,
@@ -63,12 +73,15 @@ struct Kind {
 
 const RETURNS: Kind = Kind {
     table: "sale_returns",
-    select: "SELECT v.id, v.number, v.business_date AS date, v.sale_id, v.customer_id,
+    select: "SELECT v.id, v.number, v.business_date AS date, v.created_at, v.sale_id,
+        s.number AS sale_number, v.customer_id,
         c.name AS customer, v.total_cents, v.refund_cents,
         m.name AS refund_method, u.username AS entered_by
     FROM sale_returns v JOIN users u ON u.id = v.user_id
-        JOIN payment_methods m ON m.id = v.refund_method_id LEFT JOIN customers c ON c.id = v.customer_id",
-    searched: &["v.number", "c.search_text", "c.phone"],
+        JOIN payment_methods m ON m.id = v.refund_method_id LEFT JOIN sales s ON s.id = v.sale_id
+        LEFT JOIN customers c ON c.id = v.customer_id",
+    searched: &["v.number", "s.number", "c.search_text", "c.phone"],
+    total: None,
     owed: None,
     shows_costs: false,
 };
@@ -81,19 +94,23 @@ const RECEIPTS: Kind = Kind {
     FROM receipts v JOIN users u ON u.id = v.user_id JOIN payment_methods m ON m.id = v.method_id
         JOIN sales s ON s.id = v.sale_id LEFT JOIN customers c ON c.id = s.customer_id",
     searched: &["v.number", "s.number", "c.search_text", "c.phone"],
+    total: None,
     owed: None,
     shows_costs: false,
 };
 
 const PURCHASES: Kind = Kind {
     table: "purchases",
-    select: "SELECT v.id, v.number, v.business_date AS date, v.supplier_id,
+    select: "SELECT v.id, v.number, v.business_date AS date, v.created_at, v.supplier_id,
         p.name AS supplier, p.phone AS supplier_phone, v.goods_cents + v.discount_cents AS subtotal_cents,
-        v.discount_cents, v.goods_cents, v.freight_cents, v.paid_cents,
+        v.discount_cents, v.goods_cents, v.freight_cents,
+        m.name AS freight_method, v.paid_cents,
         CASE WHEN v.voided THEN 0 ELSE v.goods_cents - v.paid_cents END AS due_cents,
         v.voided, v.remark, u.username AS entered_by
-    FROM purchases v JOIN suppliers p ON p.id = v.supplier_id JOIN users u ON u.id = v.user_id",
+    FROM purchases v JOIN suppliers p ON p.id = v.supplier_id JOIN users u ON u.id = v.user_id
+        JOIN payment_methods m ON m.id = v.freight_method_id",
     searched: &["v.number", "p.search_text", "p.phone", "v.remark"],
+    total: Some("v.goods_cents"),
     owed: Some("NOT v.voided AND v.paid_cents < v.goods_cents"),
     shows_costs: true,
 };
@@ -106,6 +123,7 @@ const SUPPLIER_PAYMENTS: Kind = Kind {
     FROM supplier_payments v JOIN users u ON u.id = v.user_id JOIN payment_methods m ON m.id = v.method_id
         JOIN purchases b ON b.id = v.purchase_id JOIN suppliers p ON p.id = b.supplier_id",
     searched: &["v.number", "b.number", "p.search_text", "p.phone"],
+    total: None,
     owed: None,
     shows_costs: true,
 };
@@ -116,6 +134,7 @@ const EXPENSES: Kind = Kind {
         v.amount_cents, m.name AS method, v.voided, u.username AS entered_by
     FROM expenses v JOIN users u ON u.id = v.user_id JOIN payment_methods m ON m.id = v.method_id",
     searched: &["v.number", "v.category", "v.note"],
+    total: None,
     owed: None,
     shows_costs: false,
 };
@@ -179,7 +198,7 @@ async fn list(
             let to = checked_date(filter.to.as_deref(), today)?;
             let (day, before) = start(db, kind.table, to, filter.before_id)?;
             let select = kind.select;
-            let asked = filter.condition(kind.searched, kind.owed)?;
+            let asked = filter.condition(kind.searched, kind.total, kind.owed)?;
             let sql = format!(
                 "{select} WHERE v.shop_id = $1 AND v.business_date >= $2
                    AND (v.business_date, v.id) < ($3, $4) AND ($5::BIGINT IS NULL OR v.user_id = $5) AND {asked}
@@ -311,7 +330,64 @@ pub async fn show_purchase(
                 row["base_unit_cost_cents"] = json!(if is_pack { cost(1) } else { None });
             }
             voucher["lines"] = rows;
+            voucher["payments"] = lines(
+                db,
+                "SELECT v.id, v.number, v.business_date AS date, v.method_id, m.name AS method,
+                        v.amount_cents
+                 FROM supplier_payments v JOIN payment_methods m ON m.id = v.method_id
+                 WHERE v.purchase_id = $1 AND NOT v.voided ORDER BY v.id",
+                id,
+            )?;
             Ok(Json(voucher))
+        })
+        .await
+}
+
+/// What the shop paid for one product before, the newest first. Shows the purchases that the
+/// caller also finds in the list.
+pub async fn recent_purchases(
+    State(app): State<App>,
+    session: Session,
+    Path(product): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    session.require(Right::Purchase)?;
+    app.db
+        .read(move |db| {
+            let shop = session.shop()?;
+            let mut rows: Vec<Value> = db.query(
+                "SELECT v.id AS purchase_id, v.number, v.business_date AS date, s.name AS supplier,
+                        l.purchase_qty AS qty, p.purchase_unit AS unit, l.stock_qty, p.sale_unit,
+                        l.unit_price_cents, l.foc, l.units, same.pieces, same.landed
+                 FROM purchase_lines l JOIN purchases v ON v.id = l.purchase_id
+                 JOIN suppliers s ON s.id = v.supplier_id JOIN products p ON p.id = l.product_id
+                 CROSS JOIN LATERAL (
+                     SELECT SUM(o.stock_qty * o.units) AS pieces,
+                            SUM(o.amount_cents + o.freight_cents) AS landed
+                     FROM purchase_lines o WHERE o.purchase_id = l.purchase_id
+                       AND COALESCE(o.stock_product_id, o.product_id)
+                           = COALESCE(l.stock_product_id, l.product_id)) same
+                 WHERE l.product_id = $1 AND v.shop_id = $2 AND NOT v.voided
+                   AND v.business_date >= $3 AND ($4::BIGINT IS NULL OR v.user_id = $4)
+                 ORDER BY l.id DESC LIMIT 30",
+                params![
+                    product,
+                    shop,
+                    session.earliest_visible(db, shop)?,
+                    only_own(&session, &PURCHASES)
+                ],
+                object,
+            )?;
+            for row in &mut rows {
+                let Some(fields) = row.as_object_mut() else {
+                    continue;
+                };
+                let mut take = |name: &str| fields.remove(name).and_then(|value| value.as_i64());
+                let parts = (take("units"), take("pieces"), take("landed"));
+                if let (Some(units), Some(pieces), Some(landed)) = parts {
+                    row["landed_unit_cost_cents"] = json!(unit_cost(landed, pieces, units));
+                }
+            }
+            Ok(Json(json!(rows)))
         })
         .await
 }

@@ -5,7 +5,7 @@ use std::iter;
 
 use crate::db::{Connection, Param, lock, params};
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -16,10 +16,12 @@ use crate::auth::{Session, hash_password, password_job, password_matches};
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::guesses::Client;
+use crate::history::{Filter, object};
 use crate::links::Holder;
 use crate::money;
-use crate::parties::required;
+use crate::parties::{optional, required};
 use crate::rights::{self, Rights};
+use crate::sales::checked_date;
 use crate::stock::{Source, Stock};
 use crate::text;
 use crate::vouchers::{parse, post_once, require_all};
@@ -427,6 +429,8 @@ struct Adjustment {
     qty_change: i64,
     /// Needed when stock is added.
     unit_cost_cents: Option<i64>,
+    #[serde(default)]
+    note: String,
 }
 
 pub async fn adjust_stock(
@@ -451,12 +455,14 @@ pub async fn adjust_stock(
 fn post_adjustment(db: &Connection, session: &Session, input: &Adjustment) -> ApiResult<Value> {
     let date = clock::text(clock::today());
     lock::keep_links(db)?;
+    let reason = match input.reason {
+        Reason::Opening => "opening",
+        Reason::Count => "count",
+    };
+    let note = optional(Some(&input.note), 500)?.unwrap_or_default();
     let source = Source {
         shop: input.shop_id,
-        kind: match input.reason {
-            Reason::Opening => "opening",
-            Reason::Count => "count",
-        },
+        kind: reason,
         ref_id: None,
         line: None,
     };
@@ -474,8 +480,58 @@ fn post_adjustment(db: &Connection, session: &Session, input: &Adjustment) -> Ap
         stock.take(source, holder.id, pieces)?;
     }
     stock.save()?;
+    db.execute(
+        "INSERT INTO stock_adjustments (shop_id, product_id, user_id, business_date, created_at,
+                                        reason, qty_change, unit_cost_cents, note)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        params![
+            input.shop_id,
+            input.product_id,
+            session.user_id,
+            date,
+            clock::now(),
+            reason,
+            input.qty_change,
+            input.unit_cost_cents,
+            note
+        ],
+    )?;
     let held = stock.on_hand(source.shop, holder.id);
     Ok(json!({ "on_hand": held.div_euclid(holder.units) }))
+}
+
+/// Stock that was corrected by hand, the newest first.
+pub async fn stock_adjustments(
+    State(app): State<App>,
+    session: Session,
+    Query(filter): Query<Filter>,
+) -> ApiResult<Json<Value>> {
+    session.require_owner()?;
+    app.db
+        .read(move |db| {
+            let today = clock::text(clock::today());
+            let from = checked_date(filter.from.as_deref(), today.clone())?;
+            let to = checked_date(filter.to.as_deref(), today)?;
+            let rows: Vec<Value> = db.query(
+                "SELECT v.id, v.business_date AS date, v.created_at, v.shop_id, s.name AS shop,
+                        v.product_id, p.code, p.name, p.sale_unit AS unit, v.reason, v.qty_change,
+                        v.unit_cost_cents, v.note, u.username AS entered_by
+                 FROM stock_adjustments v JOIN shops s ON s.id = v.shop_id
+                 JOIN products p ON p.id = v.product_id JOIN users u ON u.id = v.user_id
+                 WHERE ($1::BIGINT IS NULL OR v.shop_id = $1) AND v.business_date BETWEEN $2 AND $3
+                   AND v.id < $4
+                 ORDER BY v.id DESC LIMIT 100",
+                params![
+                    filter.shop_id,
+                    from,
+                    to,
+                    filter.before_id.unwrap_or(i64::MAX)
+                ],
+                object,
+            )?;
+            Ok(Json(json!(rows)))
+        })
+        .await
 }
 
 /// Creates the one owner account. Refuses if an owner already exists.
