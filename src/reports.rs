@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use crate::db::{Connection, params};
 use axum::Json;
 use axum::extract::{Query, State};
@@ -9,7 +11,7 @@ use crate::App;
 use crate::auth::Session;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
-use crate::history::object;
+use crate::history::{Filter, object};
 use crate::money;
 use crate::parties::{optional, required};
 use crate::rights::Right;
@@ -76,30 +78,35 @@ pub fn report_shop(session: &Session, named: Option<i64>) -> ApiResult<Option<i6
     }
 }
 
-/// One shop's totals over some days, from the table that every voucher keeps up to date.
+/// Totals over some days, from the table that every voucher keeps up to date.
 #[derive(Default)]
 struct Totals {
     vouchers: i64,
     sales: i64,
     due: i64,
+    paid: i64,
     returns: i64,
     refunds: i64,
     receipts: i64,
     expenses: i64,
-    goods_cost: i64,
+    discounts: i64,
+    sold_qty: i64,
+    sold_cost: i64,
+    returned_cost: i64,
     counts: i64,
     corrections: i64,
 }
 
 impl Totals {
-    /// Both dates are included.
-    fn between(db: &Connection, shop: i64, from: &str, to: &str) -> ApiResult<Self> {
+    /// Of one shop or of all. Both dates are included.
+    fn between(db: &Connection, shop: Option<i64>, from: &str, to: &str) -> ApiResult<Self> {
         Ok(db
             .query_opt(
-                "SELECT SUM(vouchers), SUM(sales_cents), SUM(due_cents), SUM(returns_cents),
+                "SELECT SUM(vouchers), SUM(sales_cents), SUM(due_cents), SUM(paid_cents), SUM(returns_cents),
                         SUM(refunds_cents), SUM(receipts_cents), SUM(expenses_cents),
-                        SUM(goods_cost_cents), SUM(counts_cents), SUM(corrections_cents)
-                 FROM day_totals WHERE shop_id = $1 AND business_date BETWEEN $2 AND $3
+                        SUM(discounts_cents), SUM(sold_qty), SUM(sold_cost_cents),
+                        SUM(returned_cost_cents), SUM(counts_cents), SUM(corrections_cents)
+                 FROM day_totals WHERE ($1::BIGINT IS NULL OR shop_id = $1) AND business_date BETWEEN $2 AND $3
                  HAVING COUNT(*) > 0",
                 params![shop, from, to],
                 |row| {
@@ -107,13 +114,17 @@ impl Totals {
                         vouchers: row.get(0)?,
                         sales: row.get(1)?,
                         due: row.get(2)?,
-                        returns: row.get(3)?,
-                        refunds: row.get(4)?,
-                        receipts: row.get(5)?,
-                        expenses: row.get(6)?,
-                        goods_cost: row.get(7)?,
-                        counts: row.get(8)?,
-                        corrections: row.get(9)?,
+                        paid: row.get(3)?,
+                        returns: row.get(4)?,
+                        refunds: row.get(5)?,
+                        receipts: row.get(6)?,
+                        expenses: row.get(7)?,
+                        discounts: row.get(8)?,
+                        sold_qty: row.get(9)?,
+                        sold_cost: row.get(10)?,
+                        returned_cost: row.get(11)?,
+                        counts: row.get(12)?,
+                        corrections: row.get(13)?,
                     })
                 },
             )?
@@ -133,7 +144,7 @@ pub async fn today(
             session.require(Right::SeeTotals)?;
             let shop = session.readable_shop(choice.shop_id)?;
             let day = clock::text(clock::today());
-            let t = Totals::between(db, shop, &day, &day)?;
+            let t = Totals::between(db, Some(shop), &day, &day)?;
             Ok(Json(json!({
                 "date": day,
                 "shop_id": shop,
@@ -172,14 +183,15 @@ pub async fn profit(
             )?;
             let mut rows = Vec::with_capacity(shops.len());
             for (shop, name) in shops {
-                let t = Totals::between(db, shop, &from, &to)?;
+                let t = Totals::between(db, Some(shop), &from, &to)?;
                 let net_sales = t.sales - t.returns;
-                let gross = net_sales - t.goods_cost;
+                let cost = t.sold_cost - t.returned_cost;
+                let gross = net_sales - cost;
                 rows.push(json!({
                     "shop_id": shop,
                     "shop": name,
                     "net_sales_cents": net_sales,
-                    "cost_of_goods_cents": t.goods_cost,
+                    "cost_of_goods_cents": cost,
                     "gross_profit_cents": gross,
                     "expenses_cents": t.expenses,
                     "stock_count_changes_cents": t.counts,
@@ -192,6 +204,107 @@ pub async fn profit(
             Ok(Json(json!({ "from": from, "to": to, "shops": rows })))
         })
         .await
+}
+
+/// Every sale voucher with its lines and what it earned, before expenses.
+///
+/// A voucher keeps what its goods were taken to cost on the day. Returns, and corrections of
+/// that cost, belong to the day they were made, so the totals agree with the profit report.
+pub async fn sales_profit(
+    State(app): State<App>,
+    session: Session,
+    Query(filter): Query<Filter>,
+) -> ApiResult<Json<Value>> {
+    session.require(Right::SeeProfit)?;
+    let shop = report_shop(&session, filter.shop_id)?;
+    app.db
+        .read(move |db| {
+            let today = clock::text(clock::today());
+            let from = checked_date(filter.from.as_deref(), today.clone())?;
+            let to = checked_date(filter.to.as_deref(), today)?;
+            let t = Totals::between(db, shop, &from, &to)?;
+            Ok(Json(json!({
+                "from": from,
+                "to": to,
+                "totals": {
+                    "vouchers": t.vouchers,
+                    "pieces": t.sold_qty,
+                    "subtotal_cents": t.sales + t.discounts,
+                    "discount_cents": t.discounts,
+                    "total_cents": t.sales,
+                    "paid_cents": t.paid,
+                    "due_cents": t.due,
+                    "cost_cents": t.sold_cost,
+                    "gross_profit_cents": t.sales - t.sold_cost,
+                    "returns_cents": t.returns,
+                    "returned_cost_cents": t.returned_cost,
+                    "gross_profit_after_returns_cents":
+                        t.sales - t.sold_cost - t.returns + t.returned_cost,
+                },
+                "vouchers": earnings(db, shop, &from, &to, filter.before_id)?,
+            })))
+        })
+        .await
+}
+
+/// The newest 100 vouchers before the one with the id `before`.
+fn earnings(
+    db: &Connection,
+    shop: Option<i64>,
+    from: &str,
+    to: &str,
+    before: Option<i64>,
+) -> ApiResult<Vec<Value>> {
+    // The newest of each shop first, because that needs no sorting.
+    let mut vouchers: Vec<Value> = db.query(
+        "SELECT v.id, v.number, v.business_date AS date, v.created_at, v.shop_id, v.shop,
+                c.name AS customer, u.username AS entered_by, v.remark,
+                v.total_cents + v.discount_cents AS subtotal_cents, v.discount_cents, v.total_cents,
+                v.returned_cents, v.paid_cents,
+                v.total_cents - v.returned_cents - v.paid_cents AS due_cents
+         FROM (SELECT s.*, h.name AS shop FROM shops h CROSS JOIN LATERAL (
+                   SELECT * FROM sales
+                   WHERE shop_id = h.id AND business_date BETWEEN $2 AND $3
+                     AND ($4::BIGINT IS NULL OR (business_date, id)
+                          < (SELECT b.business_date, b.id FROM sales b WHERE b.id = $4))
+                   ORDER BY business_date DESC, id DESC LIMIT 100) s
+               WHERE $1::BIGINT IS NULL OR h.id = $1
+               ORDER BY s.business_date DESC, s.id DESC LIMIT 100) v
+         JOIN users u ON u.id = v.user_id LEFT JOIN customers c ON c.id = v.customer_id
+         ORDER BY v.business_date DESC, v.id DESC",
+        params![shop, from, to, before],
+        object,
+    )?;
+    let ids: Vec<i64> = vouchers.iter().map(|v| number(v, "id")).collect();
+    let lines: Vec<Value> = db.query(
+        "SELECT l.sale_id, l.id, l.product_id, p.code, p.name, p.sale_unit AS unit, l.qty, l.foc,
+                l.price_level, l.unit_price_cents, l.discount_cents, l.voucher_discount_cents,
+                l.amount_cents + l.voucher_discount_cents AS amount_cents, l.cost_cents,
+                l.amount_cents - l.cost_cents AS gross_profit_cents
+         FROM sale_lines l JOIN products p ON p.id = l.product_id
+         WHERE l.sale_id = ANY($1) ORDER BY l.id",
+        [ids],
+        object,
+    )?;
+    let mut by_sale: HashMap<i64, Vec<Value>> = HashMap::new();
+    for line in lines {
+        by_sale
+            .entry(number(&line, "sale_id"))
+            .or_default()
+            .push(line);
+    }
+    for voucher in &mut vouchers {
+        let lines = by_sale.remove(&number(voucher, "id")).unwrap_or_default();
+        let sum = |field| lines.iter().map(|line| number(line, field)).sum::<i64>();
+        voucher["cost_cents"] = json!(sum("cost_cents"));
+        voucher["gross_profit_cents"] = json!(sum("gross_profit_cents"));
+        voucher["lines"] = json!(lines);
+    }
+    Ok(vouchers)
+}
+
+fn number(row: &Value, field: &str) -> i64 {
+    row[field].as_i64().unwrap_or_default()
 }
 
 /// Who owes how much, to which shop, and since when.

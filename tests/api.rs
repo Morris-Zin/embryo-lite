@@ -2604,6 +2604,7 @@ async fn staff_only_do_and_see_what_the_owner_allows() {
     for (path, right) in [
         ("/reports/today", json!("can_see_totals")),
         ("/reports/profit", json!("can_see_profit")),
+        ("/reports/sales-profit", json!("can_see_profit")),
         ("/reports/debts", json!("can_see_profit")),
         ("/staff", Value::Null),
         ("/stock-below-zero", Value::Null),
@@ -3760,4 +3761,113 @@ async fn a_dozen_keeps_the_price_typed_beside_a_new_piece_price() {
         .ok("GET", &format!("/products/{dozen}"), &first, Value::Null)
         .await;
     assert_eq!(shown["prices"], json!({ "1": 12_000 }));
+}
+
+#[tokio::test]
+async fn the_owner_sees_what_each_voucher_earned() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 200, "2": 180 })).await;
+    let ink = t.product("INK", json!({ "1": 500, "2": 500 })).await;
+    t.opening(t.retail, pen, 10, 100).await;
+    t.opening(t.retail, pen, 10, 150).await;
+    t.opening(t.retail, ink, 5, 300).await;
+    t.opening(t.wholesale, ink, 5, 300).await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    let customer = t.party("customers", "09111111").await;
+
+    // Twelve pens cost ten times 100 and twice 150. The voucher's discount of 60 is shared.
+    let sale = json!({ "customer_id": customer, "discount_cents": 60, "remark": "Monday",
+        "lines": [{ "product_id": pen, "qty": 12, "price_level": 2 }, { "product_id": ink, "qty": 1 },
+                  { "product_id": ink, "qty": 1, "foc": true }],
+        "paid_cents": 600, "due_cents": 2_000 });
+    let sold = t.ok("POST", "/sales", &staff, sale).await;
+    let other = t.login("owner", "owner-password", Some(t.wholesale)).await;
+    let sale = json!({ "lines": [{ "product_id": ink, "qty": 2 }], "paid_cents": 1_000 });
+    t.ok("POST", "/sales", &other, sale).await;
+
+    let path = "/reports/sales-profit";
+    let report = t.ok("GET", path, &t.owner, Value::Null).await;
+    let vouchers = report["vouchers"].as_array().unwrap();
+    assert_eq!(vouchers.len(), 2);
+    assert_eq!(vouchers[0]["shop_id"], t.wholesale);
+    let voucher = &vouchers[1];
+    assert_eq!(voucher["number"], sold["number"]);
+    assert_eq!(voucher["customer"], "Someone");
+    assert_eq!(voucher["remark"], "Monday");
+    let cents = |row: &Value, names: &[&str]| -> Vec<i64> {
+        let number = |name: &&str| row[format!("{name}_cents")].as_i64().unwrap();
+        names.iter().map(number).collect()
+    };
+    let shown = [
+        "subtotal",
+        "discount",
+        "total",
+        "paid",
+        "due",
+        "cost",
+        "gross_profit",
+    ];
+    assert_eq!(
+        cents(voucher, &shown),
+        [2_660, 60, 2_600, 600, 2_000, 1_900, 700]
+    );
+    let lines = voucher["lines"].as_array().unwrap();
+    assert_eq!(
+        (&lines[0]["code"], &lines[0]["price_level"]),
+        (&json!("PEN"), &json!(2))
+    );
+    let of_line = ["amount", "voucher_discount", "cost", "gross_profit"];
+    let shown: Vec<_> = lines.iter().map(|line| cents(line, &of_line)).collect();
+    assert_eq!(
+        shown,
+        [
+            [2_160, 49, 1_300, 811],
+            [500, 11, 300, 189],
+            [0, 0, 300, -300]
+        ]
+    );
+    assert_eq!(lines[2]["foc"], true);
+
+    // Returned goods are shown apart, and the end agrees with the profit report.
+    let line = &lines[0]["id"];
+    let back = json!({ "sale_id": voucher["id"], "lines": [{ "sale_line_id": line, "qty": 3 }] });
+    t.ok("POST", "/returns", &staff, back).await;
+    let of_shop = format!("{path}?shop_id={}", t.retail);
+    let report = t.ok("GET", &of_shop, &t.owner, Value::Null).await;
+    let totals = &report["totals"];
+    assert_eq!(
+        (&totals["vouchers"], &totals["pieces"]),
+        (&json!(1), &json!(14))
+    );
+    let all = [
+        "subtotal",
+        "discount",
+        "total",
+        "paid",
+        "cost",
+        "gross_profit",
+        "returned_cost",
+    ];
+    assert_eq!(
+        cents(totals, &all),
+        [2_660, 60, 2_600, 600, 1_900, 700, 325]
+    );
+    let profit = t.ok("GET", "/reports/profit", &t.owner, Value::Null).await;
+    assert_eq!(
+        totals["gross_profit_after_returns_cents"],
+        profit["shops"][0]["gross_profit_cents"]
+    );
+    assert_adds_up(&t);
+
+    // Pages follow each other, and staff with the right see their own shop.
+    let next = format!("{path}?before_id={}", vouchers[0]["id"]);
+    let page = t.ok("GET", &next, &t.owner, Value::Null).await;
+    assert_eq!(page["vouchers"].as_array().unwrap().len(), 1);
+    assert_eq!(page["vouchers"][0]["id"], voucher["id"]);
+    t.sql("UPDATE users SET can_see_profit = true");
+    let mine = t.ok("GET", path, &staff, Value::Null).await;
+    assert_eq!(mine["totals"]["vouchers"], 1);
+    let theirs = format!("{path}?shop_id={}", t.wholesale);
+    t.refused("GET", &theirs, &staff, Value::Null, "forbidden")
+        .await;
 }

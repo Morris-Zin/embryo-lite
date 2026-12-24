@@ -180,6 +180,7 @@ fn money_out_and_reports() -> Router<App> {
         .route("/voids", get(voids::list))
         .route("/reports/today", get(reports::today))
         .route("/reports/profit", get(reports::profit))
+        .route("/reports/sales-profit", get(reports::sales_profit))
         .route("/reports/debts", get(reports::debts))
         .route("/reports/supplier-debts", get(suppliers::debts))
 }

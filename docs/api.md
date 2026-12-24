@@ -325,6 +325,7 @@ The owner can also settle missing goods before anyone has counted. Lists show a 
 | `POST /expenses/{id}/void` **key** | `{"reason"}` |
 | `GET /reports/today` | Needs `can_see_totals`. Sales, returns, money received and money due for one shop |
 | `GET /reports/profit?from=&to=&shop_id=` | Needs `can_see_profit`. Profit per shop. Staff only get their own |
+| `GET /reports/sales-profit?from=&to=&shop_id=&before_id=` | Needs `can_see_profit`. What each sale voucher earned. Staff only get their own shop |
 | `GET /reports/supplier-debts` | Needs `can_pay_suppliers`. What each shop owes each supplier. Staff only get their own shop |
 | `GET /reports/debts` | Needs `can_see_profit`. Who owes what, to which shop. Staff only get their own |
 
@@ -341,6 +342,14 @@ The profit report has one row per shop in `shops`:
 | `stock_count_changes_cents` | Value gained or lost by counting |
 | `cost_corrections_cents` | Value gained or lost by undoing wrong purchases, and by goods sold before they were entered |
 | `net_profit_cents` | Gross profit, minus expenses, plus the two lines above |
+
+The report of sale vouchers has `totals` for the whole period and `vouchers`, the newest 100 of them. For the next page, send the last one's `id` as `before_id`.
+
+- A voucher has `id`, `number`, `date`, `created_at`, `shop_id`, `shop`, `customer`, `entered_by`, `remark`, `subtotal_cents`, `discount_cents`, `total_cents`, `returned_cents`, `paid_cents`, `due_cents`, `cost_cents`, `gross_profit_cents` and `lines`.
+- A line has `id`, `product_id`, `code`, `name`, `unit`, `qty`, `foc`, `price_level`, `unit_price_cents`, `discount_cents`, `amount_cents`, `voucher_discount_cents`, `cost_cents` and `gross_profit_cents`. `amount_cents` is before the voucher's discount, as in `GET /sales/{id}`. The gross profit is after both discounts.
+- `totals` has `vouchers`, `pieces`, `subtotal_cents`, `discount_cents`, `total_cents`, `paid_cents`, `due_cents`, `cost_cents` and `gross_profit_cents`. Packs count as the pieces in them.
+- Returns are not taken off a voucher's profit. `totals` has `returns_cents` and `returned_cost_cents` for goods that came back in the period, whenever they were sold. `gross_profit_after_returns_cents` is the gross profit of the profit report.
+- The cost is what the goods were taken to cost on the day. If a purchase is undone later, the profit report shows the difference in `cost_corrections_cents`.
 | `net_received_cents` | Money received minus refunds |
 | `paid_to_suppliers_cents` | Money that went to suppliers. It is not a cost: the goods are |
 

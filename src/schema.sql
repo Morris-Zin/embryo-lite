@@ -214,7 +214,7 @@ CREATE TABLE sales (
     remark TEXT,
     CHECK (paid_cents BETWEEN 0 AND total_cents - returned_cents)
 );
-CREATE INDEX sales_shop_date ON sales(shop_id, business_date);
+CREATE INDEX sales_shop_date ON sales(shop_id, business_date, id);
 CREATE INDEX sales_unpaid ON sales(customer_id, shop_id, business_date, total_cents, returned_cents, paid_cents)
     WHERE paid_cents < total_cents - returned_cents;
 
@@ -479,25 +479,34 @@ CREATE TABLE day_totals (
     sales_cents BIGINT NOT NULL DEFAULT 0,
     -- Still owed on that day's sales.
     due_cents BIGINT NOT NULL DEFAULT 0,
+    -- Paid for that day's sales, on any day.
+    paid_cents BIGINT NOT NULL DEFAULT 0,
     returns_cents BIGINT NOT NULL DEFAULT 0,
     refunds_cents BIGINT NOT NULL DEFAULT 0,
     receipts_cents BIGINT NOT NULL DEFAULT 0,
     expenses_cents BIGINT NOT NULL DEFAULT 0,
-    -- Stock value that left with sales, minus what came back with returns.
-    goods_cost_cents BIGINT NOT NULL DEFAULT 0,
+    -- Discounts on whole vouchers.
+    discounts_cents BIGINT NOT NULL DEFAULT 0,
+    -- What left stock with sales, in the units it is held in, and what came back with returns.
+    sold_qty BIGINT NOT NULL DEFAULT 0,
+    sold_cost_cents BIGINT NOT NULL DEFAULT 0,
+    returned_cost_cents BIGINT NOT NULL DEFAULT 0,
     counts_cents BIGINT NOT NULL DEFAULT 0,
     corrections_cents BIGINT NOT NULL DEFAULT 0,
     PRIMARY KEY (shop_id, business_date)
 ) WITH (fillfactor = 50);
 
 CREATE FUNCTION sales_added() RETURNS TRIGGER LANGUAGE plpgsql AS $$ BEGIN
-    INSERT INTO day_totals AS t (shop_id, business_date, vouchers, sales_cents, due_cents)
+    INSERT INTO day_totals AS t (shop_id, business_date, vouchers, sales_cents, due_cents,
+                                 paid_cents, discounts_cents)
     SELECT shop_id, business_date, COUNT(*), SUM(total_cents),
-           SUM(total_cents - returned_cents - paid_cents)
+           SUM(total_cents - returned_cents - paid_cents), SUM(paid_cents), SUM(discount_cents)
     FROM added GROUP BY shop_id, business_date
     ON CONFLICT (shop_id, business_date) DO UPDATE SET vouchers = t.vouchers + excluded.vouchers,
         sales_cents = t.sales_cents + excluded.sales_cents,
-        due_cents = t.due_cents + excluded.due_cents;
+        due_cents = t.due_cents + excluded.due_cents,
+        paid_cents = t.paid_cents + excluded.paid_cents,
+        discounts_cents = t.discounts_cents + excluded.discounts_cents;
     RETURN NULL;
 END $$;
 CREATE TRIGGER sales_added AFTER INSERT ON sales REFERENCING NEW TABLE AS added
@@ -507,7 +516,8 @@ CREATE FUNCTION sale_owes() RETURNS TRIGGER LANGUAGE plpgsql AS $$ BEGIN
     UPDATE day_totals SET
         sales_cents = sales_cents + NEW.total_cents - OLD.total_cents,
         due_cents = due_cents + (NEW.total_cents - NEW.returned_cents - NEW.paid_cents)
-                              - (OLD.total_cents - OLD.returned_cents - OLD.paid_cents)
+                              - (OLD.total_cents - OLD.returned_cents - OLD.paid_cents),
+        paid_cents = paid_cents + NEW.paid_cents - OLD.paid_cents
     WHERE shop_id = NEW.shop_id AND business_date = NEW.business_date;
     RETURN NULL;
 END $$;
@@ -563,16 +573,20 @@ CREATE TRIGGER expense_voided AFTER UPDATE OF voided ON expenses
     FOR EACH ROW WHEN (NEW.voided AND NOT OLD.voided) EXECUTE FUNCTION expense_voided();
 
 CREATE FUNCTION stock_value_moved() RETURNS TRIGGER LANGUAGE plpgsql AS $$ BEGIN
-    INSERT INTO day_totals AS t (shop_id, business_date, goods_cost_cents, counts_cents,
-                                 corrections_cents)
+    INSERT INTO day_totals AS t (shop_id, business_date, sold_qty, sold_cost_cents,
+                                 returned_cost_cents, counts_cents, corrections_cents)
     SELECT shop_id, business_date,
-           COALESCE(-SUM(value_cents) FILTER (WHERE kind IN ('sale', 'return')), 0),
+           COALESCE(-SUM(qty) FILTER (WHERE kind = 'sale'), 0),
+           COALESCE(-SUM(value_cents) FILTER (WHERE kind = 'sale'), 0),
+           COALESCE(SUM(value_cents) FILTER (WHERE kind = 'return'), 0),
            COALESCE(SUM(value_cents) FILTER (WHERE kind = 'count'), 0),
            COALESCE(SUM(value_cents) FILTER (WHERE kind = 'correction'), 0)
     FROM added WHERE kind IN ('sale', 'return', 'count', 'correction')
     GROUP BY shop_id, business_date ORDER BY shop_id
     ON CONFLICT (shop_id, business_date) DO UPDATE SET
-        goods_cost_cents = t.goods_cost_cents + excluded.goods_cost_cents,
+        sold_qty = t.sold_qty + excluded.sold_qty,
+        sold_cost_cents = t.sold_cost_cents + excluded.sold_cost_cents,
+        returned_cost_cents = t.returned_cost_cents + excluded.returned_cost_cents,
         counts_cents = t.counts_cents + excluded.counts_cents,
         corrections_cents = t.corrections_cents + excluded.corrections_cents;
     RETURN NULL;

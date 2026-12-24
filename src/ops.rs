@@ -454,38 +454,39 @@ const CHECKS: &[(&str, &str)] = &[
     ),
     (
         "daily totals do not match the vouchers",
-        "SELECT COUNT(*) FROM (SELECT 1 FROM (
-                 SELECT shop_id, business_date, 1 AS vouchers, total_cents AS sales_cents,
-                            total_cents - returned_cents - paid_cents AS due_cents, 0 AS returns_cents,
-                            0 AS refunds_cents, 0 AS receipts_cents, 0 AS expenses_cents, 0 AS goods_cost_cents,
-                            0 AS counts_cents, 0 AS corrections_cents
-                     FROM sales
-                     UNION ALL
-                 SELECT shop_id, business_date, 0, 0, 0, total_cents, refund_cents, 0, 0, 0, 0, 0
-                     FROM sale_returns
-                     UNION ALL
-                 SELECT shop_id, business_date, 0, 0, 0, 0, 0, CASE WHEN voided THEN 0 ELSE amount_cents END, 0, 0, 0, 0
-                     FROM receipts
-                     UNION ALL
-                 SELECT shop_id, business_date, 0, 0, 0, 0, 0, 0, CASE WHEN voided THEN 0 ELSE amount_cents END, 0, 0, 0
-                     FROM expenses
-                     UNION ALL
-                 SELECT shop_id, business_date, 0, 0, 0, 0, 0, 0, 0,
-                            CASE WHEN kind IN ('sale', 'return') THEN -value_cents ELSE 0 END,
-                            CASE kind WHEN 'count' THEN value_cents ELSE 0 END,
-                            CASE kind WHEN 'correction' THEN value_cents ELSE 0 END
-                     FROM stock_moves
-                     WHERE kind IN ('sale', 'return', 'count', 'correction')
-                 UNION ALL
-                 SELECT shop_id, business_date, -vouchers, -sales_cents, -due_cents, -returns_cents,
-                        -refunds_cents, -receipts_cents, -expenses_cents, -goods_cost_cents,
-                        -counts_cents, -corrections_cents
-                 FROM day_totals
-             ) GROUP BY shop_id, business_date
-             HAVING SUM(vouchers) <> 0 OR SUM(sales_cents) <> 0 OR SUM(due_cents) <> 0
-                 OR SUM(returns_cents) <> 0 OR SUM(refunds_cents) <> 0 OR SUM(receipts_cents) <> 0
-                 OR SUM(expenses_cents) <> 0 OR SUM(goods_cost_cents) <> 0
-                 OR SUM(counts_cents) <> 0 OR SUM(corrections_cents) <> 0)",
+        "SELECT COUNT(*) FROM day_totals t
+             FULL JOIN (SELECT shop_id, business_date, COUNT(*) AS vouchers, SUM(total_cents) AS sales,
+                               SUM(total_cents - returned_cents - paid_cents) AS due,
+                               SUM(paid_cents) AS paid, SUM(discount_cents) AS discounts
+                        FROM sales GROUP BY 1, 2) s USING (shop_id, business_date)
+             FULL JOIN (SELECT shop_id, business_date, SUM(total_cents) AS returns,
+                               SUM(refund_cents) AS refunds
+                        FROM sale_returns GROUP BY 1, 2) r USING (shop_id, business_date)
+             FULL JOIN (SELECT shop_id, business_date,
+                               SUM(amount_cents) FILTER (WHERE NOT voided) AS receipts
+                        FROM receipts GROUP BY 1, 2) p USING (shop_id, business_date)
+             FULL JOIN (SELECT shop_id, business_date,
+                               SUM(amount_cents) FILTER (WHERE NOT voided) AS expenses
+                        FROM expenses GROUP BY 1, 2) e USING (shop_id, business_date)
+             FULL JOIN (SELECT shop_id, business_date,
+                               -SUM(qty) FILTER (WHERE kind = 'sale') AS sold,
+                               -SUM(value_cents) FILTER (WHERE kind = 'sale') AS sold_cost,
+                               SUM(value_cents) FILTER (WHERE kind = 'return') AS returned_cost,
+                               SUM(value_cents) FILTER (WHERE kind = 'count') AS counts,
+                               SUM(value_cents) FILTER (WHERE kind = 'correction') AS corrections
+                        FROM stock_moves WHERE kind IN ('sale', 'return', 'count', 'correction')
+                        GROUP BY 1, 2) m USING (shop_id, business_date)
+         WHERE ROW(t.vouchers, t.sales_cents, t.due_cents, t.paid_cents, t.discounts_cents)
+                 IS DISTINCT FROM ROW(COALESCE(s.vouchers, 0), COALESCE(s.sales, 0),
+                     COALESCE(s.due, 0), COALESCE(s.paid, 0), COALESCE(s.discounts, 0))
+            OR ROW(t.returns_cents, t.refunds_cents, t.receipts_cents, t.expenses_cents)
+                 IS DISTINCT FROM ROW(COALESCE(r.returns, 0), COALESCE(r.refunds, 0),
+                     COALESCE(p.receipts, 0), COALESCE(e.expenses, 0))
+            OR ROW(t.sold_qty, t.sold_cost_cents, t.returned_cost_cents, t.counts_cents,
+                   t.corrections_cents)
+                 IS DISTINCT FROM ROW(COALESCE(m.sold, 0), COALESCE(m.sold_cost, 0),
+                     COALESCE(m.returned_cost, 0), COALESCE(m.counts, 0),
+                     COALESCE(m.corrections, 0))",
     ),
 ];
 
