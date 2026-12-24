@@ -177,10 +177,10 @@ pub async fn create_shop(
     .await
 }
 
-pub async fn list_shops(State(app): State<App>, _: Session) -> ApiResult<Json<Value>> {
+pub async fn list_shops(State(app): State<App>, session: Session) -> ApiResult<Json<Value>> {
     app.db
-        .read(|db| {
-            let rows: Vec<Value> = db
+        .read(move |db| {
+            let mut rows: Vec<Value> = db
                 .query(
                     "SELECT id, code, name, history_days, default_price_level, scan_asks_qty, sell_without_stock,
                             takes_all_payments, uses_customer_prices, cash_difference_cents,
@@ -200,6 +200,13 @@ pub async fn list_shops(State(app): State<App>, _: Session) -> ApiResult<Json<Va
                         "opening_cash_cents": row.get::<i64>(10)?,
                     }))
                 })?;
+            // Whoever knows what the drawer may be off by knows how much can go missing unseen.
+            if !session.is_owner() {
+                for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+                    row.remove("cash_difference_cents");
+                    row.remove("opening_cash_cents");
+                }
+            }
             Ok(Json(json!(rows)))
         })
         .await

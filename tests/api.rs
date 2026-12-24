@@ -4787,3 +4787,26 @@ async fn stock_corrections_say_why() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn staff_do_not_learn_what_the_drawer_may_miss_or_what_goods_cost() {
+    let t = Shops::open().await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    let shops = t.ok("GET", "/shops", &staff, Value::Null).await;
+    assert_eq!(shops[0]["code"], "A");
+    for field in ["cash_difference_cents", "opening_cash_cents"] {
+        assert_eq!(shops[0].get(field), None, "{field}");
+        let shops = t.ok("GET", "/shops", &t.owner, Value::Null).await;
+        assert_eq!(shops[0][field], 0, "{field}");
+    }
+    let paid = async || {
+        let report = t.ok("GET", &t.today(), &staff, Value::Null).await;
+        report.get("paid_to_suppliers_cents").cloned()
+    };
+    t.trust("a", t.retail, &["see_totals"]).await;
+    assert_eq!(paid().await, None);
+    for right in ["see_costs", "pay_suppliers"] {
+        t.trust("a", t.retail, &["see_totals", right]).await;
+        assert_eq!(paid().await, Some(json!(0)), "{right}");
+    }
+}
