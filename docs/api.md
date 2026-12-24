@@ -76,7 +76,7 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `offline_number_used` | Another sale has this number on its slip | |
 | `parked_gone` | The parked voucher was already saved or deleted | |
 | `too_many_parked` | 100 vouchers are parked already | |
-| `too_many_lookups` | Within an hour, 30 looks at sales of other people or other shops: by number, by a customer's unpaid sales, or by a refused return or payment | |
+| `too_many_lookups` | Within an hour, 30 looks at sales of other people or other shops: by number, by a customer's unpaid sales, by what a customer bought, or by a refused return or payment | |
 | `invalid_link`, `link_too_deep` | A code linked to itself, or to or from another packing code | |
 | `linked_since` | A transfer counted or corrected under a code that became a packing code after it was sent. Send a new transfer instead | `product_id` |
 | `goods_on_the_way` | A code to be linked is in an unfinished transfer | `product_id` |
@@ -669,6 +669,16 @@ An order goes from `ordered` to `gathered`, `checked`, `packed` and `delivered`.
 | `not_open` | It was delivered, collected or cancelled |
 
 Someone who starts and never finishes holds the order up. A manager can finish for them, also after they left the shops, or anyone can send the order `back`. Before anything is gathered, that only stops who was at it. Stopped work does not count in `/order-work`.
+
+### Choosing an assortment
+
+`GET /assorted?q=&customer_id=` helps when a customer orders assorted goods, for example of one maker, and the salesperson picks them. It needs `can_handle_orders` and at least one word in `q` (`words_required`). `customer_id` is optional.
+
+`products` are up to 100 that match and are in the caller's shop, the ones that sold most since `from` first: `id`, `code`, `name`, `unit`, `left_qty`, and `sells`, which is false when none was sold in that time. With a customer, `last_bought` and `last_bought_qty` say when and how many this customer took the last time in this shop, or `null`. `sold_qty` is there only with `can_see_totals`. No amounts of money are shown.
+
+The last time can be longer ago than `history_days`, and the sale can be somebody else's. That is on purpose: it is a date and a number, never the voucher.
+
+For someone without `can_see_all_vouchers`, each look with a customer counts as a look at sales of other people (`too_many_lookups`).
 
 ## Counting goods on the shelf
 

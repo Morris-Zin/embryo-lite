@@ -1823,3 +1823,106 @@ async fn returns_and_broken_goods_can_explain_a_difference() {
         .await;
     assert_eq!(t.in_stock(t.a, pen).await, 10);
 }
+
+#[tokio::test]
+async fn whoever_chooses_an_assortment_sees_what_is_here_and_sells() {
+    let t = Shops::open().await;
+    let customer = t.party("customers", "Customer").await;
+    let supplier = t.party("suppliers", "Supplier").await;
+    let mut goods = Vec::new();
+    for code in ["STAR1", "STAR2", "STAR3", "STAR4", "MOON1"] {
+        goods.push(t.product(code).await);
+    }
+    let [slow, best, dozen, gone, other] = goods[..] else {
+        panic!("five products")
+    };
+    // The third is a dozen of the second.
+    let link = json!({ "base_product_id": best, "units": 12 });
+    t.ok("PUT", &format!("/products/{dozen}/link"), &t.owner, link)
+        .await;
+    let lines: Vec<Value> = [(slow, 5), (best, 40), (other, 9)]
+        .map(|(id, qty)| json!({ "product_id": id, "qty": qty, "unit_price_cents": 5_000 }))
+        .into();
+    let owner = t.login("owner", "owner-password", Some(t.a)).await;
+    t.post(
+        "/purchases",
+        &owner,
+        json!({ "supplier_id": supplier, "lines": lines }),
+    )
+    .await;
+    let sell = |customer: Option<i64>, product: i64, qty: i64| {
+        json!({ "customer_id": customer, "paid_cents": qty * 10_000,
+                "lines": [{ "product_id": product, "qty": qty }] })
+    };
+    t.post("/sales", &t.till_a, sell(Some(customer), best, 3))
+        .await;
+    t.post("/sales", &t.till_a, sell(Some(customer), best, 2))
+        .await;
+    let undone = id(&t.post("/sales", &t.till_a, sell(None, slow, 4)).await);
+    let voucher = t.get(&format!("/sales/{undone}"), &t.till_a).await;
+    let line = &voucher["lines"][0];
+    t.post(
+        "/returns",
+        &t.till_a,
+        json!({ "sale_id": undone,
+                "lines": [{ "sale_line_id": line["id"], "qty": 4, "seen_returned_qty": 0 }] }),
+    )
+    .await;
+
+    let path = format!("/assorted?q=star&customer_id={customer}");
+    let told = t.get(&path, &t.till_a).await;
+    let today = t.get("/me", &t.till_a).await["today"].clone();
+    let shown: Vec<Value> = told["products"].as_array().unwrap().clone();
+    let ids: Vec<i64> = shown.iter().map(id).collect();
+    assert_eq!(ids, [best, slow, dozen], "{told}");
+    assert!(!ids.contains(&gone));
+    assert_eq!(shown[0]["left_qty"], 35);
+    assert_eq!(shown[0]["last_bought"], today);
+    assert_eq!(shown[0]["last_bought_qty"], 2);
+    // What came back counts for nothing, and the dozens are as many as the pieces make.
+    assert_eq!(
+        [&shown[1]["left_qty"], &shown[1]["sells"]],
+        [&json!(5), &json!(false)]
+    );
+    assert_eq!(shown[1]["last_bought"], Value::Null);
+    assert_eq!(shown[2]["left_qty"], 2);
+    // Only somebody who sees totals is told how many were sold.
+    assert_eq!(shown[0].get("sold_qty"), None);
+    let seller = t.staff("chief", t.a, &["can_see_totals"]).await;
+    assert_eq!(
+        t.get(&path, &seller).await["products"][0]["sold_qty"],
+        json!(5)
+    );
+    assert_eq!(
+        t.get(&path, &t.till_b).await["products"],
+        json!([]),
+        "nothing is in the other shop"
+    );
+    t.refused(
+        "GET",
+        "/assorted?q=%20",
+        &t.till_a,
+        Value::Null,
+        "words_required",
+    )
+    .await;
+
+    // The last time may be longer ago than the vouchers that this person can open.
+    let before: String = today.as_str().unwrap().into();
+    (t.db).run("UPDATE sales SET business_date = business_date - 50");
+    let old = t.get(&path, &seller).await["products"][0].clone();
+    assert!(
+        old["last_bought"].as_str().unwrap() < before.as_str(),
+        "{old}"
+    );
+    assert_eq!(old["last_bought_qty"], 2);
+
+    // Nobody goes through all customers with it. Without a customer it tells of no voucher.
+    let mut refused = 0;
+    for _ in 0..40 {
+        let (status, _) = t.send("GET", &path, &t.till_a, "", Value::Null).await;
+        refused += i64::from(status == StatusCode::TOO_MANY_REQUESTS);
+    }
+    assert_eq!(refused, 11, "29 more are allowed after the first");
+    t.get("/assorted?q=star", &t.till_a).await;
+}

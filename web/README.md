@@ -1,12 +1,12 @@
 # The web app
 
-Today's sales, the goods with their stock, and the reports, for a phone. It only reads. Selling stays in the shop's own app.
+Today's sales, the goods with their stock, and the reports, for a phone. It also turns the photo of an order page into an order. Selling stays in the shop's own app.
 
 It is written in Svelte and served by a small Cloudflare Worker, which also passes its questions on to the server. So the app and the server have one address, and the phone only ever talks to a machine close by.
 
 ## What makes it fast
 
-- The whole app is one file of about 35 KB, so it opens in one trip. Afterwards it opens from the phone itself.
+- The whole app is one file of about 40 KB, so it opens in one trip. Afterwards it opens from the phone itself.
 - Every page shows the last figures at once, with their time, and replaces them when the new ones arrive.
 - The goods are copied to the phone (`GET /copy`), and searching happens there. This is done by itself on good internet, and on a slow line when somebody asks for it. Until then the server searches.
 - What a page needs is asked for together, never one after the other.
@@ -28,6 +28,18 @@ Measured with 20,000 products in Chromium with a processor four times slower tha
 - The goods, their prices and stock are wiped when somebody signs out, when another person or shop signs in, and when the app is opened after seven days without the server. When a session merely ends, which happens every day, they are kept out of sight for the same person. They are not encrypted, and never hold costs.
 - All open tabs show the same person.
 - What a person may see is decided by the server alone. The app only hides pages that would be refused.
+
+## An order from a photo
+
+Somebody with `can_handle_orders` chooses a photo of a handwritten page or of a chat. The Worker has an AI model copy what is written, the server finds the products, and the person checks the lines and saves an order (`POST /orders`).
+
+- A line is filled in only when exactly one product fits and its name has every word on the page. Assorted goods, unknown pack sizes and unreadable numbers are always left to the person, and the order cannot be saved while one is open.
+- For assorted goods the person picks the titles from a list (`GET /assorted`): what the shop has, best sellers first, with what is left and what this customer took last time.
+- A dozen or a pack is the pack size of that product (`units_per_purchase_unit`), and never simply 12. A box or a carton counts as one only if the product is bought in it. The page shows the sum.
+- The order keeps what was ordered, also when the page says that fewer are there. That number is shown beside the line.
+- The photo goes to the company that runs the model, with everything that is on the page. The app keeps it only until another one is chosen, and the server never gets it.
+
+This is off until the Worker knows a reader: `READER_URL` and `READER_MODEL` in `wrangler.jsonc`, and the key with `npx wrangler secret put READER_KEY`. The address has to answer like OpenAI's chat completions, with pictures and a JSON schema. The request also carries OpenRouter's `provider` setting, which leaves out companies that keep what they are sent. Set a spending limit on the key, because the Worker does not count.
 
 ## Try it
 

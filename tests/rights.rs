@@ -457,6 +457,13 @@ fn order_routes() -> Vec<Line> {
         ),
         (
             "GET",
+            "/assorted",
+            Staff(&["can_handle_orders"]),
+            "/assorted?q=pen",
+            null.clone(),
+        ),
+        (
+            "GET",
             "/order-work",
             Staff(&["can_manage_people"]),
             "",
