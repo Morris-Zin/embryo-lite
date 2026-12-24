@@ -13,6 +13,33 @@ const AT_ONCE = 100
 const UNSEEN = [401, 403, 408, 429]
 /** Larger than this, a phone sends for long and nothing is read better. */
 const LONGEST_SIDE = 2000
+/** The server keeps no larger photo. */
+const LARGEST = 1_500_000
+
+/** The photo of a page. The server keeps it once, for all the orders on it. */
+export class Page {
+  readonly #photo: Blob
+  #sent: Promise<number> | null = null
+
+  constructor(photo: Blob) {
+    this.#photo = photo
+  }
+
+  /** Its number, or `null` if it could not be sent. The order matters more than its photo. */
+  async id(): Promise<number | null> {
+    const { token } = session
+    this.#sent ??= session.post<{ id: number }>('/photos', this.#photo).then(({ id }) => id)
+    try {
+      return await this.#sent
+    } catch (error) {
+      this.#sent = null
+      // The order must not go in the name of whoever came next.
+      if (session.token !== token) throw new Failure('left')
+      if (!(error instanceof Failure) || error.status === 401 || error.code === 'left') throw error
+      return null
+    }
+  }
+}
 
 export class Order {
   written = $state('')
@@ -22,10 +49,14 @@ export class Order {
   state = $state<'open' | 'sending' | 'sent' | 'saved'>('open')
   number = $state(0)
   readonly #key = crypto.randomUUID()
+  /** What was sent and may be saved. */
+  #body: unknown = null
+  #page: Page | null
 
-  constructor(written: string, lines: Line[]) {
+  constructor(written: string, lines: Line[], page: Page | null = null) {
     this.written = written
     this.lines = lines
+    this.#page = page
   }
 
   get open(): number {
@@ -55,7 +86,8 @@ export class Order {
     const again = this.state === 'sent'
     this.state = 'sending'
     try {
-      const { id } = await session.post<{ id: number }>('/orders', toSave(this.lines, this.customer, this.written), { key: this.#key })
+      this.#body ??= toSave(this.lines, this.customer, this.written, (await this.#page?.id()) ?? null)
+      const { id } = await session.post<{ id: number }>('/orders', this.#body, { key: this.#key })
       this.number = id
       this.state = 'saved'
     } catch (error) {
@@ -64,6 +96,8 @@ export class Order {
       const status = error instanceof Failure ? error.status : 0
       const refused = status >= 400 && status < 500 && !(again && UNSEEN.includes(status))
       this.state = refused ? 'open' : 'sent'
+      if (refused) this.#body = null
+      if (error instanceof Failure && error.code === 'unknown_photo') this.#page = null
       throw error
     }
   }
@@ -125,7 +159,10 @@ class Pages {
     this.busy = true
     try {
       const { orders } = await session.post<{ orders: ReadOrder[] }>('/order-page', photo, { patience: READING })
-      const checked = await check(orders)
+      const page = new Page(photo)
+      const checked = await check(orders, page)
+      // It goes now, so that nobody waits for it when saving.
+      if (orders.length && this.photo === address) page.id().catch(() => {})
       if (this.photo === address) this.orders = checked
     } finally {
       if (this.photo === address) this.busy = false
@@ -134,10 +171,10 @@ class Pages {
 }
 
 /** The products are looked up, so that a person can check the orders. */
-async function check(orders: ReadOrder[]): Promise<Order[]> {
+async function check(orders: ReadOrder[], page: Page | null = null): Promise<Order[]> {
   const found = await look(orders.flatMap(({ lines }) => lines))
   let key = 0
-  return orders.map(({ customer, lines }) => new Order(customer ?? '', lines.map((line) => prepare(key, line, found[key++]!))))
+  return orders.map(({ customer, lines }) => new Order(customer ?? '', lines.map((line) => prepare(key, line, found[key++]!)), page))
 }
 
 /** Likely products for each line. What the reader recognised comes first. */
@@ -187,8 +224,10 @@ async function smaller(file: File): Promise<Blob> {
     canvas.width = Math.round(image.naturalWidth * scale)
     canvas.height = Math.round(image.naturalHeight * scale)
     canvas.getContext('2d')!.drawImage(image, 0, 0, canvas.width, canvas.height)
-    const photo = await new Promise<Blob | null>((done) => canvas.toBlob(done, 'image/jpeg', 0.85))
-    if (photo) return photo
+    for (const quality of [0.85, 0.7, 0.5]) {
+      const photo = await new Promise<Blob | null>((done) => canvas.toBlob(done, 'image/jpeg', quality))
+      if (photo && photo.size <= LARGEST) return photo
+    }
   } catch {
     // Not a picture, or one that this browser cannot open.
   } finally {

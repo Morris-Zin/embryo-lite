@@ -172,3 +172,11 @@ it('passes an order on with its key', async () => {
   expect(headers.get('idempotency-key')).toBe('k-12345678')
   expect((await get('/api/orders/1/cancel', { method: 'POST', body: '{}' })).status).toBe(405)
 })
+
+it('passes the photo of an order page on as it is', async () => {
+  let got: RequestInit = {}
+  servers = { [A]: ({ init }) => ((got = init), Response.json({ id: 4 })), [B]: down }
+  await get('/api/photos', { method: 'POST', body: new Uint8Array([0xff, 0xd8, 1]), headers: { 'content-type': 'image/jpeg' } })
+  expect([...new Uint8Array(got.body as ArrayBuffer)]).toEqual([0xff, 0xd8, 1])
+  expect(new Headers(got.headers).get('content-type')).toBe('image/jpeg')
+})

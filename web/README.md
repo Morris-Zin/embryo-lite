@@ -38,7 +38,7 @@ Somebody with `can_handle_orders` chooses a photo of a handwritten page or of a 
 - For assorted goods the person picks the titles from a list (`GET /assorted`): what the shop has, best sellers first, with what is left and what this customer took last time.
 - A dozen or a pack is the pack size of that product (`units_per_purchase_unit`), and never simply 12. A box or a carton counts as one only if the product is bought in it. The page shows the sum.
 - The order keeps what was ordered, also when the page says that fewer are there. That number is shown beside the line.
-- The photo goes to the company that runs the model, with everything that is on the page, and with the names of those products, the best sellers first. The app keeps it only until another one is chosen, and the server never gets it.
+- The photo goes to the company that runs the model, with everything that is on the page, and with the names of those products, the best sellers first. The server keeps it with the orders that were saved from it (`POST /photos`), so that whoever packs them can look at the page. An order is saved without it if it cannot be sent.
 
 An order can also be typed during a call, or copied from a chat: the customer on the first line, then a product or a code with its number on each line. No AI model is used for that, so it always works.
 

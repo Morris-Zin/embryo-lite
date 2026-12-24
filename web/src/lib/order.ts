@@ -195,8 +195,9 @@ export function ready(line: Line): boolean {
 }
 
 /** What the server is asked to save. The name on the page is kept when no customer was chosen. */
-export function toSave(lines: Line[], customer: { id: number } | null, written: string): unknown {
+export function toSave(lines: Line[], customer: { id: number } | null, written: string, photo: number | null = null): unknown {
   return {
+    ...(photo !== null && { photos: [photo] }),
     customer_id: customer?.id ?? null,
     destination: customer ? null : written.trim().slice(0, 500),
     lines: lines

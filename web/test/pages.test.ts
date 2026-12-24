@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Failure } from '../src/lib/api.ts'
 import { prepare, type Choice } from '../src/lib/order.ts'
-import { look, Order, pages } from '../src/lib/pages.svelte.ts'
+import { look, Order, Page, pages } from '../src/lib/pages.svelte.ts'
 import { session } from '../src/lib/session.svelte.ts'
 
 const pen: Choice = { id: 7, code: 'P7', name: 'Pen A', sale_unit: 'ခု', purchase_unit: 'ခု', units_per_purchase_unit: 1, active: true, exact: false, points: 1000 }
@@ -52,6 +52,47 @@ describe('an order without an answer', () => {
     expect(pages.orders).toBeNull()
     pages.open('one')
     expect(pages.orders).toEqual([lost])
+  })
+})
+
+describe('the photo of the page', () => {
+  const from = (page: Page) => new Order('Shop A', order().lines, page)
+  const sent = (post: ReturnType<typeof answers>) => post.mock.calls.map(([path, body]) => [path, (body as { photos?: number[] }).photos])
+
+  it('goes once and is named by every order on it', async () => {
+    const page = new Page(new Blob())
+    const post = answers({ id: 40 }, { id: 5 }, { id: 6 })
+    await from(page).save()
+    await from(page).save()
+    expect(sent(post)).toEqual([['/photos', undefined], ['/orders', [40]], ['/orders', [40]]])
+  })
+
+  it('does not hold up the order, which stays the same when it is sent again', async () => {
+    const post = answers(new Failure('busy', 503), new Failure('offline'), { id: 5 })
+    const saving = from(new Page(new Blob()))
+    await expect(saving.save()).rejects.toThrow()
+    await saving.save()
+    expect(saving.state).toBe('saved')
+    expect(sent(post)).toEqual([['/photos', undefined], ['/orders', undefined], ['/orders', undefined]])
+  })
+
+  it('is left out when the server no longer has it', async () => {
+    const post = answers({ id: 40 }, new Failure('unknown_photo', 422), { id: 5 })
+    const saving = from(new Page(new Blob()))
+    await expect(saving.save()).rejects.toThrow()
+    await saving.save()
+    expect(sent(post)).toEqual([['/photos', undefined], ['/orders', [40]], ['/orders', undefined]])
+  })
+
+  it('saves nothing for somebody who has left meanwhile', async () => {
+    const post = answers(new Failure('left'))
+    const saving = from(new Page(new Blob()))
+    await expect(saving.save()).rejects.toThrow('left')
+    expect([post.mock.calls.length, saving.state]).toEqual([1, 'sent'])
+    // The photo failed for another reason, but somebody else is signed in by then.
+    vi.spyOn(session, 'token', 'get').mockReturnValueOnce('one').mockReturnValue('two')
+    answers(new Failure('busy', 503))
+    await expect(from(new Page(new Blob())).save()).rejects.toThrow('left')
   })
 })
 
