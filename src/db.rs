@@ -27,7 +27,7 @@ use tokio::time::timeout;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::private::BytesMut;
 use tokio_postgres::types::{FromSql, IsNull, ToSql, Type, to_sql_checked};
-use tokio_postgres::{Client, Config, NoTls, Statement};
+use tokio_postgres::{Client, Config, NoTls, Statement, config::TargetSessionAttrs};
 
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
@@ -468,17 +468,21 @@ pub struct Connection {
 
 impl Connection {
     pub fn open(address: &str) -> Result<Self> {
-        Self::open_with(address, "")
+        Self::open_with(address, "", false)
     }
 
-    /// `settings` are PostgreSQL's, such as `-c lock_timeout=5s`.
-    fn open_with(address: &str, settings: &str) -> Result<Self> {
+    /// `settings` are PostgreSQL's, such as `-c lock_timeout=5s`. With `shops_only`, a standby
+    /// counts as not there: nobody may be served from a copy.
+    fn open_with(address: &str, settings: &str, shops_only: bool) -> Result<Self> {
         let mut config: Config = address.parse()?;
         config.application_name("embryo-lite");
         config.connect_timeout(Duration::from_secs(5));
         if !settings.is_empty() {
             let given = config.get_options().unwrap_or_default();
             config.options(format!("{given} {settings}"));
+        }
+        if shops_only {
+            config.target_session_attrs(TargetSessionAttrs::ReadWrite);
         }
         let runtime = runtime::Builder::new_current_thread()
             .enable_all()
@@ -780,7 +784,8 @@ impl Connection {
         work(self)
     }
 
-    /// Writes everything that this connection has saved or seen to the disk.
+    /// Writes everything that this connection has saved or seen to the disk, here and on the
+    /// standby.
     ///
     /// A voucher holds its shop's counter and the stock of its products until it is saved. If
     /// that included waiting for the disk, everyone behind it would wait too. So `COMMIT` does
@@ -793,10 +798,19 @@ impl Connection {
     pub fn flush(&self) -> Result<()> {
         self.query_one(FLUSH, (), |_| Ok(()))
     }
+
+    /// The same for this disk only, which also works in the middle of a snapshot.
+    pub fn flush_here(&self) -> Result<()> {
+        self.query_one(FLUSH_HERE, (), |_| Ok(()))
+    }
 }
 
-/// An empty note in the database's log. Writing it to the disk writes everything before it.
-const FLUSH: &str = "SELECT pg_logical_emit_message(false, '', '', true)::TEXT";
+/// An empty note in the database's log. Saving it writes everything before it to the disk, and
+/// to the disk of the standby if there is one (docs/standby.md). PostgreSQL only waits for a
+/// standby when a transaction changes something and `synchronous_commit` is on, so this is one.
+const FLUSH: &str = "SELECT set_config('synchronous_commit', 'on', true),
+    pg_logical_emit_message(true, '', '')::TEXT";
+const FLUSH_HERE: &str = "SELECT pg_logical_emit_message(false, '', '', true)::TEXT";
 
 /// The answer to a question that is on its way.
 #[must_use]
@@ -862,7 +876,7 @@ impl Pool {
             match free {
                 Some(connection) if connection.is_closed() => {}
                 Some(connection) => return Ok(connection),
-                None => return Ok(Connection::open_with(&self.address, self.settings)?),
+                None => return Ok(Connection::open_with(&self.address, self.settings, true)?),
             }
         }
     }
@@ -1139,6 +1153,29 @@ pub fn apart<T: Send>(work: impl FnOnce() -> T + Send) -> T {
     })
 }
 
+/// The number of the reign, or `None` if the database only copies another one, which then
+/// serves the shops. See `reign`.
+pub fn reign_of(address: &str) -> Result<Option<i64>> {
+    let db = Connection::open(address)?;
+    let read_only: String = db.query_one("SHOW transaction_read_only", (), |row| row.get(0))?;
+    if read_only == "on" {
+        return Ok(None);
+    }
+    reign(&db).map(Some)
+}
+
+/// Whenever a copy takes over, a new reign begins with a higher number, and vouchers that no
+/// till was told about may be gone.
+///
+/// PostgreSQL calls it the timeline, which begins at 1 again when everything is set up anew
+/// from a backup. So the second in which that was done comes before it.
+pub fn reign(db: &Connection) -> Result<i64> {
+    let sql = "SELECT ((system_identifier >> 32) << 20)
+            + ('x' || left(pg_walfile_name(pg_current_wal_lsn()), 8))::BIT(32)::BIGINT
+        FROM pg_control_system()";
+    db.query_one(sql, (), |row| row.get(0))
+}
+
 /// Creates the tables in an empty database, or checks that they fit this program.
 pub fn prepare(address: &str, create: bool) -> std::result::Result<Connection, String> {
     let connection =
@@ -1157,13 +1194,23 @@ pub fn prepare(address: &str, create: bool) -> std::result::Result<Connection, S
         }
         Ok(found)
     });
-    match found.map_err(|error| error.code.to_owned())? {
-        Some(SCHEMA_VERSION) => Ok(connection),
+    fits(found.map_err(|error| error.code.to_owned())?).map(|()| connection)
+}
+
+fn fits(found: Option<i64>) -> std::result::Result<(), String> {
+    match found {
+        Some(SCHEMA_VERSION) => Ok(()),
         Some(other) => Err(format!(
             "this program cannot open database version {other}, only {SCHEMA_VERSION}"
         )),
         None => Err("there are no shops in this database. create-owner sets it up.".to_owned()),
     }
+}
+
+/// Whether this program could serve the shops from a copy, should it have to take over.
+pub fn check_copy(address: &str) -> std::result::Result<(), String> {
+    let found = Connection::open(address).and_then(|db| version(&db));
+    fits(found.map_err(|error| format!("cannot open the database: {error}"))?)
 }
 
 fn version(db: &Connection) -> Result<Option<i64>> {
@@ -1186,7 +1233,26 @@ pub fn snapshot<T>(
 
 #[cfg(test)]
 mod tests {
-    use super::whole_number;
+    use super::{Connection, FLUSH, whole_number};
+
+    #[test]
+    fn a_sale_is_confirmed_only_once_the_standby_has_it() {
+        let address = std::env::var("EMBRYO_TEST_DB")
+            .unwrap_or_else(|_| "postgresql://embryo@localhost/postgres".to_owned());
+        let db = Connection::open_with(&address, "-c synchronous_commit=off", true).unwrap();
+        db.batch("BEGIN").unwrap();
+        db.query_one(FLUSH, (), |_| Ok(())).unwrap();
+        // PostgreSQL waits for a standby at the end of a transaction only if both are true.
+        let waits = "SELECT current_setting('synchronous_commit') = 'on'
+            AND pg_current_xact_id_if_assigned() IS NOT NULL";
+        assert!(db.query_one(waits, (), |row| row.get::<bool>(0)).unwrap());
+        db.batch("COMMIT").unwrap();
+        // Vouchers themselves must not wait, or everyone behind them would.
+        let after: String = db
+            .query_one("SHOW synchronous_commit", (), |row| row.get(0))
+            .unwrap();
+        assert_eq!(after, "off");
+    }
 
     fn numeric(weight: i16, sign: i16, digits: &[i16]) -> Vec<u8> {
         [&[digits.len() as i16, weight, sign, 0], digits]

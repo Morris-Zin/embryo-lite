@@ -26,6 +26,7 @@ mod reports;
 mod rights;
 mod sales;
 pub mod serve;
+pub mod standby;
 mod stock;
 mod stock_checks;
 mod suppliers;
@@ -36,14 +37,22 @@ mod voids;
 mod vouchers;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
-use axum::extract::DefaultBodyLimit;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::middleware::{from_fn, map_response};
+use axum::response::IntoResponse;
 use axum::routing::{get, post, put};
 use tokio::sync::Semaphore;
+use tokio::time::timeout;
+
+use crate::error::ApiResult;
 
 pub use error::ApiError;
+
+/// A server that needs longer than this to say that it is there cannot serve anyone.
+const HEALTH: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 pub struct App {
@@ -94,7 +103,7 @@ impl App {
 
 pub fn router(app: App) -> Router {
     Router::new()
-        .route("/health", get(async || "ok"))
+        .route("/health", get(health))
         .merge(accounts())
         .merge(masters())
         .merge(selling())
@@ -110,6 +119,15 @@ pub fn router(app: App) -> Router {
         .layer(DefaultBodyLimit::max(serve::MAX_BODY))
         .layer(map_response(error::always_json))
         .with_state(app)
+}
+
+/// Says whether this server can serve the shops, and in which reign. If two servers say so,
+/// the one with the higher number is right, and the other has not noticed yet.
+async fn health(State(app): State<App>) -> ApiResult<impl IntoResponse> {
+    match timeout(HEALTH, app.db.look_up(|db| Ok(db::reign(db)?))).await {
+        Ok(reign) => Ok(([("reign", reign?.to_string())], "ok")),
+        Err(_) => Err(ApiError::busy()),
+    }
 }
 
 fn accounts() -> Router<App> {
