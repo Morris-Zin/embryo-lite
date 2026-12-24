@@ -58,7 +58,7 @@ pub async fn suggest(
                  -- Where the first sale of these days moved stock. All later ones come after it.
                  first AS (
                      SELECT MIN(id) AS id FROM stock_moves WHERE kind = 'sale' AND ref_id =
-                         (SELECT id FROM sales WHERE shop_id = $2 AND business_date >= $3
+                         (SELECT id FROM sales WHERE shop_id = $2 AND business_date >= $3 AND NOT old_debt
                           ORDER BY business_date, id LIMIT 1)
                  ),
                  sold AS (

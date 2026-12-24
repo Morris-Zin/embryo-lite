@@ -86,6 +86,7 @@ pub struct Ids {
     pub receipt: i64,
     /// It cleared a sale and a part of the next one.
     pub shared_receipt: i64,
+    pub old_debt: i64,
     pub purchase: i64,
     pub debt_purchase: i64,
     pub supplier_payment: i64,
@@ -265,6 +266,10 @@ impl World {
              UPDATE products SET photo_url = 'photos/72' WHERE id = {PEN}"
         ));
         let first = tokens[OWNER_IN[0]].as_str();
+        let old = json!({ "shop_id": 2, "debts": [
+            { "customer_id": 1, "number": "A-1", "date": "2020-01-02", "due_cents": 1_000 }] });
+        let old = setup.ok(first, "POST", "/old-debts", old).await;
+        ids.old_debt = old["ids"][0].as_i64().unwrap();
         let one = |seen: Option<i64>, price: i64| {
             json!({ "prices": [{ "product_id": CUP, "level": 5, "seen_cents": seen,
                                  "price_cents": price }] })
@@ -625,6 +630,20 @@ impl World {
                 b,
                 "/customers/1/receipts".into(),
                 json!({ "amount_cents": 2_100, "method_id": 2 }),
+            ),
+            post(
+                "bring over old debts",
+                OWNER_IN[0],
+                "/old-debts".into(),
+                json!({ "shop_id": 2, "debts": [
+                    { "customer_id": 2, "number": "A-2", "date": "2020-01-03", "due_cents": 700 },
+                    { "customer_id": 1, "number": "A-3", "date": "2020-01-01", "due_cents": 500 }] }),
+            ),
+            post(
+                "correct an old debt",
+                OWNER_IN[0],
+                format!("/old-debts/{}/correct", ids.old_debt),
+                json!({ "due_cents": 900 }),
             ),
             post(
                 "take back without a voucher",

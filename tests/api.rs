@@ -1465,6 +1465,91 @@ async fn goods_that_come_back_clear_the_oldest_debt() {
 }
 
 #[tokio::test]
+async fn debts_from_before_are_cleared_first_and_count_in_no_day() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 1_000 })).await;
+    t.opening(t.retail, pen, 90, 60).await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    let rights = ["sell", "take_returns", "take_old_returns", "collect_debts"];
+    t.trust("a", t.retail, &rights).await;
+    let customer = t.party("customers", "09111111").await;
+    on_credit(&t, &staff, customer, pen, 2, 2).await;
+    settle_days(&t);
+    let earned = format!("/reports/sales-profit?shop_id={}&from=2020-01-01", t.retail);
+    let day = t.ok("GET", &t.today(), &t.owner, Value::Null).await;
+
+    let old = |number: &str, date: &str, due: i64| json!({ "customer_id": customer, "number": number, "date": date, "due_cents": due });
+    let all = |debts: Value| json!({ "shop_id": t.retail, "debts": debts });
+    let two = all(json!([
+        old("B 7", "2024-05-02", 3_000),
+        old("b6", "2024-05-01", 500)
+    ]));
+    t.refused("POST", "/old-debts", &staff, two.clone(), "forbidden")
+        .await;
+    let ids = t.ok("POST", "/old-debts", &t.owner, two).await["ids"].take();
+    for (wrong, why) in [
+        (json!([]), "invalid_request"),
+        (json!([old(" ", "2024-05-01", 5)]), "invalid_number"),
+        (json!([old("X", "2024-13-01", 5)]), "invalid_date"),
+        (json!([old("X", "2999-01-01", 5)]), "invalid_date"),
+        (json!([old("X", "2024-05-01", 0)]), "invalid_amount"),
+        (
+            json!([old("x", "2024-05-01", 5), old("X", "2024-05-01", 5)]),
+            "same_number_twice",
+        ),
+        (
+            json!([old("X", "2024-05-01", 5), old("B6", "2024-05-01", 5)]),
+            "already_exists",
+        ),
+        (
+            json!([{ "customer_id": 99, "number": "X", "date": "2024-05-01", "due_cents": 5 }]),
+            "unknown_reference",
+        ),
+    ] {
+        t.refused("POST", "/old-debts", &t.owner, all(wrong), why)
+            .await;
+    }
+    assert_eq!(t.number("SELECT COUNT(*) FROM sales WHERE old_debt"), 2);
+    assert_eq!(t.ok("GET", &t.today(), &t.owner, Value::Null).await, day);
+    let profit = t.ok("GET", &earned, &t.owner, Value::Null).await;
+    assert_eq!(profit["vouchers"].as_array().unwrap().len(), 1);
+    assert_adds_up(&t);
+
+    // An amount that was copied wrong. Whoever looked before that is told.
+    let path = format!("/old-debts/{}/correct", ids[0]);
+    let right = json!({ "due_cents": 2_000, "seen_due_cents": 3_000 });
+    t.ok("POST", &path, &t.owner, right.clone()).await;
+    t.refused("POST", &path, &t.owner, right, "due_changed")
+        .await;
+    let pay = format!("/customers/{customer}/receipts");
+    let stale = json!({ "amount_cents": 1_000, "seen_due_cents": 5_500 });
+    t.refused("POST", &pay, &staff, stale, "due_changed").await;
+
+    // The oldest of all first, and a return clears the next.
+    let paid = json!({ "amount_cents": 1_000, "seen_due_cents": 4_500 });
+    let paid = t.ok("POST", &pay, &staff, paid).await;
+    let numbers: Vec<_> = (paid["sales"].as_array().unwrap().iter())
+        .map(|sale| sale["number"].clone())
+        .collect();
+    assert_eq!(numbers, ["OLD B6", "OLD B 7"]);
+    let back = json!({ "sale_id": 1, "lines": [{ "sale_line_id": 1, "qty": 1 }] });
+    let back = t.ok("POST", "/returns", &staff, back).await;
+    assert_eq!(back["refund_cents"], 0);
+    assert_eq!(dues(&t), [2_000, 500, 0]);
+    let shown = t.ok("GET", "/old-debts", &t.owner, Value::Null).await;
+    assert_eq!(shown[1]["due_cents"], 500);
+    assert_eq!(shown[1]["changes"][0]["due_before_cents"], 3_000);
+    let shown = t
+        .ok("GET", &format!("/sales/{}", ids[0]), &t.owner, Value::Null)
+        .await;
+    assert_eq!(
+        [&shown["old_debt"], &shown["lines"]],
+        [&json!(true), &json!([])]
+    );
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
 async fn trying_refunds_does_not_show_what_a_customer_owes() {
     let t = Shops::open().await;
     let pen = t.product("PEN", json!({ "1": 1_000 })).await;

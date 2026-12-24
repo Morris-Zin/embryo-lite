@@ -333,7 +333,7 @@ fn earnings(
                 v.total_cents - v.paid_cents - v.credited_cents AS due_cents
          FROM (SELECT s.*, h.name AS shop FROM shops h CROSS JOIN LATERAL (
                    SELECT * FROM sales
-                   WHERE shop_id = h.id AND business_date >= $2
+                   WHERE shop_id = h.id AND business_date >= $2 AND NOT old_debt
                      AND (business_date, id) < ($3, $4)
                    ORDER BY business_date DESC, id DESC LIMIT 100) s
                WHERE $1::BIGINT IS NULL OR h.id = $1

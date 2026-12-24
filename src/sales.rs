@@ -459,12 +459,15 @@ struct Sale {
     created_at: i64,
     /// What the slip says, if it was sold while the server could not be reached.
     offline_number: Option<String>,
+    /// Owed since before this system was used.
+    old_debt: bool,
 }
 
 impl Sale {
     const SELECT: &str = "SELECT s.id, s.number, s.customer_id, c.name, s.business_date,
                                  s.total_cents, s.returned_cents, s.paid_cents, c.phone, u.username, s.discount_cents,
-                                 s.remark, s.user_id, s.shop_id, s.created_at, o.number, s.credited_cents
+                                 s.remark, s.user_id, s.shop_id, s.created_at, o.number, s.credited_cents,
+                                 s.old_debt
                           FROM sales s JOIN users u ON u.id = s.user_id LEFT JOIN customers c ON c.id = s.customer_id
                               LEFT JOIN offline_sales o ON o.sale_id = s.id";
 
@@ -487,6 +490,7 @@ impl Sale {
             created_at: row.get(14)?,
             offline_number: row.get(15)?,
             credited: row.get(16)?,
+            old_debt: row.get(17)?,
         })
     }
 
@@ -525,7 +529,7 @@ impl Sale {
             "discount_cents": self.discount, "total_cents": self.total,
             "returned_cents": self.returned, "paid_cents": self.paid,
             "credited_cents": self.credited, "due_cents": self.due(),
-            "offline_number": self.offline_number,
+            "offline_number": self.offline_number, "old_debt": self.old_debt,
         })
     }
 

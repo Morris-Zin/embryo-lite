@@ -917,6 +917,22 @@ fn routes(world: &World) -> Vec<Line> {
             "/customers/1/unpaid",
             null.clone(),
         ),
+        ("GET", "/old-debts", Owner, "", null.clone()),
+        (
+            "POST",
+            "/old-debts",
+            Owner,
+            "",
+            json!({ "shop_id": 1, "debts": [{ "customer_id": 1, "number": "X1",
+                                              "date": "2020-01-02", "due_cents": 100 }] }),
+        ),
+        (
+            "POST",
+            "/old-debts/{id}/correct",
+            Owner,
+            path(format!("/old-debts/{}/correct", ids.old_debt)),
+            json!({ "due_cents": 900, "seen_due_cents": 1_000 }),
+        ),
         (
             "POST",
             "/customers/{id}/receipts",
