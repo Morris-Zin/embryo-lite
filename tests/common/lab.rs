@@ -551,7 +551,7 @@ impl World {
                 b,
                 "/purchase-returns".into(),
                 json!({ "supplier_id": 1, "received_cents": 200, "lines": [
-                    { "product_id": PEN, "qty": 6, "unit_price_cents": 400 }] }),
+                    { "product_id": PEN, "qty": 1, "unit_price_cents": 400 }] }),
             ),
             post(
                 "take money from a supplier",

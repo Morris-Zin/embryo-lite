@@ -62,7 +62,7 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `purchase_has_returns` | Goods of a purchase that is voided or replaced went back to the supplier. Void those returns first | `returns`, their numbers |
 | `purchase_or_product` | A return to a supplier needs `purchase_line_id` on every line with a `purchase_id`, and `product_id` without one | |
 | `supplier_required`, `another_supplier` | A return to a supplier names none, or not the one of its purchase | |
-| `code_linked_since` | A voided return's goods left under a code that became a packing code since | `product_id` |
+| `code_linked_since` | A voided return to a supplier, or the purchase it names, is of a code that was linked since | `product_id` |
 | `goods_already_used` | A voided purchase's goods are gone, or their code was linked since | `product_id`, `on_hand`, `needed` |
 | `already_voided` | | |
 | `money_already_refunded` | A payment that is voided was already paid back in a return | |
@@ -359,9 +359,9 @@ Use `/parties/suppliers` for suppliers. Suppliers need `can_purchase`, and addin
 - Without one, `supplier_id` is needed, and every line has a `product_id` and a `unit_price_cents`.
 - `qty` and the price are per purchase unit. With `"unit": "sale"` they are per sale unit, such as single pieces from a box.
 - Left out, the price is what was paid after discounts, so free goods go back for nothing. Transport does not come back.
-- The oldest goods leave stock, as with a sale. What the supplier gives, minus what those goods cost, is `supplier_returns_cents` in the profit report of that day. `not_enough_stock` is as on a sale.
+- The oldest goods leave stock, as with a sale. What the supplier gives, minus what those goods cost, is `supplier_returns_cents` in the profit report of that day. If the shop holds too little, the answer is always `not_enough_stock`, so enter the purchase first.
 - `total_cents` is what the supplier gives. `received_cents` is the part that comes as money at once, and 0 if left out.
-- The rest is taken off what the shop owes this supplier: first that purchase, then the oldest ones. That is `credited_cents`. What is still left is `open_cents`. It is taken off the next purchase from this supplier that is not fully paid, by itself, or comes as money later.
+- The rest is taken off what the shop owes this supplier: first that purchase, then the oldest ones. That is `credited_cents`. What is still left is `open_cents`. It is taken off the next purchase from this supplier that is not fully paid, by itself, or comes as money later. Both amounts, `credits` and `unpaid=true` need `can_pay_suppliers`, because they tell what the shop owes.
 
 ### Correcting a purchase
 

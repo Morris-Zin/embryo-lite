@@ -270,6 +270,10 @@ async fn void(
         let between = kind.between(db, id)?;
         if let Some((supplier, _)) = between {
             lock::suppliers(db, &[supplier])?;
+            // A correction can move a payment to a purchase from another supplier.
+            if kind.between(db, id)? != between {
+                return Err(ApiError::changed_meanwhile());
+            }
         }
         lock::row(db, kind.table(), id)?;
         check_voidable(db, session, kind, id)?;
