@@ -21,8 +21,8 @@ use crate::sales::checked_date;
 use crate::vouchers::{parse, post_once, require_all};
 
 /// Characters of an address where a photo is kept.
-const PHOTO: usize = 500;
-const NOTE: usize = 1_000;
+pub const PHOTO: usize = 500;
+pub const NOTE: usize = 1_000;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -110,18 +110,23 @@ pub async fn arrive(
 
 #[derive(Deserialize)]
 pub struct Filter {
-    shop_id: Option<i64>,
+    pub shop_id: Option<i64>,
     from: Option<String>,
     to: Option<String>,
-    before_id: Option<i64>,
+    pub before_id: Option<i64>,
     /// Only what still waits for something, of any day.
     #[serde(default)]
-    open: bool,
+    pub open: bool,
 }
 
 impl Filter {
     /// The days to show. What is still open is never too old to see.
-    fn days(&self, db: &Connection, session: &Session, shop: i64) -> ApiResult<(String, String)> {
+    pub fn days(
+        &self,
+        db: &Connection,
+        session: &Session,
+        shop: i64,
+    ) -> ApiResult<(String, String)> {
         let today = clock::text(clock::today());
         if self.open {
             return Ok(("0001-01-01".to_owned(), today));
@@ -235,7 +240,7 @@ pub fn purchase_replaced(db: &Connection, old: i64, new: i64) -> ApiResult<()> {
 }
 
 /// Locks a row and gives its shop, which must be the caller's own.
-fn in_shop(db: &Connection, session: &Session, table: &str, id: i64) -> ApiResult<i64> {
+pub fn in_shop(db: &Connection, session: &Session, table: &str, id: i64) -> ApiResult<i64> {
     lock::row(db, table, id)?;
     let shop: i64 = db
         .query_opt(
@@ -253,7 +258,7 @@ fn in_shop(db: &Connection, session: &Session, table: &str, id: i64) -> ApiResul
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Cancel {
-    reason: String,
+    pub reason: String,
 }
 
 pub async fn cancel_arrival(

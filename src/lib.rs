@@ -16,6 +16,7 @@ mod layers;
 mod links;
 mod money;
 pub mod ops;
+mod orders;
 mod parked;
 mod parties;
 mod people;
@@ -102,6 +103,7 @@ pub fn router(app: App) -> Router {
         .merge(drawer())
         .merge(everyday_work())
         .merge(checking_the_bank())
+        .merge(orders_and_deliveries())
         .layer(from_fn(serve::body_in_time))
         .layer(DefaultBodyLimit::max(serve::MAX_BODY))
         .layer(map_response(error::always_json))
@@ -259,6 +261,25 @@ fn everyday_work() -> Router<App> {
         .route("/owed-goods/{id}", put(arrivals::change_owed))
         .route("/owed-goods/{id}/deliver", post(arrivals::deliver))
         .route("/owed-goods/{id}/cancel", post(arrivals::cancel_owed))
+}
+
+/// Preparing what customers ordered and bringing it to them.
+fn orders_and_deliveries() -> Router<App> {
+    Router::new()
+        .route("/orders", get(orders::list).post(orders::create))
+        .route("/orders/{id}", get(orders::show).put(orders::change))
+        .route("/orders/{id}/start", post(orders::start))
+        .route("/orders/{id}/finish", post(orders::finish))
+        .route("/orders/{id}/back", post(orders::send_back))
+        .route("/orders/{id}/collected", post(orders::collected))
+        .route("/orders/{id}/cancel", post(orders::cancel))
+        .route("/order-work", get(orders::work))
+        .route(
+            "/deliveries",
+            get(orders::deliveries).post(orders::send_out),
+        )
+        .route("/deliveries/{id}/deliver", post(orders::deliver))
+        .route("/deliveries/{id}/cancel", post(orders::cancel_delivery))
 }
 
 /// Finding electronic payments in the bank's statements.

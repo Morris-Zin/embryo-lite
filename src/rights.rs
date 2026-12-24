@@ -63,6 +63,8 @@ rights! {
     RecordAttendance "can_record_attendance" true,
     /// Write down goods that came in, and goods that still have to go to a customer.
     ReceiveGoods "can_receive_goods" true,
+    /// Write down what customers ordered, who prepares it, and who brings it to them.
+    HandleOrders "can_handle_orders" true,
     /// Add bank statements and see which electronic payments of every shop came in.
     CheckBank "can_check_bank" false,
 }
