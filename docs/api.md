@@ -524,6 +524,29 @@ An order goes from `ordered` to `gathered`, `checked`, `packed` and `delivered`.
 
 Someone who starts and never finishes holds the order up. A manager can finish for them, also after they left the shops, or anyone can send the order `back`. Before anything is gathered, that only stops who was at it. Stopped work does not count in `/order-work`.
 
+## Counting goods on the shelf
+
+Staff count some goods, and the server compares them with what the shop has to have at that moment. No stock changes until the owner corrects it. These routes need `can_check_stock`.
+
+| Route | Notes |
+|---|---|
+| `GET /stock-checks`, `POST /stock-checks` **key** | `lines` with `product_id` and the counted `qty`, which can be 0. `note`, `photo`, and `badges` of who counted. Everyone in a shop sees all of its checks. The owner sees every shop when no `shop_id` is given. With `open=true` only checks that wait for the owner, from any day |
+| `POST /stock-check-lines/{id}/correct` **key** | Owner. `came_since_qty`, `went_since_qty`, `note`, and `unit_cost_cents` when goods were found. Posts a stock adjustment with `reason` `count` over the difference |
+| `POST /stock-check-lines/{id}/accept` | Owner. `note` says why nothing is corrected |
+
+Count everything of a product that is in the shop. Boxes and pieces that are linked are one stock: count both in the same check, and they are added up in pieces. A line has the `counted_qty`, the `expected_qty`, the `difference_qty` and a `status`:
+
+| `status` | Meaning |
+|---|---|
+| `same` | Nothing differs |
+| `open` | It waits for the owner. When goods are counted again before the owner answers, the new line is open too, even if nothing differs any more, and has the first difference as `earlier_difference_qty` |
+| `corrected`, `accepted` | The owner answered |
+| `overtaken` | The goods were counted again, corrected with a stock adjustment, or linked with another code |
+
+What is sold after the count does not matter, because only the difference is corrected. So enter sales before counting their goods, not after. Other movements can explain a difference, such as a purchase that was entered later, or the return of a sale that was a mistake. An open line gives what came in and went out as `came_since_qty` and `went_since_qty`. The owner looks whether that is the difference, and then accepts the line or sends both numbers to correct it. If they are others by now, the answer is `goods_moved` with the new ones. If fewer are left than are missing (`not_enough_stock`), count again.
+
+Only the owner sees the `answer` to a line. `GET /products/{id}/stock` suggests a `unit_cost_cents`.
+
 ## Finding electronic payments at the bank
 
 Compares receipts with bank statements. It never changes a voucher or a total. All routes need `can_check_bank`, and only the owner matches by hand or undoes a match.
@@ -591,6 +614,7 @@ These are for the owner, except `GET /shops`.
 | `can_record_attendance` | On | Scanning badges |
 | `can_receive_goods` | On | Writing down goods that came in, and goods still owed to customers |
 | `can_handle_orders` | On | Orders, who prepares them, and deliveries |
+| `can_check_stock` | On | Counting goods on the shelf, and seeing the checks of their shop |
 | `can_check_bank` | Off | Adding bank statements, and seeing the electronic payments of every shop |
 
 A route whose right is missing answers `forbidden` with the right's name. The owner has all of them, and only the owner sees accounts. Rights left out for a new account take the values above.
