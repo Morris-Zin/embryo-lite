@@ -254,15 +254,16 @@ impl Till {
         let shown = self.send(token, "GET", &path, 0, &Value::Null).await;
         let lines = shown["lines"].as_array().unwrap();
         let to = (from + 1) % self.tokens.len();
-        if dice.roll(4) == 0 {
-            let missing: Vec<Value> = lines
-                .iter()
-                .filter(|line| line["missing_qty"].as_i64() > Some(0))
-                .map(|line| {
-                    json!({ "product_id": line["product_id"], "qty": line["missing_qty"],
-                            "outcome": "lost_by_sender" })
-                })
-                .collect();
+        let missing: Vec<Value> = lines
+            .iter()
+            .filter(|line| line["missing_qty"].as_i64() > Some(0))
+            .map(|line| {
+                json!({ "product_id": line["product_id"], "qty": line["missing_qty"],
+                        "outcome": "lost_by_sender" })
+            })
+            .collect();
+        // Few transfers get this far, so whoever finds one often settles it.
+        if !missing.is_empty() && dice.roll(3) > 0 {
             let body = json!({ "reason": "gone", "lines": missing });
             self.post(dice, "settlement", from, &format!("{path}/settle"), body)
                 .await;
