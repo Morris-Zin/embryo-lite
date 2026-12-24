@@ -199,6 +199,13 @@ CREATE TABLE price_copies (
     products BIGINT[] NOT NULL,
     levels BIGINT[] NOT NULL,
     prices BIGINT[] NOT NULL,
+    -- The packing codes, each with its piece code and how many pieces are in it. Those without
+    -- a price above followed their piece.
+    packs BIGINT[] NOT NULL,
+    bases BIGINT[] NOT NULL,
+    units BIGINT[] NOT NULL,
+    -- Products with a higher number came after it.
+    newest_product BIGINT NOT NULL,
     CHECK (CARDINALITY(products) = CARDINALITY(prices)),
     CHECK (CARDINALITY(levels) = CARDINALITY(prices))
 );

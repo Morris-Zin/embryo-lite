@@ -60,16 +60,25 @@ struct Priced {
 
 type List = BTreeMap<i64, Priced>;
 
-/// The products, the piece codes they follow, and the packing codes that follow them.
+/// `family`: the products with all codes they are linked with, which follow each other's prices.
+const FAMILIES: &str = "WITH holder AS (
+         SELECT DISTINCT COALESCE(p.base_product_id, p.id) AS id
+         FROM UNNEST($1::BIGINT[]) w(id) JOIN products p ON p.id = w.id),
+     family AS (
+         SELECT id FROM holder
+         UNION ALL SELECT p.id FROM holder h JOIN products p ON p.base_product_id = h.id)";
+
+/// The products with their families.
 fn load(db: &Connection, ids: &[i64]) -> ApiResult<List> {
     let rows: Vec<(i64, Option<i64>, i64, Vec<i64>)> = db.query(
-        "SELECT p.id, p.base_product_id, p.base_units,
-                ARRAY(SELECT x FROM prices r CROSS JOIN LATERAL UNNEST(ARRAY[r.level, r.price_cents])
-                          WITH ORDINALITY u(x, place)
-                      WHERE r.product_id = p.id ORDER BY r.level, place)
-         FROM products p
-         WHERE p.id = ANY($1) OR p.base_product_id = ANY($1)
-            OR p.id IN (SELECT base_product_id FROM products WHERE id = ANY($1))",
+        &format!(
+            "{FAMILIES}
+             SELECT p.id, p.base_product_id, p.base_units,
+                    ARRAY(SELECT x FROM prices r CROSS JOIN LATERAL UNNEST(ARRAY[r.level, r.price_cents])
+                              WITH ORDINALITY u(x, place)
+                          WHERE r.product_id = p.id ORDER BY r.level, place)
+             FROM family f JOIN products p ON p.id = f.id"
+        ),
         params![ids],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )?;
@@ -184,6 +193,7 @@ impl Cost {
 }
 
 /// By the code that holds the stock: its newest purchase in any shop, free goods included.
+/// Goods that were bought under a packing code before it was linked count as its pieces now.
 fn costs(db: &Connection, list: &List) -> ApiResult<HashMap<i64, Cost>> {
     let mut holders: Vec<i64> = list
         .iter()
@@ -196,17 +206,19 @@ fn costs(db: &Connection, list: &List) -> ApiResult<HashMap<i64, Cost>> {
          FROM UNNEST($1::BIGINT[]) h(id)
          LEFT JOIN known_costs k ON k.product_id = h.id
          LEFT JOIN LATERAL (
-             SELECT newest.business_date, SUM(o.stock_qty * o.units)::BIGINT AS pieces,
+             SELECT newest.business_date,
+                    SUM(o.stock_qty * CASE WHEN o.stock_product_id = h.id THEN o.units
+                                           ELSE code.base_units END)::BIGINT AS pieces,
                     SUM(o.amount_cents)::BIGINT AS goods, SUM(o.freight_cents)::BIGINT AS freight
              FROM (SELECT v.id, v.business_date
                    FROM (SELECT h.id UNION ALL
                          SELECT x.id FROM products x WHERE x.base_product_id = h.id) code(id)
                    JOIN purchase_lines l ON l.product_id = code.id
-                        AND COALESCE(l.stock_product_id, l.product_id) = h.id
                    JOIN purchases v ON v.id = l.purchase_id
                    WHERE NOT v.voided ORDER BY v.business_date DESC, v.id DESC LIMIT 1) newest
              JOIN purchase_lines o ON o.purchase_id = newest.id
-                  AND COALESCE(o.stock_product_id, o.product_id) = h.id
+             JOIN products code ON code.id = o.product_id
+                  AND h.id IN (code.id, code.base_product_id)
              GROUP BY newest.business_date) b ON true",
         params![holders],
         |row| {
@@ -259,25 +271,29 @@ pub async fn typed(
         ids.dedup();
         lock::product_list(db)?;
         lock_prices(db, &ids)?;
+        let before = load(db, &ids)?;
+        let mut wanted: Vec<(i64, products::Prices)> = Vec::new();
         for typed in &input.prices {
             let id = typed.product_id;
-            let wanted = parse::<Option<i64>>(&typed.price_cents)?.filter(|price| *price != 0);
+            let new = parse::<Option<i64>>(&typed.price_cents)?.filter(|price| *price != 0);
             let seen = parse::<Option<i64>>(&typed.seen_cents)?;
             let at = place(typed.level)?;
-            let prices = load(db, &[id])?;
-            let code = prices
-                .get(&id)
-                .ok_or_else(|| ApiError::unknown_product(id))?;
-            let now = price(&prices, id, at);
-            if now == wanted || (wanted.is_none() && code.own[at].is_none()) {
-                continue;
+            if !before.contains_key(&id) {
+                return Err(ApiError::unknown_product(id));
             }
-            if now != seen {
+            let now = price(&before, id, at);
+            // A lost answer makes the same come twice.
+            let done = now == new || (new.is_none() && before[&id].own[at].is_none());
+            if now != seen && !done {
                 return Err(ApiError::conflict("price_changed").with(json!({
                     "product_id": id, "level": typed.level, "seen_cents": now })));
             }
-            let one = products::Prices::from([(typed.level, wanted)]);
-            products::set_prices(db, session, id, &one)?;
+            wanted.push((id, products::Prices::from([(typed.level, new)])));
+        }
+        // A piece comes first, because the prices of its packing codes may follow from it.
+        wanted.sort_by_key(|(id, _)| before[id].base.is_some());
+        for (id, one) in &wanted {
+            products::set_prices(db, session, *id, one)?;
         }
         let ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
         let mut found = products::named(db, &ids.join(","))?;
@@ -291,10 +307,11 @@ pub async fn typed(
 /// Comes after `lock::product_list`, which keeps the codes and their links as they are.
 fn lock_prices(db: &Connection, ids: &[i64]) -> ApiResult<()> {
     db.query(
-        "SELECT 1 FROM products
-         WHERE id = ANY($1) OR base_product_id = ANY($1)
-            OR id IN (SELECT base_product_id FROM products WHERE id = ANY($1))
-         ORDER BY id FOR NO KEY UPDATE",
+        &format!(
+            "{FAMILIES}
+             SELECT 1 FROM products WHERE id IN (SELECT id FROM family)
+             ORDER BY id FOR NO KEY UPDATE"
+        ),
         params![ids],
         |_| Ok(()),
     )?;
@@ -419,8 +436,8 @@ impl Change {
     }
 }
 
-/// A new price by a percentage or an amount. Rounding never turns a rise into a fall, or the
-/// other way round. Then the price stays as it is.
+/// A new price by a percentage or an amount. Where rounding would turn a rise into a fall, or
+/// the other way round, or leave nothing of a price, the price stays as it is.
 fn changed(old: i64, how: How, step: i64) -> ApiResult<i64> {
     let (old, step) = (i128::from(old), i128::from(step));
     let (by, exact) = match how {
@@ -431,6 +448,7 @@ fn changed(old: i64, how: How, step: i64) -> ApiResult<i64> {
     let step_exact = step * 10_000;
     let rounded = (exact + step_exact / 2).div_euclid(step_exact) * step;
     let new = match by > 0 {
+        _ if rounded <= 0 && exact > 0 => old,
         true => rounded.max(old),
         false => rounded.min(old),
     };
@@ -454,7 +472,7 @@ struct Plan {
     differences: Vec<Difference>,
     /// Prices that were chosen but stay as they are, because of the rounding.
     same: usize,
-    /// Prices that the copy does not have, so they stay.
+    /// Prices of products that are newer than the copy, so they stay.
     not_in_copy: usize,
     /// Packing codes with their own price that stay, while their piece costs something else.
     packs_left: usize,
@@ -478,15 +496,11 @@ impl Plan {
                 let at = place(level)?;
                 let old = price(&before, id, at);
                 let new = if let Some(copy) = &copy {
-                    match copy.0.get(&(id, level)) {
-                        Some(price) => Some(*price),
-                        // It followed its piece then, and does so again.
-                        None if code.base.is_some() => None,
-                        None => {
-                            not_in_copy += usize::from(old.is_some());
-                            continue;
-                        }
+                    if id > copy.newest_product {
+                        not_in_copy += usize::from(old.is_some());
+                        continue;
                     }
+                    copy.price(id, level, &code)
                 } else {
                     let set = matches!(how, How::Set(_));
                     let follows = code.own[at].is_none()
@@ -711,22 +725,57 @@ pub async fn change(
 
 // ------------------------------------------------------------------ copies
 
-/// Every price at one moment, by product and price number.
-struct Copy(HashMap<(i64, i64), i64>);
+/// Every price at one moment.
+struct Copy {
+    /// By product and price number.
+    prices: HashMap<(i64, i64), i64>,
+    /// Packing codes with their piece code, and how many pieces were in them.
+    packs: HashMap<i64, (i64, i64)>,
+    /// Products with a higher number did not exist yet.
+    newest_product: i64,
+}
 
 impl Copy {
     fn load(db: &Connection, id: i64) -> ApiResult<Self> {
-        let read = |row: &Row| -> db::Result<[Vec<i64>; 3]> {
-            Ok([row.get(0)?, row.get(1)?, row.get(2)?])
+        type Lists = ([Vec<i64>; 6], i64);
+        let read = |row: &Row| -> db::Result<Lists> {
+            let lists = [
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ];
+            Ok((lists, row.get(6)?))
         };
-        let sql = "SELECT products, levels, prices FROM price_copies WHERE id = $1";
-        let [products, levels, prices] = db
+        let sql = "SELECT products, levels, prices, packs, bases, units, newest_product
+                   FROM price_copies WHERE id = $1";
+        let ([products, levels, prices, packs, bases, units], newest_product) = db
             .query_opt(sql, [id], read)?
             .ok_or_else(ApiError::not_found)?;
-        let places = products.into_iter().zip(levels);
-        Ok(Self(places.zip(prices).collect()))
+        Ok(Self {
+            prices: products.into_iter().zip(levels).zip(prices).collect(),
+            packs: packs
+                .into_iter()
+                .zip(bases.into_iter().zip(units))
+                .collect(),
+            newest_product,
+        })
     }
 
+    /// The price of its own that a code needs to cost what it did then. `None` when it had no
+    /// price, or followed the piece that it still belongs to.
+    fn price(&self, id: i64, level: i64, now: &Priced) -> Option<i64> {
+        self.prices.get(&(id, level)).copied().or_else(|| {
+            let (base, units) = *self.packs.get(&id)?;
+            let follows = now.base == Some(base) && now.units == units;
+            let piece = self.prices.get(&(base, level)).filter(|_| !follows)?;
+            Some(piece * units)
+        })
+    }
+
+    /// Comes after `lock::product_list`, so that no product with a lower number is still missing.
     fn keep(
         db: &Connection,
         session: &Session,
@@ -734,11 +783,19 @@ impl Copy {
         change: Option<&Value>,
     ) -> ApiResult<i64> {
         Ok(db.insert(
-            "INSERT INTO price_copies (name, user_id, created_at, change, products, levels, prices)
-             SELECT $1, $2, $3, $4, COALESCE(ARRAY_AGG(product_id ORDER BY product_id, level), '{}'),
-                    COALESCE(ARRAY_AGG(level ORDER BY product_id, level), '{}'),
-                    COALESCE(ARRAY_AGG(price_cents ORDER BY product_id, level), '{}')
-             FROM prices RETURNING id",
+            "INSERT INTO price_copies (name, user_id, created_at, change, products, levels, prices,
+                                       packs, bases, units, newest_product)
+             SELECT $1, $2, $3, $4, r.*, p.*
+             FROM (SELECT COALESCE(ARRAY_AGG(product_id ORDER BY product_id, level), '{}'),
+                          COALESCE(ARRAY_AGG(level ORDER BY product_id, level), '{}'),
+                          COALESCE(ARRAY_AGG(price_cents ORDER BY product_id, level), '{}')
+                   FROM prices) r,
+                  (SELECT COALESCE(ARRAY_AGG(id) FILTER (WHERE base_product_id IS NOT NULL), '{}'),
+                          COALESCE(ARRAY_AGG(base_product_id) FILTER (WHERE base_product_id IS NOT NULL), '{}'),
+                          COALESCE(ARRAY_AGG(base_units) FILTER (WHERE base_product_id IS NOT NULL), '{}'),
+                          COALESCE(MAX(id), 0)
+                   FROM products) p
+             RETURNING id",
             params![
                 name,
                 session.user_id,
@@ -771,6 +828,7 @@ pub async fn keep_copy(
         body,
         move |db, session| {
             may_change_many(session)?;
+            lock::product_list(db)?;
             Ok(json!({ "id": Copy::keep(db, session, &name, None)? }))
         },
     )
@@ -812,6 +870,7 @@ mod tests {
         assert_eq!(raise(110_250, 500, 100), 115_800);
         assert_eq!(raise(110_250, 500, 5_000), 115_000);
         assert_eq!(raise(110_000, 550, 1_000), 116_000);
+        assert_eq!(raise(5_000, -500, 20_000), 5_000, "never nothing");
     }
 
     #[test]

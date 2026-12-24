@@ -390,10 +390,8 @@ async fn every_change_can_be_taken_back() {
     assert_eq!(copies[1]["username"], "owner");
     let back = json!({ "all": true, "levels": [1, 2, 3, 4, 5], "copy_id": made["copy_id"] });
     let (shown, undone) = shop.change(back).await;
-    assert_eq!(shown["not_in_copy"], 1, "the tape keeps its new price 2");
-    let mut expected = before.clone();
-    expected[3] = json!([{ "1": 5_000, "2": 700 }, null]);
-    assert_eq!(shop.prices().await, expected);
+    assert_eq!(shown["not_in_copy"], 0);
+    assert_eq!(shop.prices().await, before);
 
     // Going back can be taken back too.
     let again = json!({ "products": [PEN], "levels": [1], "copy_id": undone["copy_id"] });
@@ -457,4 +455,87 @@ async fn a_change_that_makes_no_sense_is_refused() {
     ] {
         shop.refused(PREVIEW, change, 422, code).await;
     }
+}
+
+#[tokio::test]
+async fn going_back_leaves_products_alone_that_are_newer() {
+    let shop = Shop::open().await;
+    let kept = shop.ok("POST", COPIES, json!({ "name": "Before" })).await;
+    let prices = json!({ "1": 300_000, "4": 250_000 });
+    let new = json!({ "code": "BOOK10", "name": "Books", "sale_unit": "box", "prices": prices });
+    let new = shop.ok("POST", "/products", new).await["id"]
+        .as_i64()
+        .unwrap();
+    let link = json!({ "base_product_id": BOOK, "units": 10 });
+    shop.ok("PUT", &format!("/products/{new}/link"), link).await;
+    let raise = json!({ "products": [BOOK], "levels": [1], "percent_hundredths": 1000 });
+    shop.change(raise).await;
+    let back = json!({ "all": true, "levels": [1, 2, 3, 4, 5], "copy_id": kept["id"] });
+    let (shown, _) = shop.change(back).await;
+    assert!(shown["not_in_copy"].as_i64() >= Some(2));
+    assert_eq!(shop.price(new, 1).await, 300_000);
+    assert_eq!(shop.price(new, 4).await, 250_000);
+}
+
+#[tokio::test]
+async fn going_back_works_after_a_dozen_was_taken_apart_from_its_piece() {
+    let shop = Shop::open().await;
+    let raise = json!({ "all": true, "levels": [2], "percent_hundredths": 1000 });
+    let (_, made) = shop.change(raise).await;
+    shop.ok("PUT", &format!("/products/{DOZEN}/link"), Value::Null)
+        .await;
+    assert_eq!(shop.price(DOZEN, 2).await, 1_188_000);
+    let back = json!({ "all": true, "levels": [2], "copy_id": made["copy_id"] });
+    shop.change(back).await;
+    assert_eq!(shop.price(DOZEN, 2).await, 1_080_000);
+}
+
+#[tokio::test]
+async fn a_piece_and_its_dozen_can_be_typed_together() {
+    let shop = Shop::open().await;
+    let pen =
+        json!({ "product_id": PEN, "level": 2, "seen_cents": 90_000, "price_cents": 100_000 });
+    let dozen = |new: i64| json!({ "product_id": DOZEN, "level": 2, "seen_cents": 1_080_000, "price_cents": new });
+    let both = json!({ "prices": [dozen(1_150_000), pen] });
+    shop.ok("POST", TYPED, both.clone()).await;
+    assert_eq!(shop.price(PEN, 2).await, 100_000);
+    assert_eq!(shop.price(DOZEN, 2).await, 1_150_000);
+    // An answer can get lost, so the same can come again.
+    shop.ok("POST", TYPED, both).await;
+    let old = json!({ "prices": [dozen(1_160_000)] });
+    shop.refused(TYPED, old, 409, "price_changed").await;
+}
+
+#[tokio::test]
+async fn one_cheap_product_does_not_stop_a_price_cut() {
+    let shop = Shop::open().await;
+    let cut = json!({ "all": true, "levels": [1], "percent_hundredths": -500,
+                      "round_to_cents": 20_000 });
+    let (shown, _) = shop.change(cut).await;
+    assert!(shown["same_prices"].as_i64() >= Some(1));
+    assert_eq!(shop.price(TAPE, 1).await, 5_000);
+}
+
+#[tokio::test]
+async fn costs_follow_the_goods_when_codes_are_linked_and_taken_apart() {
+    let shop = Shop::open().await;
+    let party = json!({ "name": "Someone", "phone": "0912345678" });
+    shop.ok("POST", "/parties/suppliers", party).await;
+    let buy = |id: i64, price: i64| {
+        json!({ "supplier_id": 1, "freight_cents": 0,
+                "lines": [{ "product_id": id, "qty": 10, "unit_price_cents": price }] })
+    };
+    let cost =
+        async |id: i64| shop.list(&shop.owner).await[id.to_string()]["cost"]["total_cents"].clone();
+    let link = format!("/products/{TAPE}/link");
+    shop.ok("POST", "/purchases", buy(BOOK, 1_000)).await;
+    shop.ok("POST", "/purchases", buy(TAPE, 20_000)).await;
+    let linked = json!({ "base_product_id": BOOK, "units": 10 });
+    shop.ok("PUT", &link, linked).await;
+    assert_eq!(cost(TAPE).await, 20_000);
+    assert_eq!(cost(BOOK).await, 2_000);
+    shop.ok("POST", "/purchases", buy(TAPE, 30_000)).await;
+    assert_eq!(cost(BOOK).await, 3_000);
+    shop.ok("PUT", &link, Value::Null).await;
+    assert_eq!(cost(TAPE).await, 30_000);
 }

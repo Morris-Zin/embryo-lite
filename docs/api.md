@@ -303,13 +303,13 @@ The list for people who set prices, and changes of many of them. All of it needs
 | Route | Body |
 |---|---|
 | `GET /price-list?group=&subgroup=&brand=&q=` | `products` by name, 1,000 at a time, and `more`. For the next page, send the last one's `id` as `after_id` |
-| `POST /price-list/typed` | `prices`, up to 500, each with `product_id`, `level`, `seen_cents` and `price_cents`. `null` takes a price away. Answers with the `products` as the list shows them |
+| `POST /price-list/typed` | `prices`, up to 500, each with `product_id`, `level`, `seen_cents` and `price_cents`. `null` takes a price away. Each `seen_cents` is what the list showed before any of them. Answers with the `products` as the list shows them |
 | `POST /price-list/preview` | A change as below. Shows what it would do and saves nothing |
 | `POST /price-list/changes` **key** | The same change with `seen` from the preview |
 | `GET /price-list/copies` | The kept copies, the newest first: `id`, `name`, `username`, `created_at` and `change`. The newest 200 that changes made, and all that people made |
 | `POST /price-list/copies` **key** | `name`. Keeps all prices as they are now |
 
-A product in the list has `prices`, and with `can_see_costs` also `cost`: `purchase_cents`, `transport_cents`, `total_cents` for one `sale_unit`, and the `date`. They are of the newest purchase in any shop, with its discounts and free goods. For goods that never were in a purchase only the total is known. `cost` is `null` when nothing is. A packing code has `base` and `own_prices`.
+A product in the list has `prices`, and with `can_see_costs` also `cost`: `purchase_cents`, `transport_cents`, `total_cents` for one `sale_unit`, and the `date`. They are of the newest purchase in any shop, under its own code or one linked to it now, with its discounts and free goods. For goods that never were in a purchase only the total is known. `cost` is `null` when nothing is. A packing code has `base` and `own_prices`.
 
 ```json
 { "brands": ["Brand A", "Brand B"], "levels": [1, 2], "percent_hundredths": 550, "round_to_cents": 1000, "seen": "5f1c…" }
@@ -318,9 +318,9 @@ A product in the list has `prices`, and with `can_see_costs` also `cost`: `purch
 - Which products: `products` with their numbers, or `"all": true`, or any of `brands`, `groups` and `subgroups`. A product has to be in one of the brands and in one of the groups, as far as both are given. Those that are off sale change too.
 - `levels` are the price numbers.
 - How: one of `percent_hundredths` (550 is 5.5%, below 0 is cheaper), `add_cents` (below 0 too), `set_cents`, or `copy_id` to go back to a copy.
-- `round_to_cents` rounds to the nearest multiple, in whole kyat. Without it, prices are rounded to 1 kyat. If rounding would turn a rise into a fall, the price stays as it is.
+- `round_to_cents` rounds to the nearest multiple, in whole kyat. Without it, prices are rounded to 1 kyat. If rounding would turn a rise into a fall, or leave nothing of a price, the price stays as it is.
 - A percentage or an amount skips products without a price at that number. A packing code that follows its piece rises with it and gets no price of its own, if both are chosen.
-- Going back sets every chosen price that the copy has. A price that the copy does not have stays, except on packing codes, which then follow their piece again.
+- Going back makes every chosen price what it was. A price that a product did not have then is taken away. A packing code that followed its piece does so again, or gets the price it had if it is no longer linked that way. Products that are newer than the copy keep their prices.
 
 The preview has `seen`, the first 500 products as `lines` with their `prices` (`level`, `old_cents`, `new_cents`, and `follows` for packing codes that only follow), and these counts, which are of all products:
 
@@ -328,7 +328,7 @@ The preview has `seen`, the first 500 products as `lines` with their `prices` (`
 |---|---|
 | `changed_products`, `changed_prices` | What will be different, with the packing codes that follow |
 | `same_prices` | Chosen, but the rounding leaves them as they are |
-| `not_in_copy` | Prices that the copy does not have |
+| `not_in_copy` | Prices that stay because the product is newer than the copy |
 | `packs_left` | Packing codes with a price of their own that were not chosen, although their piece changes |
 
 `POST /price-list/changes` answers with the counts and `copy_id`: it first keeps a copy of all prices as they were.
