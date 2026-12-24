@@ -8,7 +8,7 @@ A back office server for shops, in Rust with PostgreSQL. Start with [README.md](
 - Copy code from ERPNext or any other GPL project.
 - Change `tests/model.rs`, or weaken, skip or delete a test, to make a run pass. If the server and the model disagree, report the seed.
 - Use secrets, or connect to any database except the one on this machine.
-- Push or merge to `main`, or push to a `claude/` branch.
+- Push to `main`, or to a branch that another agent made. Agents from outside the project also do not merge.
 
 ## Work
 
@@ -24,4 +24,22 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 ```
 
-The tests need PostgreSQL 18 at the address in `EMBRYO_TEST_DB`, as a user who may create databases. On Cursor's cloud machines it is already running. If it is not, run `bash .cursor/start.sh`.
+That takes several minutes. While you work, run one file or one test: `cargo test --locked --test work`, `cargo test --locked --test api -- part_of_its_name`.
+
+The tests need PostgreSQL 18 at the address in `EMBRYO_TEST_DB`, as a user who may create databases. On Cursor's cloud machines it is already running. Where PostgreSQL 18 is installed, `bash .cursor/start.sh` starts one. Otherwise use Docker:
+
+```bash
+docker run -d -p 127.0.0.1:5432:5432 --tmpfs /var/lib/postgresql -e POSTGRES_USER=embryo -e POSTGRES_HOST_AUTH_METHOD=trust postgres:18 -c fsync=off
+export EMBRYO_TEST_DB=postgresql://embryo@localhost/postgres
+```
+
+## What else goes with a change
+
+| Change | Also | Noticed by |
+|---|---|---|
+| A route | A line in `tests/rights.rs` | That test |
+| A route or an error code | [The API guide](docs/api.md) | Nobody yet |
+| A new kind of voucher or edit | An entry in `changes()` in `tests/common/lab.rs`, so that it is cut off and overlapped | Nobody yet |
+| A rule for money or goods | `tests/model.rs`, written from the rule by an agent that does not read `src/` | That test, if the rule already exists there |
+
+After a few merged pull requests, [tidy](.claude/skills/tidy/SKILL.md) takes out one thing that gets in the way. It never holds up other work.
