@@ -345,6 +345,9 @@ fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> Api
             line.holder.units,
         ])?;
     }
+    if let Some(undo) = &undo {
+        undo.lock_days(db, &date)?;
+    }
     let source = Source {
         shop,
         kind: "purchase",

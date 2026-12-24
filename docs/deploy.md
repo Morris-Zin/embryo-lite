@@ -16,7 +16,7 @@ install -d -o embryo -g embryo -m 700 /var/lib/embryo
 install -m 644 deploy/embryo.conf /etc/postgresql/18/main/conf.d/
 systemctl restart postgresql@18-main
 cd / && runuser -u postgres -- createuser embryo
-runuser -u postgres -- createdb --owner embryo --template template0 --locale-provider builtin --locale C.UTF-8 embryo
+runuser -u postgres -- createdb --owner embryo --template template0 --encoding UTF8 --locale-provider builtin --locale C.UTF-8 embryo
 systemctl daemon-reload
 ```
 

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::db::{Connection, params};
+use crate::db::{Connection, lock, params};
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
@@ -37,6 +37,7 @@ pub async fn add_expense(
     let input: NewExpense = parse(&body)?;
     post_once(&app, session, &headers, "expense", body, move |db, session| {
         session.require(Right::EnterExpenses)?;
+        lock::keep_links(db)?;
         let shop = session.shop()?;
         let category = required(&input.category, "category_required")?;
         let note = optional(Some(&input.note), 500)?.unwrap_or_default();
@@ -231,12 +232,19 @@ pub async fn sales_profit(
     session: Session,
     Query(filter): Query<Filter>,
 ) -> ApiResult<Json<Value>> {
-    session.require(Right::SeeProfit)?;
+    // It shows everything about every voucher.
+    for right in [Right::SeeProfit, Right::SeeAllVouchers, Right::SeeCosts] {
+        session.require(right)?;
+    }
     let shop = report_shop(&session, filter.shop_id)?;
     app.db
         .read(move |db| {
             let today = clock::text(clock::today());
             let from = checked_date(filter.from.as_deref(), today.clone())?;
+            let from = match shop {
+                Some(shop) => from.max(session.earliest_visible(db, shop)?),
+                None => from,
+            };
             let to = checked_date(filter.to.as_deref(), today)?;
             let t = Totals::between(db, shop, &from, &to)?;
             Ok(Json(json!({

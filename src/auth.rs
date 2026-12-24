@@ -159,7 +159,7 @@ impl FromRequestParts<App> for Session {
 
     async fn from_request_parts(parts: &mut Parts, app: &App) -> Result<Self, ApiError> {
         let hash = token_hash(bearer(parts)?);
-        app.db.read(move |db| Session::load(db, hash)).await
+        app.db.look_up(move |db| Session::load(db, hash)).await
     }
 }
 

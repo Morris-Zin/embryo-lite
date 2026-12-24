@@ -29,6 +29,9 @@ pub const SCHEMA_VERSION: i64 = 1;
 const WRITERS: usize = 8;
 /// Kept apart from the writers, so that a scan never waits behind vouchers.
 const READERS: usize = 4;
+/// Apart again, because every request, also a sale, looks up who sent it. A few slow reports
+/// can keep all the readers busy.
+const LOOKUPS: usize = 2;
 /// How often a voucher is tried again after it got in the way of another one.
 const TRIES: usize = 10;
 
@@ -85,6 +88,11 @@ impl Error {
             Some(&SqlState::T_R_SERIALIZATION_FAILURE),
         ]
         .contains(&self.state())
+    }
+
+    /// Text with a character that PostgreSQL cannot store, such as an empty byte.
+    pub fn is_bad_text(&self) -> bool {
+        self.state() == Some(&SqlState::CHARACTER_NOT_IN_REPERTOIRE)
     }
 
     fn state(&self) -> Option<&SqlState> {
@@ -370,10 +378,6 @@ impl Connection {
         })
     }
 
-    fn is_closed(&self) -> bool {
-        self.client.borrow().is_closed()
-    }
-
     fn note<T>(&self, result: std::result::Result<T, postgres::Error>) -> Result<T> {
         if result.is_err() {
             self.failed.set(true);
@@ -492,16 +496,29 @@ impl Connection {
         begin: &str,
         work: impl FnOnce(&Self) -> ApiResult<T>,
     ) -> ApiResult<T> {
+        self.begin(begin)?;
+        self.finish(work)
+    }
+
+    fn begin(&self, begin: &str) -> Result<()> {
         self.failed.set(false);
-        self.batch(begin)?;
+        self.batch(begin)
+    }
+
+    /// Runs `work` in the transaction that has begun, and ends it.
+    fn finish<T>(&self, work: impl FnOnce(&Self) -> ApiResult<T>) -> ApiResult<T> {
         let undo = Undo(self);
         let result = work(self)?;
         if self.failed.get() {
             return Err(ApiError::internal("a statement failed and was ignored"));
         }
-        self.batch("COMMIT")?;
+        let saved = self.batch("COMMIT");
         std::mem::forget(undo);
-        Ok(result)
+        match saved {
+            // The database said no. Any other failure means its answer never came.
+            Err(error) if error.state().is_none() => Err(ApiError::outcome_unknown(error)),
+            saved => Ok(saved.map(|()| result)?),
+        }
     }
 }
 
@@ -529,14 +546,18 @@ impl Pool {
         })
     }
 
-    /// The connection used last, or a new one if none is free or the database restarted.
-    fn take(&self) -> ApiResult<Connection> {
+    /// A connection in a new transaction. One that the database closed, for example because
+    /// it restarted, only shows that when it is used, and the next one is tried.
+    fn take(&self, begin: &str) -> ApiResult<Connection> {
         loop {
             let free = self.free.lock().map_err(ApiError::internal)?.pop();
-            match free {
-                Some(connection) if connection.is_closed() => {}
-                Some(connection) => return Ok(connection),
-                None => return Ok(Connection::open(&self.address)?),
+            let Some(connection) = free else {
+                let connection = Connection::open(&self.address)?;
+                connection.begin(begin)?;
+                return Ok(connection);
+            };
+            if connection.begin(begin).is_ok() {
+                return Ok(connection);
             }
         }
     }
@@ -560,6 +581,7 @@ impl Drop for Pool {
 pub struct Db {
     writers: Arc<Pool>,
     readers: Arc<Pool>,
+    lookups: Arc<Pool>,
 }
 
 impl Db {
@@ -569,6 +591,7 @@ impl Db {
         Self {
             writers: Pool::new(&address, WRITERS),
             readers: Pool::new(&address, READERS),
+            lookups: Pool::new(&address, LOOKUPS),
         }
     }
 
@@ -579,14 +602,16 @@ impl Db {
         T: Send + 'static,
         F: Fn(&Connection) -> ApiResult<T> + Send + 'static,
     {
-        run(self.writers.clone(), move |connection| {
+        run(self.writers.clone(), "BEGIN", move |connection| {
+            let mut result = connection.finish(&work);
             for _ in 1..TRIES {
-                match connection.transaction("BEGIN", &work) {
+                match result {
                     Err(error) if error.is_clash() => {}
                     result => return result,
                 }
+                result = connection.transaction("BEGIN", &work);
             }
-            connection.transaction("BEGIN", &work)
+            result
         })
         .await
     }
@@ -597,8 +622,20 @@ impl Db {
         T: Send + 'static,
         F: FnOnce(&Connection) -> ApiResult<T> + Send + 'static,
     {
-        run(self.readers.clone(), move |connection| {
-            connection.transaction(SNAPSHOT, work)
+        run(self.readers.clone(), SNAPSHOT, move |connection| {
+            connection.finish(work)
+        })
+        .await
+    }
+
+    /// The same for something small that every request needs.
+    pub async fn look_up<T, F>(&self, work: F) -> ApiResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> ApiResult<T> + Send + 'static,
+    {
+        run(self.lookups.clone(), SNAPSHOT, move |connection| {
+            connection.finish(work)
         })
         .await
     }
@@ -606,7 +643,7 @@ impl Db {
 
 const SNAPSHOT: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
 
-async fn run<T, F>(pool: Arc<Pool>, work: F) -> ApiResult<T>
+async fn run<T, F>(pool: Arc<Pool>, begin: &'static str, work: F) -> ApiResult<T>
 where
     T: Send + 'static,
     F: FnOnce(&Connection) -> ApiResult<T> + Send + 'static,
@@ -620,7 +657,7 @@ where
     // The turn moves into the job, so a client that disconnects cannot free it early.
     tokio::task::spawn_blocking(move || {
         let _turn = turn;
-        let connection = pool.take()?;
+        let connection = pool.take(begin)?;
         let result = work(&connection);
         pool.give_back(connection);
         result
@@ -686,6 +723,20 @@ pub mod lock {
     /// order in which they really happened, because each one is saved under this lock.
     pub fn stock(db: &Connection, products: impl IntoIterator<Item = i64>) -> Result<()> {
         all(db, products)
+    }
+
+    /// The totals of some shops on some days. Many vouchers change more than one of them, and
+    /// their order depends on the voucher. Voucher numbers are always taken before.
+    pub fn days(db: &Connection, places: &[(i64, &str)]) -> Result<()> {
+        let (shops, dates): (Vec<i64>, Vec<&str>) = places.iter().copied().unzip();
+        db.execute(
+            "INSERT INTO day_totals (shop_id, business_date)
+             SELECT DISTINCT shop, day::DATE FROM UNNEST($1::BIGINT[], $2::TEXT[]) AS d(shop, day)
+             ORDER BY 2, 1
+             ON CONFLICT (shop_id, business_date) DO UPDATE SET vouchers = day_totals.vouchers",
+            params![shops, dates],
+        )
+        .map(drop)
     }
 
     fn all(db: &Connection, numbers: impl IntoIterator<Item = i64>) -> Result<()> {

@@ -3865,6 +3865,11 @@ async fn the_owner_sees_what_each_voucher_earned() {
     assert_eq!(page["vouchers"].as_array().unwrap().len(), 1);
     assert_eq!(page["vouchers"][0]["id"], voucher["id"]);
     t.sql("UPDATE users SET can_see_profit = true");
+    let detail = t
+        .refused("GET", path, &staff, Value::Null, "forbidden")
+        .await;
+    assert_eq!(detail["right"], "can_see_all_vouchers");
+    t.sql("UPDATE users SET can_see_all_vouchers = true, can_see_costs = true");
     let mine = t.ok("GET", path, &staff, Value::Null).await;
     assert_eq!(mine["totals"]["vouchers"], 1);
     let theirs = format!("{path}?shop_id={}", t.wholesale);
@@ -3951,4 +3956,30 @@ async fn goods_are_browsed_and_old_vouchers_are_searched() {
         .await;
     assert_eq!(used, json!(["Tea", "Rent"]));
     assert_eq!(found("/expenses?q=rent").await, 1);
+}
+
+#[tokio::test]
+async fn a_restarted_database_costs_no_request() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100 })).await;
+    let sale = json!({ "lines": [{ "product_id": pen, "qty": 1 }], "paid_cents": 100 });
+    let staff = t.staff("a", &[t.retail], false).await;
+    for _ in 0..3 {
+        t.ok("POST", "/sales", &staff, sale.clone()).await;
+        t.sql(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+             WHERE datname = current_database() AND pid <> pg_backend_pid()",
+        );
+    }
+    t.refused("GET", "/products?q=%00", "", Value::Null, "unauthorized")
+        .await;
+    t.refused(
+        "GET",
+        "/products?q=%00",
+        &staff,
+        Value::Null,
+        "invalid_text",
+    )
+    .await;
+    assert_adds_up(&t);
 }

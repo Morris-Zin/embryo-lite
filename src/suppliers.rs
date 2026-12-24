@@ -154,6 +154,7 @@ pub async fn pay(
     let route = format!("supplier-payment/{id}");
     post_once(&app, session, &headers, &route, body, move |db, session| {
         session.require(Right::PaySuppliers)?;
+        lock::keep_links(db)?;
         lock::row(db, "purchases", id)?;
         let due: i64 = db
             .query_opt(

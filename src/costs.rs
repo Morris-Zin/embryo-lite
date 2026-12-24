@@ -320,6 +320,11 @@ impl Undo {
         })
     }
 
+    /// The shops that ever had some.
+    pub fn shops(&self) -> impl Iterator<Item = i64> {
+        self.history.shops.keys().copied()
+    }
+
     /// Brings the books in line with the replayed history. The stock must be locked, and the
     /// movements that take the purchase out saved. The profit difference lands in the shop
     /// that sold the goods.

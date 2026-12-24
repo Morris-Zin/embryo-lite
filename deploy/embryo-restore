@@ -10,7 +10,8 @@ as() { user="$1"; shift; (cd / && exec runuser -u "$user" -- "$@"); }
 
 exec 9> /run/embryo-restore.lock
 flock -n 9 || { echo "another restore is running" >&2; exit 1; }
-as postgres createdb --owner embryo --template template0 "$new"
+as postgres createdb --owner embryo --template template0 --encoding UTF8 \
+    --locale-provider builtin --locale C.UTF-8 "$new"
 trap 'as postgres dropdb "$new"; echo "nothing was changed" >&2' EXIT
 as embryo pg_restore --exit-on-error --no-owner --dbname "$new" < "$backup"
 as embryo env EMBRYO_DB="postgresql:///$new?host=/var/run/postgresql" /usr/local/bin/embryo-lite check

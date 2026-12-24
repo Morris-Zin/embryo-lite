@@ -188,6 +188,10 @@ fn post_sale(db: &Connection, session: &Session, input: &NewSale) -> ApiResult<V
 
     let ids = db.new_ids("sale_lines", priced.len())?;
     let number = next_number(db, shop, "S")?;
+    let receipt = match paid {
+        0 => None,
+        _ => Some(next_number(db, shop, "R")?),
+    };
     let sale = db.insert(
         "INSERT INTO sales (number, shop_id, customer_id, user_id, business_date, created_at,
                             total_cents, paid_cents, discount_cents, remark)
@@ -222,8 +226,8 @@ fn post_sale(db: &Connection, session: &Session, input: &NewSale) -> ApiResult<V
     }
     save_lines(db, sale, &ids, &priced, &shares, &costs)?;
     stock.save()?;
-    if paid > 0 {
-        record_receipt(db, session, shop, sale, paid, &date)?;
+    if let Some(receipt) = receipt {
+        record_receipt(db, session, &receipt, sale, paid, &date)?;
     }
     Ok(json!({
         "id": sale, "number": number, "subtotal_cents": subtotal,
@@ -337,18 +341,17 @@ fn save_lines(
 fn record_receipt(
     db: &Connection,
     session: &Session,
-    shop: i64,
+    number: &str,
     sale: i64,
     amount: i64,
     date: &str,
-) -> ApiResult<String> {
-    let number = next_number(db, shop, "R")?;
+) -> ApiResult<()> {
     db.execute(
         "INSERT INTO receipts (number, shop_id, sale_id, user_id, business_date, amount_cents)
          VALUES ($1, $2, $3, $4, $5, $6)",
-        params![number, shop, sale, session.user_id, date, amount],
+        params![number, session.shop()?, sale, session.user_id, date, amount],
     )?;
-    Ok(number)
+    Ok(())
 }
 
 /// Whose sales, returns and receipts this person is limited to.
@@ -702,6 +705,7 @@ pub async fn pay(
     let lookups = app.lookups.clone();
     post_once(&app, session, &headers, &route, body, move |db, session| {
         session.require(Right::CollectDebts)?;
+        lock::keep_links(db)?;
         lock::row(db, "sales", id)?;
         let sale = Sale::payable(db, session, id)?;
         if sale.is_closed_to(session) {
@@ -716,12 +720,15 @@ pub async fn pay(
             let detail = json!({ "due_cents": sale.due() });
             return Err(sale.refuse(session, &lookups, error, detail));
         }
+        let shop = session.shop()?;
+        let date = clock::text(clock::today());
+        let number = next_number(db, shop, "R")?;
+        lock::days(db, &[(sale.shop_id, &sale.date), (shop, &date)])?;
         db.execute(
             "UPDATE sales SET paid_cents = paid_cents + $2 WHERE id = $1",
             [id, amount],
         )?;
-        let date = clock::text(clock::today());
-        let number = record_receipt(db, session, session.shop()?, id, amount, &date)?;
+        record_receipt(db, session, &number, id, amount, &date)?;
         Ok(json!({ "number": number, "due_cents": sale.due() - amount }))
     })
     .await
@@ -881,14 +888,10 @@ fn post_linked_return(
     let total = money::sum(returned.iter().map(|line| line.amount))?;
     // The return first clears what the customer still owes. Only the rest is cash back.
     let refund = (total - sale.due()).max(0);
-    db.execute(
-        "UPDATE sales SET returned_cents = returned_cents + $2, paid_cents = paid_cents - $3 WHERE id = $1",
-        [sale_id, total, refund],
-    )?;
     save_return(
         db,
         session,
-        Some(sale_id),
+        Some(&sale),
         sale.customer_id,
         &returned,
         total,
@@ -947,7 +950,7 @@ fn post_unlinked_return(
 fn save_return(
     db: &Connection,
     session: &Session,
-    sale: Option<i64>,
+    sale: Option<&Sale>,
     customer: Option<i64>,
     lines: &[ReturnLine],
     total: i64,
@@ -959,6 +962,14 @@ fn save_return(
     let mut stock = Stock::lock(db, session.user_id, &date, &[shop], holders)?;
     let ids = db.new_ids("sale_return_lines", lines.len())?;
     let number = next_number(db, shop, "RT")?;
+    if let Some(sale) = sale {
+        lock::days(db, &[(sale.shop_id, &sale.date), (shop, &date)])?;
+        db.execute(
+            "UPDATE sales SET returned_cents = returned_cents + $2, paid_cents = paid_cents - $3
+             WHERE id = $1",
+            [sale.id, total, refund],
+        )?;
+    }
     let id = db.insert(
         "INSERT INTO sale_returns (number, shop_id, sale_id, customer_id, user_id, business_date,
                                    total_cents, cost_cents, refund_cents)
@@ -966,7 +977,7 @@ fn save_return(
         params![
             number,
             shop,
-            sale,
+            sale.map(|sale| sale.id),
             customer,
             session.user_id,
             date,

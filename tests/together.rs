@@ -190,13 +190,17 @@ impl Till {
             self.post(dice, "receipt", shop, &path, body).await;
             return;
         }
+        let broken = dice.roll(3) == 0;
+        self.bring_back(dice, shop, sale, broken).await;
+    }
+
+    async fn bring_back(&self, dice: &mut Dice, shop: usize, sale: i64, broken: bool) {
         let token = &self.tokens[shop];
         let shown = self
             .send(token, "GET", &format!("/sales/{sale}"), 0, &Value::Null)
             .await;
         let lines = shown["lines"].as_array().unwrap();
         let line = &lines[dice.roll(lines.len() as u64) as usize];
-        let broken = dice.roll(3) == 0;
         let body = json!({ "sale_id": sale,
             "lines": [{ "sale_line_id": line["id"], "qty": 1, "broken": broken }] });
         let back = self.post(dice, "return", shop, "/returns", body).await;
@@ -311,9 +315,8 @@ impl Till {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn whatever_happens_at_once_the_books_add_up() {
-    let db = Database::new();
+/// Three shops, some goods and one owner who is signed in to each shop.
+async fn open_shops(db: &Database) -> Till {
     let state = App::open(&db.address).unwrap();
     admin::create_owner(&state, "owner", "owner-password")
         .await
@@ -347,6 +350,13 @@ async fn whatever_happens_at_once_the_books_add_up() {
         till.tokens
             .push(answer["token"].as_str().unwrap().to_owned());
     }
+    till
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whatever_happens_at_once_the_books_add_up() {
+    let db = Database::new();
+    let till = open_shops(&db).await;
 
     let work: Vec<_> = (1..=TILLS)
         .map(|number| {
@@ -381,5 +391,68 @@ async fn whatever_happens_at_once_the_books_add_up() {
         let worked = outcomes.get(&(what, true)).copied().unwrap_or(0);
         assert!(worked > 0, "too few to prove anything: {what} {outcomes:?}");
     }
+    assert_eq!(ops::check(&db.address).unwrap(), Vec::<String>::new());
+}
+
+/// Payments and returns for sales of another day or shop change what two days add up to.
+#[tokio::test(flavor = "multi_thread")]
+async fn old_and_new_sales_never_wait_for_each_other_in_a_circle() {
+    let db = Database::new();
+    let till = open_shops(&db).await;
+    let sale = |paid: i64| {
+        json!({ "customer_id": 1, "paid_cents": paid, "due_cents": 1_000 - paid,
+                "lines": [{ "product_id": 1, "qty": 1 }] })
+    };
+    let mut old = Vec::new();
+    db.run("UPDATE shops SET history_days = 9, takes_all_payments = true");
+    for number in 0..120 {
+        if number == 60 {
+            for table in ["sales", "stock_moves", "day_totals"] {
+                db.run(&format!(
+                    "UPDATE {table} SET business_date = business_date - 1"
+                ));
+            }
+        }
+        let shop = number % 2;
+        let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
+        let token = &till.tokens[shop];
+        let sold = till.send(token, "POST", "/sales", key, &sale(0)).await;
+        old.push((shop, sold["id"].as_i64().unwrap()));
+    }
+    let old = Arc::new(old);
+    let work: Vec<_> = (0..6)
+        .map(|worker| {
+            let (till, old) = (till.clone(), old.clone());
+            tokio::spawn(async move {
+                let mut dice = Dice(worker + 1);
+                for &(shop, id) in old.iter() {
+                    let path = format!("/sales/{id}/receipts");
+                    match worker {
+                        0..2 => {
+                            let made = till.post(&mut dice, "sale", shop, "/sales", sale(1_000));
+                            assert!(made.await.is_some());
+                        }
+                        2 => till.bring_back(&mut dice, shop, id, false).await,
+                        // Each shop takes money for what the other one sold.
+                        _ if shop as u64 == worker % 2 => {
+                            for _ in 0..6 {
+                                let body = json!({ "amount_cents": 1 });
+                                till.post(&mut dice, "receipt", 1 - shop, &path, body).await;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            })
+        })
+        .collect();
+    for till in work {
+        till.await.unwrap();
+    }
+    let deadlocks = db.query(
+        "SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()",
+        |row| row.get::<_, i64>(0),
+    );
+    assert_eq!(deadlocks, [0]);
     assert_eq!(ops::check(&db.address).unwrap(), Vec::<String>::new());
 }

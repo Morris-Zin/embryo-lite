@@ -67,6 +67,12 @@ impl ApiError {
         self.code == BUSY
     }
 
+    /// The voucher may be saved or not. Sending it again with the same key tells.
+    pub fn outcome_unknown(context: impl std::fmt::Display) -> Self {
+        eprintln!("no answer to a commit: {context}");
+        Self::new(StatusCode::SERVICE_UNAVAILABLE, "outcome_unknown")
+    }
+
     pub fn internal(context: impl std::fmt::Display) -> Self {
         eprintln!("internal error: {context}");
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal")
@@ -81,6 +87,8 @@ impl From<db::Error> for ApiError {
             Self::invalid("unknown_reference")
         } else if error.is_clash() {
             Self::new(StatusCode::SERVICE_UNAVAILABLE, BUSY)
+        } else if error.is_bad_text() {
+            Self::invalid("invalid_text")
         } else {
             Self::internal(error)
         }

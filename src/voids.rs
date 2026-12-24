@@ -221,6 +221,9 @@ fn mark_voided(
     id: i64,
     reason: &str,
 ) -> ApiResult<()> {
+    if let Kind::Receipt = kind {
+        lock_receipt(db, id)?;
+    }
     let changed = db.execute(
         &format!(
             "UPDATE {} SET voided = true WHERE id = $1 AND NOT voided",
@@ -251,12 +254,31 @@ fn mark_voided(
     Ok(())
 }
 
+/// Locks what a payment for the same sale locks, in the same order.
+fn lock_receipt(db: &Connection, id: i64) -> ApiResult<()> {
+    let sale = "SELECT s.id, s.shop_id, s.business_date, r.shop_id, r.business_date
+                FROM receipts r JOIN sales s ON s.id = r.sale_id WHERE r.id = $1";
+    let places: Option<(i64, i64, String, i64, String)> = db.query_opt(sale, [id], |row| {
+        Ok((
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+        ))
+    })?;
+    if let Some((sale, sold_at, sold_on, paid_at, paid_on)) = places {
+        lock::row(db, "sales", sale)?;
+        lock::days(db, &[(sold_at, &sold_on), (paid_at, &paid_on)])?;
+    }
+    Ok(())
+}
+
 /// Puts the money back on the customer's account.
 fn owe_again(db: &Connection, id: i64) -> ApiResult<()> {
     let sale: i64 = db.query_one("SELECT sale_id FROM receipts WHERE id = $1", [id], |row| {
         row.get(0)
     })?;
-    lock::row(db, "sales", sale)?;
     let (amount, paid, customer): (i64, i64, Option<i64>) = db.query_one(
         "SELECT r.amount_cents, s.paid_cents, s.customer_id
          FROM receipts r JOIN sales s ON s.id = r.sale_id WHERE r.id = $1",
@@ -323,10 +345,18 @@ impl PurchaseUndo {
         self.goods.iter().map(|(product, _, _)| *product)
     }
 
+    /// Every shop that a correction can reach.
+    pub fn lock_days(&self, db: &Connection, date: &str) -> ApiResult<()> {
+        let shops = self.histories.iter().flat_map(costs::Undo::shops);
+        let places: Vec<(i64, &str)> = shops.chain([self.shop]).map(|shop| (shop, date)).collect();
+        Ok(lock::days(db, &places)?)
+    }
+
     /// Voids it. The stock of its products must be locked, with whatever else was locked.
     pub fn finish(self, db: &Connection, session: &Session, reason: &str) -> ApiResult<()> {
         mark_voided(db, session, Kind::Purchase, self.id, reason)?;
         let date = clock::text(clock::today());
+        self.lock_days(db, &date)?;
         let user = session.user_id;
         let mut stock = Stock::lock(db, user, &date, &[self.shop], self.products())?;
         // Where sales may go below zero, the goods may never have been there at all.
