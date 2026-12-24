@@ -1019,7 +1019,13 @@ impl World {
                 "change an order",
                 format!("/orders/{}", ids.order),
                 json!({ "destination": null, "note": "", "photo": null, "urgent": true,
-                        "sale_id": ids.paid_sale, "version": self.version("orders", ids.order) }),
+                        "sale_ids": [ids.paid_sale], "version": self.version("orders", ids.order) }),
+            ),
+            post(
+                "forget the rest of an order",
+                b,
+                format!("/orders/{}/settled", ids.begun),
+                json!({ "settled": true }),
             ),
             put(
                 "change owed goods",

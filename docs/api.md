@@ -89,7 +89,8 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `price_too_low` | A change would leave goods without a price | `product_ids` |
 | `nothing_to_change` | Every chosen price is already so | |
 | `already_entered` | The arrival belongs to another purchase | `purchase_id` |
-| `already_sold` | The order belongs to another sale | `sale_id` |
+| `already_sold` | The order became another sale meanwhile | `sale_id`, the newest one, and `seen_sales` |
+| `sale_of_another_order` | A sale is only for one order | `order_id` |
 
 ## Posting vouchers safely
 
@@ -113,6 +114,7 @@ Two people can work on the same thing without knowing of each other. So whoever 
 | `POST /stock-checks`, on every line | `last_move` | `GET /products?counting=true` with `q` or `ids`. Ask when the product is first scanned, before it is counted | `moved_since`, with the `product_ids` to count again |
 | `POST /stock-adjustments` | `seen_qty` | `base_qty` of that shop where there is one, otherwise `qty` | `stock_changed`, with `seen_qty` |
 | `POST /sales/{id}/receipts`, `POST /purchases/{id}/payments` | `seen_due_cents` | `due_cents` | `due_changed`, with `seen_due_cents` |
+| `POST /sales` with an `order_id` | `seen_sales`, 0 if left out | The number of the order's `sales` | `already_sold`, with `seen_sales` |
 | `POST /returns`, which may leave it out | `seen_refund_cents` | The value of the goods minus `due_cents` in `GET /customers/{id}/due`, not below 0 | `refund_changed`, with `seen_refund_cents` |
 | `POST /customers/{id}/receipts` | `seen_due_cents` | the sum of `due_cents` in `GET /customers/{id}/unpaid` | `due_changed`, with `seen_due_cents` |
 | `POST /purchase-returns/{id}/receive` | `seen_open_cents` | `open_cents` | `due_changed`, with `seen_open_cents` |
@@ -133,7 +135,7 @@ An arrival and its purchase must be of the same supplier, and an order and its s
 
 | Route | Body |
 |---|---|
-| `POST /sales` **key** | `customer_id`, `price_level`, `lines`, `discount_cents`, `paid_cents` or `payments`, `due_cents`, `remark`, `parked_id`, `order_id` |
+| `POST /sales` **key** | `customer_id`, `price_level`, `lines`, `discount_cents`, `paid_cents` or `payments`, `due_cents`, `remark`, `parked_id`, `order_id` and `seen_sales`, see [What was not sent](#what-was-not-sent) |
 | `GET /sales` | List. See [Lists](#lists) |
 | `GET /sales/{id}` | One sale with its lines |
 | `POST /sales/{id}/receipts` **key** | `amount_cents`, `method_id` and `seen_due_cents`, for money paid later for this sale |
@@ -692,17 +694,19 @@ An arrival is `open` until its purchase is entered or its transfer is counted, s
 
 ## Orders and deliveries
 
-What customers ordered, and who prepares and brings it. These routes need `can_handle_orders`. Everyone in a shop sees all its orders. An order moves no stock and is no sale: the goods are sold with a sale voucher, and the order can name it. Lists work as at the door, except that closed orders are found by the day they were delivered, collected or cancelled, and that `open=true` takes no `before_id`. Then urgent and old orders come first, up to 1000.
+What customers ordered, and who prepares and brings it. These routes need `can_handle_orders`. Everyone in a shop sees all its orders. An order moves no stock and is no sale: the goods are sold with one or more sale vouchers, which the order names. Lists work as at the door, except that closed orders are found by the day they were delivered, collected or cancelled, and that `open=true` takes no `before_id`. Then urgent and old orders come first, up to 1000.
 
 | Route | Notes |
 |---|---|
 | `GET /orders`, `POST /orders` **key** | `customer_id` or `destination`, or both. `lines` with `product_id` and `qty`, `note`, `photo`, and at least one of these three. `urgent` |
-| `GET /orders/{id}` | With its `lines` and the `work` of everyone who prepared it |
-| `PUT /orders/{id}` | `destination`, `note`, `photo`, `urgent`, `sale_id`, `version`. An order is sold once. Better is `order_id` on the sale itself, which needs `can_handle_orders` and joins them as it is saved. `sale_id` must be a voucher the caller can see. After the delivery only that can change. For other goods, cancel it and enter a new one |
+| `GET /orders/{id}` | With its `lines`, its `sales` (`id`, `number`, `date`) and the `work` of everyone who prepared it |
+| `PUT /orders/{id}` | `destination`, `note`, `photo`, `urgent`, `sale_ids`, `version`. `sale_ids` are all sales of the order. Better is `order_id` on the sale itself, which needs `can_handle_orders` and joins them as it is saved. New ones must be vouchers the caller can see. After the delivery only `sale_ids` can change. For other goods, cancel it and enter a new one |
 | `POST /orders/{id}/start` **key**, `/finish` **key** | `status`, the one the order is shown with, and `badge` of who does it, or `person_id` with `can_manage_people`. `photo` when finished |
 | `POST /orders/{id}/back` **key** | `status` and `reason`. One stage back, for example when the check found something missing |
 | `POST /orders/{id}/collected` | The customer came for a packed order. No body |
 | `POST /orders/{id}/cancel` | `reason` |
+| `GET /customers/{id}/missed` | What this customer ordered here and did not get. See [What was not sent](#what-was-not-sent) |
+| `POST /orders/{id}/settled` | `settled`: `true` when the customer does not want the rest, `false` to take that back |
 | `GET /order-work?from=&to=&shop_id=` | Needs `can_manage_people`. How many orders each person `gathered`, `checked` and `packed` |
 | `GET /deliveries`, `POST /deliveries` **key** | `order_ids`, `note`, and `badge` or `person_id` of who brings them |
 | `POST /deliveries/{id}/deliver` | `photos` as proof, and `came_back` with the `order_ids` that nobody took. They wait for another delivery. If all came back (`nothing_delivered`), cancel the delivery |
@@ -719,6 +723,14 @@ An order goes from `ordered` to `gathered`, `checked`, `packed` and `delivered`.
 | `not_open` | It was delivered, collected or cancelled |
 
 Someone who starts and never finishes holds the order up. A manager can finish for them, also after they left the shops, or anyone can send the order `back`. Before anything is gathered, that only stops who was at it. Stopped work does not count in `/order-work`.
+
+### What was not sent
+
+An order can become several sales, for example when some goods come days later. Send each with the `order_id`, and from the second on with `seen_sales`, the number of `sales` that the order had on the screen. If it has more by now, the answer is `already_sold`, so that two people do not send the same goods.
+
+A line of an order has its `qty`, `sent_qty` and `missing_qty`, and the same in pieces: `units` in one, `sent_pieces` and `missing_pieces`. A dozen can be sent in single pieces and the other way round. `sent_qty` and `missing_qty` are `null` when a part of a pack was sent. Free goods count as sent, and goods that came back later still do.
+
+`GET /customers/{id}/missed` lists what is missing, to put it into the customer's next order: `order_id`, `date`, `product_id`, `code`, `name`, `unit`, `ordered_qty`, `sent_qty` and `missing_qty`. If only a part of a pack is missing, it names the code of the single pieces. It covers orders of the last 180 days that were sold in part. Something leaves the list when the customer orders or buys it again in this shop, or with `settled`. Everyone with `can_handle_orders` sees this list and can send or settle what is on it, although the order itself may be too old for them to open. That is on purpose: the rest is often sent much later.
 
 ### Choosing an assortment
 

@@ -1299,7 +1299,7 @@ async fn an_order_is_gathered_checked_packed_and_delivered() {
     let elsewhere = id(&t.post("/sales", &t.till_b, elsewhere).await);
     let change = |note: &str, sale: i64| {
         json!({ "destination": null, "note": note, "photo": null, "urgent": true,
-                "sale_id": sale })
+                "sale_ids": [sale] })
     };
     for (wrong, code) in [
         (change("", elsewhere), "unknown_reference"),
@@ -1310,7 +1310,7 @@ async fn an_order_is_gathered_checked_packed_and_delivered() {
     t.ok("PUT", &path, &t.till_a, change("", sale)).await;
     let shown = t.get(&path, &t.till_a).await;
     assert_eq!(shown["status"], "delivered");
-    assert_eq!(shown["sale_id"], sale);
+    assert_eq!(shown["sales"][0]["id"], sale);
     assert_eq!(shown["lines"][0]["qty"], 10);
     let work = shown["work"].as_array().unwrap();
     let stages: Vec<&str> = work.iter().map(|w| w["stage"].as_str().unwrap()).collect();
@@ -1467,7 +1467,7 @@ async fn orders_that_nobody_took_come_back_and_others_are_collected() {
     t.refused("GET", &path, &t.till_a, Value::Null, "not_found")
         .await;
     let change = json!({ "destination": "Bus station", "note": "Ten pens", "photo": null,
-                         "urgent": false, "sale_id": null });
+                         "urgent": false, "sale_ids": [] });
     t.refused("PUT", &path, &t.till_a, change.clone(), "not_found")
         .await;
     t.ok("PUT", &path, &t.owner, change).await;
@@ -1516,7 +1516,7 @@ async fn an_order_names_only_a_voucher_that_its_reader_sees() {
     let path = format!("/orders/{order}");
     let change = |note: &str, sale: i64| {
         json!({ "destination": "Market", "note": note, "photo": null, "urgent": false,
-                "sale_id": sale })
+                "sale_ids": [sale] })
     };
     for (wrong, code) in [
         (change("Pens", theirs), "unknown_reference"),
@@ -1528,6 +1528,117 @@ async fn an_order_names_only_a_voucher_that_its_reader_sees() {
     t.ok("PUT", &path, &t.till_a, change("Pens", own)).await;
     // Someone else can still change the note.
     t.ok("PUT", &path, &other, change("Blue pens", own)).await;
+    let second = json!({ "destination": "Market", "note": "Pens" });
+    let second = id(&t.post("/orders", &t.till_a, second).await);
+    let path = format!("/orders/{second}");
+    t.refused(
+        "PUT",
+        &path,
+        &t.till_a,
+        change("Pens", own),
+        "sale_of_another_order",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn what_an_order_left_out_is_shown_until_it_is_ordered_again() {
+    let t = Shops::open().await;
+    let [pen, cup, bag, dozen] = [
+        t.product("PEN").await,
+        t.product("CUP").await,
+        t.product("BAG").await,
+        t.product("DOZEN").await,
+    ];
+    let link = json!({ "base_product_id": pen, "units": 12 });
+    t.ok("PUT", &format!("/products/{dozen}/link"), &t.owner, link)
+        .await;
+    let customer = json!({ "name": "Someone", "phone": "0911" });
+    let customer = id(&t.post("/parties/customers", &t.owner, customer).await);
+    let lines = |of: &[(i64, i64)]| -> Value {
+        let line = |(product, qty): &(i64, i64)| json!({ "product_id": product, "qty": qty });
+        of.iter().map(line).collect()
+    };
+    let order = |of: &[(i64, i64)]| json!({ "customer_id": customer, "lines": lines(of) });
+    let sale = |of: &[(i64, i64)], order: Option<i64>, seen: i64| {
+        let pieces: i64 = of.iter().map(|(_, qty)| qty).sum();
+        json!({ "customer_id": customer, "lines": lines(of), "paid_cents": pieces * 10_000,
+                "order_id": order, "seen_sales": seen })
+    };
+    let missed = format!("/customers/{customer}/missed");
+    let seen = async || -> Vec<[i64; 4]> {
+        let rows = t.get(&missed, &t.till_a).await;
+        let row = |row: &Value| {
+            ["product_id", "ordered_qty", "sent_qty", "missing_qty"]
+                .map(|field| row[field].as_i64().unwrap())
+        };
+        rows.as_array().unwrap().iter().map(row).collect()
+    };
+
+    // Two dozen, ten cups and a bag were ordered. Six pens over a dozen and six cups came.
+    let first = order(&[(dozen, 2), (cup, 10), (bag, 1)]);
+    let first = id(&t.post("/orders", &t.till_a, first).await);
+    assert_eq!(seen().await, [] as [[i64; 4]; 0]);
+    let some = sale(&[(dozen, 1), (cup, 6)], Some(first), 0);
+    t.post("/sales", &t.till_a, some).await;
+    assert_eq!(
+        seen().await,
+        [[dozen, 2, 1, 1], [cup, 10, 6, 4], [bag, 1, 0, 1]]
+    );
+    let more = sale(&[(pen, 6), (cup, 1)], Some(first), 1);
+    t.post("/sales", &t.till_a, more).await;
+    // Half a dozen can only be asked for in pieces.
+    assert_eq!(
+        seen().await,
+        [[pen, 24, 18, 6], [cup, 10, 7, 3], [bag, 1, 0, 1]]
+    );
+    let shown = t.get(&format!("/orders/{first}"), &t.till_a).await;
+    assert_eq!(shown["sales"].as_array().unwrap().len(), 2);
+    let line = &shown["lines"][0];
+    assert_eq!([&line["sent_pieces"], &line["missing_pieces"]], [18, 6]);
+    assert_eq!(line["missing_qty"], Value::Null);
+    assert_eq!(shown["lines"][1]["missing_qty"], 3);
+    assert_eq!(t.get(&missed, &t.till_b).await, json!([]));
+
+    // Bought or ordered again, in packs or pieces, it is not missed any more.
+    t.post("/sales", &t.till_a, sale(&[(bag, 1)], None, 0))
+        .await;
+    t.post("/sales", &t.till_a, sale(&[(cup, 1)], Some(first), 2))
+        .await;
+    let again = id(&t.post("/orders", &t.till_a, order(&[(pen, 1)])).await);
+    assert_eq!(seen().await, [[cup, 10, 8, 2]]);
+    let nothing = json!({ "reason": "typed wrong" });
+    t.ok(
+        "POST",
+        &format!("/orders/{again}/cancel"),
+        &t.till_a,
+        nothing,
+    )
+    .await;
+    assert_eq!(seen().await.len(), 2);
+
+    // What a dozen is from now on changes nothing about this order.
+    let link = format!("/products/{dozen}/link");
+    t.ok("PUT", &link, &t.owner, Value::Null).await;
+    assert_eq!(seen().await, [[pen, 24, 18, 6], [cup, 10, 8, 2]]);
+
+    // Weeks later the order is too old to be opened, but the rest can be sent or forgotten.
+    let path = format!("/orders/{first}");
+    t.db.run(&format!(
+        "UPDATE orders SET status = 'delivered', business_date = CURRENT_DATE - 40,
+                closed_on = CURRENT_DATE - 40 WHERE id = {first}"
+    ));
+    t.refused("GET", &path, &t.till_a, Value::Null, "not_found")
+        .await;
+    t.post("/sales", &t.till_a, sale(&[(cup, 1)], Some(first), 3))
+        .await;
+    assert_eq!(seen().await, [[pen, 24, 18, 6], [cup, 10, 9, 1]]);
+    for settled in [true, false] {
+        let body = json!({ "settled": settled });
+        t.ok("POST", &format!("{path}/settled"), &t.till_a, body)
+            .await;
+        assert_eq!(seen().await.is_empty(), settled);
+    }
 }
 
 impl Shops {

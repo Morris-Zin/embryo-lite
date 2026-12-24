@@ -457,7 +457,7 @@ fn order_routes() -> Vec<Line> {
             "/orders/{id}",
             Staff(&["can_handle_orders"]),
             "/orders/1",
-            json!({ "destination": "Market", "note": "Pens", "photo": null, "urgent": true, "sale_id": null }),
+            json!({ "destination": "Market", "note": "Pens", "photo": null, "urgent": true, "sale_ids": [] }),
         ),
         (
             "POST",
@@ -485,6 +485,20 @@ fn order_routes() -> Vec<Line> {
             "/orders/{id}/collected",
             Staff(&["can_handle_orders"]),
             "/orders/1/collected",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/orders/{id}/settled",
+            Staff(&["can_handle_orders"]),
+            "/orders/1/settled",
+            json!({ "settled": true }),
+        ),
+        (
+            "GET",
+            "/customers/{id}/missed",
+            Staff(&["can_handle_orders"]),
+            "/customers/1/missed",
             null.clone(),
         ),
         (
@@ -1900,6 +1914,7 @@ const WITHOUT_KEY: &[(&str, &str, &str)] = &[
     ("POST", "/offline-sales/{id}/seen", SAME),
     ("POST", "/orders/{id}/cancel", ONCE),
     ("POST", "/orders/{id}/collected", ONCE),
+    ("POST", "/orders/{id}/settled", SAME),
     ("POST", "/owed-goods/{id}/cancel", ONCE),
     ("POST", "/owed-goods/{id}/deliver", ONCE),
     ("POST", "/parties/{kind}", UNIQUE),

@@ -345,6 +345,7 @@ impl OfflineSale {
             parked_id: None,
             order_id: None,
             photos: Vec::new(),
+            seen_sales: 0,
         }
     }
 }

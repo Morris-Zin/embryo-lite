@@ -5161,6 +5161,20 @@ async fn stock_corrections_say_why() {
 }
 
 #[tokio::test]
+async fn a_new_shop_keeps_the_amounts_it_is_given() {
+    let t = Shops::open().await;
+    let shop = json!({ "code": "N1", "name": "New", "opening_cash_cents": 100_000,
+                       "cash_difference_cents": 600_000 });
+    let new = t.ok("POST", "/shops", &t.owner, shop).await["id"].take();
+    let shops = t.ok("GET", "/shops", &t.owner, Value::Null).await;
+    let shop = (shops.as_array().unwrap().iter())
+        .find(|shop| shop["id"] == new)
+        .unwrap();
+    assert_eq!(shop["opening_cash_cents"], 100_000);
+    assert_eq!(shop["cash_difference_cents"], 600_000);
+}
+
+#[tokio::test]
 async fn staff_do_not_learn_what_the_drawer_may_miss_or_what_goods_cost() {
     let t = Shops::open().await;
     let staff = t.staff("a", &[t.retail], false).await;

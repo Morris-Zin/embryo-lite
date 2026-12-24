@@ -39,6 +39,7 @@ mod purchases;
 mod reports;
 mod rights;
 mod sales;
+mod sent;
 pub mod serve;
 mod short_names;
 pub mod standby;
@@ -139,10 +140,10 @@ impl App {
 
 /// What an app can rely on. Goes up by one with every change of a request or an answer that a newer
 /// app needs. An app only updates itself once the server in use offers what it needs.
-pub const API: u32 = 2;
+pub const API: u32 = 3;
 /// Apps that were written for less than this are refused. While shops use the app, they must go on
 /// working, so raise this only when none of them runs such an app any more.
-pub const OLDEST: u32 = 2;
+pub const OLDEST: u32 = 3;
 
 pub fn router(app: App) -> Router {
     let shops = everything(app.clone());
@@ -440,6 +441,8 @@ fn orders_and_deliveries() -> Router<App> {
         .route("/orders/{id}/back", post(orders::send_back))
         .route("/orders/{id}/collected", post(orders::collected))
         .route("/orders/{id}/cancel", post(orders::cancel))
+        .route("/orders/{id}/settled", post(sent::settle))
+        .route("/customers/{id}/missed", get(sent::missed))
         .route("/order-work", get(orders::work))
         .route("/assorted", get(assorted::suggest))
         .route(
