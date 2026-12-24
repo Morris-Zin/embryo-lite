@@ -1,4 +1,5 @@
 pub mod admin;
+mod arrivals;
 mod auth;
 mod broken;
 mod cash;
@@ -241,4 +242,11 @@ fn everyday_work() -> Router<App> {
         .route("/attendance/absences", post(people::add_absences))
         .route("/attendance/summary", get(people::summary))
         .route("/attendance/{id}/answer", post(people::answer))
+        .route("/arrivals", get(arrivals::arrivals).post(arrivals::arrive))
+        .route("/arrivals/{id}/purchase", put(arrivals::entered))
+        .route("/arrivals/{id}/cancel", post(arrivals::cancel_arrival))
+        .route("/owed-goods", get(arrivals::owed).post(arrivals::owe))
+        .route("/owed-goods/{id}", put(arrivals::change_owed))
+        .route("/owed-goods/{id}/deliver", post(arrivals::deliver))
+        .route("/owed-goods/{id}/cancel", post(arrivals::cancel_owed))
 }

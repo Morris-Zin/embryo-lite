@@ -1,0 +1,474 @@
+//! Goods that come in at the door, and goods a customer paid for and still has to get.
+//!
+//! Neither moves any stock. An arrival says that goods are here, often long before somebody
+//! enters the purchase, so that none is forgotten.
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::HeaderMap;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::App;
+use crate::auth::{self, Session};
+use crate::clock;
+use crate::db::{Connection, lock, params};
+use crate::error::{ApiError, ApiResult};
+use crate::history::object;
+use crate::parties::{optional, required};
+use crate::rights::Right;
+use crate::sales::checked_date;
+use crate::vouchers::{parse, post_once, require_all};
+
+/// Characters of an address where a photo is kept.
+const PHOTO: usize = 500;
+const NOTE: usize = 1_000;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewArrival {
+    /// Goods from a supplier have one of these two. The name is for one that is not known yet.
+    supplier_id: Option<i64>,
+    supplier_name: Option<String>,
+    /// Goods from another shop.
+    transfer_id: Option<i64>,
+    /// The badge of whoever brought them.
+    badge: Option<String>,
+    photo: Option<String>,
+    #[serde(default)]
+    note: String,
+}
+
+pub async fn arrive(
+    State(app): State<App>,
+    session: Session,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let input: NewArrival = parse(&body)?;
+    let badge = input.badge.as_deref().map(auth::token_hash);
+    post_once(
+        &app,
+        session,
+        &headers,
+        "arrival",
+        body,
+        move |db, session| {
+            session.require(Right::ReceiveGoods)?;
+            let shop = session.shop()?;
+            let supplier = optional(input.supplier_name.as_deref(), 200)?;
+            let sources = [
+                input.supplier_id.is_some(),
+                supplier.is_some(),
+                input.transfer_id.is_some(),
+            ];
+            if sources.into_iter().filter(|given| *given).count() != 1 {
+                return Err(ApiError::invalid("one_source"));
+            }
+            if let Some(transfer) = input.transfer_id {
+                let here = db.exists(
+                    "SELECT 1 FROM transfers WHERE id = $1 AND to_shop_id = $2",
+                    [transfer, shop],
+                )?;
+                if !here {
+                    return Err(ApiError::invalid("unknown_reference"));
+                }
+            }
+            let brought_by: Option<i64> = match &badge {
+                None => None,
+                Some(badge) => Some(
+                    db.query_opt(
+                        "SELECT id FROM people WHERE badge_hash = $1 AND active",
+                        [badge],
+                        |row| row.get(0),
+                    )?
+                    .ok_or_else(|| ApiError::invalid("unknown_badge"))?,
+                ),
+            };
+            let id = db.insert(
+                "INSERT INTO arrivals (shop_id, business_date, created_at, user_id, supplier_id,
+                                   supplier_name, transfer_id, brought_by, photo, note)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id",
+                params![
+                    shop,
+                    clock::text(clock::today()),
+                    clock::now(),
+                    session.user_id,
+                    input.supplier_id,
+                    supplier,
+                    input.transfer_id,
+                    brought_by,
+                    optional(input.photo.as_deref(), PHOTO)?,
+                    optional(Some(&input.note), NOTE)?.unwrap_or_default()
+                ],
+            )?;
+            Ok(json!({ "id": id }))
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+pub struct Filter {
+    shop_id: Option<i64>,
+    from: Option<String>,
+    to: Option<String>,
+    before_id: Option<i64>,
+    /// Only what still waits for something, of any day.
+    #[serde(default)]
+    open: bool,
+}
+
+impl Filter {
+    /// The days to show. What is still open is never too old to see.
+    fn days(&self, db: &Connection, session: &Session, shop: i64) -> ApiResult<(String, String)> {
+        let today = clock::text(clock::today());
+        if self.open {
+            return Ok(("0001-01-01".to_owned(), today));
+        }
+        let from = checked_date(self.from.as_deref(), today.clone())?
+            .max(session.earliest_visible(db, shop)?);
+        Ok((from, checked_date(self.to.as_deref(), today)?))
+    }
+}
+
+/// Everyone in a shop sees all that came in, because whoever unpacks it is rarely the one who
+/// opened the door.
+pub async fn arrivals(
+    State(app): State<App>,
+    session: Session,
+    Query(filter): Query<Filter>,
+) -> ApiResult<Json<Value>> {
+    session.require(Right::ReceiveGoods)?;
+    app.db
+        .read(move |db| {
+            let shop = session.readable_shop(filter.shop_id)?;
+            let (from, to) = filter.days(db, &session, shop)?;
+            let rows: Vec<Value> = db.query(
+                "SELECT * FROM (
+                     SELECT a.id, a.business_date AS date, a.created_at, u.username AS entered_by,
+                            a.supplier_id, COALESCE(s.name, a.supplier_name) AS supplier,
+                            a.transfer_id, t.number AS transfer, f.name AS from_shop,
+                            p.name AS brought_by, a.photo, a.note, a.cancelled_reason,
+                            CASE WHEN v.voided THEN NULL ELSE v.id END AS purchase_id,
+                            CASE WHEN v.voided THEN NULL ELSE v.number END AS purchase,
+                            CASE WHEN a.cancelled_reason IS NOT NULL THEN 'cancelled'
+                                 WHEN a.transfer_id IS NOT NULL THEN
+                                     CASE WHEN EXISTS (SELECT 1 FROM transfer_lines l
+                                              WHERE l.transfer_id = t.id AND l.counted_qty IS NULL)
+                                          THEN 'open' ELSE 'done' END
+                                 WHEN v.id IS NULL OR v.voided THEN 'open'
+                                 ELSE 'done' END AS status
+                     FROM arrivals a JOIN users u ON u.id = a.user_id
+                     LEFT JOIN suppliers s ON s.id = a.supplier_id
+                     LEFT JOIN transfers t ON t.id = a.transfer_id
+                     LEFT JOIN shops f ON f.id = t.shop_id
+                     LEFT JOIN people p ON p.id = a.brought_by
+                     LEFT JOIN purchases v ON v.id = a.purchase_id
+                     WHERE a.shop_id = $1 AND a.business_date BETWEEN $2 AND $3 AND a.id < $4
+                 ) found
+                 WHERE NOT $5 OR status = 'open'
+                 ORDER BY id DESC LIMIT 100",
+                params![
+                    shop,
+                    from,
+                    to,
+                    filter.before_id.unwrap_or(i64::MAX),
+                    filter.open
+                ],
+                object,
+            )?;
+            Ok(Json(json!(rows)))
+        })
+        .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Entered {
+    /// Empty: it belonged to another arrival after all.
+    purchase_id: Option<i64>,
+}
+
+/// Says which purchase an arrival was entered as. Goods that came in twice can share one.
+pub async fn entered(
+    State(app): State<App>,
+    session: Session,
+    Path(id): Path<i64>,
+    Json(input): Json<Entered>,
+) -> ApiResult<Json<Value>> {
+    app.write_as(session, move |db, session| {
+        session.require(Right::Purchase)?;
+        let shop = in_shop(db, session, "arrivals", id)?;
+        let known = match input.purchase_id {
+            None => true,
+            Some(purchase) => db.exists(
+                "SELECT 1 FROM purchases v JOIN arrivals a ON a.id = $2
+                 WHERE v.id = $1 AND NOT v.voided AND v.shop_id = $3
+                   AND (a.supplier_id IS NULL OR a.supplier_id = v.supplier_id)",
+                [purchase, id, shop],
+            )?,
+        };
+        if !known {
+            return Err(ApiError::invalid("unknown_reference"));
+        }
+        let changed = db.execute(
+            "UPDATE arrivals SET purchase_id = $2
+             WHERE id = $1 AND transfer_id IS NULL AND cancelled_reason IS NULL",
+            params![id, input.purchase_id],
+        )?;
+        if changed == 0 {
+            return Err(ApiError::conflict("not_open"));
+        }
+        Ok(Json(json!({ "id": id })))
+    })
+    .await
+}
+
+/// A corrected purchase stands for the same goods as the one it replaces.
+pub fn purchase_replaced(db: &Connection, old: i64, new: i64) -> ApiResult<()> {
+    db.execute(
+        "UPDATE arrivals SET purchase_id = $2 WHERE purchase_id = $1",
+        [old, new],
+    )?;
+    Ok(())
+}
+
+/// Locks a row and gives its shop, which must be the caller's own.
+fn in_shop(db: &Connection, session: &Session, table: &str, id: i64) -> ApiResult<i64> {
+    lock::row(db, table, id)?;
+    let shop: i64 = db
+        .query_opt(
+            &format!("SELECT shop_id FROM {table} WHERE id = $1"),
+            [id],
+            |row| row.get(0),
+        )?
+        .ok_or_else(ApiError::not_found)?;
+    match session.readable_shop(Some(shop)) {
+        Ok(shop) => Ok(shop),
+        Err(_) => Err(ApiError::not_found()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cancel {
+    reason: String,
+}
+
+pub async fn cancel_arrival(
+    State(app): State<App>,
+    session: Session,
+    Path(id): Path<i64>,
+    Json(input): Json<Cancel>,
+) -> ApiResult<Json<Value>> {
+    cancel(app, session, "arrivals", "purchase_id IS NULL", id, input).await
+}
+
+/// Takes back something that was written down by mistake. It stays in the list with the reason.
+async fn cancel(
+    app: App,
+    session: Session,
+    table: &'static str,
+    open: &'static str,
+    id: i64,
+    input: Cancel,
+) -> ApiResult<Json<Value>> {
+    app.write_as(session, move |db, session| {
+        session.require(Right::ReceiveGoods)?;
+        let reason = required(&input.reason, "reason_required")?;
+        in_shop(db, session, table, id)?;
+        let changed = db.execute(
+            &format!(
+                "UPDATE {table} SET cancelled_reason = $2, cancelled_by = $3
+                 WHERE id = $1 AND cancelled_reason IS NULL AND {open}"
+            ),
+            params![id, reason, session.user_id],
+        )?;
+        if changed == 0 {
+            return Err(ApiError::conflict("not_open"));
+        }
+        Ok(Json(json!({ "id": id })))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewOwed {
+    customer_id: i64,
+    /// The voucher they were sold on, if it was entered here.
+    sale_id: Option<i64>,
+    /// What the customer still has to get.
+    note: String,
+    photo: Option<String>,
+}
+
+/// Goods that a customer bought and that still have to be brought to them.
+pub async fn owe(
+    State(app): State<App>,
+    session: Session,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let input: NewOwed = parse(&body)?;
+    post_once(&app, session, &headers, "owed", body, move |db, session| {
+        session.require(Right::ReceiveGoods)?;
+        let shop = session.shop()?;
+        if let Some(sale) = input.sale_id {
+            let theirs = db.exists(
+                "SELECT 1 FROM sales WHERE id = $1 AND shop_id = $2 AND customer_id = $3",
+                [sale, shop, input.customer_id],
+            )?;
+            if !theirs {
+                return Err(ApiError::invalid("unknown_reference"));
+            }
+        }
+        let id = db.insert(
+            "INSERT INTO owed_goods (shop_id, business_date, created_at, user_id, customer_id,
+                                     sale_id, note, photo)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
+            params![
+                shop,
+                clock::text(clock::today()),
+                clock::now(),
+                session.user_id,
+                input.customer_id,
+                input.sale_id,
+                optional(Some(&input.note), NOTE)?
+                    .ok_or_else(|| ApiError::invalid("note_required"))?,
+                optional(input.photo.as_deref(), PHOTO)?
+            ],
+        )?;
+        Ok(json!({ "id": id }))
+    })
+    .await
+}
+
+pub async fn owed(
+    State(app): State<App>,
+    session: Session,
+    Query(filter): Query<Filter>,
+) -> ApiResult<Json<Value>> {
+    session.require(Right::ReceiveGoods)?;
+    app.db
+        .read(move |db| {
+            let shop = session.readable_shop(filter.shop_id)?;
+            let (from, to) = filter.days(db, &session, shop)?;
+            let rows: Vec<Value> = db.query(
+                "SELECT o.id, o.business_date AS date, o.created_at, u.username AS entered_by,
+                        o.customer_id, c.name AS customer, c.phone, c.address, o.sale_id,
+                        s.number AS sale, o.note, o.photo, o.receipt_back, o.delivered_at,
+                        d.username AS delivered_by, o.delivered_photo, o.cancelled_reason,
+                        CASE WHEN o.cancelled_reason IS NOT NULL THEN 'cancelled'
+                             WHEN o.delivered_at IS NOT NULL THEN 'done' ELSE 'open' END AS status
+                 FROM owed_goods o JOIN users u ON u.id = o.user_id
+                 JOIN customers c ON c.id = o.customer_id LEFT JOIN sales s ON s.id = o.sale_id
+                 LEFT JOIN users d ON d.id = o.delivered_by
+                 WHERE o.shop_id = $1 AND o.business_date BETWEEN $2 AND $3 AND o.id < $4
+                   AND (NOT $5 OR (o.delivered_at IS NULL AND o.cancelled_reason IS NULL))
+                 ORDER BY o.id DESC LIMIT 100",
+                params![
+                    shop,
+                    from,
+                    to,
+                    filter.before_id.unwrap_or(i64::MAX),
+                    filter.open
+                ],
+                object,
+            )?;
+            Ok(Json(json!(rows)))
+        })
+        .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwedChange {
+    note: String,
+    photo: Option<String>,
+    /// Whether the customer gave back the signed receipt. It often comes after the goods.
+    receipt_back: bool,
+}
+
+pub async fn change_owed(
+    State(app): State<App>,
+    session: Session,
+    Path(id): Path<i64>,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    require_all(&body, &["photo"])?;
+    let input: OwedChange = parse(&body)?;
+    app.write_as(session, move |db, session| {
+        session.require(Right::ReceiveGoods)?;
+        in_shop(db, session, "owed_goods", id)?;
+        let changed = db.execute(
+            "UPDATE owed_goods SET note = $2, photo = $3, receipt_back = $4
+             WHERE id = $1 AND cancelled_reason IS NULL
+               AND (delivered_at IS NULL OR (note, photo) IS NOT DISTINCT FROM ($2, $3))",
+            params![
+                id,
+                optional(Some(&input.note), NOTE)?
+                    .ok_or_else(|| ApiError::invalid("note_required"))?,
+                optional(input.photo.as_deref(), PHOTO)?,
+                input.receipt_back
+            ],
+        )?;
+        if changed == 0 {
+            return Err(ApiError::conflict("not_open"));
+        }
+        Ok(Json(json!({ "id": id })))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Delivered {
+    /// Proof that the customer got them.
+    photo: Option<String>,
+}
+
+pub async fn deliver(
+    State(app): State<App>,
+    session: Session,
+    Path(id): Path<i64>,
+    Json(input): Json<Delivered>,
+) -> ApiResult<Json<Value>> {
+    app.write_as(session, move |db, session| {
+        session.require(Right::ReceiveGoods)?;
+        in_shop(db, session, "owed_goods", id)?;
+        let changed = db.execute(
+            "UPDATE owed_goods SET delivered_at = $2, delivered_by = $3, delivered_photo = $4
+             WHERE id = $1 AND delivered_at IS NULL AND cancelled_reason IS NULL",
+            params![
+                id,
+                clock::now(),
+                session.user_id,
+                optional(input.photo.as_deref(), PHOTO)?
+            ],
+        )?;
+        if changed == 0 {
+            return Err(ApiError::conflict("not_open"));
+        }
+        Ok(Json(json!({ "id": id })))
+    })
+    .await
+}
+
+pub async fn cancel_owed(
+    State(app): State<App>,
+    session: Session,
+    Path(id): Path<i64>,
+    Json(input): Json<Cancel>,
+) -> ApiResult<Json<Value>> {
+    cancel(
+        app,
+        session,
+        "owed_goods",
+        "delivered_at IS NULL",
+        id,
+        input,
+    )
+    .await
+}

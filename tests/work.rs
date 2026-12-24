@@ -432,3 +432,185 @@ async fn the_small_box_is_filled_from_the_drawer_and_pays_small_expenses() {
     let by_method = &t.get(&day, &t.owner).await["methods"][1];
     assert_eq!(by_method["total_cents"], 470_000);
 }
+
+impl Shops {
+    async fn party(&self, kind: &str, name: &str) -> i64 {
+        let party = json!({ "name": name, "phone": "0911111111" });
+        id(&self
+            .post(&format!("/parties/{kind}"), &self.owner, party)
+            .await)
+    }
+
+    async fn product(&self, code: &str) -> i64 {
+        let product = json!({ "code": code, "name": format!("Product {code}"),
+                              "sale_unit": "pcs", "prices": { "1": 10_000 } });
+        id(&self.post("/products", &self.owner, product).await)
+    }
+
+    async fn statuses(&self, path: &str, token: &str) -> Vec<String> {
+        let rows = self.get(path, token).await;
+        let rows = rows.as_array().unwrap().iter();
+        rows.map(|row| row["status"].as_str().unwrap().to_owned())
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn an_arrival_stays_open_until_its_purchase_is_entered() {
+    let t = Shops::open().await;
+    let supplier = t.party("suppliers", "Supplier").await;
+    let pen = t.product("PEN").await;
+    let (_, badge) = t.person("May", t.b).await;
+    for wrong in [
+        json!({}),
+        json!({ "supplier_id": supplier, "supplier_name": "Someone" }),
+    ] {
+        t.refused("POST", "/arrivals", &t.till_a, wrong, "one_source")
+            .await;
+    }
+    let boxes = json!({ "supplier_id": supplier, "badge": badge, "note": "Three boxes" });
+    let arrival = id(&t.post("/arrivals", &t.till_a, boxes).await);
+    let new_name = json!({ "supplier_name": "Someone new" });
+    let mistake = id(&t.post("/arrivals", &t.till_a, new_name).await);
+    let open = "/arrivals?open=true";
+    let rows = t.get(open, &t.till_a).await;
+    assert_eq!(rows[1]["brought_by"], "May");
+    assert_eq!(rows[1]["supplier"], "Supplier");
+    assert_eq!(t.get(open, &t.till_b).await, json!([]));
+
+    let reason = json!({ "reason": "Entered twice" });
+    let cancel = format!("/arrivals/{mistake}/cancel");
+    t.refused("POST", &cancel, &t.till_b, reason.clone(), "not_found")
+        .await;
+    t.post(&cancel, &t.till_a, reason.clone()).await;
+    t.refused("POST", &cancel, &t.till_a, reason.clone(), "not_open")
+        .await;
+
+    // Old ones are never lost from sight, although this shop shows only today's vouchers.
+    t.db.run("UPDATE arrivals SET business_date = business_date - 40");
+    assert_eq!(t.statuses("/arrivals", &t.till_a).await.len(), 0);
+    assert_eq!(t.statuses(open, &t.till_a).await, ["open"]);
+    let bought = |price: i64, replaces: Value| {
+        json!({ "supplier_id": supplier, "replaces_id": replaces, "reason": "Wrong price",
+                "lines": [{ "product_id": pen, "qty": 1, "unit_price_cents": price }] })
+    };
+    let first = id(&t
+        .post("/purchases", &t.till_a, bought(500, Value::Null))
+        .await);
+    let elsewhere = id(&t
+        .post("/purchases", &t.till_b, bought(500, Value::Null))
+        .await);
+    let link = format!("/arrivals/{arrival}/purchase");
+    let as_purchase = |purchase: i64| json!({ "purchase_id": purchase });
+    t.refused(
+        "PUT",
+        &link,
+        &t.till_a,
+        as_purchase(elsewhere),
+        "unknown_reference",
+    )
+    .await;
+    t.ok("PUT", &link, &t.till_a, as_purchase(first)).await;
+    assert!(t.statuses(open, &t.till_a).await.is_empty());
+
+    // A correction keeps the link. Undoing the purchase opens the arrival again.
+    let second = id(&t
+        .post("/purchases", &t.till_a, bought(600, json!(first)))
+        .await);
+    assert!(t.statuses(open, &t.till_a).await.is_empty());
+    t.post(&format!("/purchases/{second}/void"), &t.owner, reason)
+        .await;
+    assert_eq!(t.statuses(open, &t.till_a).await, ["open"]);
+    // Nothing here moved stock beside the purchases.
+    let stock = t.get(&format!("/products/{pen}/stock"), &t.owner).await;
+    assert_eq!(stock[0]["qty"], 0);
+}
+
+#[tokio::test]
+async fn goods_from_another_shop_are_open_until_they_are_counted() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN").await;
+    let stock = json!({ "shop_id": t.a, "product_id": pen, "reason": "opening",
+                        "qty_change": 5, "unit_cost_cents": 100 });
+    t.post("/stock-adjustments", &t.owner, stock).await;
+    let lines = json!([{ "product_id": pen, "qty": 3 }]);
+    let sent = json!({ "to_shop_id": t.b, "lines": lines });
+    let sent = id(&t.post("/transfers", &t.till_a, sent).await);
+    let arrival = json!({ "transfer_id": sent });
+    t.refused(
+        "POST",
+        "/arrivals",
+        &t.till_a,
+        arrival.clone(),
+        "unknown_reference",
+    )
+    .await;
+    let arrival = id(&t.post("/arrivals", &t.till_b, arrival).await);
+    assert_eq!(t.statuses("/arrivals", &t.till_b).await, ["open"]);
+    let link = format!("/arrivals/{arrival}/purchase");
+    let nothing = json!({ "purchase_id": null });
+    t.refused("PUT", &link, &t.till_b, nothing, "not_open")
+        .await;
+    let count = format!("/transfers/{sent}/count");
+    t.post(&count, &t.till_b, json!({ "lines": lines })).await;
+    assert_eq!(t.statuses("/arrivals", &t.till_b).await, ["done"]);
+}
+
+#[tokio::test]
+async fn goods_owed_to_a_customer_are_listed_until_they_are_delivered() {
+    let t = Shops::open().await;
+    let customer = t.party("customers", "Customer").await;
+    let owed = |note: &str| json!({ "customer_id": customer, "note": note });
+    t.refused(
+        "POST",
+        "/owed-goods",
+        &t.till_a,
+        owed("  "),
+        "note_required",
+    )
+    .await;
+    let first = id(&t.post("/owed-goods", &t.till_a, owed("Two chairs")).await);
+    let second = id(&t.post("/owed-goods", &t.till_a, owed("A table")).await);
+    let unknown = json!({ "customer_id": customer, "note": "x", "sale_id": 999 });
+    t.refused(
+        "POST",
+        "/owed-goods",
+        &t.till_a,
+        unknown,
+        "unknown_reference",
+    )
+    .await;
+    let open = "/owed-goods?open=true";
+    assert_eq!(t.statuses(open, &t.till_a).await.len(), 2);
+    assert!(t.statuses(open, &t.till_b).await.is_empty());
+
+    let deliver = format!("/owed-goods/{first}/deliver");
+    let proof = json!({ "photo": "photos/1.jpg" });
+    t.refused("POST", &deliver, &t.till_b, proof.clone(), "not_found")
+        .await;
+    t.post(&deliver, &t.till_a, proof.clone()).await;
+    t.refused("POST", &deliver, &t.till_a, proof, "not_open")
+        .await;
+    // The signed receipt often comes back later, but what was delivered stays as it was.
+    let path = format!("/owed-goods/{first}");
+    let change = |note: &str| json!({ "note": note, "photo": null, "receipt_back": true });
+    t.refused("PUT", &path, &t.till_a, change("Four chairs"), "not_open")
+        .await;
+    t.ok("PUT", &path, &t.till_a, change("Two chairs")).await;
+    let reason = json!({ "reason": "Customer took it along" });
+    let cancel = |id: i64| format!("/owed-goods/{id}/cancel");
+    t.refused(
+        "POST",
+        &cancel(first),
+        &t.till_a,
+        reason.clone(),
+        "not_open",
+    )
+    .await;
+    t.post(&cancel(second), &t.till_a, reason).await;
+    let rows = t.get("/owed-goods", &t.till_a).await;
+    assert_eq!(rows[0]["status"], "cancelled");
+    assert_eq!(rows[1]["status"], "done");
+    assert_eq!(rows[1]["receipt_back"], true);
+    assert_eq!(rows[1]["delivered_by"], "till-a");
+}

@@ -61,6 +61,8 @@ rights! {
     ManagePeople "can_manage_people" false,
     /// Scan badges when people come and leave.
     RecordAttendance "can_record_attendance" true,
+    /// Write down goods that came in, and goods that still have to go to a customer.
+    ReceiveGoods "can_receive_goods" true,
 }
 
 /// The rights as database columns, in a fixed order.
