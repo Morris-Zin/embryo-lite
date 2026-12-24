@@ -306,6 +306,7 @@ impl PurchaseUndo {
             [id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
+        lock::undoing(db, goods.iter().map(|(product, _, _)| *product))?;
         let histories = goods
             .iter()
             .map(|(product, _, _)| costs::Undo::prepare(db, *product, id))

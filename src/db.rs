@@ -639,6 +639,8 @@ pub mod lock {
     const PRODUCT_LIST: i64 = -2;
     const TABLES: i64 = -3;
     const PARTIES: i64 = -4;
+    /// Undoing a purchase of product 7 is this plus 7.
+    const UNDOING: i64 = i64::MIN;
 
     /// For vouchers: codes keep their links until this one is saved.
     pub fn keep_links(db: &Connection) -> Result<()> {
@@ -674,15 +676,25 @@ pub mod lock {
         db.exists(&sql, [id]).map(drop)
     }
 
+    /// One purchase at a time is undone for each of these products, because undoing writes down
+    /// what goods should have cost long before it locks the stock.
+    pub fn undoing(db: &Connection, products: impl IntoIterator<Item = i64>) -> Result<()> {
+        all(db, products.into_iter().map(|product| UNDOING + product))
+    }
+
     /// The stock of these products in every shop. A product's movements are numbered in the
     /// order in which they really happened, because each one is saved under this lock.
     pub fn stock(db: &Connection, products: impl IntoIterator<Item = i64>) -> Result<()> {
-        let mut products: Vec<i64> = products.into_iter().collect();
-        products.sort_unstable();
-        products.dedup();
+        all(db, products)
+    }
+
+    fn all(db: &Connection, numbers: impl IntoIterator<Item = i64>) -> Result<()> {
+        let mut numbers: Vec<i64> = numbers.into_iter().collect();
+        numbers.sort_unstable();
+        numbers.dedup();
         db.query(
             "SELECT pg_advisory_xact_lock(id) FROM UNNEST($1::BIGINT[]) id",
-            [products],
+            [numbers],
             |_| Ok(()),
         )
         .map(drop)
