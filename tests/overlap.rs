@@ -47,6 +47,7 @@ fn told(ask: &Ask, answer: &Answer) -> String {
     if ask.method != "GET" && answer.worked() {
         if let Some(fields) = body.as_object_mut() {
             fields.remove("id");
+            fields.remove("event_id");
         }
         if ask.path.starts_with("/cash-counts") {
             // Shows the day as it is a moment after the count, as the guide says.
