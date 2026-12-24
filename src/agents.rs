@@ -33,6 +33,8 @@ const DAY: i64 = 24 * 60 * 60;
 /// A connection that nobody renews ends by itself.
 const LASTS: i64 = 90 * DAY;
 const CALLS_A_MINUTE: i64 = 60;
+/// How much of a question is written down.
+const MOST_WRITTEN: usize = 2000;
 /// Assistants take answers of up to about 25,000 tokens, and Burmese needs many.
 const MOST_TEXT: usize = 40_000;
 
@@ -78,6 +80,17 @@ pub async fn create(
         .write_as(session, move |db, session| {
             session.require_owner()?;
             let now = clock::now();
+            let owner: bool = db
+                .query_opt(
+                    "SELECT role = 'owner' FROM users WHERE id = $1",
+                    [input.user_id],
+                    |row| row.get(0),
+                )?
+                .ok_or_else(ApiError::not_found)?;
+            let all_shops = owner && input.sees_vouchers && input.sees_money && !input.prepares;
+            if input.key && input.shop_id.is_none() && !all_shops {
+                return Err(ApiError::invalid("choose_a_shop"));
+            }
             // Allowing someone again replaces what they were allowed before.
             if !input.key {
                 db.execute(
@@ -194,6 +207,8 @@ pub async fn answer(
     if headers.contains_key(header::ORIGIN) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    // First, so that nobody is let in and then takes their time.
+    let asked = to_bytes(body, 64 * 1024).await.ok();
     let found = match auth::token_of(&headers) {
         Ok(token) => {
             let hash = auth::token_hash(token);
@@ -215,7 +230,6 @@ pub async fn answer(
         }
         Err(error) => return error.into_response(),
     };
-    let asked = to_bytes(body, 64 * 1024).await.ok();
     let Some(asked) = asked.and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) else {
         return failed(StatusCode::BAD_REQUEST, &Value::Null, -32700, "not JSON");
     };
@@ -356,7 +370,8 @@ fn tools(agent: &Agent) -> Vec<Value> {
         let whole: Vec<&&str> = whole.collect();
         tools.push(tool(
             "list_vouchers",
-            "Vouchers between two dates, the newest first, up to 100.",
+            "Vouchers between two dates, the newest first, up to 100. `left_out` says how many \
+             did not fit: go on with `before_id`.",
             true,
             &["kind"],
             json!({
@@ -554,15 +569,46 @@ async fn call(app: &App, desk: &Desk, tool: &str, input: Value) -> ApiResult<Val
         _ => return Err(ApiError::not_found()),
     };
     for_reading(&mut answer);
-    if answer.to_string().len() > MOST_TEXT {
-        return Err(ApiError::invalid("too_much").with("Ask for fewer days or one shop.".into()));
+    match answer.to_string().len() > MOST_TEXT {
+        true => shortened(answer),
+        false => Ok(answer),
     }
+}
+
+/// Leaves out the last rows of the longest list until the rest fits.
+fn shortened(answer: Value) -> ApiResult<Value> {
+    let too_much = || ApiError::invalid("too_much").with("Ask for fewer days or one shop.".into());
+    let mut answer = match answer {
+        Value::Array(rows) => json!({ "rows": rows }),
+        other => other,
+    };
+    let fields = answer.as_object_mut().ok_or_else(too_much)?;
+    let mut size = json!(fields).to_string().len();
+    let rows = (fields.values_mut())
+        .filter_map(Value::as_array_mut)
+        .max_by_key(|rows| rows.len())
+        .ok_or_else(too_much)?;
+    let mut left_out = 0;
+    // Room for the note below.
+    while size + 200 > MOST_TEXT {
+        let row = rows.pop().ok_or_else(too_much)?;
+        size -= row.to_string().len();
+        left_out += 1;
+    }
+    fields.insert("left_out".into(), json!(left_out));
+    fields.insert(
+        "note".into(),
+        json!(
+            "The list was too long, so its last rows are missing. Tell the person, or ask for less."
+        ),
+    );
     Ok(answer)
 }
 
 /// First, so that nobody can look without leaving a trace.
 async fn write_down(app: &App, agent: i64, tool: &str, input: &Value) -> ApiResult<()> {
-    let (tool, input) = (tool.to_owned(), input.to_string());
+    let input: String = input.to_string().chars().take(MOST_WRITTEN).collect();
+    let tool = tool.to_owned();
     app.db
         .write(move |db| {
             let now = clock::now();
@@ -580,6 +626,10 @@ async fn write_down(app: &App, agent: i64, tool: &str, input: &Value) -> ApiResu
             db.execute(
                 "INSERT INTO agent_calls (agent_id, at, tool, arguments) VALUES ($1, $2, $3, $4)",
                 params![agent, now, tool, input],
+            )?;
+            db.execute(
+                "DELETE FROM agent_calls WHERE agent_id = $1 AND at < $2",
+                params![agent, now - LASTS],
             )?;
             Ok(())
         })
@@ -685,7 +735,7 @@ fn for_reading(value: &mut Value) {
         Value::Object(fields) => {
             let old = std::mem::take(fields);
             for (name, mut value) in old {
-                if name.ends_with("phone") || name == "address" {
+                if name.ends_with("phone") || ["address", "destination"].contains(&name.as_str()) {
                     continue;
                 }
                 let name = match name.strip_suffix("_cents") {

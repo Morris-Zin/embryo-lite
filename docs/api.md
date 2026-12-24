@@ -711,7 +711,7 @@ These routes are for the owner.
 | `POST /agents/{id}/end` | Its next question is refused |
 | `GET /agents/{id}/calls` | The last 100 things it asked for |
 
-Without `sees_money` it gets no costs, purchases, expenses or reports. Amounts are in whole kyat for assistants, and phone numbers and addresses are left out. After 60 questions in a minute it gets `too_many_calls`.
+Without `sees_money` it gets no costs, purchases, expenses or reports. Amounts are in whole kyat for assistants, and phone numbers and addresses are left out, though a search finds a voucher by a phone number that the person gives. A list that is too long has `rows` and says in `left_out` how many are missing. After 60 questions in a minute it gets `too_many_calls`.
 
 ### Signing in
 
@@ -724,6 +724,8 @@ The person gives their assistant the address `https://shop.example.com/mcp`. The
 | `POST /token` | A form. Gives a token for an hour, and a refresh token that works once. An error has only `error`, as OAuth says |
 
 A new password, ending the permission, or switching the person off ends the assistant's tokens at once.
+
+An assistant that prepares vouchers, or does not see everything, needs a shop, also for the owner. It can have 20 parked vouchers that nobody has opened and removed yet, apart from the person's own.
 
 What it parked is in `GET /parked` of that person, with `prepared_by`, `why` and `lines` in the `body`.
 

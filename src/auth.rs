@@ -47,7 +47,7 @@ pub struct Session {
     shop_id: Option<i64>,
     token_hash: String,
     /// The connection of an AI assistant that asks for this person. See `agents`.
-    agent: Option<i64>,
+    pub agent: Option<i64>,
 }
 
 impl Session {

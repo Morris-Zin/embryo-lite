@@ -367,7 +367,7 @@ async fn it_knows_no_more_than_the_person() {
 #[tokio::test(flavor = "multi_thread")]
 async fn it_reads_kyat_and_no_phone_numbers() {
     let trial = Trial::open().await;
-    let token = trial.connect(true, None, [true; 3]).await;
+    let token = trial.connect(true, Some(2), [true; 3]).await;
     let (_, goods) = trial
         .call(&token, "find_goods", json!({ "search": "PEN" }))
         .await;
@@ -384,7 +384,7 @@ async fn it_reads_kyat_and_no_phone_numbers() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_loop_is_stopped() {
     let trial = Trial::open().await;
-    let token = trial.connect(true, None, [false; 3]).await;
+    let token = trial.connect(true, Some(2), [false; 3]).await;
     let mut refused = 0;
     for _ in 0..62 {
         let (worked, text) = trial.call(&token, "shops", json!({})).await;
@@ -518,9 +518,7 @@ async fn it_ends_at_once_with_the_permission() {
             sql => trial.world.db.run(sql),
         }
         assert!(!trial.opens(&token).await, "{why}");
-        if why != "no longer in this shop" {
-            assert_eq!(trial.refresh(&token).await.0, 400, "{why}");
-        }
+        assert_eq!(trial.refresh(&token).await.0, 400, "{why}");
     }
     // So does a new password, for the assistant that signed in with the old one.
     trial
@@ -555,4 +553,188 @@ async fn the_page_repeats_nothing_as_code() {
     assert!(page("plain").await.contains("value=\"plain\""));
     let bad = page("%22%3E%3Cscript%3E").await;
     assert!(!bad.contains("<script") && bad.contains("&#34;&#62;&#60;script&#62;"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_password_also_ends_a_token_given_out_at_that_moment() {
+    let trial = Trial::open().await;
+    let agent = trial.allow_clerk().await;
+    let (_, token) = trial
+        .exchange(&trial.code("clerk").await, VERIFIER, APP)
+        .await;
+    // Holds up the refresh in the middle.
+    let address = trial.world.db.address.clone();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let (ready, is_ready) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let mut client = postgres::Client::connect(&address, postgres::NoTls).unwrap();
+        let mut held = client.transaction().unwrap();
+        let sql = "SELECT 1 FROM agents WHERE id = $1 FOR UPDATE";
+        held.execute(sql, &[&agent]).unwrap();
+        ready.send(()).unwrap();
+        wait.recv().unwrap();
+        held.commit().unwrap();
+    });
+    is_ready.recv().unwrap();
+    let change = json!({ "current_password": "long-password", "password": "another-password" });
+    let pause = |ms| tokio::time::sleep(std::time::Duration::from_millis(ms));
+    let (new, changed, ()) = tokio::join!(
+        trial.refresh(&token),
+        async {
+            pause(500).await;
+            trial.app(CLERK, "PUT", "/password", change).await
+        },
+        async {
+            pause(1500).await;
+            go.send(()).unwrap();
+        }
+    );
+    holder.join().unwrap();
+    assert!(changed.0 < 300);
+    assert!(new.0 == 400 || !trial.opens(&new.1).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_that_the_app_has_left_behind_ends_the_sign_in() {
+    let trial = Trial::open().await;
+    trial.allow_clerk().await;
+    let (_, first) = trial
+        .exchange(&trial.code("clerk").await, VERIFIER, APP)
+        .await;
+    let (_, second) = trial.refresh(&first).await;
+    let (_, third) = trial.refresh(&second).await;
+    assert!(trial.opens(&third).await);
+    assert_eq!(trial.refresh(&first).await.0, 400);
+    assert!(!trial.opens(&third).await);
+    assert_eq!(trial.refresh(&third).await.0, 400);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_that_is_too_long_says_so() {
+    let trial = Trial::open().await;
+    let token = trial.connect(true, Some(2), [true; 3]).await;
+    let sale = trial.world.ids.credit_sale;
+    let day = "(SELECT MAX(business_date) FROM sales)";
+    let remark = "မနက်ဖြန် လာယူမည် ".repeat(20);
+    trial.world.db.run(&format!(
+        "UPDATE sales SET remark = '{remark}', business_date = {day}"
+    ));
+    let columns: Vec<String> = trial.world.db.query(
+        "SELECT column_name::TEXT FROM information_schema.columns
+         WHERE table_name = 'sales' AND is_generated = 'NEVER'
+           AND column_name NOT IN ('id', 'number')",
+        |row| row.get(0),
+    );
+    let columns = columns.join(", ");
+    trial.world.db.run(&format!(
+        "INSERT INTO sales (number, {columns})
+         SELECT 'LONG-' || n, {columns} FROM sales, generate_series(1, 60) n WHERE id = {sale}"
+    ));
+    let (shop, date): (i64, String) = trial.world.db.query(
+        &format!("SELECT shop_id, business_date::TEXT FROM sales WHERE id = {sale}"),
+        |row| (row.get(0), row.get(1)),
+    )[0]
+    .clone();
+    let asked = json!({ "kind": "sales", "shop_id": shop, "from": date, "to": date });
+    let (worked, text) = trial.call(&token, "list_vouchers", asked).await;
+    assert!(worked, "{text}");
+    let answer: Value = serde_json::from_str(&text).unwrap();
+    assert!(text.len() <= 40_000 && answer["left_out"].as_i64().unwrap() > 0);
+    let last = answer["rows"].as_array().unwrap().last().unwrap()["id"].clone();
+    let next = json!({ "kind": "sales", "shop_id": shop, "from": date, "to": date,
+                       "before_id": last });
+    assert!(trial.call(&token, "list_vouchers", next).await.0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn it_leaves_the_person_room_and_tells_no_address() {
+    let trial = Trial::open().await;
+    trial.world.db.run(
+        "UPDATE users SET can_sell = true;
+         UPDATE customers SET address = 'Secret Street';
+         UPDATE orders SET customer_id = (SELECT MIN(id) FROM customers), destination = NULL",
+    );
+    let token = trial.connect(false, Some(2), [false, false, true]).await;
+    let draft = |n: usize| {
+        json!({ "kind": "sale", "why": "x", "ref": format!("r{n}"),
+                "lines": [{ "product_id": PEN, "qty": 1 }] })
+    };
+    for n in 0..20 {
+        assert!(trial.call(&token, "prepare_voucher", draft(n)).await.0);
+    }
+    let (worked, text) = trial.call(&token, "prepare_voucher", draft(20)).await;
+    assert!(!worked && text.contains("too_many_parked"));
+    let mine = json!({ "kind": "sale", "body": { "mine": 1 } });
+    for _ in 0..90 {
+        assert_eq!(
+            trial.app(CLERK, "POST", "/parked", mine.clone()).await.0,
+            200
+        );
+    }
+
+    let owner = trial.connect(true, Some(2), [true, false, false]).await;
+    let (_, text) = trial.call(&owner, "needs_attention", json!({})).await;
+    assert!(text.contains("open_orders") && !text.contains("Secret Street"));
+    let long = json!({ "junk": "x".repeat(50_000) });
+    trial.call(&owner, "shops", long).await;
+    let longest: i32 = trial
+        .world
+        .db
+        .query("SELECT MAX(LENGTH(arguments)) FROM agent_calls", |row| {
+            row.get(0)
+        })[0];
+    assert_eq!(longest, 2000);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn permission_is_read_after_the_question_has_arrived() {
+    let trial = Trial::open().await;
+    let id = trial.allow_clerk().await;
+    let (_, token) = trial
+        .exchange(&trial.code("clerk").await, VERIFIER, APP)
+        .await;
+    let token = token["access_token"].as_str().unwrap();
+    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string();
+    let (send, receive) = tokio::sync::oneshot::channel::<()>();
+    let late = futures_util::stream::once(async move {
+        receive.await.unwrap();
+        Ok::<_, std::io::Error>(body)
+    });
+    let request = Request::post("/mcp")
+        .header("authorization", format!("Bearer {token}"))
+        .header("mcp-protocol-version", "2025-11-25")
+        .body(Body::from_stream(late))
+        .unwrap();
+    let (response, ()) = tokio::join!(trial.app.clone().oneshot(request), async {
+        // Long enough to be let in, if that came first.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let path = format!("/agents/{id}/end");
+        assert_eq!(trial.app(0, "POST", &path, Value::Null).await.0, 204);
+        send.send(()).unwrap();
+    });
+    assert_eq!(response.unwrap().status(), 401);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_chooses_a_shop_unless_it_only_looks() {
+    let trial = Trial::open().await;
+    let owner: i64 = trial
+        .world
+        .db
+        .query("SELECT id FROM users WHERE role = 'owner'", |row| {
+            row.get(0)
+        })[0];
+    for (may, status) in [
+        ([true, true, false], 303),
+        ([true, true, true], 403),
+        ([true, false, false], 403),
+    ] {
+        let body = json!({ "name": "Mine", "user_id": owner, "sees_vouchers": may[0],
+                           "sees_money": may[1], "prepares": may[2] });
+        assert_eq!(trial.app(0, "POST", "/agents", body).await.0, 200);
+        let found = trial.sign_in("owner", "long-password", "", BACK).await;
+        assert_eq!(found.0, status, "{may:?}");
+        let found = trial.sign_in("owner", "long-password", "A", BACK).await;
+        assert_eq!(found.0, 303, "{may:?}");
+    }
 }

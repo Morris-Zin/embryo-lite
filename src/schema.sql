@@ -740,7 +740,9 @@ CREATE TABLE parked (
     shop_id BIGINT NOT NULL REFERENCES shops(id),
     user_id BIGINT NOT NULL REFERENCES users(id),
     created_at BIGINT NOT NULL,
-    body TEXT NOT NULL
+    body TEXT NOT NULL,
+    -- Prepared by an assistant, for this person.
+    by_agent BOOLEAN NOT NULL DEFAULT false
 );
 CREATE INDEX parked_owner ON parked(user_id, shop_id, kind);
 
@@ -782,9 +784,12 @@ CREATE TABLE agent_tokens (
     refresh_hash TEXT UNIQUE,
     -- The same for all tokens that follow from one sign-in.
     sign_in TEXT,
+    -- The refresh token that this one was given for.
+    follows TEXT,
     refreshed_at BIGINT
 );
 CREATE INDEX agent_tokens_sign_in ON agent_tokens(sign_in);
+CREATE INDEX agent_tokens_follows ON agent_tokens(follows);
 
 -- Everything an assistant asked for, written down before it gets the answer.
 CREATE TABLE agent_calls (

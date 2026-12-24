@@ -22,7 +22,7 @@ use crate::guesses::Client;
 const CODE_SECONDS: i64 = 60;
 const TOKEN_SECONDS: i64 = 60 * 60;
 /// An answer can get lost, so the token before it may ask again this long.
-const AGAIN_SECONDS: i64 = 60;
+const AGAIN_SECONDS: i64 = 30;
 
 /// The apps that may connect, and where each gets its answer. Nobody else can receive one, and
 /// this server never has to fetch an address that a stranger gives it.
@@ -160,15 +160,16 @@ pub async fn allow(
         .db
         .write(move |db| {
             let now = clock::now();
-            let agent: i64 = db
+            let (agent, all_shops): (i64, bool) = db
                 .query_opt(
                     // The password again, in case it changed while this was running.
-                    "SELECT a.id FROM agents a JOIN users u ON u.id = a.user_id
+                    "SELECT a.id, a.sees_vouchers AND a.sees_money AND NOT a.prepares
+                     FROM agents a JOIN users u ON u.id = a.user_id
                      WHERE u.id = $1 AND NOT a.has_key AND a.ended_at IS NULL
                        AND a.expires_at > $2 AND u.active AND u.password_hash = $3
                      FOR SHARE OF u",
                     params![account.id, now, account.hash],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )?
                 .ok_or_else(ApiError::forbidden)?;
             let asked: Option<i64> = match shop.is_empty() {
@@ -184,6 +185,10 @@ pub async fn allow(
             };
             let shop_id = auth::choose_shop(db, &account, asked)
                 .map_err(|_| ApiError::invalid("choose_a_shop"))?;
+            // Only an owner's assistant that sees everything works without one.
+            if shop_id.is_none() && !all_shops {
+                return Err(ApiError::invalid("choose_a_shop"));
+            }
             db.execute("DELETE FROM agent_codes WHERE expires_at <= $1", [now])?;
             db.execute(
                 "INSERT INTO agent_codes (code_hash, agent_id, shop_id, client_id, redirect_uri,
@@ -291,9 +296,9 @@ fn show(status: StatusCode, wish: Option<&Wish>, told: &str) -> Response {
         (header::REFERRER_POLICY, "no-referrer"),
         (
             header::CONTENT_SECURITY_POLICY,
-            // Browsers also hold the answer's redirect against `form-action`.
-            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; \
-             form-action 'self' https://claude.ai http://localhost:* http://127.0.0.1:*",
+            // Without `form-action`: browsers hold it against every step of the way back, and the
+            // app may lead on to an address that nobody here knows.
+            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
         ),
     ];
     (status, headers, page).into_response()
@@ -346,6 +351,21 @@ pub async fn token(
     let made = app
         .db
         .write(move |db| {
+            let shown = match input.grant_type.as_str() {
+                "authorization_code" => &input.code,
+                _ => &input.refresh_token,
+            };
+            let shown = auth::token_hash(shown.as_deref().unwrap_or_default());
+            // One at a time for each assistant. Otherwise a new password, or a copied token that
+            // is found out, would miss a token that is being given out at that moment.
+            db.query_opt(
+                "SELECT id FROM agents WHERE id IN (
+                     SELECT agent_id FROM agent_codes WHERE code_hash = $1
+                     UNION SELECT agent_id FROM agent_tokens WHERE refresh_hash = $1 OR sign_in = $1)
+                 FOR NO KEY UPDATE",
+                [&shown],
+                |row| row.get::<i64>(0),
+            )?;
             let found = match input.grant_type.as_str() {
                 "authorization_code" => first(db, &input)?,
                 _ => next(db, &input)?,
@@ -357,10 +377,12 @@ pub async fn token(
             let now = clock::now();
             db.execute(
                 "INSERT INTO agent_tokens (token_hash, refresh_hash, agent_id, shop_id, client_id,
-                                           sign_in, expires_at)
-                 SELECT $1, $2, a.id, $4::BIGINT, $5, $6, $7::BIGINT
+                                           sign_in, follows, expires_at)
+                 SELECT $1, $2, a.id, $4::BIGINT, $5, $6, $9, $7::BIGINT
                  FROM agents a JOIN users u ON u.id = a.user_id
-                 WHERE a.id = $3 AND a.ended_at IS NULL AND a.expires_at > $8 AND u.active",
+                 WHERE a.id = $3 AND a.ended_at IS NULL AND a.expires_at > $8 AND u.active
+                   AND (u.role = 'owner' OR EXISTS (
+                       SELECT 1 FROM user_shops m WHERE m.user_id = u.id AND m.shop_id = $4))",
                 params![
                     hashes.0,
                     hashes.1,
@@ -369,7 +391,8 @@ pub async fn token(
                     sign_in.client,
                     sign_in.id,
                     now + TOKEN_SECONDS,
-                    now
+                    now,
+                    shown
                 ],
             )
             .map(|made| made == 1)
@@ -442,7 +465,12 @@ fn next(db: &Connection, input: &Exchange) -> ApiResult<Option<SignIn>> {
     if input.client_id.as_ref() != Some(&sign_in.client) {
         return Ok(None);
     }
-    if refreshed_at.is_some_and(|at| at + AGAIN_SECONDS < now) {
+    // The app has gone on from a later token, so it did get the answer.
+    let went_on = db.exists(
+        "SELECT 1 FROM agent_tokens WHERE follows = $1 AND refreshed_at IS NOT NULL",
+        [&hash],
+    )?;
+    if went_on || refreshed_at.is_some_and(|at| at + AGAIN_SECONDS < now) {
         db.execute("DELETE FROM agent_tokens WHERE sign_in = $1", [&sign_in.id])?;
         return Ok(None);
     }
