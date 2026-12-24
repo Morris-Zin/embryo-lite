@@ -20,6 +20,7 @@ const LARGEST = 1_500_000
 export class Page {
   readonly #photo: Blob
   #sent: Promise<number> | null = null
+  #failed = 0
 
   constructor(photo: Blob) {
     this.#photo = photo
@@ -27,14 +28,18 @@ export class Page {
 
   /** Its number, or `null` if it could not be sent. The order matters more than its photo. */
   async id(): Promise<number | null> {
-    const { token } = session
+    // On a line too slow for it, not every order has to wait.
+    if (this.#failed > 1) return null
     this.#sent ??= session.post<{ id: number }>('/photos', this.#photo).then(({ id }) => id)
+    const sent = this.#sent
     try {
-      return await this.#sent
+      return await sent
     } catch (error) {
-      this.#sent = null
-      // The order must not go in the name of whoever came next.
-      if (session.token !== token) throw new Failure('left')
+      // Several can wait for the same one.
+      if (this.#sent === sent) {
+        this.#sent = null
+        this.#failed++
+      }
       if (!(error instanceof Failure) || error.status === 401 || error.code === 'left') throw error
       return null
     }
@@ -85,9 +90,11 @@ export class Order {
     if (!this.complete || this.state === 'sending' || this.state === 'saved') return
     const again = this.state === 'sent'
     this.state = 'sending'
+    // The photo takes a while. The order must not go to the shop that somebody changes to meanwhile.
+    const { token } = session
     try {
       this.#body ??= toSave(this.lines, this.customer, this.written, (await this.#page?.id()) ?? null)
-      const { id } = await session.post<{ id: number }>('/orders', this.#body, { key: this.#key })
+      const { id } = await session.post<{ id: number }>('/orders', this.#body, { key: this.#key, token })
       this.number = id
       this.state = 'saved'
     } catch (error) {

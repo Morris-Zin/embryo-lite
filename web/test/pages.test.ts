@@ -89,10 +89,14 @@ describe('the photo of the page', () => {
     const saving = from(new Page(new Blob()))
     await expect(saving.save()).rejects.toThrow('left')
     expect([post.mock.calls.length, saving.state]).toEqual([1, 'sent'])
-    // The photo failed for another reason, but somebody else is signed in by then.
-    vi.spyOn(session, 'token', 'get').mockReturnValueOnce('one').mockReturnValue('two')
-    answers(new Failure('busy', 503))
-    await expect(from(new Page(new Blob())).save()).rejects.toThrow('left')
+  })
+
+  it('is not waited for by every order when it cannot be sent', async () => {
+    const busy = new Failure('busy', 503)
+    const page = new Page(new Blob())
+    const post = answers(busy, { id: 5 }, busy, { id: 6 }, { id: 7 })
+    for (let times = 0; times < 3; times++) await from(page).save()
+    expect(sent(post).map(([path]) => path)).toEqual(['/photos', '/orders', '/photos', '/orders', '/orders'])
   })
 })
 

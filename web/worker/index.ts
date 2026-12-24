@@ -60,7 +60,7 @@ export default {
       return readPage(request, env, (path) => askServers(servers, path, { headers }))
     }
     const body = request.method === 'POST' ? await request.arrayBuffer() : undefined
-    const reply = await askServers(servers, path + url.search, { method: request.method, headers, body })
+    const reply = await askServers(servers, request.method === 'GET' ? path + url.search : path, { method: request.method, headers, body })
     // A server that says it is busy is passed on, so that the app does not blame the internet.
     if (!reply || reply.status === 502) return told(503, 'no_answer')
     const passed = new Response(reply.body, reply)
