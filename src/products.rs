@@ -26,6 +26,10 @@ use crate::vouchers::{Edit, PRODUCT_VERSION, Replaced, parse, require_all};
 
 /// The most products one search returns.
 const SHOWN: usize = 30;
+/// The lines of a long order.
+const MOST_TEXTS: usize = 100;
+/// The points of an exact code or barcode. A code that begins with the text gets 2000 at most.
+const EXACT: i32 = 3000;
 
 /// Price level (1 to 5) to price in cents. Levels left out stay as they are.
 /// Zero or `null` removes that level, so an empty price can never sell goods for free.
@@ -381,7 +385,10 @@ pub async fn search(
             let mut found = match &query.ids {
                 Some(ids) => named(db, ids)?,
                 None if query.browses() => browse(db, &session, &query)?,
-                None => similar(db, &catalog, &session, &query.q)?,
+                None => {
+                    let found = similar(db, &catalog, &session, &query.q, SHOWN)?;
+                    found.into_iter().map(|(product, _)| product).collect()
+                }
             };
             let holders = complete(db, &session, &mut found)?;
             if query.counting {
@@ -404,30 +411,77 @@ pub async fn search(
         .await
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Texts {
+    texts: Vec<String>,
+    most: usize,
+}
+
+/// For the lines of an order: the likeliest products for each text, with their points.
+pub async fn likely(
+    State(app): State<App>,
+    session: Session,
+    Json(asked): Json<Texts>,
+) -> ApiResult<Json<Value>> {
+    if asked.texts.len() > MOST_TEXTS || !(1..=10).contains(&asked.most) {
+        return Err(ApiError::invalid("too_many_at_once"));
+    }
+    let catalog = app.catalog.clone();
+    app.db
+        .read(move |db| {
+            let mut lists = Vec::with_capacity(asked.texts.len());
+            for text in &asked.texts {
+                let mut found = Vec::new();
+                if !text::words(text).is_empty() {
+                    for (mut product, points) in similar(db, &catalog, &session, text, asked.most)?
+                    {
+                        product["points"] = json!(points);
+                        found.push(product);
+                    }
+                    complete(db, &session, &mut found)?;
+                }
+                lists.push(found);
+            }
+            Ok(Json(json!(lists)))
+        })
+        .await
+}
+
+/// The likeliest products for what was typed, with their points.
 fn similar(
     db: &Connection,
     catalog: &Catalog,
     session: &Session,
     asked: &str,
-) -> ApiResult<Vec<Value>> {
+    most: usize,
+) -> ApiResult<Vec<(Value, i32)>> {
     // A scanned product that is off sale is shown as such, never swapped for a similar one.
     let mut found = list(
         db,
         "LOWER(code) = LOWER($1) OR LOWER(barcode) = LOWER($1)",
         [text::code(asked)],
-        SHOWN,
+        most,
     )?;
     let exact = !found.is_empty();
+    let mut points = HashMap::new();
     if !exact {
         // People who maintain products must be able to find the ones that are off sale.
-        let words: Vec<String> = text::words(asked).into_iter().take(8).collect();
-        let ids = catalog.find(db, &words, session.may(Right::ChangePrices), SHOWN)?;
+        let likely = catalog.find(db, asked, session.may(Right::ChangePrices), most)?;
+        let ids: Vec<i64> = likely.iter().map(|(id, _)| *id).collect();
         found = in_order(db, &ids)?;
+        points.extend(likely);
     }
     for product in &mut found {
         product["exact"] = json!(exact);
     }
-    Ok(found)
+    let points = |product: &Value| points.get(&id_of(product)).copied().unwrap_or(EXACT);
+    Ok((found.into_iter())
+        .map(|product| {
+            let points = points(&product);
+            (product, points)
+        })
+        .collect())
 }
 
 /// Products of a group or brand by name, after the one with the id `after_id`.

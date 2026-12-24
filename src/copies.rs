@@ -23,6 +23,7 @@ use crate::clock;
 use crate::db::{Connection, params};
 use crate::error::{ApiError, ApiResult};
 use crate::rights::Right;
+use crate::short_names;
 use crate::transfers;
 
 /// Many computers ask, but the database is read again only after this long.
@@ -43,6 +44,9 @@ struct Held {
     products: Vec<Product>,
     stock: Vec<Stock>,
     shops: Arc<[Shop]>,
+    short_names: Vec<ShortName>,
+    /// The change that brought the newest of them.
+    named: u64,
     marks: Marks,
     /// When it was read, for the reader and for this server.
     as_of: i64,
@@ -82,8 +86,12 @@ struct Marks {
     prices: Option<String>,
 }
 
+/// The word and what it stands for.
+type ShortName = (String, String);
+
 struct News {
     marks: Marks,
+    short_names: Vec<ShortName>,
     products: Option<Vec<Product>>,
     stock: Vec<Stock>,
     shops: Vec<Shop>,
@@ -100,6 +108,9 @@ pub struct Answer {
     /// When all of this was read, in seconds since 1970.
     as_of: i64,
     shops: Vec<Shop>,
+    /// All of them, whenever one has changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    short_names: Option<Vec<ShortName>>,
     products: Vec<Box<RawValue>>,
     /// Product, shop, quantity, and what is on its way there. Zero when left out.
     stock: Vec<[i64; 4]>,
@@ -121,6 +132,8 @@ impl Copies {
             products: Vec::new(),
             stock: Vec::new(),
             shops: Arc::new([]),
+            short_names: Vec::new(),
+            named: 0,
             marks: Marks::default(),
             as_of: 0,
             read: None,
@@ -205,6 +218,7 @@ fn read(db: &Connection, known: Option<&Marks>) -> ApiResult<News> {
     })?;
     Ok(News {
         marks,
+        short_names: short_names::all(db)?,
         products,
         stock,
         shops,
@@ -286,6 +300,10 @@ impl Held {
             }
             self.products = products;
         }
+        if self.short_names != news.short_names {
+            self.named = next();
+            self.short_names = news.short_names;
+        }
         self.stock = compare(&self.stock, news.stock, next);
         self.shops = news.shops.into();
         self.marks = news.marks;
@@ -336,6 +354,7 @@ impl Held {
             anew: known.is_none(),
             as_of: self.as_of,
             shops: self.shops.iter().cloned().collect(),
+            short_names: (known.is_none() || self.named > from).then(|| self.short_names.clone()),
             products: Vec::new(),
             stock: Vec::new(),
         };
@@ -431,6 +450,7 @@ mod tests {
                 };
             }
             held.take(News {
+                short_names: Vec::new(),
                 marks: Marks::default(),
                 products: None,
                 stock: stock(&truth),
@@ -464,6 +484,7 @@ mod tests {
         let mut held = held();
         let rows = BTreeMap::from([((1, 1), 5), ((1, 2), 6)]);
         held.take(News {
+            short_names: Vec::new(),
             marks: Marks::default(),
             products: None,
             stock: stock(&rows),

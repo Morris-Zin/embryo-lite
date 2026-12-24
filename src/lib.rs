@@ -18,6 +18,7 @@ mod history;
 mod layers;
 #[cfg(test)]
 mod layers_every_case;
+mod likely;
 mod links;
 mod money;
 mod offline;
@@ -35,6 +36,7 @@ mod reports;
 mod rights;
 mod sales;
 pub mod serve;
+mod short_names;
 pub mod standby;
 mod stock;
 mod stock_checks;
@@ -239,6 +241,12 @@ fn masters() -> Router<App> {
         .route("/products", get(products::search).post(products::create))
         .route("/copy", get(copies::changes))
         .route("/products/choices", get(products::choices))
+        .route("/products/likely", post(products::likely))
+        .route(
+            "/short-names",
+            get(short_names::list).post(short_names::add),
+        )
+        .route("/short-names/{id}", put(short_names::update))
         .route("/products/{id}", get(products::show).put(products::update))
         .route(
             "/products/{id}/prices",

@@ -281,7 +281,6 @@ dependencies = [
  "hex",
  "hyper",
  "hyper-util",
- "memchr",
  "postgres",
  "serde",
  "serde_json",
