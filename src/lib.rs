@@ -107,6 +107,11 @@ impl App {
     }
 }
 
+/// What an app can rely on. Goes up by one with every change of a request or an answer that a newer
+/// app needs. An app only updates itself once the server in use offers what it needs. Apps that are
+/// older than the server must go on working, so what they send and read stays.
+pub const API: u32 = 1;
+
 pub fn router(app: App) -> Router {
     Router::new()
         .route("/health", get(health))
@@ -131,7 +136,10 @@ pub fn router(app: App) -> Router {
 /// the one with the higher number is right, and the other has not noticed yet.
 async fn health(State(app): State<App>) -> ApiResult<impl IntoResponse> {
     match timeout(HEALTH, app.db.look_up(|db| Ok(db::reign(db)?))).await {
-        Ok(reign) => Ok(([("reign", reign?.to_string())], "ok")),
+        Ok(reign) => {
+            let headers = [("reign", reign?.to_string()), ("api", API.to_string())];
+            Ok((headers, "ok"))
+        }
         Err(_) => Err(ApiError::busy()),
     }
 }

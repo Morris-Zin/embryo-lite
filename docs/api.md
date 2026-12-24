@@ -10,7 +10,7 @@ Requests and replies are JSON. Amounts are whole cents (`150000` is 1,500 kyat).
 
 | Route | Notes |
 |---|---|
-| `GET /health` | Answers `ok` while this server can serve the shops, with a number in the `reign` header. With two servers, [standby.md](standby.md) says how an app uses it. No sign-in needed |
+| `GET /health` | Answers `ok` while this server can serve the shops. No sign-in needed. With two servers, [standby.md](standby.md) says how an app uses the number in the `reign` header. The header `api` says what an app can rely on: it goes up with every change that a newer app needs |
 | `POST /logout` | Answers 204 with no body |
 | `POST /switch-shop` | `{"shop_id"}`. Goes on in another shop the person may work in, without the password. Answers like `/login`. The old token stops working at once, so sign in again if the answer got lost. The owner can send `null` for no shop |
 | `GET /me` | Who is signed in, their shop and rights, and `today`, the business date |
@@ -273,7 +273,7 @@ Do not sell a result with `"active": false`: it is off sale. Do not pick a resul
 - `products` have the fields of `GET /products` without the stock and without empty fields, and `search_text`, which holds the name, code and brand in the spelling that searches use.
 - `stock` has rows of product, shop, quantity and quantity on its way, in the units the stock is held in. A product or shop that is missing has none.
 - `as_of` is when it was read, in seconds since 1970. Show the age beside every figure from a copy.
-- Costs are never in it. Without `can_see_other_shops_stock` it holds the caller's shop only.
+- Costs are never in it. Without `can_see_other_shops_stock` it holds the caller's shop only. An owner who signed in without a shop gets every shop.
 
 ### Linked codes
 

@@ -4592,8 +4592,10 @@ async fn a_copy_holds_only_what_its_reader_may_see() {
 
     let (status, _) = t.call("GET", "/copy", "nobody", Value::Null).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
-    t.refused("GET", "/copy", &t.owner, Value::Null, "choose_a_shop")
-        .await;
+    // The owner without a shop gets the same as one who is signed in to a shop.
+    let without = fetch_copy(&t, &t.owner, "").await;
+    assert_eq!(without["anew"], true);
+    assert_eq!(without["shops"], all["shops"]);
 }
 
 #[tokio::test]
@@ -5320,4 +5322,15 @@ async fn a_payment_that_moves_to_another_supplier_is_voided_there() {
     let due = "SELECT goods_cents - paid_cents - credited_cents FROM purchases WHERE NOT voided";
     assert_eq!(t.number(due), 500);
     assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn an_app_can_ask_what_the_server_offers() {
+    let shops = Shops::open().await;
+    let request = Request::get("/health").body(Body::empty()).unwrap();
+    let reply = shops.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(reply.headers()["api"], embryo_lite::API.to_string());
+    let body = to_bytes(reply.into_body(), 100).await.unwrap();
+    assert_eq!(body, "ok");
 }

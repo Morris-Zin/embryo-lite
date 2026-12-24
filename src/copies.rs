@@ -134,8 +134,11 @@ pub async fn changes(
     session: Session,
     Query(asked): Query<Asked>,
 ) -> ApiResult<Json<Answer>> {
-    let own = session.shop()?;
-    let only = (!session.may(Right::SeeOtherShopsStock)).then_some(own);
+    // The owner can be signed in without a shop, and sees every one of them.
+    let only = match session.may(Right::SeeOtherShopsStock) {
+        true => None,
+        false => Some(session.shop()?),
+    };
     // Whoever comes while it is being read waits for that, and does not read it again.
     let mut held = app.copies.0.lock().await;
     if held.read.is_none_or(|read| read.elapsed() >= FRESH) {

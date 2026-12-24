@@ -1,0 +1,357 @@
+:root {
+  color-scheme: light dark;
+  --bar: #344768;
+  --page: #ffffff;
+  --sheet: #eef3f9;
+  --line: #dbe1e8;
+  --field: #8a9cb1;
+  --ink: #17263a;
+  --quiet: #55657a;
+  --accent: #2a69a9;
+  --bad: #b3261e;
+  font: 16px/1.75 system-ui, 'Noto Sans Myanmar', 'Myanmar Text', 'Myanmar Sangam MN', Padauk, sans-serif;
+  -webkit-text-size-adjust: 100%;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bar: #1d2b42;
+    --page: #111a27;
+    --sheet: #1b2738;
+    --line: #2b3a50;
+    --field: #6c7f97;
+    --ink: #e8eef6;
+    --quiet: #a3b2c5;
+    --accent: #6cabeb;
+    --bad: #ff9a90;
+  }
+}
+* {
+  box-sizing: border-box;
+  margin: 0;
+}
+body {
+  background: var(--page);
+  color: var(--ink);
+  -webkit-tap-highlight-color: transparent;
+}
+#app {
+  max-width: 44rem;
+  min-height: 100dvh;
+  margin: auto;
+  padding-bottom: calc(5rem + env(safe-area-inset-bottom));
+}
+main {
+  padding: 0 1rem;
+}
+:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
+button,
+input,
+select {
+  font: inherit;
+  color: inherit;
+}
+button,
+select,
+summary {
+  cursor: pointer;
+  touch-action: manipulation;
+}
+small {
+  font-size: 0.8125rem;
+  color: var(--quiet);
+}
+b,
+strong,
+dd {
+  font-variant-numeric: tabular-nums;
+}
+.bad {
+  color: var(--bad);
+}
+
+header {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: calc(0.4rem + env(safe-area-inset-top)) 1rem 0.4rem;
+  background: var(--bar);
+  color: #fff;
+}
+h1 {
+  font-size: 1.125rem;
+}
+.who {
+  min-height: 2.75rem;
+  border: 0;
+  background: none;
+}
+.who svg {
+  margin-left: 0.35rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+}
+.person {
+  display: grid;
+  gap: 0.5rem;
+  padding: 0.75rem 1rem 1rem;
+  background: var(--sheet);
+}
+nav {
+  position: fixed;
+  inset: auto 0 0;
+  z-index: 2;
+  display: flex;
+  justify-content: center;
+  padding-bottom: env(safe-area-inset-bottom);
+  background: var(--page);
+  border-top: 1px solid var(--line);
+}
+nav a {
+  flex: 0 1 14rem;
+  display: grid;
+  justify-items: center;
+  padding: 0.4rem 0 0.3rem;
+  color: var(--quiet);
+  font-size: 0.8125rem;
+  text-decoration: none;
+}
+nav svg {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+nav [aria-current] {
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.hero {
+  margin: 0 -1rem;
+  padding: 1rem 1rem 1.1rem;
+  background: var(--sheet);
+}
+.hero p {
+  color: var(--quiet);
+}
+.hero strong {
+  display: block;
+  font-size: clamp(2rem, 11vw, 3rem);
+  line-height: 1.3;
+  letter-spacing: -0.02em;
+}
+
+dl {
+  display: grid;
+}
+dl > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.3rem 0;
+}
+dt {
+  color: var(--quiet);
+}
+dd {
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.key,
+.total {
+  padding: 0.6rem 0;
+  border-bottom: 1px solid var(--line);
+}
+.key dd,
+.total dd {
+  font-weight: 700;
+}
+
+summary,
+.debt {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 0 1rem;
+  align-items: baseline;
+  padding: 0.6rem 0;
+  list-style: none;
+}
+summary::-webkit-details-marker {
+  display: none;
+}
+summary > :nth-child(even),
+.debt > :nth-child(even) {
+  text-align: right;
+}
+.shop,
+.product,
+.voucher,
+.debt {
+  border-bottom: 1px solid var(--line);
+}
+/* Rows far below cost nothing until they come near. */
+.product,
+.voucher,
+.debt {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 4.5rem;
+}
+details[open] > summary .name {
+  color: var(--accent);
+  font-weight: 700;
+}
+details > dl {
+  margin-bottom: 0.75rem;
+  padding: 0.4rem 0.75rem;
+  border-radius: 6px;
+  background: var(--sheet);
+}
+details > img {
+  display: block;
+  max-width: 100%;
+  height: 12rem;
+  margin: 0 auto 0.75rem;
+  object-fit: contain;
+}
+/* The same width in every row, or the bars could not be compared. */
+.shop > summary {
+  grid-template-columns: 1fr minmax(8.5rem, auto);
+}
+.bar {
+  align-self: center;
+}
+.bar i {
+  display: block;
+  min-width: 2px;
+  height: 8px;
+  border-radius: 0 4px 4px 0;
+  background: var(--accent);
+}
+
+.state,
+.note {
+  padding: 0.75rem 0;
+  font-size: 0.875rem;
+}
+.state {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+.state:not(.bad),
+.note:not(.bad) {
+  color: var(--quiet);
+}
+.plain,
+.more,
+.person button,
+.main {
+  min-height: 2.75rem;
+  padding: 0.25rem 1rem;
+  border: 1px solid var(--field);
+  border-radius: 6px;
+  background: var(--page);
+}
+.plain {
+  flex: none;
+  color: var(--accent);
+}
+.more {
+  width: 100%;
+  margin-top: 0.75rem;
+}
+button:disabled {
+  opacity: 0.6;
+}
+
+input:not([type='checkbox']),
+select {
+  width: 100%;
+  min-height: 3rem;
+  padding: 0.3rem 0.75rem;
+  border: 1px solid var(--field);
+  border-radius: 6px;
+  background: var(--page);
+}
+.search {
+  position: sticky;
+  top: calc(3.55rem + env(safe-area-inset-top));
+  z-index: 1;
+  margin: 0 -1rem;
+  padding: 0.75rem 1rem;
+  background: var(--page);
+}
+.days {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  padding-top: 0.75rem;
+}
+.days select {
+  flex: 1 0 100%;
+}
+.days input {
+  flex: 1 1 8rem;
+}
+.tabs {
+  display: flex;
+  gap: 1rem;
+  margin: 0 -1rem;
+  padding: 0 1rem;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--line);
+}
+.tabs a {
+  flex: none;
+  padding: 0.6rem 0 0.5rem;
+  font-size: 0.9375rem;
+  border-bottom: 3px solid transparent;
+  color: var(--quiet);
+  text-decoration: none;
+}
+.tabs [aria-current] {
+  border-color: var(--accent);
+  color: var(--ink);
+  font-weight: 700;
+}
+.debt a {
+  color: var(--accent);
+  padding: 0.2rem 0;
+}
+
+.sign-in {
+  display: grid;
+  gap: 1rem;
+  max-width: 24rem;
+  margin: auto;
+  padding: 12vh 1.25rem 2rem;
+}
+.sign-in img {
+  margin: 0 auto 0.5rem;
+}
+.tick {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+.tick input {
+  width: 1.25rem;
+  height: 1.25rem;
+}
+.main {
+  min-height: 3.25rem;
+  border-color: transparent;
+  background: var(--bar);
+  color: #fff;
+  font-weight: 700;
+}
