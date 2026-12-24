@@ -1,4 +1,5 @@
 pub mod admin;
+mod agents;
 mod arrivals;
 mod auth;
 mod bank;
@@ -99,9 +100,24 @@ impl App {
 }
 
 pub fn router(app: App) -> Router {
+    let shops = everything(app.clone());
+    // Tools ask the same routes as the apps do, so they meet the same rules.
+    let assistants = Router::new()
+        .route("/mcp", post(agents::answer))
+        .layer(axum::Extension(shops.clone()))
+        .layer(from_fn(serve::body_in_time))
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .with_state(app);
+    shops
+        .merge(assistants)
+        .layer(map_response(error::always_json))
+}
+
+fn everything(app: App) -> Router {
     Router::new()
         .route("/health", get(async || "ok"))
         .merge(accounts())
+        .merge(assistants())
         .merge(masters())
         .merge(selling())
         .merge(buying())
@@ -137,6 +153,14 @@ fn accounts() -> Router<App> {
                 .post(admin::create_staff)
                 .put(admin::update_staff),
         )
+}
+
+/// What the owner lets AI assistants do.
+fn assistants() -> Router<App> {
+    Router::new()
+        .route("/agents", get(agents::list).post(agents::create))
+        .route("/agents/{id}/end", post(agents::end))
+        .route("/agents/{id}/calls", get(agents::calls))
 }
 
 fn masters() -> Router<App> {

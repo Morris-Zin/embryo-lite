@@ -699,6 +699,22 @@ A route whose right is missing answers `forbidden` with the right's name. The ow
 
 Dates always come from the server. Nobody can post or change a voucher for another day. The one exception is a sale from a day on which the server could not be reached, and its day comes from the pass the server gave out.
 
+## AI assistants
+
+An assistant that speaks the Model Context Protocol connects at `POST /mcp`, with a key that opens nothing else. It asks for one person, and never sees more than that person may see at that moment. It can park a voucher, but not save, void or pay one, or change a price.
+
+These routes are for the owner.
+
+| Route | Notes |
+|---|---|
+| `GET /agents`, `POST /agents` | `name`, `user_id` and `shop_id` say for whom it asks. `sees_vouchers`, `sees_money` and `prepares` are off when left out. The answer has the `token`, which is told only once. It ends after 90 days |
+| `POST /agents/{id}/end` | Its next question is refused |
+| `GET /agents/{id}/calls` | The last 100 things it asked for |
+
+Without `sees_money` it gets no costs, purchases, expenses or reports. Amounts are in whole kyat for assistants, and phone numbers and addresses are left out. After 60 questions in a minute it gets `too_many_calls`.
+
+What it parked is in `GET /parked` of that person, with `prepared_by`, `why` and `lines` in the `body`.
+
 ## Lists
 
 `GET /sales`, `/receipts`, `/returns`, `/purchases`, `/purchase-returns`, `/supplier-payments`, `/expenses`, `/cash-moves` and `/transfers` take `from`, `to`, `shop_id` and `before_id`. Without dates they show today. Staff see only what they entered themselves, and cash that came from another shop, within the shop's `history_days`, unless they have `can_see_all_vouchers`. They return up to 100 rows, newest first. For the next page, send the last row's `id` as `before_id`.

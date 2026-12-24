@@ -36,6 +36,30 @@ fn work_routes() -> Vec<Line> {
     let null = Value::Null;
     let reason = json!({ "reason": "typed wrong" });
     vec![
+        ("GET", "/agents", Owner, "", null.clone()),
+        (
+            "POST",
+            "/agents",
+            Owner,
+            "",
+            json!({ "name": "N", "user_id": 2, "shop_id": 2 }),
+        ),
+        (
+            "POST",
+            "/agents/{id}/end",
+            Owner,
+            "/agents/1/end",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/agents/{id}/calls",
+            Owner,
+            "/agents/1/calls",
+            null.clone(),
+        ),
+        // Opened only by an assistant's own key. See tests/agents.rs.
+        ("POST", "/mcp", PassOnly, "", json!({})),
         (
             "GET",
             "/box",

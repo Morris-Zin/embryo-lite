@@ -6,7 +6,7 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use axum::Json;
 use axum::extract::{FromRequestParts, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -45,6 +45,8 @@ pub struct Session {
     rights: Rights,
     shop_id: Option<i64>,
     token_hash: String,
+    /// The connection of an AI assistant that asks for this person. See `agents`.
+    agent: Option<i64>,
 }
 
 impl Session {
@@ -72,6 +74,7 @@ impl Session {
                 shop_id: Some(row.get(2)?),
                 // It opens nothing else.
                 token_hash: String::new(),
+                agent: None,
             };
             let pass = Pass {
                 active: row.get(3)?,
@@ -95,6 +98,7 @@ impl Session {
             rights: Rights::every(),
             shop_id: None,
             token_hash: String::new(),
+            agent: None,
         })
     }
 
@@ -179,10 +183,85 @@ impl Session {
                 },
                 shop_id: row.get(2)?,
                 token_hash: token_hash.clone(),
+                agent: None,
             })
         })?
         .ok_or_else(ApiError::unauthorized)
     }
+
+    /// An assistant that asks for a person. It never has more rights than that person has now.
+    pub fn of_agent(db: &Connection, token_hash: String) -> ApiResult<(Self, Agent)> {
+        static SELECT: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "SELECT u.id, u.role, a.shop_id, a.id, a.name, a.sees_vouchers, a.sees_money,
+                        a.prepares, {}
+                 FROM agents a JOIN users u ON u.id = a.user_id
+                 WHERE a.token_hash = $1 AND a.ended_at IS NULL AND a.expires_at > $2 AND u.active
+                   AND (u.role = 'owner' OR EXISTS (
+                       SELECT 1 FROM user_shops m WHERE m.user_id = u.id AND m.shop_id = a.shop_id))",
+                *rights::COLUMNS
+            )
+        });
+        db.query_opt(&SELECT, params![token_hash, clock::now()], |row| {
+            let role: String = row.get(1)?;
+            let owner = role == "owner";
+            let agent = Agent {
+                id: row.get(3)?,
+                name: row.get(4)?,
+                sees_vouchers: row.get(5)?,
+                sees_money: row.get(6)?,
+                prepares: row.get(7)?,
+            };
+            let mut rights = match owner {
+                true => Rights::every(),
+                false => Rights::from_row(row, 8)?,
+            };
+            if !agent.sees_vouchers {
+                rights.take_away(&[Right::SeeAllVouchers]);
+            }
+            if !agent.sees_money {
+                rights.take_away(&[
+                    Right::SeeCosts,
+                    Right::SeeTotals,
+                    Right::SeeProfit,
+                    Right::PaySuppliers,
+                ]);
+            }
+            let session = Session {
+                user_id: row.get(0)?,
+                // The owner sees costs and profit without any right, so an assistant that may
+                // not see them is never the owner.
+                role: match owner && agent.sees_money && agent.sees_vouchers {
+                    true => Role::Owner,
+                    false => Role::Staff,
+                },
+                rights,
+                shop_id: row.get(2)?,
+                token_hash: token_hash.clone(),
+                agent: Some(agent.id),
+            };
+            Ok((session, agent))
+        })?
+        .ok_or_else(ApiError::unauthorized)
+    }
+
+    /// The same session with the rights it has now.
+    fn again(&self, db: &Connection) -> ApiResult<Self> {
+        match self.agent {
+            Some(_) => Self::of_agent(db, self.token_hash.clone()).map(|(session, _)| session),
+            None => Self::load(db, self.token_hash.clone()),
+        }
+    }
+}
+
+/// What the owner lets one connection of an assistant do.
+#[derive(Clone)]
+pub struct Agent {
+    pub id: i64,
+    pub name: String,
+    pub sees_vouchers: bool,
+    pub sees_money: bool,
+    pub prepares: bool,
 }
 
 impl App {
@@ -195,7 +274,7 @@ impl App {
     {
         self.db
             .write(move |db| {
-                let session = Session::load(db, session.token_hash.clone())?;
+                let session = session.again(db)?;
                 work(db, &session)
             })
             .await
@@ -206,6 +285,15 @@ impl FromRequestParts<App> for Session {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, app: &App) -> Result<Self, ApiError> {
+        // Only `agents` puts one here. Whatever a tool asks for, all it can change is what is
+        // parked for a person to look at.
+        if let Some(session) = parts.extensions.get::<Session>() {
+            let parks = parts.method == Method::POST && parts.uri.path() == "/parked";
+            return match parts.method == Method::GET || parks {
+                true => Ok(session.clone()),
+                false => Err(ApiError::forbidden()),
+            };
+        }
         let hash = token_hash(bearer(parts)?);
         app.db
             .look_up(move |db| Session::load(db, hash.clone()))

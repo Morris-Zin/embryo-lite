@@ -21,6 +21,7 @@ sha2 = "0.10"
 time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-postgres = "0.7"
+tower = { version = "0.5", default-features = false, features = ["util"] }
 tower-service = "0.3"
 unicode-normalization = "0.1"
 
