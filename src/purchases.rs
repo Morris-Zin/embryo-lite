@@ -17,6 +17,7 @@ use crate::links::{self, Holder};
 use crate::money;
 use crate::parked;
 use crate::parties::{optional, required};
+use crate::photos::{self, Kind};
 use crate::products::{self, Prices};
 use crate::rights::Right;
 use crate::sales::{check_lines, line_amount, share_discount};
@@ -47,6 +48,9 @@ struct NewPurchase {
     parked_id: Option<i64>,
     /// The arrival of these goods, if it was written down. Entered once.
     arrival_id: Option<i64>,
+    /// Waiting photos that belong to it.
+    #[serde(default)]
+    photos: Vec<i64>,
     /// A wrong purchase that this one takes the place of, and why.
     replaces_id: Option<i64>,
     reason: Option<String>,
@@ -425,7 +429,9 @@ fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> Api
     )?;
     if let Some(replaced) = input.replaces_id {
         arrivals::purchase_replaced(db, replaced, id)?;
+        photos::replaced(db, Kind::Purchase, replaced, id)?;
     }
+    photos::attach(db, session, Kind::Purchase, id, &input.photos)?;
     if let Some(arrival) = input.arrival_id {
         arrivals::bought(db, arrival, id)?;
     }

@@ -2,7 +2,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::{env, io};
 
-use embryo_lite::{App, admin, ops, router, serve, standby};
+use embryo_lite::{App, admin, ops, photo_copies, router, serve, standby};
 
 const DATABASE: &str = "postgresql://embryo@localhost/embryo";
 const USAGE: &str = "usage:
@@ -12,6 +12,8 @@ const USAGE: &str = "usage:
   embryo-lite import products|customers|suppliers <file.csv>
   embryo-lite import stock <shop code> <file.csv>
   embryo-lite check
+  embryo-lite save-photos <folder>
+  embryo-lite restore-photos <folder>
 
 EMBRYO_DB is the address of the PostgreSQL database, such as
   postgresql://embryo@localhost/embryo
@@ -71,6 +73,18 @@ async fn run() -> Result<(), String> {
                 Err(problems.join("\n"))
             }
         }
+        ["save-photos", folder] => {
+            let saved = photo_copies::save(&address, Path::new(folder))?;
+            println!("{saved} new photos in {folder}");
+            Ok(())
+        }
+        ["restore-photos", folder] => match photo_copies::restore(&address, Path::new(folder))? {
+            (back, 0) => {
+                println!("{back} photos put back");
+                Ok(())
+            }
+            (back, missing) => Err(format!("{back} photos put back, {missing} are missing")),
+        },
         _ => Err(USAGE.to_owned()),
     }
 }

@@ -39,6 +39,8 @@ const CONNECTIONS: usize = 4000;
 const HEADERS: Duration = Duration::from_secs(30);
 /// For the rest of the request, also on a poor mobile network.
 const BODY: Duration = Duration::from_secs(15);
+/// The same for a photo, which can be a hundred times as large.
+const PHOTO: Duration = Duration::from_secs(60);
 /// How long an answer may be stuck because nobody reads it.
 const ANSWER: Duration = Duration::from_secs(30);
 /// For the first line and the headers together. Bodies are not kept here.
@@ -49,9 +51,17 @@ const LAST_ANSWERS: Duration = Duration::from_secs(5);
 /// Gives up on a body that does not arrive in time. It is read only when a route asks for it,
 /// which is after the route knows who is asking. So strangers cannot fill the memory with it.
 pub async fn body_in_time(request: Request, next: Next) -> Response {
+    in_time(BODY, request, next).await
+}
+
+pub async fn photo_in_time(request: Request, next: Next) -> Response {
+    in_time(PHOTO, request, next).await
+}
+
+async fn in_time(limit: Duration, request: Request, next: Next) -> Response {
     let too_slow = Arc::new(AtomicBool::new(false));
     let request = request.map(|body| {
-        let (deadline, too_slow) = (Instant::now() + BODY, too_slow.clone());
+        let (deadline, too_slow) = (Instant::now() + limit, too_slow.clone());
         let parts = stream::unfold(Some(body.into_data_stream()), move |body| {
             let too_slow = too_slow.clone();
             async move {

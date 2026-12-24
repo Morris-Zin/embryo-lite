@@ -16,6 +16,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::history::{Filter, object, start};
 use crate::money;
 use crate::parties::{optional, required};
+use crate::photos::{self, Kind};
 use crate::rights::Right;
 use crate::sales::checked_date;
 use crate::suppliers;
@@ -30,6 +31,9 @@ struct NewExpense {
     amount_cents: i64,
     /// How it was paid. Left out: in cash.
     method_id: Option<i64>,
+    /// Waiting photos that belong to it.
+    #[serde(default)]
+    photos: Vec<i64>,
 }
 
 static EXPENSE: LazyLock<String> = LazyLock::new(|| {
@@ -78,6 +82,7 @@ pub async fn add_expense(
                     input.method_id
                 ],
             )?;
+            photos::attach(db, session, Kind::Expense, id, &input.photos)?;
             Ok(json!({ "id": id, "number": number }))
         },
     )

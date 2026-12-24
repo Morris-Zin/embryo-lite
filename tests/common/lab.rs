@@ -129,6 +129,8 @@ pub const PEN: i64 = 1;
 pub const CUP: i64 = 2;
 /// Ten pens.
 pub const PEN_BOX: i64 = 3;
+/// A photo that the owner has sent and that nothing names yet.
+pub const WAITING_PHOTO: i64 = 71;
 /// Can become a box of cups.
 pub const CUP_BOX: i64 = 4;
 
@@ -245,6 +247,15 @@ impl World {
             .ok(&tokens[OWNER_OFFLINE_IN_C], "POST", "/offline-sales", odd)
             .await;
         ids.offline_differs = id(&odd);
+        // One waits for a voucher, and two show the pen.
+        db.run(&format!(
+            "INSERT INTO photos (id, shop_id, user_id, created_at, width, height, bytes, hash, waiting)
+             SELECT n, 2, 1, 0, 1, 1, 1, n, n = {WAITING_PHOTO} FROM UNNEST(ARRAY[{WAITING_PHOTO}, 72, 73]) n;
+             INSERT INTO photo_files SELECT id, '\\x00', '\\x00' FROM photos;
+             INSERT INTO photo_links (photo_id, kind, of_id, business_date, added_at, added_by)
+             SELECT id, 'product', {PEN}, CURRENT_DATE, 0, 1 FROM photos WHERE NOT waiting ORDER BY id;
+             UPDATE products SET photo_url = 'photos/72' WHERE id = {PEN}"
+        ));
         drop(app);
         Self {
             db,
@@ -933,6 +944,30 @@ impl World {
                 json!({ "note": "Two chairs", "photo": null, "receipt_back": true,
                         "version": self.version("owed_goods", ids.owed) }),
             ),
+            post(
+                "an expense with a photo",
+                b,
+                "/expenses".into(),
+                json!({ "category": "Rent", "amount_cents": 60, "photos": [WAITING_PHOTO] }),
+            ),
+            post(
+                "goods at the door on the same photo",
+                b,
+                "/arrivals".into(),
+                json!({ "supplier_id": 1, "photos": [WAITING_PHOTO] }),
+            ),
+            Ask {
+                name: "take the first photo off a product",
+                who: b,
+                method: "DELETE",
+                path: format!("/photos/72?for=product&of={PEN}"),
+                body: Value::Null,
+            },
+            put(
+                "let another photo stand for a product",
+                format!("/products/{PEN}/photos/73/first"),
+                Value::Null,
+            ),
             put(
                 "change a person",
                 "/people/2".into(),
@@ -1104,6 +1139,8 @@ const KEPT: &[&str] = &[
 /// Only whether it happened.
 const TIMES: &[&str] = &[
     "at",
+    "added_at",
+    "removed_at",
     "came_at",
     "left_at",
     "asked_at",

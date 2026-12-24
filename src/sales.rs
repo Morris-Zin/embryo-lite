@@ -21,6 +21,7 @@ use crate::money;
 use crate::orders;
 use crate::parked;
 use crate::parties::optional;
+use crate::photos::{self, Kind};
 use crate::products;
 use crate::rights::Right;
 use crate::stock::{Source, Stock};
@@ -53,6 +54,9 @@ pub struct NewSale {
     pub parked_id: Option<i64>,
     /// What the customer had ordered. Sold once.
     pub order_id: Option<i64>,
+    /// Waiting photos that belong to it.
+    #[serde(default)]
+    pub photos: Vec<i64>,
 }
 
 #[derive(Deserialize)]
@@ -273,6 +277,7 @@ pub fn post_sale(
     for (number, (method, amount)) in numbers.zip(parts) {
         record_receipt(db, session, &number, sale, method, amount, date)?;
     }
+    photos::attach(db, session, Kind::Sale, sale, &input.photos)?;
     Ok(json!({
         "id": sale, "number": number, "subtotal_cents": subtotal,
         "discount_cents": input.discount_cents, "total_cents": total,
@@ -773,6 +778,9 @@ struct NewReceipt {
     seen_due_cents: i64,
     /// How it was paid. Left out: in cash.
     method_id: Option<i64>,
+    /// Waiting photos that belong to it.
+    #[serde(default)]
+    photos: Vec<i64>,
 }
 
 pub async fn pay(
@@ -816,6 +824,7 @@ pub async fn pay(
             [id, amount],
         )?;
         record_receipt(db, session, &number, id, input.method_id, amount, &date)?;
+        photos::attach_to_number(db, session, Kind::Receipt, &number, &input.photos)?;
         Ok(json!({ "number": number, "due_cents": sale.due() - amount }))
     })
     .await

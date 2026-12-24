@@ -17,6 +17,7 @@ use crate::layers::{Cost, scale};
 use crate::links::{self, Holder};
 use crate::money;
 use crate::parties::{optional, required};
+use crate::photos;
 use crate::rights::Right;
 use crate::sales::MAX_LINES;
 use crate::stock;
@@ -180,7 +181,7 @@ fn check(input: NewProduct) -> ApiResult<(Details, Prices)> {
     let photo_url = optional(input.photo_url.as_deref(), 500)?;
     if photo_url
         .as_ref()
-        .is_some_and(|url| !url.starts_with("https://"))
+        .is_some_and(|url| !url.starts_with("https://") && !photos::is_address(url))
     {
         return Err(ApiError::invalid("invalid_photo_url"));
     }

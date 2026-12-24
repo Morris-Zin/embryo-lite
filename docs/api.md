@@ -83,6 +83,9 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `all_fields_required` | A change left fields out | `missing` |
 | `changed_since` | Someone else changed the record after it was read | `version` |
 | `stock_changed`, `due_changed`, `returned_changed`, `moved_since` | The stock, the debt or the goods are no longer as the person saw them, see [Saying what the person saw](#saying-what-the-person-saw) | What to send next |
+| `invalid_photo` | Not a JPEG, damaged, or too many pixels | |
+| `unknown_photo` | See [Photos](#photos) | `photo_id` |
+| `too_many_photos` | One thing has 20 at most | |
 | `already_entered` | The arrival belongs to another purchase | `purchase_id` |
 | `already_sold` | The order belongs to another sale | `sale_id` |
 
@@ -258,6 +261,35 @@ The customer gets the usual refund for a line with `broken`, but the goods do no
 | `missing` | Owner. It never arrived |
 
 A line can be decided in parts. `left_qty` is what still waits. Both lists take `before_id`.
+
+## Photos
+
+An app makes a photo smaller before it sends it, for example to 1600 pixels on the longer side. The server takes a JPEG of up to 1.5 MB, 8.4 million pixels and 4096 pixels on one side, with `Content-Type: image/jpeg` and the picture itself as the body. Turn it upright and leave out where it was taken: the server keeps the file as it is.
+
+| Route | Notes |
+|---|---|
+| `POST /photos` | Returns `id`, `width` and `height`. The photo waits until a voucher names it in `photos`. Until then only the person who sent it can see it, and after 30 days it is deleted |
+| `POST /photos?for=expense&of=12` | The same, for something that is already saved |
+| `GET /photos?for=expense&of=12` | Its photos in the order they were added. For a `receipt`, those of its sale follow. `may_remove` says whether to offer that |
+| `GET /photos/{id}` | The JPEG |
+| `GET /photos/{id}/small` | The same with 360 pixels on the longer side, for lists |
+| `GET /photos/recent` | All that the caller may see, newest first, in parts of up to 60. `for`, `shop_id`, `from` and `to` narrow it down. Returns `photos`, each with the `title` of what it belongs to, and `before` to send for the next part, or `null` after the last one |
+| `DELETE /photos/{id}?for=expense&of=12` | Takes it off. Staff can do that on the day they added it, the owner always. The owner still sees it in the list of that voucher, with `removed_at` and `removed_by` |
+| `PUT /products/{id}/photos/{photo}/first` | Needs `can_change_prices`. The photo that stands for the product |
+
+These take `photos`, a list of up to 20 numbers, and save it together with everything else: `POST /sales`, `/sales/{id}/receipts`, `/purchases`, `/purchases/{id}/payments`, `/expenses`, `/arrivals`, `/owed-goods`, `/orders` and `/stock-checks`. A purchase that replaces another keeps its photos. One photo can be named on several vouchers by the person who sent it. `unknown_photo` means that the photo is gone or somebody else's.
+
+Every request needs the usual sign-in, also for the picture itself: a number alone opens nothing. A person sees a photo if they may see one of the things it belongs to.
+
+| `for` | Who sees and adds |
+|---|---|
+| `product` | Everyone sees it. Adding needs `can_change_prices`. The first one becomes the product's `photo_url`, as `photos/{id}`. A `photo_url` can also be an `https://` address somewhere else |
+| `sale`, `receipt`, `return`, `purchase`, `purchase_return`, `supplier_payment`, `expense`, `cash_move` | Whoever sees the voucher |
+| `transfer`, `arrival`, `owed`, `order`, `delivery`, `stock_check` | Whoever has the right for that work, in that shop |
+| `attendance` | An event of a day's record. `can_manage_people` sees it. Whoever scanned the badge can add it, until the next day |
+| `person` | A face. `can_record_attendance` or `can_manage_people` sees it in every shop. Adding needs `can_manage_people` |
+
+Sending the same photo again gives the same `id`, so it needs no `Idempotency-Key`. A request may take 60 seconds. 503 `busy` means that many photos are arriving at once: send it again.
 
 ## Products
 

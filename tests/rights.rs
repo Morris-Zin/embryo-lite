@@ -41,6 +41,38 @@ fn work_routes() -> Vec<Line> {
     let reason = json!({ "reason": "typed wrong" });
     vec![
         ("GET", "/agents", Owner, "", null.clone()),
+        // Who sees which photo is in tests/photos.rs.
+        (
+            "GET",
+            "/photos",
+            SignedIn,
+            "/photos?for=product&of=1",
+            null.clone(),
+        ),
+        ("POST", "/photos", SignedIn, "", null.clone()),
+        ("GET", "/photos/recent", SignedIn, "", null.clone()),
+        ("GET", "/photos/{id}", SignedIn, "/photos/72", null.clone()),
+        (
+            "GET",
+            "/photos/{id}/small",
+            SignedIn,
+            "/photos/72/small",
+            null.clone(),
+        ),
+        (
+            "PUT",
+            "/products/{id}/photos/{photo}/first",
+            Staff(&["can_change_prices"]),
+            "/products/1/photos/73/first",
+            null.clone(),
+        ),
+        (
+            "DELETE",
+            "/photos/{id}",
+            Staff(&["can_change_prices"]),
+            "/photos/72?for=product&of=1",
+            null.clone(),
+        ),
         (
             "POST",
             "/agents",
@@ -1729,6 +1761,7 @@ const ONCE: &str = "once";
 const SAME: &str = "same";
 /// The code, name or phone number is taken after the first time.
 const UNIQUE: &str = "unique";
+const ONE_PHOTO: &str = "the same photo from the same person is kept once, see tests/photos.rs";
 const NEWEST: &str = "only the newest badge works, and the old one says so at the door";
 const REPLACED: &str =
     "allowing a person again replaces the first time, and a key nobody received can be ended";
@@ -1740,6 +1773,9 @@ const FINDS: &str = "the same search runs with every bank statement";
 /// Every changing route needs an `Idempotency-Key`, or it is here with what else keeps it safe.
 const WITHOUT_KEY: &[(&str, &str, &str)] = &[
     ("DELETE", "/parked/{id}", ONCE),
+    ("DELETE", "/photos/{id}", SAME),
+    ("POST", "/photos", ONE_PHOTO),
+    ("PUT", "/products/{id}/photos/{photo}/first", SAME),
     ("POST", "/agents", REPLACED),
     ("POST", "/agents/{id}/end", SAME),
     ("POST", "/arrivals/{id}/cancel", ONCE),
@@ -1791,6 +1827,7 @@ const WITHOUT_KEY: &[(&str, &str, &str)] = &[
 /// tests/overlap.rs and tests/faults.rs try every changing route that `World::changes` has. The
 /// others are here, with the reason.
 const NOT_IN_THE_LAB: &[(&str, &str, &str)] = &[
+    ("POST", "/photos", ONE_PHOTO),
     ("POST", "/agents", ONE_ROW),
     ("POST", "/agents/{id}/end", ONE_ROW),
     ("POST", "/authorize", NO_RECORD),
