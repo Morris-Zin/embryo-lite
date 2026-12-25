@@ -329,13 +329,15 @@ Sending the same photo again gives the same `id`, so it needs no `Idempotency-Ke
 | `GET /products/choices` | What to choose from: `brands`, `units`, and `groups` with a `name` and its `subgroups` |
 | `GET /products?...&stock=all` | Adds `stock` to each product: what `GET /products/{id}/stock` returns |
 | `GET /products/{id}` | One product |
-| `GET /products/{id}/recent-purchases` | Needs `can_purchase`. The latest lines of this code, up to 30, from the purchases in this shop that the person also finds in `GET /purchases`. A purchase with a paid and a free line comes twice: `purchase_id`, `number`, `date`, `supplier`, `qty` of `unit`, `stock_qty` of `sale_unit`, `unit_price_cents`, `foc`, and `landed_unit_cost_cents` for one `sale_unit` with transport |
+| `GET /products/{id}/cost` | Needs `can_see_costs`. `cost` as in the [price list](#many-prices-at-once), for one `sale_unit` of this code |
+| `GET /products/{id}/moves?shop_id=&before_id=` | Owner. What moved the stock in one shop, see [below](#what-moved-the-stock) |
+| `GET /products/{id}/recent-purchases` | Needs `can_purchase`. The latest lines of this code, up to 30, from the purchases in this shop that the person also finds in `GET /purchases`. A purchase with a paid and a free line comes twice: `purchase_id`, `number`, `date`, `supplier`, `qty` of `unit`, `stock_qty` of `sale_unit`, `unit_price_cents`, `foc`, and `landed_unit_cost_cents` for one `sale_unit` with transport. With `all_shops=true`, only for the owner, from every shop, and each line names its `shop` |
 | `POST /products` | `code`, `barcode`, `name`, `brand`, `group`, `subgroup`, `sale_unit`, `purchase_unit`, `units_per_purchase_unit`, `photo_url`, `prices`, `active` |
 | `PUT /products/{id}` | The same fields and `version`, all given. `null` empties one. Only `prices` can be left out. Needs `can_change_prices` |
 | `PUT /products/{id}/prices` | `{"1": 50000, "4": null}`. Only the levels given change. `null` or `0` removes one. Needs `can_change_prices` |
 | `GET /products/{id}/prices` | Owner. Who changed which price, and when |
 | `GET /products/{id}/stock` | Quantity in the caller's shop, and with `can_see_other_shops_stock` in every shop. `unit_cost_cents` needs `can_see_costs`. `on_the_way_qty` is on its way to that shop |
-| `GET /products/{id}/recent-sales?customer_id=` | The latest sales of this product that the caller can see, up to 30 lines. `customer_id` is optional |
+| `GET /products/{id}/recent-sales?customer_id=` | The latest sales of this product that the caller can see, up to 30 lines. `customer_id` is optional. With `all_shops=true`, only for the owner, from every shop, and each line names its `shop` |
 | `POST /stock-adjustments` **key** | Owner. `shop_id`, `product_id`, `reason`, `qty_change`, `unit_cost_cents`, `seen_qty`, `note` |
 | `GET /stock-adjustments` | Owner. What was corrected by hand, with `code`, `name`, `unit`, `entered_by`, `created_at` and `note`. Without `shop_id` in every shop. See [Lists](#lists) |
 
@@ -357,6 +359,15 @@ Search looks in the name, code and brand. Spaces, letter case, and Burmese or La
 Do not sell a result with `"active": false`: it is off sale. Do not pick a result with `"exact": false` without asking.
 
 `reason` is `opening` for stock held before this system, or `count` for a counting difference. Only `count` changes profit. Added stock needs `unit_cost_cents`. The one in `GET /products/{id}/stock` is a good suggestion: what the newest goods cost in any shop, rounded down, or `null` when none came in yet. The reply is `{"on_hand"}`.
+
+### What moved the stock
+
+`GET /products/{id}/moves` gives the owner `moves`, 50 at a time, the newest first, and `more`. For the next page, send the last one's `id` as `before_id`. Without `shop_id` it is the shop the owner signed in to.
+
+- Each has `date`, `username`, `qty`, which is below zero for goods that left, and `balance`, what the shop held after it. `number` is the voucher's and `ref_id` its id.
+- `kind` is `sale`, `return`, `purchase`, `void` for a purchase that was undone, `purchase_return` for goods that went back to the supplier, or came back in because that was undone, `transfer`, with `other_shop`, `opening`, or `count`. The last two have no voucher.
+- A packing code answers for the piece code that holds its stock. `product_id` and `unit` say what is counted.
+- A corrected purchase or transfer has several lines, so that the balances add up. Lines that only changed a value are left out.
 
 ### Many prices at once
 

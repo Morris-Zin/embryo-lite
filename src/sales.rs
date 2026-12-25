@@ -15,7 +15,7 @@ use crate::clock;
 use crate::debts::Credit;
 use crate::error::{ApiError, ApiResult};
 use crate::guesses::Lookups;
-use crate::history::{self, Filter, object, start};
+use crate::history::{self, Filter, Shops, object, start};
 use crate::layers::Layers;
 use crate::links::{self, Code, Holder};
 use crate::money;
@@ -663,17 +663,19 @@ pub struct Buyer {
     customer_id: Option<i64>,
 }
 
-/// The latest sales of one product in the caller's shop, to see what it went for before.
+/// The latest sales of one product in the caller's shop, or in every shop, to see what it went
+/// for before.
 pub async fn recent_of_product(
     State(app): State<App>,
     session: Session,
     Path(product): Path<i64>,
     Query(buyer): Query<Buyer>,
+    Query(shops): Query<Shops>,
 ) -> ApiResult<Json<Value>> {
     app.db
         .read(move |db| {
-            let shop = session.shop()?;
-            let earliest = session.earliest_visible(db, shop)?;
+            let scope = shops.scope(db, &session)?;
+            let shop_name = scope.shop_name;
             let holder = Holder::of(db, product)?;
             let codes = match holder.id == product {
                 true => "m.product_id = $1 AND $5 = $1",
@@ -685,21 +687,21 @@ pub async fn recent_of_product(
             // differ, and would read them all. The CASE keeps it from guessing.
             let rows: Vec<Value> = db.query(
                 &format!(
-                    "SELECT s.id AS sale_id, s.number, s.business_date AS date, c.name AS customer,
-                            l.qty, l.unit_price_cents, l.foc
-                     FROM stock_moves m JOIN sales s ON s.id = m.ref_id
+                    "SELECT v.id AS sale_id, v.number, v.business_date AS date, c.name AS customer,
+                            l.qty, l.unit_price_cents, l.foc{shop_name}
+                     FROM stock_moves m JOIN sales v ON v.id = m.ref_id
                      JOIN sale_lines l ON l.id = m.line_id
-                     LEFT JOIN customers c ON c.id = s.customer_id
-                     WHERE {codes} AND m.kind = 'sale' AND m.shop_id = $2
+                     LEFT JOIN customers c ON c.id = v.customer_id
+                     WHERE {codes} AND m.kind = 'sale' AND ($2::BIGINT IS NULL OR m.shop_id = $2)
                        AND CASE WHEN l.product_id = $1 THEN TRUE ELSE FALSE END
-                       AND m.business_date >= $3 AND ($4::BIGINT IS NULL OR s.customer_id = $4)
-                       AND ($6::BIGINT IS NULL OR s.user_id = $6)
+                       AND m.business_date >= $3 AND ($4::BIGINT IS NULL OR v.customer_id = $4)
+                       AND ($6::BIGINT IS NULL OR v.user_id = $6)
                      ORDER BY m.id DESC LIMIT 30"
                 ),
                 params![
                     product,
-                    shop,
-                    earliest,
+                    scope.shop,
+                    scope.earliest,
                     buyer.customer_id,
                     holder.id,
                     only_own(&session)

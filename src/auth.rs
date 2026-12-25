@@ -159,7 +159,7 @@ impl Session {
     /// Earliest voucher date this session may see in `shop`.
     pub fn earliest_visible(&self, db: &Connection, shop: i64) -> ApiResult<String> {
         if self.is_owner() {
-            return Ok("0000-01-01".into());
+            return Ok(clock::FIRST_DAY.into());
         }
         let days = db.query_one(
             "SELECT history_days FROM shops WHERE id = $1",
