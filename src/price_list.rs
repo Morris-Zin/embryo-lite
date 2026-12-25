@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::db::{self, Connection, Row, lock, params};
 use axum::Json;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -23,6 +23,7 @@ use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::history::object;
 use crate::layers::scale;
+use crate::links::Holder;
 use crate::money::{self, MAX_CENTS};
 use crate::parties::required;
 use crate::products;
@@ -138,7 +139,10 @@ fn add_prices(db: &Connection, session: &Session, products: &mut [Value]) -> Api
     let ids: Vec<i64> = products.iter().map(id_of).collect();
     let prices = load(db, &ids)?;
     let costs = match session.may(Right::SeeCosts) {
-        true => Some(costs(db, &prices)?),
+        true => {
+            let holders = prices.iter().map(|(id, code)| code.base.unwrap_or(*id));
+            Some(costs(db, holders.collect())?)
+        }
         false => None,
     };
     for product in products {
@@ -163,6 +167,23 @@ fn add_prices(db: &Connection, session: &Session, products: &mut [Value]) -> Api
         }
     }
     Ok(())
+}
+
+/// What one product costs, as the price list shows it.
+pub async fn cost(
+    State(app): State<App>,
+    session: Session,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    session.require(Right::SeeCosts)?;
+    app.db
+        .read(move |db| {
+            let holder = Holder::found(db, id)?;
+            let costs = costs(db, vec![holder.id])?;
+            let cost = costs.get(&holder.id).map(|cost| cost.of(holder.units));
+            Ok(Json(json!({ "cost": cost.transpose()? })))
+        })
+        .await
 }
 
 /// What the newest goods of a code that holds stock cost.
@@ -194,11 +215,7 @@ impl Cost {
 
 /// By the code that holds the stock: its newest purchase in any shop, free goods included.
 /// Goods that were bought under a packing code before it was linked count as its pieces now.
-fn costs(db: &Connection, list: &List) -> ApiResult<HashMap<i64, Cost>> {
-    let mut holders: Vec<i64> = list
-        .iter()
-        .map(|(id, code)| code.base.unwrap_or(*id))
-        .collect();
+fn costs(db: &Connection, mut holders: Vec<i64>) -> ApiResult<HashMap<i64, Cost>> {
     holders.sort_unstable();
     holders.dedup();
     let rows = db.query(

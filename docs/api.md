@@ -6,7 +6,7 @@ Requests and replies are JSON. Amounts are whole cents (`150000` is 1,500 kyat).
 
 `POST /login` with `{"username", "password", "shop_id"}` returns `{"token", "shop_id"}`. Send the token as `Authorization: Bearer <token>`. It lasts 16 hours.
 
-`shop_id` can be left out by staff with one shop. Staff with several get `choose_a_shop` and the list to choose from. The owner can leave it out, but needs one to post vouchers. For lists and today's report, an owner who signed in without a shop adds `?shop_id=`.
+`shop_id` can be left out by staff with one shop. Staff with several get `choose_a_shop` and the list to choose from. The owner can leave it out, but needs one to post vouchers. Such an owner gets [lists](#lists) of every shop, and adds `?shop_id=` for one shop, also for today's report.
 
 | Route | Notes |
 |---|---|
@@ -329,13 +329,15 @@ Sending the same photo again gives the same `id`, so it needs no `Idempotency-Ke
 | `GET /products/choices` | What to choose from: `brands`, `units`, and `groups` with a `name` and its `subgroups` |
 | `GET /products?...&stock=all` | Adds `stock` to each product: what `GET /products/{id}/stock` returns |
 | `GET /products/{id}` | One product |
-| `GET /products/{id}/recent-purchases` | Needs `can_purchase`. The latest lines of this code, up to 30, from the purchases in this shop that the person also finds in `GET /purchases`. A purchase with a paid and a free line comes twice: `purchase_id`, `number`, `date`, `supplier`, `qty` of `unit`, `stock_qty` of `sale_unit`, `unit_price_cents`, `foc`, and `landed_unit_cost_cents` for one `sale_unit` with transport |
+| `GET /products/{id}/cost` | Needs `can_see_costs`. `cost` as in the [price list](#many-prices-at-once), for one `sale_unit` of this code |
+| `GET /products/{id}/moves?shop_id=&before_id=` | Owner. What moved the stock in one shop, see [below](#what-moved-the-stock) |
+| `GET /products/{id}/recent-purchases` | Needs `can_purchase`. The latest lines of this code, up to 30, from the purchases in this shop that the person also finds in `GET /purchases`. A purchase with a paid and a free line comes twice: `purchase_id`, `number`, `date`, `supplier`, `qty` of `unit`, `stock_qty` of `sale_unit`, `unit_price_cents`, `foc`, and `landed_unit_cost_cents` for one `sale_unit` with transport. With `all_shops=true`, only for the owner, from every shop, and each line names its `shop` |
 | `POST /products` | `code`, `barcode`, `name`, `brand`, `group`, `subgroup`, `sale_unit`, `purchase_unit`, `units_per_purchase_unit`, `photo_url`, `prices`, `active` |
 | `PUT /products/{id}` | The same fields and `version`, all given. `null` empties one. Only `prices` can be left out. Needs `can_change_prices` |
 | `PUT /products/{id}/prices` | `{"1": 50000, "4": null}`. Only the levels given change. `null` or `0` removes one. Needs `can_change_prices` |
 | `GET /products/{id}/prices` | Owner. Who changed which price, and when |
 | `GET /products/{id}/stock` | Quantity in the caller's shop, and with `can_see_other_shops_stock` in every shop. `unit_cost_cents` needs `can_see_costs`. `on_the_way_qty` is on its way to that shop |
-| `GET /products/{id}/recent-sales?customer_id=` | The latest sales of this product that the caller can see, up to 30 lines. `customer_id` is optional |
+| `GET /products/{id}/recent-sales?customer_id=` | The latest sales of this product that the caller can see, up to 30 lines. `customer_id` is optional. With `all_shops=true`, only for the owner, from every shop, and each line names its `shop` |
 | `POST /stock-adjustments` **key** | Owner. `shop_id`, `product_id`, `reason`, `qty_change`, `unit_cost_cents`, `seen_qty`, `note` |
 | `GET /stock-adjustments` | Owner. What was corrected by hand, with `code`, `name`, `unit`, `entered_by`, `created_at` and `note`. Without `shop_id` in every shop. See [Lists](#lists) |
 
@@ -357,6 +359,15 @@ Search looks in the name, code and brand. Spaces, letter case, and Burmese or La
 Do not sell a result with `"active": false`: it is off sale. Do not pick a result with `"exact": false` without asking.
 
 `reason` is `opening` for stock held before this system, or `count` for a counting difference. Only `count` changes profit. Added stock needs `unit_cost_cents`. The one in `GET /products/{id}/stock` is a good suggestion: what the newest goods cost in any shop, rounded down, or `null` when none came in yet. The reply is `{"on_hand"}`.
+
+### What moved the stock
+
+`GET /products/{id}/moves` gives the owner `moves`, 50 at a time, the newest first, and `more`. For the next page, send the last one's `id` as `before_id`. Without `shop_id` it is the shop the owner signed in to.
+
+- Each has `date`, `username`, `qty`, which is below zero for goods that left, and `balance`, what the shop held after it. `number` is the voucher's and `ref_id` its id.
+- `kind` is `sale`, `return`, `purchase`, `void` for a purchase that was undone, `purchase_return` for goods that went back to the supplier, or came back in because that was undone, `transfer`, with `other_shop`, `opening`, or `count`. The last two have no voucher.
+- A packing code answers for the piece code that holds its stock. `product_id` and `unit` say what is counted.
+- A corrected purchase or transfer has several lines, so that the balances add up. Lines that only changed a value are left out.
 
 ### Many prices at once
 
@@ -524,7 +535,7 @@ Prices set with `new_prices` stay as they are. Change them back by hand.
 |---|---|
 | `POST /transfers` **key** | `to_shop_id`, `lines` with `product_id`, `qty` and optional `requested_qty`. The sending shop posts it |
 | `GET /transfers` | Sent and received |
-| `GET /transfers?open=true` | Only those that still need someone, however old. An owner signed in without a shop sees every shop's |
+| `GET /transfers?open=true` | Only those that still need someone, however old |
 | `GET /transfers/{id}` | One transfer with its lines and `events` |
 | `POST /transfers/{id}/count` **key** | `lines` with `product_id` and `qty`, and an optional `note`. The receiving shop posts it |
 | `POST /transfers/{id}/correct` **key** | `lines` with `product_id` and `qty`, and an optional `note`. The sending shop posts how many it really sent |
@@ -893,9 +904,21 @@ What it parked is in `GET /parked` of that person, with `prepared_by`, `why` and
 
 `GET /sales`, `/receipts`, `/returns`, `/purchases`, `/purchase-returns`, `/supplier-payments`, `/expenses`, `/cash-moves` and `/transfers` take `from`, `to`, `shop_id` and `before_id`. Without dates they show today. Staff see only what they entered themselves, and cash that came from another shop, within the shop's `history_days`, unless they have `can_see_all_vouchers`. They return up to 100 rows, newest first. For the next page, send the last row's `id` as `before_id`.
 
+An owner who signed in without a shop and sends no `shop_id` gets the newest 100 rows of all shops together, and pages in the same way. Each row has `shop_id` and `shop`, the name. Transfers and cash moves have `from_shop_id`, `from_shop`, `to_shop_id` and `to_shop` instead, and one between two shops comes once.
+
 Sales, purchases and both kinds of return have `created_at`, in seconds since 1970, and returns the `sale_number`.
 
 `q` finds part of the voucher's number, the customer's or supplier's name or phone, or the remark. On sales, purchases and returns to suppliers it also finds the exact total in kyat, such as `41400`. Expenses are found by category and note, and receipts and supplier payments also by the number of a voucher they paid. Spaces and letter case make no difference. `/transfers` and `/cash-moves` have no `q`. With `unpaid=true`, `/sales`, `/purchases` and `/purchase-returns` show only vouchers that still have something owed.
+
+## The next number
+
+`GET /next-numbers` gives the number that each kind of voucher would get now in the caller's shop. The owner can name another with `?shop_id=`, and has to after signing in without one.
+
+```json
+{ "S": "A-S-000007", "RT": "A-RT-000001", "P": "A-P-000003" }
+```
+
+The kinds are `S` sale, `RT` return, `R` receipt, `P` purchase, `PR` goods back to a supplier, `SP` payment to a supplier, `SR` money from a supplier, `T` transfer, `E` expense and `C` cash move. A kind is left out for people who may not enter it. The number is a guess: it is not kept for anybody, so show the one that the voucher got as soon as it is saved.
 
 ## CSV files
 

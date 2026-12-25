@@ -1,6 +1,9 @@
 use time::macros::{format_description, offset, time};
 use time::{Date, Duration, OffsetDateTime};
 
+/// Before any voucher. For whoever sees them all.
+pub const FIRST_DAY: &str = "0000-01-01";
+
 pub fn now() -> i64 {
     OffsetDateTime::now_utc().unix_timestamp()
 }

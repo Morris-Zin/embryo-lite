@@ -212,6 +212,39 @@ pub fn start(
     })
 }
 
+/// The shops of a list, with their names. See `Session::shop_or_all`.
+pub fn shops(
+    db: &Connection,
+    session: &Session,
+    named: Option<i64>,
+) -> ApiResult<Vec<(i64, String)>> {
+    Ok(db.query(
+        "SELECT id, name FROM shops WHERE $1::BIGINT IS NULL OR id = $1 ORDER BY id",
+        [session.shop_or_all(named)?],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
+}
+
+/// The newest hundred vouchers of these shops. `read` gives those of one shop, newest first,
+/// because the index of every kind starts with the shop.
+pub fn newest(
+    shops: Vec<(i64, String)>,
+    mut read: impl FnMut(i64) -> ApiResult<Vec<Value>>,
+) -> ApiResult<Json<Value>> {
+    let mut rows = Vec::new();
+    for (shop, name) in shops {
+        for mut row in read(shop)? {
+            row["shop_id"] = json!(shop);
+            row["shop"] = json!(name);
+            rows.push(row);
+        }
+    }
+    let place = |row: &Value| (row["date"].as_str().map(str::to_owned), row["id"].as_i64());
+    rows.sort_by_cached_key(|row| std::cmp::Reverse(place(row)));
+    rows.truncate(100);
+    Ok(Json(json!(rows)))
+}
+
 pub async fn list(
     app: App,
     session: Session,
@@ -220,10 +253,9 @@ pub async fn list(
 ) -> ApiResult<Json<Value>> {
     app.db
         .read(move |db| {
-            let shop = session.readable_shop(filter.shop_id)?;
+            let shops = shops(db, &session, filter.shop_id)?;
             let today = clock::text(clock::today());
-            let from = checked_date(filter.from.as_deref(), today.clone())?
-                .max(session.earliest_visible(db, shop)?);
+            let from = checked_date(filter.from.as_deref(), today.clone())?;
             let to = checked_date(filter.to.as_deref(), today)?;
             let (day, before) = start(db, kind.table, to, filter.before_id)?;
             let select = kind.select;
@@ -233,18 +265,11 @@ pub async fn list(
                    AND (v.business_date, v.id) < ($3, $4) AND ($5::BIGINT IS NULL OR v.user_id = $5) AND {asked}
                  ORDER BY v.business_date DESC, v.id DESC LIMIT 100"
             );
-            let rows: Vec<Value> = db
-                .query(&sql,
-                    params![
-                        shop,
-                        from,
-                        day,
-                        before,
-                        only_own(&session, kind),
-                        filter.typed()
-                    ],
-                    object)?;
-            Ok(Json(json!(rows)))
+            newest(shops, |shop| {
+                let from = from.clone().max(session.earliest_visible(db, shop)?);
+                let own = only_own(&session, kind);
+                Ok(db.query(&sql, params![shop, from, day, before, own, filter.typed()], object)?)
+            })
         })
         .await
 }
@@ -385,21 +410,57 @@ pub async fn show_purchase(
         .await
 }
 
+/// Where to look for the latest vouchers of a product: in the caller's shop, or in all of them.
+#[derive(Deserialize)]
+pub struct Shops {
+    #[serde(default)]
+    all_shops: bool,
+}
+
+/// The caller's shop, or `None` for all, the first day they may see, and the name of the shop
+/// as one more column of voucher `v` where that is not clear.
+pub struct Scope {
+    pub shop: Option<i64>,
+    pub earliest: String,
+    pub shop_name: &'static str,
+}
+
+impl Shops {
+    pub fn scope(&self, db: &Connection, session: &Session) -> ApiResult<Scope> {
+        if self.all_shops {
+            session.require_owner()?;
+            return Ok(Scope {
+                shop: None,
+                earliest: clock::FIRST_DAY.into(),
+                shop_name: ", (SELECT name FROM shops WHERE id = v.shop_id) AS shop",
+            });
+        }
+        let shop = session.shop()?;
+        Ok(Scope {
+            shop: Some(shop),
+            earliest: session.earliest_visible(db, shop)?,
+            shop_name: "",
+        })
+    }
+}
+
 /// What the shop paid for one product before, the newest first. Shows the purchases that the
 /// caller also finds in the list.
 pub async fn recent_purchases(
     State(app): State<App>,
     session: Session,
     Path(product): Path<i64>,
+    Query(shops): Query<Shops>,
 ) -> ApiResult<Json<Value>> {
     session.require(Right::Purchase)?;
     app.db
         .read(move |db| {
-            let shop = session.shop()?;
+            let scope = shops.scope(db, &session)?;
+            let shop_name = scope.shop_name;
             let mut rows: Vec<Value> = db.query(
-                "SELECT v.id AS purchase_id, v.number, v.business_date AS date, s.name AS supplier,
+                &format!("SELECT v.id AS purchase_id, v.number, v.business_date AS date, s.name AS supplier,
                         l.purchase_qty AS qty, p.purchase_unit AS unit, l.stock_qty, p.sale_unit,
-                        l.unit_price_cents, l.foc, l.units, same.pieces, same.landed
+                        l.unit_price_cents, l.foc, l.units, same.pieces, same.landed{shop_name}
                  FROM purchase_lines l JOIN purchases v ON v.id = l.purchase_id
                  JOIN suppliers s ON s.id = v.supplier_id JOIN products p ON p.id = l.product_id
                  CROSS JOIN LATERAL (
@@ -408,13 +469,14 @@ pub async fn recent_purchases(
                      FROM purchase_lines o WHERE o.purchase_id = l.purchase_id
                        AND COALESCE(o.stock_product_id, o.product_id)
                            = COALESCE(l.stock_product_id, l.product_id)) same
-                 WHERE l.product_id = $1 AND v.shop_id = $2 AND NOT v.voided
+                 WHERE l.product_id = $1 AND ($2::BIGINT IS NULL OR v.shop_id = $2)
+                   AND NOT v.voided
                    AND v.business_date >= $3 AND ($4::BIGINT IS NULL OR v.user_id = $4)
-                 ORDER BY l.id DESC LIMIT 30",
+                 ORDER BY l.id DESC LIMIT 30"),
                 params![
                     product,
-                    shop,
-                    session.earliest_visible(db, shop)?,
+                    scope.shop,
+                    scope.earliest,
                     only_own(&session, &PURCHASES)
                 ],
                 object,

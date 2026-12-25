@@ -816,6 +816,20 @@ fn routes(world: &World) -> Vec<Line> {
         ),
         (
             "GET",
+            "/products/{id}/cost",
+            Staff(&["can_see_costs"]),
+            "/products/1/cost",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/products/{id}/moves",
+            Owner,
+            "/products/1/moves?shop_id=1",
+            null.clone(),
+        ),
+        (
+            "GET",
             "/products/{id}/recent-purchases",
             Staff(&["can_purchase"]),
             "/products/1/recent-purchases",
@@ -845,6 +859,7 @@ fn routes(world: &World) -> Vec<Line> {
             json!({ "shop_id": 1, "product_id": 1,
             "reason": "count", "qty_change": -1 }),
         ),
+        ("GET", "/next-numbers", SignedIn, "", null.clone()),
         (
             "GET",
             "/transfers",
@@ -1742,6 +1757,7 @@ fn questions() -> Vec<(&'static str, String, Value)> {
         "?from=2000-01-01&to=2100-01-01&shop_id=1",
         "?from=2000-01-01&shop_id=2&unpaid=true",
         "?open=true",
+        "?all_shops=true",
         "?owing=true",
         "?q=note",
         "?q=A-",
