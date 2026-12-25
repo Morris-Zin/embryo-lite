@@ -216,7 +216,8 @@ impl<'a> Person<'a> {
             body: &bytes,
         };
         let percent = world.settings.lost;
-        let answer = if self.dice.chance(percent) {
+        let mut sent_twice = true;
+        let mut answer = if self.dice.chance(percent) {
             let after = Duration::from_micros(self.dice.below(6_000));
             self.line.send_and_leave(&request, after);
             self.insist(&request)
@@ -227,19 +228,24 @@ impl<'a> Person<'a> {
                 let answer = self.insist(&request);
                 (answer, second.join().unwrap())
             });
-            if let Some(second) = second
-                && second.worked()
-                && answer.worked()
-                && second != answer
-                && path != "/cash-counts"
-            {
-                let what = format!("{path} pressed twice gave {answer:?} and {second:?}");
-                world.books.complain(what);
+            match second {
+                Some(second) if second.worked() && !answer.worked() => second,
+                Some(second) if second.worked() && second != answer && path != "/cash-counts" => {
+                    let what = format!("{path} pressed twice gave {answer:?} and {second:?}");
+                    world.books.complain(what);
+                    answer
+                }
+                _ => answer,
             }
-            answer
         } else {
+            sent_twice = false;
             self.insist(&request)
         };
+        // One of the two can be refused and the other one accepted a moment later, when the
+        // goods or the money are there. Asking again tells.
+        if sent_twice && !answer.worked() {
+            answer = self.insist(&request);
+        }
         if answer.worked() {
             world.saved.fetch_add(1, Ordering::Relaxed);
             world.books.write(Deed {
@@ -275,7 +281,11 @@ impl<'a> Person<'a> {
             Role::Owner => &self.world.settings.owner,
             _ => &self.name,
         };
-        let body = json!({ "username": name, "password": PASSWORD, "shop_id": shop });
+        let password = match self.role {
+            Role::Owner => &self.world.settings.password,
+            _ => PASSWORD,
+        };
+        let body = json!({ "username": name, "password": password, "shop_id": shop });
         self.token = String::new();
         loop {
             let answer = self.request("POST", "/login", &body, "");
@@ -372,9 +382,11 @@ impl<'a> Person<'a> {
                     self.get(&format!("/products?q={word}"));
                 }
                 let at = self.dice.popular(self.world.products.len());
-                let code = &self.world.products[at].1;
+                let (id, code, _) = &self.world.products[at];
                 let shown = self.get(&format!("/products?q={code}"));
-                found.extend(list(&json!({ "l": shown }), "l").first().cloned());
+                // One that is off sale is not found, but others with a similar code are.
+                let shown = shown.as_array().cloned().unwrap_or_default();
+                found.extend(shown.into_iter().find(|one| number(one, "id") == *id));
             }
         }
         found.retain(|product| !product["prices"]["1"].is_null());
