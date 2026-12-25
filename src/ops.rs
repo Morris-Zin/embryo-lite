@@ -64,8 +64,8 @@ struct StockRow {
 #[serde(deny_unknown_fields)]
 struct DebtRow {
     phone: String,
-    /// Tells apart customers with the same phone, and must fit if it is given.
-    name: Option<String>,
+    /// Must fit too. The list of customers may have left out one of two who share a phone.
+    name: String,
     number: String,
     date: String,
     due: String,
@@ -192,13 +192,13 @@ fn shop_id(db: &Connection, kind: &str, shop: Option<&str>) -> Result<i64, Strin
 }
 
 fn old_debt(db: &Connection, row: &DebtRow) -> Result<Debt, String> {
-    let name = row.name.as_deref().unwrap_or_default();
+    let name = &*row.name;
     unspoiled([&*row.phone, name, &row.number])?;
     let due = kyat(&row.due)?;
     let result = || -> ApiResult<Debt> {
         let found: Vec<i64> = db.query(
             "SELECT id FROM customers
-             WHERE phone = $1 AND ($2 = '' OR search_text = $2) ORDER BY id LIMIT 2",
+             WHERE phone = $1 AND search_text = $2 ORDER BY id LIMIT 2",
             [normal_phone(&row.phone), text::search_text([name])],
             |row| row.get(0),
         )?;
@@ -263,8 +263,15 @@ fn add_product(
     row: ProductRow,
     links: &mut Vec<PackRow>,
 ) -> Result<(), String> {
-    let texts = [&row.barcode, &row.brand, &row.group, &row.subgroup];
-    let texts = texts.into_iter().flatten().chain([&row.name, &row.code]);
+    let texts = [
+        &row.barcode,
+        &row.brand,
+        &row.group,
+        &row.subgroup,
+        &row.purchase_unit,
+    ];
+    let texts = texts.into_iter().flatten();
+    let texts = texts.chain([&row.name, &row.code, &row.sale_unit]);
     unspoiled(texts.map(String::as_str))?;
     let mut prices = BTreeMap::new();
     let columns = [row.price1, row.price2, row.price3, row.price4, row.price5];
@@ -305,8 +312,9 @@ fn add_product(
 }
 
 fn add_party(db: &Connection, kind: Kind, row: &PartyRow) -> Result<(), String> {
-    unspoiled([&*row.name, &row.phone])?;
-    Party::check(&row.name, &row.phone, row.address.as_deref().unwrap_or(""))
+    let address = row.address.as_deref().unwrap_or_default();
+    unspoiled([&*row.name, &row.phone, address])?;
+    Party::check(&row.name, &row.phone, address)
         .and_then(|party| party.insert(db, kind, false))
         .map(drop)
         .map_err(|error| format!("{} {}: {}", row.name, row.phone, error.code))

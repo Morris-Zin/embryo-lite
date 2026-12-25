@@ -107,10 +107,13 @@ impl Debt {
 }
 
 pub fn check_numbers(debts: &[Debt]) -> ApiResult<()> {
-    let numbers: BTreeSet<&str> = debts.iter().map(|debt| &*debt.number).collect();
-    match numbers.len() < debts.len() {
-        true => Err(ApiError::invalid("same_number_twice")),
-        false => Ok(()),
+    let mut numbers = BTreeSet::new();
+    match debts.iter().find(|debt| !numbers.insert(&debt.number)) {
+        Some(debt) => {
+            let twice = json!({ "number": debt.number.strip_prefix("OLD ") });
+            Err(ApiError::invalid("same_number_twice").with(twice))
+        }
+        None => Ok(()),
     }
 }
 
