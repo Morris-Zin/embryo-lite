@@ -2448,13 +2448,13 @@ async fn old_debts_can_be_imported() {
     }
     let good = "0911111111,ba,V1,2026-01-02,\"1,500\"";
     for (rows, why) in [
-        ("0911111111,,V1,2026-01-02,5", "more_than_one_customer"),
+        ("0911111111,,V1,2026-01-02,5", "unknown_customer"),
         ("0922222222,,V1,2026-01-02,5", "unknown_customer"),
         ("0911111111,Cho,V1,2026-01-02,5", "unknown_customer"),
         ("9.11E+08,Ba,V1,2026-01-02,5", "spoiled"),
         ("0911111111,Ba,V2,2999-01-02,5", "invalid_date"),
         ("0911111111,Ba,V2,2026-01-02,0", "invalid_amount"),
-        ("0911111111,Aye,v1,2026-01-03,5", "same_number_twice"),
+        ("0911111111,Aye,v1,2026-01-03,5", "{\"number\":\"V1\"}"),
     ] {
         let text = format!("phone,name,number,date,due\n{good}\n{rows}\n");
         std::fs::write(&file, text).unwrap();
@@ -2484,6 +2484,7 @@ async fn a_file_spoiled_by_a_spreadsheet_is_refused() {
             "code,name,sale_unit,barcode\nP1,Pen,pcs,8.85E+12\n",
         ),
         ("products", "code,name,sale_unit\nP1,??????,pcs\n"),
+        ("products", "code,name,sale_unit\nP1,Pen,??\n"),
         ("customers", "name,phone\nAye,9.71E+09\n"),
     ] {
         std::fs::write(&file, text).unwrap();

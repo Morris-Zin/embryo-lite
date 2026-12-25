@@ -191,7 +191,7 @@ An arrival and its purchase must be of the same supplier, and an order and its s
 
 ### Debts from before
 
-When a shop begins to use this system, its customers may already owe it something. The owner enters each unpaid voucher with `POST /old-debts` **key**: `shop_id` and up to 500 `debts`, each with `customer_id`, the `number` of the old voucher, its `date`, and `due_cents`, what is still owed for it. All of them are saved or none. The reply has their `ids`. A longer list goes in with [a file](#csv-files) on the server. A number can be used once in all shops together (`already_exists`, with `numbers`), also when its debt is 0 by now. Then add something to it, such as a letter. A request with the same number twice gets `same_number_twice`, and an empty number or one of more than 40 letters gets `invalid_number`.
+When a shop begins to use this system, its customers may already owe it something. The owner enters each unpaid voucher with `POST /old-debts` **key**: `shop_id` and up to 500 `debts`, each with `customer_id`, the `number` of the old voucher, its `date`, and `due_cents`, what is still owed for it. All of them are saved or none. The reply has their `ids`. A longer list goes in with [a file](#csv-files) on the server. A number can be used once in all shops together (`already_exists`, with `numbers`), also when its debt is 0 by now. Then add something to it, such as a letter. A request with the same number twice gets `same_number_twice`, with the `number`, and an empty number or one of more than 40 letters gets `invalid_number`.
 
 An old debt is then a sale with `"old_debt": true`, no lines, and the number `OLD` and a space before the old one. Payments and returns clear it like any other, the oldest first. It is not in the sales, vouchers or profit of any day. `GET /sales` does list it on its own date, so leave it out when adding up that list, and `sold_by` is who entered it. Money that comes in for it counts on the day it comes.
 
@@ -1026,8 +1026,8 @@ The first row must hold these exact column names. Columns can be in any order. A
 | products | `code`, `name`, `sale_unit` | `barcode`, `brand`, `group`, `subgroup`, `purchase_unit`, `units_per_purchase_unit`, `photo_url`, `price1` to `price5`, `pack_of` with `pack_units` |
 | customers, suppliers | `name`, `phone` | `address` |
 | stock | `code`, `qty`, `unit_cost` | |
-| debts | `phone`, `number`, `date`, `due` | `name`, which must fit the customer with this phone and tells apart those who share one |
+| debts | `phone`, `name`, `number`, `date`, `due`. Phone and name must both fit the customer | |
 
 [Debts from before](#debts-from-before) says what becomes of the rows of `debts`. The dates are like `2026-12-01`.
 
-A spreadsheet can spoil a file when it saves it. A code, barcode or phone such as `8.85E+12` and a name with `??` are refused. A lost 0 at the start of a code cannot be noticed.
+A spreadsheet can spoil a file when it saves it. A code, barcode or phone such as `8.85E+12` and a text with `??` are refused. A lost 0 at the start of a code cannot be noticed.
