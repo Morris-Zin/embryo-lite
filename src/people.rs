@@ -246,7 +246,8 @@ pub struct Hours {
     end: Option<String>,
 }
 
-fn minute(text: &str) -> ApiResult<i64> {
+/// A time of day such as `08:00`, in minutes.
+pub fn minute(text: &str) -> ApiResult<i64> {
     let wrong = || ApiError::invalid("invalid_time");
     let (hours, minutes) = text.split_once(':').ok_or_else(wrong)?;
     let part = |digits: &str, most: i64| {

@@ -1,6 +1,6 @@
 //! Owner-only setup: shops, staff and stock corrections.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::iter;
 
 use crate::db::{Connection, Param, lock, params};
@@ -18,11 +18,11 @@ use crate::connect;
 use crate::error::{ApiError, ApiResult};
 use crate::guesses::Client;
 use crate::history::{Filter, object};
-use crate::links::Holder;
+use crate::links::{self, Holder};
 use crate::money;
 use crate::parties::{optional, required};
 use crate::rights::{self, Rights};
-use crate::sales::checked_date;
+use crate::sales::{check_lines, checked_date};
 use crate::stock::{Source, Stock};
 use crate::stock_checks;
 use crate::text;
@@ -453,6 +453,20 @@ pub enum Reason {
     Count,
 }
 
+impl Reason {
+    fn source(&self, shop: i64) -> Source {
+        Source {
+            shop,
+            kind: match self {
+                Self::Opening => "opening",
+                Self::Count => "count",
+            },
+            ref_id: None,
+            line: None,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Adjustment {
@@ -469,6 +483,27 @@ pub struct Adjustment {
     pub note: String,
 }
 
+/// Many products of one shop at once, as after counting a shelf.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Adjustments {
+    shop_id: i64,
+    reason: Reason,
+    #[serde(default)]
+    note: String,
+    lines: Vec<AdjustmentLine>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdjustmentLine {
+    product_id: i64,
+    qty_change: i64,
+    /// Left out, goods that are added cost as much as the newest known ones.
+    unit_cost_cents: Option<i64>,
+    seen_qty: i64,
+}
+
 pub async fn adjust_stock(
     State(app): State<App>,
     session: Session,
@@ -476,6 +511,19 @@ pub async fn adjust_stock(
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     session.require_owner()?;
+    if body.get("lines").is_some() {
+        let input: Adjustments = parse(&body)?;
+        check_lines(&input.lines)?;
+        return post_once(
+            &app,
+            session,
+            &headers,
+            "adjustment",
+            body,
+            move |db, session| post_adjustments(db, session, &input),
+        )
+        .await;
+    }
     let input: Adjustment = parse(&body)?;
     if input.seen_qty.is_none() {
         return Err(ApiError::invalid("invalid_request").with("seen_qty is missing".into()));
@@ -494,54 +542,150 @@ pub async fn adjust_stock(
 pub fn post_adjustment(db: &Connection, session: &Session, input: &Adjustment) -> ApiResult<Value> {
     let date = clock::text(clock::today());
     lock::keep_links(db)?;
-    let reason = match input.reason {
-        Reason::Opening => "opening",
-        Reason::Count => "count",
-    };
-    let note = optional(Some(&input.note), 500)?.unwrap_or_default();
-    let source = Source {
-        shop: input.shop_id,
-        kind: reason,
-        ref_id: None,
-        line: None,
-    };
-    let qty = money::check_qty(input.qty_change.saturating_abs())?;
     let holder = Holder::of(db, input.product_id)?;
-    let pieces = holder.pieces(qty)?;
-    let mut stock = Stock::lock(db, session.user_id, &date, &[source.shop], [holder.id])?;
+    let mut stock = Stock::lock(db, session.user_id, &date, &[input.shop_id], [holder.id])?;
     if let Some(seen) = input.seen_qty {
-        let now = stock.on_hand(source.shop, holder.id);
+        let now = stock.on_hand(input.shop_id, holder.id);
         still("stock_changed", "seen_qty", seen, now)?;
     }
-    if input.qty_change > 0 {
-        let unit = input
-            .unit_cost_cents
-            .ok_or_else(|| ApiError::invalid("unit_cost_required"))?;
-        let value = money::times(money::check_cents(unit)?, qty)?;
-        stock.put(source, holder.id, pieces, value)?;
-    } else {
-        stock.take(source, holder.id, pieces)?;
+    if input.qty_change > 0 && input.unit_cost_cents.is_none() {
+        return Err(ApiError::invalid("unit_cost_required"));
     }
+    let source = input.reason.source(input.shop_id);
+    let line = (input.product_id, input.qty_change, input.unit_cost_cents);
+    correct(&mut stock, source, holder, line)?;
     stock.save()?;
-    stock_checks::overtake(db, Some(source.shop), &[holder.id])?;
-    db.execute(
-        "INSERT INTO stock_adjustments (shop_id, product_id, user_id, business_date, created_at,
-                                        reason, qty_change, unit_cost_cents, note)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-        params![
-            input.shop_id,
-            input.product_id,
-            session.user_id,
-            date,
-            clock::now(),
-            reason,
-            input.qty_change,
-            input.unit_cost_cents,
-            note
-        ],
+    save_adjustments(
+        db,
+        session,
+        &date,
+        source,
+        &input.note,
+        &[holder.id],
+        &[line],
     )?;
     let held = stock.on_hand(source.shop, holder.id);
     Ok(json!({ "on_hand": held.div_euclid(holder.units) }))
+}
+
+/// All of them are saved, or none.
+fn post_adjustments(db: &Connection, session: &Session, input: &Adjustments) -> ApiResult<Value> {
+    let date = clock::text(clock::today());
+    lock::keep_links(db)?;
+    let products: Vec<i64> = input.lines.iter().map(|line| line.product_id).collect();
+    let codes = links::codes(db, &products)?;
+    let mut holders = Vec::new();
+    let mut seen = HashSet::new();
+    for &product in &products {
+        let holder = codes
+            .get(&product)
+            .ok_or_else(|| ApiError::unknown_product(product))?
+            .holder;
+        // Both lines would say what they saw of the same goods.
+        if !seen.insert(holder.id) {
+            return Err(
+                ApiError::invalid("product_repeated").with(json!({ "product_id": product }))
+            );
+        }
+        holders.push(holder);
+    }
+    let held: Vec<i64> = holders.iter().map(|holder| holder.id).collect();
+    let source = input.reason.source(input.shop_id);
+    let mut stock = Stock::lock(
+        db,
+        session.user_id,
+        &date,
+        &[source.shop],
+        held.iter().copied(),
+    )?;
+    let mut changed = Vec::new();
+    for (line, holder) in input.lines.iter().zip(&holders) {
+        let now = stock.on_hand(source.shop, holder.id);
+        if now != line.seen_qty {
+            changed.push(json!({ "product_id": line.product_id, "seen_qty": now }));
+        }
+    }
+    if !changed.is_empty() {
+        return Err(ApiError::conflict("stock_changed").with(json!({ "lines": changed })));
+    }
+    let lines: Vec<Correction> = (input.lines.iter())
+        .map(|line| (line.product_id, line.qty_change, line.unit_cost_cents))
+        .collect();
+    for (&line, &holder) in lines.iter().zip(&holders) {
+        // Says which line, because there can be many.
+        correct(&mut stock, source, holder, line).map_err(|error| {
+            let mut detail = match error.detail.is_object() {
+                true => error.detail.clone(),
+                false => json!({}),
+            };
+            detail["product_id"] = json!(line.0);
+            error.with(detail)
+        })?;
+    }
+    stock.save()?;
+    save_adjustments(db, session, &date, source, &input.note, &held, &lines)?;
+    let lines = products.iter().zip(&holders).map(|(product, holder)| {
+        let held = stock.on_hand(source.shop, holder.id);
+        json!({ "product_id": product, "on_hand": held.div_euclid(holder.units) })
+    });
+    Ok(json!({ "lines": lines.collect::<Vec<_>>() }))
+}
+
+/// A product, by how much its stock changes, and what one of it cost.
+type Correction = (i64, i64, Option<i64>);
+
+fn correct(
+    stock: &mut Stock,
+    source: Source,
+    holder: Holder,
+    (_, change, unit_cost): Correction,
+) -> ApiResult<()> {
+    let qty = money::check_qty(change.saturating_abs())?;
+    let pieces = holder.pieces(qty)?;
+    if change < 0 {
+        stock.take(source, holder.id, pieces)?;
+        return Ok(());
+    }
+    let value = match unit_cost {
+        Some(unit) => money::times(money::check_cents(unit)?, qty)?,
+        None => stock.newest_cost(holder.id, pieces)?,
+    };
+    stock.put(source, holder.id, pieces, value)
+}
+
+fn save_adjustments(
+    db: &Connection,
+    session: &Session,
+    date: &str,
+    source: Source,
+    note: &str,
+    held: &[i64],
+    lines: &[Correction],
+) -> ApiResult<()> {
+    stock_checks::overtake(db, Some(source.shop), held)?;
+    let products: Vec<i64> = lines.iter().map(|line| line.0).collect();
+    let changes: Vec<i64> = lines.iter().map(|line| line.1).collect();
+    let costs: Vec<Option<i64>> = lines.iter().map(|line| line.2).collect();
+    db.execute(
+        "INSERT INTO stock_adjustments (shop_id, product_id, user_id, business_date, created_at,
+                                        reason, qty_change, unit_cost_cents, note)
+         SELECT $1, l.product, $2, $3, $4, $5, l.change, l.cost, $6
+         FROM UNNEST($7::BIGINT[], $8::BIGINT[], $9::BIGINT[]) WITH ORDINALITY
+             AS l(product, change, cost, place)
+         ORDER BY l.place",
+        params![
+            source.shop,
+            session.user_id,
+            date,
+            clock::now(),
+            source.kind,
+            optional(Some(note), 500)?.unwrap_or_default(),
+            products,
+            changes,
+            costs
+        ],
+    )?;
+    Ok(())
 }
 
 /// Stock that was corrected by hand, the newest first.

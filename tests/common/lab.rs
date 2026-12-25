@@ -80,6 +80,8 @@ pub const OWNER_OFFLINE_IN_C: usize = 5;
 #[derive(Clone, Debug, Default)]
 pub struct Ids {
     pub credit_sale: i64,
+    /// Its goods reached the buyer, somebody said.
+    pub step: i64,
     pub credit_line: i64,
     pub paid_sale: i64,
     pub paid_line: i64,
@@ -355,6 +357,9 @@ impl World {
                 .await;
             *line = id(&shown["lines"][0]);
         }
+        let arrived = json!({ "step": "arrived" });
+        let path = format!("/sales/{}/steps", ids.credit_sale);
+        ids.step = id(&setup.ok(b, "POST", &path, arrived).await);
         let path = format!("/sales/{}/receipts", ids.credit_sale);
         setup
             .ok(
@@ -792,6 +797,26 @@ impl World {
                 b,
                 "/stock-adjustments".into(),
                 json!({ "shop_id": 1, "product_id": PEN, "reason": "count", "qty_change": -7 }),
+            ),
+            post(
+                "count many goods",
+                b,
+                "/stock-adjustments".into(),
+                json!({ "shop_id": 1, "reason": "count", "lines": [
+                    { "product_id": CUP, "qty_change": 3, "unit_cost_cents": 200 },
+                    { "product_id": PEN, "qty_change": -2 }] }),
+            ),
+            post(
+                "say that goods reached the gate",
+                b,
+                format!("/sales/{}/steps", ids.credit_sale),
+                json!({ "step": "at_gate" }),
+            ),
+            post(
+                "take back that goods reached the buyer",
+                b,
+                format!("/sale-steps/{}/take-back", ids.step),
+                Value::Null,
             ),
             post(
                 "spend",

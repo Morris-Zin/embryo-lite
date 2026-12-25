@@ -5231,6 +5231,134 @@ async fn only_who_may_see_debts_finds_customers_by_what_they_owe() {
 }
 
 #[tokio::test]
+async fn customers_have_a_gate_and_suppliers_a_bank_account() {
+    let t = Shops::open().await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    let customer = json!({ "name": "Daw Mya", "phone": "09111111", "gate": "Gate 4",
+                           "gate_address": "Road 1", "gate_opens": "08:00" });
+    let new = t.ok("POST", "/parties/customers", &staff, customer).await;
+    let path = format!("/parties/customers/{}", new["id"]);
+    let change = |more: Value| {
+        let mut body = json!({ "name": "Daw Mya", "phone": "09111111", "address": "" });
+        let fields = more.as_object().unwrap().clone();
+        body.as_object_mut().unwrap().extend(fields);
+        body
+    };
+    // How much may be owed is not for everyone to say.
+    let limit = change(json!({ "credit_limit_cents": 500_000 }));
+    let refused = t
+        .refused("PUT", &path, &staff, limit.clone(), "forbidden")
+        .await;
+    assert_eq!(refused["right"], "can_change_prices");
+    t.ok("PUT", &path, &t.owner, limit).await;
+    // What is left out stays, and null empties it.
+    let less = change(json!({ "gate_address": null, "gate_closes": "17:30",
+                              "credit_limit_cents": 500_000, "bank_account": null }));
+    t.ok("PUT", &path, &staff, less).await;
+    for who in [&staff, &t.owner] {
+        let found = t
+            .ok("GET", "/parties/customers?q=mya", who, Value::Null)
+            .await;
+        let found = &found[0];
+        assert_eq!(found["gate"], "Gate 4");
+        assert_eq!(found["gate_address"], Value::Null);
+        assert_eq!(found["gate_opens"], "08:00");
+        assert_eq!(found["gate_closes"], "17:30");
+        assert_eq!(found["credit_limit_cents"], 500_000);
+        assert_eq!(found.get("bank_account"), None);
+    }
+    for (wrong, code) in [
+        (json!({ "gate_opens": "8am" }), "invalid_time"),
+        (json!({ "credit_limit_cents": -1 }), "invalid_amount"),
+        (json!({ "bank_account": "1" }), "invalid_request"),
+    ] {
+        t.refused("PUT", &path, &t.owner, change(wrong), code).await;
+    }
+    // The limit is only there to warn: more than that can be sold.
+    let pen = t.product("PEN", json!({ "1": 600_000 })).await;
+    t.opening(t.retail, pen, 5, 10).await;
+    let sale = json!({ "customer_id": new["id"], "due_cents": 600_000,
+                       "lines": [{ "product_id": pen, "qty": 1 }] });
+    t.ok("POST", "/sales", &staff, sale).await;
+
+    let supplier = json!({ "name": "Maker", "phone": "09222222", "bank_account": "Bank 1, 12 34",
+                           "credit_limit_cents": 900_000, "credit_days": 30 });
+    t.ok("POST", "/parties/suppliers", &t.owner, supplier).await;
+    let found = t
+        .ok("GET", "/parties/suppliers", &t.owner, Value::Null)
+        .await;
+    assert_eq!(found[0]["bank_account"], "Bank 1, 12 34");
+    assert_eq!(found[0]["credit_limit_cents"], 900_000);
+    assert_eq!(found[0]["credit_days"], 30);
+}
+
+#[tokio::test]
+async fn many_goods_are_corrected_at_once_or_none() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 1_000 })).await;
+    let cup = t.product("CUP", json!({ "1": 1_000 })).await;
+    let ink = t.product("INK", json!({ "1": 1_000 })).await;
+    let dozen = t.product("PEN12", json!({ "1": 9_000 })).await;
+    t.ok(
+        "PUT",
+        &format!("/products/{dozen}/link"),
+        &t.owner,
+        json!({ "base_product_id": pen, "units": 12 }),
+    )
+    .await;
+    t.opening(t.retail, pen, 30, 400).await;
+    t.opening(t.retail, cup, 5, 700).await;
+    let line = |product: i64, change: i64, seen: i64| json!({ "product_id": product, "qty_change": change, "seen_qty": seen });
+    let body = |lines: Vec<Value>| json!({ "shop_id": t.retail, "reason": "count", "note": "Shelf 1", "lines": lines });
+    let held = async |product: i64| {
+        let path = format!("/products/{product}/stock");
+        let shops = t.ok("GET", &path, &t.owner, Value::Null).await;
+        let mut shops = shops.as_array().unwrap().iter();
+        let here = shops.find(|shop| shop["shop_id"] == t.retail);
+        here.map_or(0, |shop| shop["qty"].as_i64().unwrap())
+    };
+    let path = "/stock-adjustments";
+    for (wrong, code, product) in [
+        (line(cup, -6, 5), "not_enough_stock", cup),
+        (line(cup, 0, 5), "invalid_quantity", cup),
+        (line(ink, 1, 0), "cost_unknown", ink),
+        (line(dozen, 1, 30), "product_repeated", dozen),
+        (line(999, 1, 0), "unknown_reference", 999),
+    ] {
+        let lines = body(vec![line(pen, -3, 30), wrong]);
+        let detail = t.refused("POST", path, &t.owner, lines, code).await;
+        assert_eq!(detail["product_id"], product, "{code}");
+    }
+    t.refused("POST", path, &t.owner, body(vec![]), "invalid_line_count")
+        .await;
+    assert_eq!(held(pen).await, 30);
+
+    // Goods that are found cost as much as the newest ones, unless a line says otherwise.
+    let mut found = line(ink, 2, 0);
+    found["unit_cost_cents"] = json!(50);
+    let lines = body(vec![line(dozen, -1, 30), line(cup, 2, 5), found]);
+    let saved = t.ok("POST", path, &t.owner, lines).await;
+    let expected = json!([{ "product_id": dozen, "on_hand": 1 }, { "product_id": cup, "on_hand": 7 },
+                          { "product_id": ink, "on_hand": 2 }]);
+    assert_eq!(saved["lines"], expected);
+    assert_eq!(
+        (held(pen).await, held(cup).await, held(ink).await),
+        (18, 7, 2)
+    );
+    let worth = |product: i64| {
+        t.number(&format!(
+            "SELECT value_cents FROM stock WHERE product_id = {product} AND qty > 0"
+        ))
+    };
+    assert_eq!((worth(pen), worth(cup), worth(ink)), (7_200, 4_900, 100));
+    let listed = t.ok("GET", path, &t.owner, Value::Null).await;
+    assert_eq!(listed[0]["code"], "INK");
+    assert_eq!(listed[2]["qty_change"], -1);
+    assert_eq!(listed[2]["note"], "Shelf 1");
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
 async fn stock_corrections_say_why() {
     let t = Shops::open().await;
     let pen = t.product("PEN", json!({ "1": 1_000 })).await;

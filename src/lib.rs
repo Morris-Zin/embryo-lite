@@ -46,6 +46,7 @@ mod sent;
 pub mod serve;
 mod short_names;
 pub mod standby;
+mod steps;
 mod stock;
 mod stock_checks;
 mod suppliers;
@@ -471,6 +472,8 @@ fn orders_and_deliveries() -> Router<App> {
         )
         .route("/deliveries/{id}/deliver", post(orders::deliver))
         .route("/deliveries/{id}/cancel", post(orders::cancel_delivery))
+        .route("/sales/{id}/steps", post(steps::mark))
+        .route("/sale-steps/{id}/take-back", post(steps::take_back))
 }
 
 /// Counting goods on the shelf, and what the owner says about differences.
