@@ -2,6 +2,7 @@
  * Every product with its prices and stock, kept on the phone, so that a search answers while
  * the finger is still on the key. The server says what changed since the last time.
  */
+import { Failure } from './api.ts'
 import { loadSearch, newSearch, type Search, type ShortName } from './search.ts'
 import { code } from './text.ts'
 
@@ -28,9 +29,20 @@ export type InShop = { shop_id: number; qty: number; coming: number }
 export type Found = { product: Product; stock: InShop[] }
 
 type Mark = { after: string; as_of: number; person: string; complete: boolean; short_names: ShortName[] }
+/**
+ * The mark as it is stored: how many texts there are, how long they are together, how long the
+ * last one is, and how long all of them were when they held nothing twice.
+ */
+type Kept = Mark & { texts: number; size: number; last: number; whole: number }
 
 /** After this long without the server, prices are too old to be shown. */
 const TOO_OLD = 7 * 86_400
+
+/** Changes are put into the last text until it is this long, so that there are never many. */
+const SHORT = 50_000
+/** As much as the server puts into one answer. */
+const PRODUCTS = 800
+const ROWS = 8_000
 
 /** The goods themselves, apart from where they are kept. */
 export class Goods {
@@ -64,6 +76,24 @@ export class Goods {
       if (!shops) this.#stock.set(product, (shops = new Map()))
       shops.set(shop, [qty, coming])
     }
+  }
+
+  /** All of it as texts to be kept, made one at a time. */
+  *texts(): Generator<string> {
+    let products: Copied[] = []
+    for (const product of this.#products.values()) {
+      if (products.push(product) < PRODUCTS) continue
+      yield text(products, [])
+      products = []
+    }
+    let stock: Row[] = []
+    for (const [product, shops] of this.#stock) {
+      for (const [shop, [qty, coming]] of shops) stock.push([product, shop, qty, coming])
+      if (stock.length < ROWS) continue
+      yield text([], stock)
+      stock = []
+    }
+    if (products.length || stock.length) yield text(products, stock)
   }
 
   /** Has to be done before `find`, and again after `take`. */
@@ -102,42 +132,51 @@ export class Goods {
   }
 }
 
+/** Several of these with a comma between them are a text too. */
+const text = (products: Copied[], stock: Row[]) => JSON.stringify([products, stock])
+
 type Get = <T>(path: string) => Promise<T>
 
 class Copy {
   goods = $state.raw<Goods | null>(null)
   as_of = $state(0)
   busy = $state(false)
+  /** Whether it is known what the phone kept. Nothing is fetched before. */
+  ready = $state(false)
   /** Whether the last attempt to bring it up to date did not work. */
   failed = $state(false)
-  #mark: Mark | null = null
+  /** With what is stored, as long as this tab writes. */
+  #mark: Mark | Kept | null = null
   /** What there is so far, which is not shown before it is complete. */
   #held: Goods | null = null
   #person = ''
   #opened = false
+  /** Whether this browser cannot run the search, so that trying again is of no use. */
+  #helpless = false
   /** Grows when somebody leaves, so that work begun for them stops. */
   #turn = 0
   #next = 0
+  /** Whether somebody asked for the whole list, which then may also come over a slow line. */
+  #wanted = false
+  /** How long to leave the server alone after a copy that got nowhere, and until when. */
+  #pause = 0
+  #again = 0
   /** Whether this tab still writes. What is stored always belongs to the mark beside it. */
   #keeps = true
 
   /** Reads what the phone kept of this person's goods. */
   async open(person: string): Promise<void> {
     if (this.#opened && this.#person === person) return
+    // Work begun for the one before must not go on under this name.
+    if (this.#opened) this.close()
     this.#opened = true
     this.#person = person
     const turn = this.#turn
     try {
-      const mark = await read<Mark | undefined>('marks', (store) => store.get('copy'))
+      const fits = (mark: Mark) => mark.person === form(person) && !tooOld(mark)
+      const { mark, goods } = await load(fits)
       if (turn !== this.#turn || !mark) return
-      if (mark.person !== person || tooOld(mark) || !mark.short_names) return await this.#clear()
-      const goods = new Goods()
-      const [products, stock] = await Promise.all([
-        read<Copied[]>('products', (store) => store.getAll()),
-        read<{ row: Row }[]>('stock', (store) => store.getAll()),
-      ])
-      goods.take({ products, stock: stock.map(({ row }) => row), short_names: mark.short_names })
-      if (turn !== this.#turn) return
+      if (!fits(mark)) return await this.#clear()
       this.#mark = mark
       this.#held = goods
       if (!mark.complete) return
@@ -148,6 +187,8 @@ class Copy {
     } catch {
       // Some browsers keep nothing in private windows, and old ones cannot run the search. The
       // server is asked instead.
+    } finally {
+      if (turn === this.#turn) this.ready = true
     }
   }
 
@@ -156,22 +197,39 @@ class Copy {
     return this.#mark?.complete ?? false
   }
 
+  /** Whether a copy stopped in the middle, so that somebody still waits for it. */
+  get cut(): boolean {
+    return this.failed && !this.goods && !this.#helpless
+  }
+
+  /** Fetches everything because somebody asked for it. */
+  async ask(get: Get): Promise<void> {
+    this.#wanted = true
+    this.#pause = 0
+    await this.update(get, true)
+  }
+
+  /** Goes on with a copy that stopped in the middle, but not over a slow line that nobody chose. */
+  async retry(get: Get, good: boolean): Promise<void> {
+    if (this.cut && (good || this.#wanted) && Date.now() >= this.#again) await this.update(get, true)
+  }
+
   /**
    * Fetches what changed. The first time that is everything, and also after the server was
    * restarted. That is large, so then it only goes on when `whole` allows it.
    */
   async update(get: Get, whole: boolean): Promise<void> {
-    if (this.busy || Date.now() < this.#next) return
+    if (!this.ready || this.busy || Date.now() < this.#next) return
     this.busy = true
     const turn = this.#turn
     /** A new list is built beside the old one, which stays in use until the new one is complete. */
-    let anew: Page[] | null = null
+    let anew: { goods: Goods; after: string; short_names?: ShortName[] } | null = null
     try {
       // Without it the goods are of no use, and they are much larger.
       await loadSearch()
       if (turn !== this.#turn) return
       for (;;) {
-        const after = anew?.at(-1)?.after ?? this.#mark?.after ?? ''
+        const after = anew?.after ?? this.#mark?.after ?? ''
         const page = await get<Page>(`/copy?after=${encodeURIComponent(after)}`)
         if (turn !== this.#turn) return
         if (page.anew && this.started && !whole) {
@@ -179,20 +237,18 @@ class Copy {
           this.goods = null
           this.#held = null
           this.#mark = null
+          this.failed = false
           return
         }
-        if (page.anew && this.goods) anew = []
+        if (page.anew && this.goods) anew = { goods: new Goods(), after: '' }
         if (anew) {
-          anew.push(page)
+          anew.goods.take(page)
+          anew.short_names = page.short_names ?? anew.short_names
+          anew.after = page.after
           if (page.more) continue
-          const all = {
-            ...page,
-            anew: true,
-            products: anew.flatMap(({ products }) => products),
-            stock: anew.flatMap(({ stock }) => stock),
-            short_names: anew.reduce<ShortName[] | undefined>((names, { short_names }) => short_names ?? names, undefined),
-          }
-          await this.#take(all, turn)
+          await this.#keep(anew.goods.texts(), this.#marked({ ...page, short_names: anew.short_names }), null, turn)
+          if (turn !== this.#turn) return
+          this.#held = anew.goods
           break
         }
         await this.#take(page, turn)
@@ -204,10 +260,17 @@ class Copy {
       this.goods = this.#held
       this.as_of = this.#mark?.as_of ?? 0
       this.failed = false
+      this.#wanted = false
       // The server looks for changes at most this often.
       this.#next = Date.now() + 5_000
+      await this.#tidy(turn)
     } catch (error) {
-      if (turn === this.#turn) this.failed = true
+      this.#helpless = error instanceof Failure && error.code === 'old_browser'
+      if (turn === this.#turn) {
+        this.failed = true
+        this.#pause = Math.min(Math.max(this.#pause * 2, 10_000), 160_000)
+        this.#again = Date.now() + this.#pause
+      }
       throw error
     } finally {
       if (turn === this.#turn) this.busy = false
@@ -215,22 +278,38 @@ class Copy {
   }
 
   async #take(page: Page, turn: number): Promise<void> {
-    const before = this.#mark
-    const mark = { after: page.after, as_of: page.as_of, person: this.#person, complete: !page.more, short_names: page.short_names ?? before?.short_names ?? [] }
+    const texts = page.products.length || page.stock.length ? [text(page.products, page.stock)] : []
+    await this.#keep(texts.values(), this.#marked(page), page.anew ? null : this.#mark, turn)
+    if (turn !== this.#turn) return
+    if (page.anew || !this.#held) this.#held = new Goods()
+    this.#held.take(page)
+    this.#pause = 0
+  }
+
+  #marked(page: Page): Mark {
+    return { after: page.after, as_of: page.as_of, person: form(this.#person), complete: !page.more, short_names: page.short_names ?? this.#mark?.short_names ?? [] }
+  }
+
+  /** Goes on to `mark`, and stores what belongs to it if that is still possible. */
+  async #keep(texts: Iterator<string>, mark: Mark, before: Mark | null, turn: number, again = false): Promise<void> {
+    let kept: Kept | null = null
     if (this.#keeps) {
       try {
-        const kept = await save(page, mark, before, () => turn === this.#turn)
-        if (turn !== this.#turn) return
-        this.#keeps = kept
+        kept = await save(texts, mark, before, again, () => turn === this.#turn)
       } catch {
         // The phone is full. What is stored still fits its mark, so it is only older.
-        if (turn !== this.#turn) return
-        this.#keeps = false
       }
     }
-    if (page.anew || !this.#held) this.#held = new Goods()
-    this.#mark = mark
-    this.#held.take(page)
+    if (turn !== this.#turn) return
+    this.#keeps = kept !== null
+    this.#mark = kept ?? mark
+  }
+
+  /** Changes replace nothing in the texts before them. When they are many, all is stored again. */
+  async #tidy(turn: number): Promise<void> {
+    const mark = this.#mark
+    if (!mark || !('texts' in mark) || !this.#held) return
+    if (mark.size - mark.whole > Math.max(mark.whole / 2, SHORT)) await this.#keep(this.#held.texts(), mark, mark, turn, true)
   }
 
   async #clear(): Promise<void> {
@@ -249,7 +328,7 @@ class Copy {
   /** Deletes goods that nobody came back for. */
   async expire(): Promise<void> {
     try {
-      const mark = await read<Mark | undefined>('marks', (store) => store.get('copy'))
+      const { mark } = await load(() => false)
       if (!this.#opened && mark && tooOld(mark)) await this.#clear()
     } catch {
       // Nothing was kept.
@@ -264,8 +343,12 @@ class Copy {
     this.#mark = null
     this.#held = null
     this.#next = 0
+    this.#wanted = false
+    this.#pause = 0
+    this.#again = 0
     this.#keeps = true
     this.goods = null
+    this.ready = false
     this.busy = false
     this.failed = false
   }
@@ -278,6 +361,13 @@ class Copy {
 
 const tooOld = (mark: Mark) => Date.now() / 1000 - mark.as_of > TOO_OLD
 
+/**
+ * Names whose goods these are, and how they are stored. An app that stores them differently, or
+ * did so before, takes them for somebody else's and deletes them.
+ */
+const form = (person: string) => `texts ${person}`
+
+/** The texts are in `products`, by number. `stock` is only used by the app as it was before. */
 const STORES = ['products', 'stock', 'marks'] as const
 type StoreName = (typeof STORES)[number]
 let opening: Promise<IDBDatabase> | null = null
@@ -295,12 +385,33 @@ function database(): Promise<IDBDatabase> {
   return opening
 }
 
-async function read<T>(name: StoreName, ask: (store: IDBObjectStore) => IDBRequest): Promise<T> {
-  const store = (await database()).transaction(name).objectStore(name)
+/**
+ * Reads the mark, and the goods if it `fits`, as they were at one moment. One text at a time, so
+ * that a finger never waits for long.
+ */
+async function load(fits: (mark: Mark) => boolean): Promise<{ mark?: Kept; goods: Goods }> {
+  const all = (await database()).transaction(STORES)
   return new Promise((resolve, reject) => {
-    const request = ask(store)
-    request.onsuccess = () => resolve(request.result as T)
-    request.onerror = () => reject(request.error)
+    let mark: Kept | undefined
+    const goods = new Goods()
+    all.oncomplete = () => resolve({ mark, goods })
+    all.onabort = () => reject(all.error)
+    const next = (at: number) => {
+      if (at === mark!.texts) return
+      const asked = all.objectStore('products').get(at)
+      asked.onsuccess = () => {
+        // The phone fetches the next one while this one is unpacked.
+        next(at + 1)
+        for (const [products, stock] of JSON.parse(`[${asked.result}]`)) goods.take({ products, stock })
+      }
+    }
+    const asked = all.objectStore('marks').get('copy')
+    asked.onsuccess = () => {
+      mark = asked.result
+      if (!mark || !fits(mark)) return
+      goods.take({ products: [], stock: [], short_names: mark.short_names })
+      next(0)
+    }
   })
 }
 
@@ -314,29 +425,46 @@ async function write(work: (store: (name: StoreName) => IDBObjectStore) => void)
 }
 
 /**
- * Stores a page together with its mark, or nothing. `false` if another tab has written meanwhile:
- * changes only fit what they are changes of.
+ * Stores texts together with their mark, or nothing. They are added to what is there, or take its
+ * place if there is nothing `before` them or it is stored `again`. `null` if another tab has
+ * written meanwhile: changes only fit what they are changes of.
  */
-async function save(page: Page, mark: Mark, before: Mark | null, wanted: () => boolean): Promise<boolean> {
+async function save(texts: Iterator<string>, mark: Mark, before: Mark | null, again: boolean, wanted: () => boolean): Promise<Kept | null> {
   const all = (await database()).transaction(STORES, 'readwrite')
   return new Promise((resolve, reject) => {
-    let fits = true
-    all.oncomplete = () => resolve(fits)
+    let kept: Kept | null = null
+    all.oncomplete = () => resolve(kept)
     all.onabort = () => reject(all.error)
-    const marks = all.objectStore('marks')
+    const [products, marks] = [all.objectStore('products'), all.objectStore('marks')]
     const asked = marks.get('copy')
     asked.onsuccess = () => {
-      const stored = asked.result as Mark | undefined
-      fits = wanted() && (page.anew || (stored?.person === mark.person && stored.after === before?.after))
-      if (!fits) return
-      const [products, stock] = [all.objectStore('products'), all.objectStore('stock')]
-      if (page.anew) {
-        products.clear()
-        stock.clear()
+      const stored = asked.result as Kept | undefined
+      if (!wanted() || (before && (stored?.person !== before.person || stored.after !== before.after))) return
+      const clean = !stored || !before || again
+      if (clean) for (const name of STORES) all.objectStore(name).clear()
+      const now: Kept = clean ? { ...mark, texts: 0, size: 0, last: 0, whole: 0 } : { ...stored, ...mark }
+      const put = (text: string) => {
+        now.size += text.length - now.last
+        now.last = text.length
+        // The next one is made when this one is stored, so that a finger never waits for long.
+        products.put(text, now.texts - 1).onsuccess = next
       }
-      for (const product of page.products) products.put(product, product.id)
-      for (const row of page.stock) stock.put({ row }, `${row[0]}-${row[1]}`)
-      marks.put(mark, 'copy')
+      const next = () => {
+        const { value, done } = texts.next()
+        if (done) {
+          if (mark.complete) now.whole ||= now.size
+          marks.put(now, 'copy')
+        } else if (now.last && now.last + value.length < SHORT) {
+          const last = products.get(now.texts - 1)
+          last.onsuccess = () => put(`${last.result},${value}`)
+        } else {
+          now.texts++
+          now.last = 0
+          put(value)
+        }
+      }
+      kept = now
+      next()
     }
   })
 }
