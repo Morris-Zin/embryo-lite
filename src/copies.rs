@@ -415,14 +415,19 @@ impl Held {
     }
 
     /// The number in `after`, if it means the same here and was given to somebody with this sight.
-    fn known(&self, after: &str, sight: &str) -> Option<u64> {
+    /// While a new copy is still being fetched, a second one says how far the changes went when
+    /// it was begun.
+    fn known(&self, after: &str, sight: &str) -> Option<(u64, u64)> {
         let (start, rest) = after.split_once('-')?;
-        let number = rest.strip_prefix(sight)?.strip_prefix('-')?.parse().ok()?;
+        let numbers = rest.strip_prefix(sight)?.strip_prefix('-')?;
+        let (number, begun) = numbers.split_once('-').unwrap_or((numbers, numbers));
+        let (number, begun) = (number.parse().ok()?, begun.parse().ok()?);
         let last = match start == self.start {
             true => self.last,
             false => self.earlier.iter().find(|(earlier, _)| earlier == start)?.1,
         };
-        (1..=last).contains(&number).then_some(number)
+        let given = 1..=last;
+        (given.contains(&number) && given.contains(&begun)).then_some((number, begun))
     }
 
     /// What changed after the number in `after`, for all shops or `only` one.
@@ -430,7 +435,7 @@ impl Held {
         // Somebody who may see less than before, or other shops, starts again.
         let sight = only.map_or_else(|| "all".to_owned(), |shop| shop.to_string());
         let known = self.known(after, &sight);
-        let from = known.unwrap_or(0);
+        let (from, begun) = known.unwrap_or((0, self.last));
         let products = self.products.iter().enumerate();
         let stock = self.stock.iter().enumerate();
         let mut found: Vec<(u64, bool, usize)> = products
@@ -441,7 +446,7 @@ impl Held {
                     .filter(|(_, stock)| stock.change > from)
                     .filter(|(_, stock)| only.is_none_or(|shop| shop == stock.shop))
                     // A new copy already takes a missing quantity for zero.
-                    .filter(|(_, stock)| known.is_some() || stock.holds() != (0, 0))
+                    .filter(|(_, stock)| stock.change > begun || stock.holds() != (0, 0))
                     .map(|(at, stock)| (stock.change, false, at)),
             )
             .collect();
@@ -460,8 +465,12 @@ impl Held {
             true => found.last().map_or(from, |(change, ..)| *change),
             false => self.last,
         };
+        let mut after = format!("{}-{sight}-{reached}", self.start);
+        if begun > reached {
+            after += &format!("-{begun}");
+        }
         let mut answer = Answer {
-            after: format!("{}-{sight}-{reached}", self.start),
+            after,
             more,
             anew: known.is_none(),
             as_of: self.as_of,
@@ -781,5 +790,38 @@ mod tests {
         // The part about the shops somebody sees counts for older numbers too.
         assert!(new.answer(&before, Some(1)).anew);
         assert!(new.answer(&before.replace("all", "1"), None).anew);
+    }
+
+    /// A new copy takes several answers, and what ran out before it was begun is in none of them.
+    #[test]
+    fn a_new_copy_is_not_told_what_there_is_none_of() {
+        let mut held = held();
+        let mut rows: BTreeMap<_, _> = (0..20_000).map(|id| ((id, 1), id % 2)).collect();
+        let take = |held: &mut Held, rows: &BTreeMap<_, _>| {
+            held.take(News {
+                short_names: Vec::new(),
+                marks: Marks::default(),
+                products: None,
+                stock: stock(rows),
+                shops: vec![],
+            });
+        };
+        take(&mut held, &rows);
+        let first = held.answer("", None);
+        assert!(first.more);
+        // One that was sent already sells out, and so does one that was not.
+        rows.extend([((1, 1), 0), ((19_999, 1), 0)]);
+        take(&mut held, &rows);
+        let second = held.answer(&first.after, None);
+        assert!(!second.more);
+        assert_eq!(first.stock.len() + second.stock.len(), 10_001);
+        let none: Vec<_> = second.stock.iter().filter(|row| row[2] == 0).collect();
+        assert_eq!(none, [&[1, 1, 0, 0], &[19_999, 1, 0, 0]]);
+        // From now on it hears of everything.
+        rows.insert((3, 1), 0);
+        take(&mut held, &rows);
+        let third = held.answer(&second.after, None);
+        assert!(!third.anew);
+        assert_eq!(third.stock, [[3, 1, 0, 0]]);
     }
 }
