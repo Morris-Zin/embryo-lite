@@ -67,6 +67,28 @@ impl<'a> Stock<'a> {
     ) -> ApiResult<Self> {
         let products: Vec<i64> = products.into_iter().collect();
         lock::stock(db, products.iter().copied())?;
+        Self::read(db, user, date, shops, products)
+    }
+
+    /// Takes no lock for each product, because PostgreSQL only has room for some thousand. The
+    /// caller holds `lock::change_links`, and everyone who moves stock waits for that first.
+    pub fn while_nobody_sells(
+        db: &'a Connection,
+        user: i64,
+        date: &'a str,
+        shops: &[i64],
+        products: Vec<i64>,
+    ) -> ApiResult<Self> {
+        Self::read(db, user, date, shops, products)
+    }
+
+    fn read(
+        db: &'a Connection,
+        user: i64,
+        date: &'a str,
+        shops: &[i64],
+        products: Vec<i64>,
+    ) -> ApiResult<Self> {
         let mut stock = Self {
             db,
             user,

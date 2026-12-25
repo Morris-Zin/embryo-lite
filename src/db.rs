@@ -1158,7 +1158,8 @@ pub mod lock {
         db.later("SELECT pg_advisory_xact_lock_shared($1)", [LINKS])
     }
 
-    /// Waits until no voucher is being saved, and lets none start.
+    /// Waits until no voucher is being saved, and lets none start. `Stock::while_nobody_sells`
+    /// rests on every change of stock taking `keep_links` first.
     pub fn change_links(db: &Connection) -> Result<()> {
         exclusive(db, LINKS)
     }

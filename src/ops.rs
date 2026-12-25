@@ -117,7 +117,7 @@ fn import_rows(
     match kind {
         "products" => {
             let mut links = Vec::new();
-            let count = each(bytes, |row: ProductRow| {
+            let count = each(db, bytes, |row: ProductRow| {
                 add_product(db, &owner, row, &mut links)
             })?;
             // The piece may come after its packing code in the file.
@@ -126,8 +126,12 @@ fn import_rows(
             }
             Ok(count)
         }
-        "customers" => each(bytes, |row: PartyRow| add_party(db, Kind::Customers, &row)),
-        "suppliers" => each(bytes, |row: PartyRow| add_party(db, Kind::Suppliers, &row)),
+        "customers" => each(db, bytes, |row: PartyRow| {
+            add_party(db, Kind::Customers, &row)
+        }),
+        "suppliers" => each(db, bytes, |row: PartyRow| {
+            add_party(db, Kind::Suppliers, &row)
+        }),
         "stock" => {
             let code = shop.ok_or("name the shop: import stock <shop code> <file>")?;
             let shop: i64 = db
@@ -137,13 +141,20 @@ fn import_rows(
                     |row| row.get(0),
                 )
                 .map_err(|_| format!("there is no shop with code {code}"))?;
-            each(bytes, |row: StockRow| add_stock(db, &owner, shop, &row))
+            each(db, bytes, |row: StockRow| add_stock(db, &owner, shop, &row))
         }
         _ => Err(format!("cannot import \"{kind}\"")),
     }
 }
 
+/// PostgreSQL plans a question by how much there is, and keeps the plan. In a new database it
+/// would go on reading whole tables for each row, so it looks again when they have grown.
+const LOOK_AGAIN_AT: [usize; 3] = [500, 5_000, 50_000];
+const GROWING: &str = "products, prices, price_changes, customers, suppliers, stock, stock_moves,
+    known_costs";
+
 fn each<T: serde::de::DeserializeOwned>(
+    db: &Connection,
     bytes: &[u8],
     mut add: impl FnMut(T) -> Result<(), String>,
 ) -> Result<usize, String> {
@@ -158,6 +169,10 @@ fn each<T: serde::de::DeserializeOwned>(
             .and_then(&mut add)
             .map_err(|message| format!("record {}: {message}", index + 1))?;
         count += 1;
+        if LOOK_AGAIN_AT.contains(&count) {
+            db.execute(&format!("ANALYZE {GROWING}"), ())
+                .map_err(|error| error.to_string())?;
+        }
     }
     Ok(count)
 }
@@ -251,7 +266,8 @@ fn add_stock(db: &Connection, owner: &Session, shop: i64, row: &StockRow) -> Res
             return Err(ApiError::invalid("enter_stock_in_pieces"));
         }
         let date = clock::text(clock::today());
-        let mut stock = Stock::lock(db, owner.user_id, &date, &[shop], [product])?;
+        let mut stock =
+            Stock::while_nobody_sells(db, owner.user_id, &date, &[shop], vec![product])?;
         if stock.on_hand(shop, product) > 0 {
             return Err(ApiError::conflict("already_has_stock"));
         }
