@@ -466,3 +466,67 @@ it('saves no order in the shop that somebody changes to while its photo is sent'
   expect(await saving).toBe('left')
   expect(calls.some((call) => call.startsWith('POST /orders'))).toBe(false)
 })
+
+it('goes on with a copy by itself only over a good line or when somebody asked for it', async () => {
+  let time = Date.now()
+  vi.spyOn(Date, 'now').mockImplementation(() => time)
+  const { copy } = await tab()
+  await copy.open('x')
+  const broken = () => from(page('1', [1], { anew: true, more: true }), new Error('gone')).get
+  await copy.update(broken(), true).catch(() => {})
+  time += 15_000
+  const slow = from(page('2', [2]))
+  await copy.retry(slow.get, false)
+  expect([copy.cut, slow.asked]).toEqual([true, []])
+  await copy.ask(from(new Error('gone')).get).catch(() => {})
+  await copy.retry(slow.get, false)
+  expect(slow.asked).toEqual([])
+  time += 15_000
+  await copy.retry(slow.get, false)
+  expect([copy.goods?.size, slow.asked]).toEqual([2, ['1']])
+  vi.restoreAllMocks()
+})
+
+it('leaves a server alone for longer each time that it cannot be reached', async () => {
+  let time = Date.now()
+  vi.spyOn(Date, 'now').mockImplementation(() => time)
+  const { copy } = await tab()
+  await copy.open('x')
+  const tries: number[] = []
+  const get = () => (tries.push(time), Promise.reject(new Error('gone')))
+  await copy.update(get, true).catch(() => {})
+  for (const end = time + 15 * 60_000; time < end; time += 15_000) await copy.retry(get, true).catch(() => {})
+  const waits = tries.slice(1).map((at, before) => (at - tries[before]!) / 1000)
+  expect(waits).toEqual([15, 30, 45, 90, 165, 165, 165, 165])
+  vi.restoreAllMocks()
+})
+
+it("never shows or stores one person's goods under the name of the next", async () => {
+  const fill = async () => {
+    const { copy } = await tab()
+    await copy.open('x all')
+    await copy.update(from(page('all', [1, 2, 3], { anew: true })).get, true)
+  }
+  // The rights change while the phone still reads.
+  await fill()
+  const { copy } = await tab()
+  await Promise.all([copy.open('x all'), copy.open('x own')])
+  expect([copy.goods, copy.started, copy.ready]).toEqual([null, false, true])
+  // The rights change while an answer is on its way, which comes sooner or later.
+  for (let wait = 0; wait < 7; wait++) {
+    await fill()
+    const { copy } = await tab()
+    await copy.open('x all')
+    let done!: (page: unknown) => void
+    const going = copy.update((() => new Promise((answer) => (done = answer))) as never, true)
+    await settle()
+    const next = copy.open('x own')
+    for (let turn = 0; turn < wait; turn++) await new Promise((go) => setTimeout(go))
+    done(page('more', [3]))
+    await Promise.all([next, going])
+    expect([copy.goods, copy.started]).toEqual([null, false])
+    const later = await tab()
+    await later.copy.open('x own')
+    expect(later.copy.goods).toBeNull()
+  }
+})

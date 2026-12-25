@@ -35,7 +35,7 @@
       void copy.open(person).then(fetchGoods)
     }, 300)
     const stop = whileSeen(() => void session.refresh().catch(() => {}), 5 * 60_000)
-    const stopCopy = whileSeen(() => copy.cut && update(), 15_000)
+    const stopCopy = whileSeen(() => void copy.retry(get, goodLine()).catch(() => {}), 15_000)
     return () => {
       clearTimeout(timer)
       stop()
@@ -43,7 +43,8 @@
     }
   })
 
-  const update = () => void copy.update((path) => session.get(path), goodLine()).catch(() => {})
+  const get = <T,>(path: string) => session.get<T>(path)
+  const update = () => void copy.update(get, goodLine()).catch(() => {})
 
   /** The whole list is large, so it waits for good internet or for somebody to ask for it. */
   function fetchGoods(): void {

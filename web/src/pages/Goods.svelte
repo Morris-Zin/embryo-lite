@@ -31,7 +31,7 @@
   const found = $derived(kept ?? (typed && asked ? asked.found : null))
   const waiting = $derived(!kept && typed !== '' && asked?.query !== typed && !told)
 
-  const update = (whole: boolean) => copy.update((path) => session.get(path), whole)
+  const get = <T,>(path: string) => session.get<T>(path)
 
   // Without the whole list on the phone, the server searches.
   $effect(() => {
@@ -55,7 +55,7 @@
   })
 
   onMount(() => {
-    const fresh = () => void (copy.started && update(goodLine()).catch(() => {}))
+    const fresh = () => void (copy.started && copy.update(get, goodLine()).catch(() => {}))
     fresh()
     return whileSeen(fresh, 15_000)
   })
@@ -63,7 +63,7 @@
   async function fetchAll(): Promise<void> {
     told = ''
     try {
-      await update(true)
+      await copy.ask(get)
     } catch (error) {
       told = problem(error)
     }

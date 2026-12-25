@@ -156,12 +156,19 @@ class Copy {
   /** Grows when somebody leaves, so that work begun for them stops. */
   #turn = 0
   #next = 0
+  /** Whether somebody asked for the whole list, which then may also come over a slow line. */
+  #wanted = false
+  /** How long to leave the server alone after a copy that got nowhere, and until when. */
+  #pause = 0
+  #again = 0
   /** Whether this tab still writes. What is stored always belongs to the mark beside it. */
   #keeps = true
 
   /** Reads what the phone kept of this person's goods. */
   async open(person: string): Promise<void> {
     if (this.#opened && this.#person === person) return
+    // Work begun for the one before must not go on under this name.
+    if (this.#opened) this.close()
     this.#opened = true
     this.#person = person
     const turn = this.#turn
@@ -193,6 +200,18 @@ class Copy {
   /** Whether a copy stopped in the middle, so that somebody still waits for it. */
   get cut(): boolean {
     return this.failed && !this.goods && !this.#helpless
+  }
+
+  /** Fetches everything because somebody asked for it. */
+  async ask(get: Get): Promise<void> {
+    this.#wanted = true
+    this.#pause = 0
+    await this.update(get, true)
+  }
+
+  /** Goes on with a copy that stopped in the middle, but not over a slow line that nobody chose. */
+  async retry(get: Get, good: boolean): Promise<void> {
+    if (this.cut && (good || this.#wanted) && Date.now() >= this.#again) await this.update(get, true)
   }
 
   /**
@@ -241,12 +260,17 @@ class Copy {
       this.goods = this.#held
       this.as_of = this.#mark?.as_of ?? 0
       this.failed = false
+      this.#wanted = false
       // The server looks for changes at most this often.
       this.#next = Date.now() + 5_000
       await this.#tidy(turn)
     } catch (error) {
       this.#helpless = error instanceof Failure && error.code === 'old_browser'
-      if (turn === this.#turn) this.failed = true
+      if (turn === this.#turn) {
+        this.failed = true
+        this.#pause = Math.min(Math.max(this.#pause * 2, 10_000), 160_000)
+        this.#again = Date.now() + this.#pause
+      }
       throw error
     } finally {
       if (turn === this.#turn) this.busy = false
@@ -259,6 +283,7 @@ class Copy {
     if (turn !== this.#turn) return
     if (page.anew || !this.#held) this.#held = new Goods()
     this.#held.take(page)
+    this.#pause = 0
   }
 
   #marked(page: Page): Mark {
@@ -318,6 +343,9 @@ class Copy {
     this.#mark = null
     this.#held = null
     this.#next = 0
+    this.#wanted = false
+    this.#pause = 0
+    this.#again = 0
     this.#keeps = true
     this.goods = null
     this.ready = false
