@@ -8,7 +8,8 @@
 //! A server that stops leaves what it holds in a file, and the next one goes on from there. So
 //! a restart does not make every computer fetch everything again over a slow line. The next one
 //! compares that with the database too, so the file may be old, or from before a backup was
-//! restored. It must only be true to the numbers in it: see `Held::earlier`.
+//! restored. It must only be true to the numbers in it: see `Held::earlier`. Once a week a restart
+//! brings everything anew all the same.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -47,6 +48,9 @@ const PAGE: usize = 8000;
 const PRODUCT: usize = 10;
 /// How many starts before this one are remembered, for phones that are seldom used.
 const EARLIER: usize = 100;
+/// The first restart after this long, in seconds, makes every computer fetch everything again. So
+/// whatever went wrong in one of their copies does not stay there for ever.
+const RENEWED: i64 = 7 * 86_400;
 /// Another one here makes every computer fetch everything again after an update. A product that
 /// is shown differently is noticed without that.
 const FORM: &str = "1";
@@ -65,6 +69,9 @@ struct Held {
     /// numbers mean the same here up to there. Whatever one of them gave out after it wrote its
     /// file is unknown here.
     earlier: Vec<(String, u64)>,
+    /// When the first of them began. Zero in a file from before this was written down.
+    #[serde(default)]
+    since: i64,
     last: u64,
     products: Vec<Product>,
     stock: Vec<Stock>,
@@ -156,6 +163,7 @@ impl Copies {
     pub fn new() -> Result<Self, getrandom::Error> {
         Ok(Self(Mutex::new(Held {
             start: new_name()?,
+            since: clock::now(),
             ..Held::default()
         })))
     }
@@ -378,6 +386,13 @@ impl Held {
 
     /// Before the first answer. The database is still to be read and compared with it.
     fn go_on_from(&mut self, mut before: Self) {
+        if before.since == 0 {
+            before.since = self.since;
+        }
+        // A clock that was wrong when it began is no reason to go on for longer.
+        if !(0..RENEWED).contains(&(self.since - before.since)) {
+            return;
+        }
         before.earlier.push((before.start, before.last));
         let old = before.earlier.len().saturating_sub(EARLIER);
         before.earlier.drain(..old);
@@ -797,6 +812,54 @@ mod tests {
         // The part about the shops somebody sees counts for older numbers too.
         assert!(new.answer(&before, Some(1)).anew);
         assert!(new.answer(&before.replace("all", "1"), None).anew);
+    }
+
+    /// Nobody here can see a mistake in the copy of a computer, so none may last for ever.
+    #[test]
+    fn a_week_of_restarts_ends_with_a_new_copy() {
+        let rows = BTreeMap::from([((1, 1), 5)]);
+        let news = || News {
+            short_names: Vec::new(),
+            marks: Marks::default(),
+            products: None,
+            stock: stock(&rows),
+            shops: vec![],
+        };
+        let day = 86_400;
+        let mut server = held();
+        let began = server.since;
+        let mut computer = Computer::default();
+        server.take(news());
+        computer.holds(&server);
+        // As if the copy had gone wrong there.
+        computer.stock.insert((1, 1), 4);
+        for restarted in [1, 3, 6, 8, 9] {
+            let before = Held::unpack(&server.pack().unwrap()).unwrap();
+            server = held();
+            server.since = began + restarted * day;
+            server.go_on_from(before);
+            server.take(news());
+            let anew = server.answer(&computer.after, None).anew;
+            assert_eq!(anew, restarted == 8, "day {restarted}");
+            let right = computer.holds(&server).1 == rows;
+            assert_eq!(right, restarted >= 8, "day {restarted}");
+        }
+        // A file that was written before this was known, and one from the future.
+        let file = serde_json::to_string(&server).unwrap();
+        let since = format!(r#""since":{},"#, server.since);
+        assert!(file.contains(&since));
+        let mut next = held();
+        // As when the server has begun a while before it reads the file.
+        next.since -= 5;
+        let before: Held = serde_json::from_str(&file.replace(&since, "")).unwrap();
+        next.go_on_from(before);
+        assert!(!next.answer(&computer.after, None).anew);
+        // It counts from this start on.
+        assert!(next.since > 0);
+        let mut next = held();
+        next.since = began;
+        next.go_on_from(server);
+        assert!(next.answer(&computer.after, None).anew);
     }
 
     /// A server that still answers after it wrote its file could leave out what has just changed,
