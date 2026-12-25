@@ -19,22 +19,146 @@ const MOST_LETTERS: usize = 200;
 const MOST_WORDS: usize = 12;
 /// The words that a short name can stand for.
 const MOST_MEANT: usize = 6;
+/// With more wrong letters, a Burmese word is another one.
+const WORST_FIT: i32 = 600;
 /// Bits in the number that `near` counts with.
 const LONGEST: usize = 64;
-/// So few goods are searched before another core has begun.
-const ONE_CORE: usize = 4000;
 
-/// One product's name, brand and code, prepared for searching.
+/// One product. `text` is what `text::search_text` makes of the name, the code and the brand.
+pub struct Goods<'a> {
+    pub code: &'a str,
+    pub name: &'a str,
+    pub brand: &'a str,
+    pub text: &'a str,
+}
+
+/// All goods, prepared for searching. Many names share their words, so each word is kept once,
+/// with the goods that have it, and compared once.
 #[derive(Default)]
-pub struct Goods {
-    /// Letters from U+1000 to U+109F as one byte each, without spaces.
-    burmese: Box<[u8]>,
-    /// What the code begins with, because people use that as the maker's short name. Then the
-    /// first letters of the English words, and then these words. A space stands between them.
-    english: Box<str>,
-    numbers: Box<[u32]>,
-    grade: Option<u32>,
-    code: Box<str>,
+pub struct Shelf {
+    /// See `Goods`.
+    texts: Texts,
+    /// The same, to see quickly what a text cannot contain.
+    traces: Vec<Traces>,
+    codes: Texts,
+    grades: Vec<Option<u8>>,
+    /// Points that goods lose for a long name and for each number in it.
+    long: Vec<i32>,
+    /// Whether the name has a number that is not its grade.
+    numbered: Vec<bool>,
+    numbers: Having<u32>,
+    english: Having<Box<str>>,
+    /// The letters that each English word has, as `letters_in` gives them.
+    letters: Vec<u32>,
+    /// What the code begins with, because people use that as the maker's short name.
+    makers: Having<Box<str>>,
+    /// The first letters of the English words in a name.
+    initials: Having<Box<str>>,
+    /// Whole names in Burmese.
+    burmese: Having<Name>,
+    /// Their letters, one name after another.
+    names: Vec<u8>,
+}
+
+/// The Burmese part of a name: letters from U+1000 to U+109F as one byte each, without spaces.
+struct Name {
+    end: usize,
+    /// How many letters it begins with that the name before it has too.
+    shared: usize,
+    /// The letters it has, as `has_letter` gives them.
+    has: u64,
+}
+
+/// Texts one after another, with the place where each one ends.
+#[derive(Default)]
+struct Texts {
+    all: String,
+    ends: Vec<usize>,
+}
+
+impl Texts {
+    fn push(&mut self, text: &str) {
+        self.all.push_str(text);
+        self.ends.push(self.all.len());
+    }
+
+    fn get(&self, at: usize) -> &str {
+        let start = at.checked_sub(1).map_or(0, |before| self.ends[before]);
+        &self.all[start..self.ends[at]]
+    }
+}
+
+/// Different things that names have, in order, and which goods have each.
+struct Having<T> {
+    things: Vec<T>,
+    /// The goods that have the first one, those that have the second, and so on.
+    goods: Vec<u32>,
+    ends: Vec<usize>,
+}
+
+impl<T> Default for Having<T> {
+    fn default() -> Self {
+        Self {
+            things: Vec::new(),
+            goods: Vec::new(),
+            ends: Vec::new(),
+        }
+    }
+}
+
+impl<T> Having<T> {
+    fn goods(&self, place: usize) -> impl Iterator<Item = usize> {
+        let start = place.checked_sub(1).map_or(0, |before| self.ends[before]);
+        let goods = &self.goods[start..self.ends[place]];
+        goods.iter().map(|goods| *goods as usize)
+    }
+}
+
+impl<T: Ord> Having<T> {
+    fn new(mut pairs: Vec<(T, u32)>) -> Self {
+        pairs.sort_unstable();
+        pairs.dedup();
+        let mut having = Self::default();
+        for (thing, goods) in pairs {
+            if having.things.last() == Some(&thing) {
+                having.ends.pop();
+            } else {
+                having.things.push(thing);
+            }
+            having.goods.push(goods);
+            having.ends.push(having.goods.len());
+        }
+        having
+    }
+
+    fn with(&self, thing: &T) -> impl Iterator<Item = usize> {
+        let place = self.things.binary_search(thing).ok();
+        place.into_iter().flat_map(|place| self.goods(place))
+    }
+}
+
+/// Which letters a text has, and which stand side by side. Several can share a bit, so this only
+/// ever tells that a text does not contain another one. That settles nearly all of them.
+#[derive(Clone, Copy, Default)]
+struct Traces {
+    single: u64,
+    pairs: u128,
+}
+
+impl Traces {
+    fn add(&mut self, text: &str) {
+        let mut before = None;
+        for c in text.chars().map(u32::from) {
+            self.single |= 1 << (c % 64);
+            if let Some(before) = before.replace(c) {
+                self.pairs |= 1 << (before.wrapping_mul(37).wrapping_add(c) % 128);
+            }
+        }
+    }
+
+    fn can_contain(&self, other: &Self) -> bool {
+        self.single & other.single == other.single && self.pairs & other.pairs == other.pairs
+    }
 }
 
 #[derive(PartialEq)]
@@ -63,223 +187,343 @@ struct Burmese {
     long: usize,
     /// For each letter, the places where the word has it.
     places: Box<[u64; 256]>,
+    /// The same for the letters it has, each as `has_letter` gives it.
+    own: Vec<(u64, u64)>,
     /// The number that it stands for, if it names a volume.
     volume: Option<u32>,
 }
 
-impl Goods {
-    pub fn new(code: &str, name: &str, brand: &str) -> Self {
-        let code = code.to_lowercase();
+/// What goods have, each with the place of the goods, until it is sorted.
+#[derive(Default)]
+struct Parts {
+    numbers: Vec<(u32, u32)>,
+    english: Vec<(Box<str>, u32)>,
+    makers: Vec<(Box<str>, u32)>,
+    initials: Vec<(Box<str>, u32)>,
+    burmese: Vec<(Box<[u8]>, u32)>,
+}
+
+impl Shelf {
+    pub fn new<'a>(goods: impl IntoIterator<Item = Goods<'a>>) -> Self {
+        let mut shelf = Self::default();
+        let mut parts = Parts::default();
+        for goods in goods {
+            shelf.add(&goods, &mut parts);
+        }
+        shelf.numbers = Having::new(parts.numbers);
+        shelf.makers = Having::new(parts.makers);
+        shelf.initials = Having::new(parts.initials);
+        shelf.english = Having::new(parts.english);
+        shelf.letters = (shelf.english.things.iter())
+            .map(|word| letters_in(word))
+            .collect();
+        shelf.keep_names(Having::new(parts.burmese));
+        shelf
+    }
+
+    fn add(&mut self, goods: &Goods, parts: &mut Parts) {
+        let at = self.grades.len() as u32;
+        let mut traces = Traces::default();
+        traces.add(goods.text);
+        self.traces.push(traces);
+        self.texts.push(goods.text);
+        let code = goods.code.to_lowercase();
+        self.codes.push(&code);
         let maker: String = code.chars().take_while(char::is_ascii_alphabetic).collect();
-        let (mut initials, mut english) = (String::new(), String::new());
-        let (mut burmese, mut numbers, mut grade) = (Vec::new(), Vec::new(), None);
-        for (at, piece) in pieces(name).into_iter().chain(pieces(brand)).enumerate() {
+        let (mut initials, mut burmese) = (String::new(), Vec::new());
+        let (mut numbers, mut grade) = (0, None);
+        // A space stands between the maker, the initials and the words.
+        let mut english = maker.len() + 1;
+        for (place, piece) in pieces(goods.name)
+            .into_iter()
+            .chain(pieces(goods.brand))
+            .enumerate()
+        {
             match piece {
-                Piece::Number(number) if at == 0 && number <= HIGHEST_GRADE => grade = Some(number),
-                Piece::Number(number) => numbers.push(number),
-                Piece::English(word) if at == 0 && word == "kg" => grade = Some(0),
+                Piece::Number(number) if place == 0 && number <= HIGHEST_GRADE => {
+                    grade = u8::try_from(number).ok();
+                }
+                Piece::Number(number) => {
+                    numbers += 1;
+                    parts.numbers.push((number, at));
+                }
+                Piece::English(word) if place == 0 && word == "kg" => grade = Some(0),
                 Piece::English(word) => {
-                    initials.extend(word.chars().next());
-                    english.push(' ');
-                    english.push_str(&word);
+                    let first = word.chars().next();
+                    english += word.len() + 1 + first.map_or(0, char::len_utf8);
+                    initials.extend(first);
+                    parts.english.push((word.into(), at));
                 }
                 Piece::Burmese(word) => burmese.extend(word),
             }
         }
-        Self {
-            burmese: burmese.into(),
-            english: format!("{maker} {initials}{english}").into(),
-            numbers: numbers.into(),
-            grade,
-            code: code.into(),
+        (self.long).push(small(burmese.len() + english).min(100) + 10 * small(numbers));
+        self.numbered.push(numbers > 0);
+        self.grades.push(grade);
+        if maker.len() > 1 {
+            parts.makers.push((maker.into(), at));
+        }
+        if !initials.is_empty() {
+            parts.initials.push((initials.into(), at));
+        }
+        if !burmese.is_empty() {
+            parts.burmese.push((burmese.into(), at));
         }
     }
 
-    /// A short name counts like the words it stands for, on average.
-    fn earns(&self, asked: &Asked) -> i32 {
-        let points = self.points(&asked.word);
+    fn keep_names(&mut self, names: Having<Box<[u8]>>) {
+        let mut before: &[u8] = &[];
+        for name in &names.things {
+            self.names.extend(name);
+            let same = |(own, other): &(&u8, &u8)| own == other;
+            self.burmese.things.push(Name {
+                end: self.names.len(),
+                shared: name.iter().zip(before).take_while(same).count(),
+                has: name.iter().fold(0, |has, own| has | has_letter(*own)),
+            });
+            before = name;
+        }
+        (self.burmese.goods, self.burmese.ends) = (names.goods, names.ends);
+    }
+
+    pub fn len(&self) -> usize {
+        self.grades.len()
+    }
+
+    /// What each product earns for a word. A short name counts like the words it stands for, on
+    /// average.
+    fn earned(&self, asked: &Asked) -> Vec<i32> {
+        let mut points = self.points(&asked.word);
         if asked.meaning.is_empty() {
             return points;
         }
-        let meant: i32 = asked.meaning.iter().map(|word| self.points(word)).sum();
-        points.max(meant / small(asked.meaning.len()))
-    }
-
-    fn points(&self, word: &Word) -> i32 {
-        match word {
-            Word::Grade(wanted) => match self.grade {
-                Some(own) if own == *wanted => FULL,
-                Some(_) => -2 * FULL,
-                None if self.numbers.contains(wanted) => 700,
-                None => 0,
-            },
-            Word::Number(wanted) => self.number(*wanted),
-            Word::English(word) => self.english(word),
-            Word::Burmese(word) => {
-                let volume = word.volume.map_or(0, |volume| self.number(volume));
-                near(word, &self.burmese).max(volume)
+        let mut meant = vec![0; self.len()];
+        for word in &asked.meaning {
+            for (sum, points) in meant.iter_mut().zip(self.points(word)) {
+                *sum += points;
             }
         }
+        let count = small(asked.meaning.len());
+        for (points, meant) in points.iter_mut().zip(meant) {
+            *points = (*points).max(meant / count);
+        }
+        points
     }
 
-    fn number(&self, wanted: u32) -> i32 {
-        if self.numbers.contains(&wanted) || self.grade == Some(wanted) {
-            FULL
-        } else if self.numbers.is_empty() {
-            0
-        } else {
-            -300
+    fn points(&self, word: &Word) -> Vec<i32> {
+        match word {
+            Word::Grade(wanted) => self.of_grade(*wanted),
+            Word::Number(wanted) => self.with_number(*wanted),
+            Word::English(word) => self.with_english(word),
+            Word::Burmese(word) => self.with_burmese(word),
         }
     }
 
-    fn english(&self, word: &str) -> i32 {
-        let mut words = self.english.split(' ');
-        let maker = words.next().unwrap_or_default();
-        let initials = words.next().unwrap_or_default();
-        if word.len() > 1 && maker == word {
-            return FULL;
+    fn of_grade(&self, wanted: u32) -> Vec<i32> {
+        let points = self.grades.iter().map(|grade| match grade {
+            Some(own) if u32::from(*own) == wanted => FULL,
+            Some(_) => -2 * FULL,
+            None => 0,
+        });
+        let mut points: Vec<i32> = points.collect();
+        for at in self.numbers.with(&wanted) {
+            if self.grades[at].is_none() {
+                points[at] = 700;
+            }
         }
-        let best = words.map(|own| alike(word, own)).max().unwrap_or(0);
-        if best < 900 && word.len() > 1 && initials.contains(word) {
-            return 900;
-        }
-        best
+        points
     }
-}
 
-/// The best goods for the words, at most `most`, each with its place in `goods` and its points.
-/// Beside each product stands its text from `text::search_text`: whatever contains all words as
-/// typed is always a match. `short_names` are words and what they stand for. `order` decides
-/// between goods with the same points.
-pub fn find(
-    goods: &[(&Goods, &str)],
-    typed: &str,
-    short_names: &[(String, String)],
-    most: usize,
-    order: impl Fn(usize, usize) -> Ordering,
-) -> Vec<(usize, i32)> {
-    let typed: String = typed.chars().take(MOST_LETTERS).collect();
-    let typed = typed.as_str();
-    let mut asked: Vec<Asked> = words(typed)
-        .into_iter()
-        .map(|word| Asked::new(word, short_names))
-        .collect();
-    // Nobody types so many short names at once. Without this they would take long to compare.
-    let mut meant = 0;
-    for asked in &mut asked {
-        meant += asked.meaning.len();
-        if meant > MOST_WORDS {
-            asked.meaning.clear();
+    fn with_number(&self, wanted: u32) -> Vec<i32> {
+        let points = self
+            .grades
+            .iter()
+            .zip(&self.numbered)
+            .map(|(grade, numbered)| {
+                if grade.is_some_and(|own| u32::from(own) == wanted) {
+                    FULL
+                } else if *numbered {
+                    -300
+                } else {
+                    0
+                }
+            });
+        let mut points: Vec<i32> = points.collect();
+        self.numbers.with(&wanted).for_each(|at| points[at] = FULL);
+        points
+    }
+
+    fn with_english(&self, word: &str) -> Vec<i32> {
+        let mut points = vec![0; self.len()];
+        let typed = letters_in(word);
+        for (place, (own, letters)) in self.english.things.iter().zip(&self.letters).enumerate() {
+            if is_unlike(word, typed, *letters) {
+                continue;
+            }
+            let earned = alike(word, own);
+            if earned > 0 {
+                let goods = self.english.goods(place);
+                goods.for_each(|at| points[at] = points[at].max(earned));
+            }
         }
+        if word.len() > 1 {
+            for (place, own) in self.initials.things.iter().enumerate() {
+                if own.len() >= word.len() && own.contains(word) {
+                    let goods = self.initials.goods(place);
+                    goods.for_each(|at| points[at] = points[at].max(900));
+                }
+            }
+            self.makers
+                .with(&word.into())
+                .for_each(|at| points[at] = FULL);
+        }
+        points
     }
-    let mut plain = crate::text::words(typed);
-    plain.truncate(MOST_WORDS);
-    if plain.is_empty() {
-        return Vec::new();
-    }
-    let code = plain.concat();
-    let code = Some(code).filter(|code| code.bytes().any(|byte| byte.is_ascii_digit()));
-    // The longest word is in the fewest names, so it settles most of them.
-    plain.sort_unstable_by_key(|word| std::cmp::Reverse(word.len()));
-    let grades: Vec<u32> = (asked.iter())
-        .filter_map(|asked| match &asked.word {
-            Word::Grade(number) => Some(*number),
-            Word::Number(number) if *number <= HIGHEST_GRADE => Some(*number),
-            _ => None,
-        })
-        .collect();
-    let words = asked.len();
-    let earned = earned(goods, &asked);
-    let mut sums = vec![0_i64; goods.len()];
-    // Numbers and single letters alone say too little.
-    let mut told = vec![false; goods.len()];
-    let mut whole = 0;
-    for (word, asked) in asked.iter().enumerate() {
-        let points = || (earned.iter().skip(word).step_by(words)).copied();
-        let weight = match asked.word {
-            Word::Grade(_) => 300,
-            Word::Number(_) => 200,
-            _ => rarity(goods.len(), points()),
+
+    fn with_burmese(&self, word: &Burmese) -> Vec<i32> {
+        // The number of a volume counts as well as its name.
+        let mut points = match word.volume {
+            Some(volume) => self.with_number(volume),
+            None => vec![0; self.len()],
         };
-        whole += weight;
-        let telling = asked.word.tells();
-        for (at, points) in points().enumerate() {
-            sums[at] += weight * i64::from(points);
-            told[at] |= telling && points > 0;
+        points
+            .iter_mut()
+            .for_each(|points| *points = (*points).max(0));
+        let mut fitting = Fitting::new(word);
+        let (mut start, mut same) = (0, usize::MAX);
+        for (place, name) in self.burmese.things.iter().enumerate() {
+            let letters = &self.names[start..name.end];
+            start = name.end;
+            // The names in between that were left out can differ earlier.
+            same = same.min(name.shared);
+            if word.is_unlike(name.has) {
+                continue;
+            }
+            let earned = fitting.near(letters, same);
+            same = usize::MAX;
+            if earned > 0 {
+                let goods = self.burmese.goods(place);
+                goods.for_each(|at| points[at] = points[at].max(earned));
+            }
         }
+        points
     }
-    let mut found: Vec<(usize, i32)> = Vec::new();
-    for (at, (goods, text)) in goods.iter().enumerate() {
-        let mut points = i32::try_from(sums[at] / whole.max(1)).unwrap_or(0);
-        let contained = plain.iter().all(|word| text.contains(word.as_str()));
-        if !contained && (points < 350 || !told[at]) {
-            continue;
-        }
-        points -= goods.beside(&grades);
-        if contained {
-            points = points.max(550);
-        }
-        if let Some(code) = &code
-            && goods.code.starts_with(code.as_str())
-        {
-            points += FULL;
-        }
-        found.push((at, points));
-    }
-    let best = found.iter().map(|(_, points)| *points).max().unwrap_or(0);
-    found.retain(|(_, points)| *points * 2 > best.min(FULL));
-    let by_points = |one: &(usize, i32), other: &(usize, i32)| {
-        (other.1.cmp(&one.1)).then_with(|| order(one.0, other.0))
-    };
-    if most > 0 && found.len() > most {
-        found.select_nth_unstable_by(most, by_points);
-    }
-    found.truncate(most);
-    found.sort_unstable_by(by_points);
-    found
-}
 
-/// What every product earns for the first word, for the second, and so on; then the next product.
-/// A big catalogue is shared out between the processor's cores.
-fn earned(goods: &[(&Goods, &str)], asked: &[Asked]) -> Vec<i32> {
-    let earn = |goods: &[(&Goods, &str)]| -> Vec<i32> {
-        (goods.iter())
-            .flat_map(|(goods, _)| asked.iter().map(|asked| goods.earns(asked)))
-            .collect()
-    };
-    let cores = std::thread::available_parallelism().map_or(1, usize::from);
-    let share = goods.len().div_ceil(cores.min(4)).max(ONE_CORE);
-    let mut shares = goods.chunks(share);
-    let first = shares.next().unwrap_or_default();
-    std::thread::scope(|scope| {
-        let others: Vec<_> = shares
-            .map(|goods| scope.spawn(move || earn(goods)))
+    /// The best goods for the words, at most `most`, each with its place on the shelf and its
+    /// points. Only those that `shown` names count. Whatever contains all words as typed is
+    /// always a match. `short_names` are words and what they stand for. `order` decides between
+    /// goods with the same points.
+    pub fn find(
+        &self,
+        typed: &str,
+        short_names: &[(String, String)],
+        most: usize,
+        shown: impl Fn(usize) -> bool,
+        order: impl Fn(usize, usize) -> Ordering,
+    ) -> Vec<(usize, i32)> {
+        let typed: String = typed.chars().take(MOST_LETTERS).collect();
+        let typed = typed.as_str();
+        let mut asked: Vec<Asked> = words(typed)
+            .into_iter()
+            .map(|word| Asked::new(word, short_names))
             .collect();
-        let mut all = earn(first);
-        for other in others {
-            all.extend(other.join().expect("counting points never fails"));
+        // Nobody types so many short names at once. Without this they would take long to compare.
+        let mut meant = 0;
+        for asked in &mut asked {
+            meant += asked.meaning.len();
+            if meant > MOST_WORDS {
+                asked.meaning.clear();
+            }
         }
-        all
-    })
-}
+        let mut plain = crate::text::words(typed);
+        plain.truncate(MOST_WORDS);
+        if plain.is_empty() {
+            return Vec::new();
+        }
+        let code = plain.concat();
+        let code = Some(code).filter(|code| code.bytes().any(|byte| byte.is_ascii_digit()));
+        let grades: Vec<u32> = (asked.iter())
+            .filter_map(|asked| match &asked.word {
+                Word::Grade(number) => Some(*number),
+                Word::Number(number) if *number <= HIGHEST_GRADE => Some(*number),
+                _ => None,
+            })
+            .collect();
+        let shown: Vec<bool> = (0..self.len()).map(shown).collect();
+        let all = shown.iter().filter(|shown| **shown).count();
+        let mut sums = vec![0_i64; self.len()];
+        // Numbers and single letters alone say too little.
+        let mut told = vec![false; self.len()];
+        let mut whole = 0;
+        for asked in &asked {
+            let earned = self.earned(asked);
+            let weight = match asked.word {
+                Word::Grade(_) => 300,
+                Word::Number(_) => 200,
+                _ => {
+                    let having = |(points, shown): &(&i32, &bool)| **points > 600 && **shown;
+                    rarity(all, earned.iter().zip(&shown).filter(having).count())
+                }
+            };
+            whole += weight;
+            let telling = asked.word.tells();
+            // Most goods have nothing of most words.
+            for (at, points) in earned.into_iter().enumerate().filter(|(_, it)| *it != 0) {
+                sums[at] += weight * i64::from(points);
+                told[at] |= telling && points > 0;
+            }
+        }
+        let mut traces = Traces::default();
+        plain.iter().for_each(|word| traces.add(word));
+        let whole = whole.max(1);
+        let mut found: Vec<(usize, i32)> = Vec::new();
+        for at in (0..self.len()).filter(|at| shown[*at]) {
+            let contained = self.traces[at].can_contain(&traces) && {
+                let text = self.texts.get(at);
+                plain.iter().all(|word| text.contains(word.as_str()))
+            };
+            if !contained && (!told[at] || sums[at] < 350 * whole) {
+                continue;
+            }
+            let mut points = i32::try_from(sums[at] / whole).unwrap_or(0);
+            points -= self.beside(at, &grades);
+            if contained {
+                points = points.max(550);
+            }
+            if let Some(code) = &code
+                && self.codes.get(at).starts_with(code.as_str())
+            {
+                points += FULL;
+            }
+            found.push((at, points));
+        }
+        let best = found.iter().map(|(_, points)| *points).max().unwrap_or(0);
+        found.retain(|(_, points)| *points * 2 > best.min(FULL));
+        let by_points = |one: &(usize, i32), other: &(usize, i32)| {
+            (other.1.cmp(&one.1)).then_with(|| order(one.0, other.0))
+        };
+        if most > 0 && found.len() > most {
+            found.select_nth_unstable_by(most, by_points);
+        }
+        found.truncate(most);
+        found.sort_unstable_by(by_points);
+        found
+    }
 
-impl Goods {
     /// Points lost for what the name has beside the words that were typed.
-    fn beside(&self, grades: &[u32]) -> i32 {
-        let grade = match self.grade {
-            Some(own) if !grades.is_empty() && !grades.contains(&own) => 250,
+    fn beside(&self, at: usize, grades: &[u32]) -> i32 {
+        let grade = match self.grades[at] {
+            Some(own) if !grades.is_empty() && !grades.contains(&own.into()) => 250,
             Some(_) if grades.is_empty() => 30,
             _ => 0,
         };
-        let long = self.burmese.len() + self.english.len();
-        grade + small(long).min(100) + 10 * small(self.numbers.len())
+        grade + self.long[at]
     }
 }
 
 /// How much a word tells: a lot if few products have it.
-fn rarity(all: usize, points: impl Iterator<Item = i32>) -> i64 {
-    let having = points.filter(|points| *points > 600).count().max(1);
-    let share = (all as f64 + 1.0) / (having as f64 + 1.0);
+fn rarity(all: usize, having: usize) -> i64 {
+    let share = (all as f64 + 1.0) / (having.max(1) as f64 + 1.0);
     ((share.ln() * 100.0) as i64).max(20)
 }
 
@@ -352,8 +596,11 @@ impl Burmese {
         }
         let is = |names: [&str; 2]| names.iter().any(|name| self::letters(name) == letters);
         let volumes = [["ပတွဲ", "ပထမတွဲ"], ["ဒုတွဲ", "ဒုတိယတွဲ"], ["တတွဲ", "တတိယတွဲ"]];
+        let own = (0..=u8::MAX).zip(places.iter());
+        let own = own.filter(|(_, places)| **places != 0);
         Self {
             long: letters.len().min(LONGEST),
+            own: own.map(|(own, at)| (has_letter(own), *at)).collect(),
             places,
             volume: (1..)
                 .zip(volumes)
@@ -362,6 +609,25 @@ impl Burmese {
             letters,
         }
     }
+}
+
+impl Burmese {
+    /// Whether so many of its letters are nowhere in the name that `near` gives nothing.
+    fn is_unlike(&self, name: u64) -> bool {
+        let missing = self.own.iter().filter(|(letter, _)| name & letter == 0);
+        let missing: u32 = missing.map(|(_, places)| places.count_ones()).sum();
+        self.fits(missing as usize) < WORST_FIT
+    }
+
+    /// Out of `FULL`, for a place in the name with so many wrong letters.
+    fn fits(&self, wrong: usize) -> i32 {
+        FULL * small(self.long - wrong) / small(self.long.max(1))
+    }
+}
+
+/// One bit for a Burmese letter. A few share one.
+fn has_letter(letter: u8) -> u64 {
+    1 << (letter % 64)
 }
 
 fn letters(burmese: &str) -> Vec<u8> {
@@ -446,6 +712,21 @@ fn pieces(text: &str) -> Vec<Piece> {
     found
 }
 
+/// Whether `alike` gives nothing, as far as the letters of both tell. Each word has some that the
+/// other lacks, so neither is a part of the other, and there are too many of them.
+fn is_unlike(word: &str, typed: u32, has: u32) -> bool {
+    // `alike` can leave out an s at the end.
+    let s = letters_in("s");
+    let (more, less) = (typed & !has, has & !typed);
+    let wrong = more.count_ones().max(less.count_ones()) as usize;
+    more & !s != 0 && less & !s != 0 && wrong > most_wrong(word)
+}
+
+/// More wrong letters than this earn nothing.
+fn most_wrong(word: &str) -> usize {
+    word.len() * 3 / 7
+}
+
 fn alike(word: &str, own: &str) -> i32 {
     if own == word || own.strip_suffix('s') == Some(word) || word.strip_suffix('s') == Some(own) {
         return FULL;
@@ -460,12 +741,7 @@ fn alike(word: &str, own: &str) -> i32 {
         return 0;
     }
     let contained = if own.contains(word) { 700 } else { 0 };
-    // More wrong letters than this earn nothing.
-    let most = word.len() * 3 / 7;
-    // Each letter that only one of them has is wrong. This is much quicker to see than the rest.
-    let (typed, has) = (letters_in(word), letters_in(own));
-    let wrong = (typed & !has).count_ones().max((has & !typed).count_ones());
-    if word.len().abs_diff(own.len()) > most || wrong as usize > most {
+    if word.len().abs_diff(own.len()) > most_wrong(word) {
         return contained;
     }
     let points = FULL - 1400 * small(apart(word.as_bytes(), own.as_bytes())) / small(word.len());
@@ -498,28 +774,68 @@ fn apart(one: &[u8], other: &[u8]) -> usize {
     last[other.len()]
 }
 
-/// How well a word fits its best place in the name. Myers' way: the bits of `up` and `down` say
-/// how each row of the usual table differs from the one above, so a letter takes one step.
-fn near(word: &Burmese, name: &[u8]) -> i32 {
-    if word.long == 0 {
-        return 0;
+/// Finds how well a word fits its best place in one name after another. Names in order often
+/// begin alike, so each one goes on from where it differs from the last.
+struct Fitting<'a> {
+    word: &'a Burmese,
+    /// After no letter of the name, after the first one, and so on.
+    steps: Vec<Step>,
+}
+
+/// Myers' way: the bits of `up` and `down` say how each row of the usual table differs from the
+/// one above, so a letter takes one step.
+#[derive(Clone, Copy)]
+struct Step {
+    up: u64,
+    down: u64,
+    wrong: usize,
+    least: usize,
+}
+
+impl<'a> Fitting<'a> {
+    fn new(word: &'a Burmese) -> Self {
+        let first = Step {
+            up: !0,
+            down: 0,
+            wrong: word.long,
+            least: word.long,
+        };
+        Self {
+            word,
+            steps: vec![first],
+        }
     }
-    let last = 1_u64 << (word.long - 1);
-    let (mut up, mut down) = (!0_u64, 0_u64);
-    let (mut wrong, mut least) = (word.long, word.long);
-    for letter in name {
-        let same = word.places[usize::from(*letter)] | down;
-        let across = ((same & up).wrapping_add(up) ^ up) | same;
-        let more = down | !(across | up);
-        let less = up & across;
-        wrong += usize::from(more & last != 0);
-        wrong -= usize::from(less & last != 0);
-        least = least.min(wrong);
-        up = (less << 1) | !(same | (more << 1));
-        down = (more << 1) & same;
+
+    /// `same` is how many letters the name has in common with the last one, or more if there was
+    /// none.
+    fn near(&mut self, name: &[u8], same: usize) -> i32 {
+        let word = self.word;
+        if word.long == 0 {
+            return 0;
+        }
+        let last = 1_u64 << (word.long - 1);
+        self.steps.truncate(same.saturating_add(1));
+        let known = self.steps.len() - 1;
+        let mut step = self.steps[known];
+        for letter in &name[known..] {
+            let same = word.places[usize::from(*letter)] | step.down;
+            let across = ((same & step.up).wrapping_add(step.up) ^ step.up) | same;
+            let more = step.down | !(across | step.up);
+            let less = step.up & across;
+            step.wrong += usize::from(more & last != 0);
+            step.wrong -= usize::from(less & last != 0);
+            step.least = step.least.min(step.wrong);
+            step.up = (less << 1) | !(same | (more << 1));
+            step.down = (more << 1) & same;
+            self.steps.push(step);
+        }
+        let fits = word.fits(step.least);
+        if fits < WORST_FIT {
+            0
+        } else {
+            fits * fits / FULL
+        }
     }
-    let fits = FULL * small(word.long - least) / small(word.long);
-    if fits < 600 { 0 } else { fits * fits / FULL }
 }
 
 #[cfg(test)]
@@ -543,24 +859,32 @@ mod tests {
         ("ZZ1201", "ခဲဖျက်", ""),
     ];
 
+    fn shelf(goods: &[(&str, &str, &str)]) -> Shelf {
+        let texts: Vec<String> = (goods.iter())
+            .map(|(code, name, brand)| crate::text::search_text([*name, code, brand]))
+            .collect();
+        let goods = goods.iter().zip(&texts);
+        Shelf::new(goods.map(|((code, name, brand), text)| Goods {
+            code,
+            name,
+            brand,
+            text,
+        }))
+    }
+
     fn codes(typed: &str, short_names: &[(&str, &str)]) -> Vec<&'static str> {
         let own = |text: &str| text.to_owned();
         let short_names: Vec<(String, String)> = (short_names.iter())
             .map(|(short, means)| (own(short), own(means)))
             .collect();
-        let goods: Vec<(Goods, String)> = GOODS
-            .iter()
-            .map(|(code, name, brand)| {
-                let text = crate::text::search_text([*name, code, brand]);
-                (Goods::new(code, name, brand), text)
-            })
-            .collect();
-        let goods: Vec<(&Goods, &str)> = (goods.iter())
-            .map(|(goods, text)| (goods, text.as_str()))
-            .collect();
-        find(&goods, typed, &short_names, 30, |one, other| {
-            one.cmp(&other)
-        })
+        let shelf = shelf(&GOODS);
+        (shelf.find(
+            typed,
+            &short_names,
+            30,
+            |_| true,
+            |one, other| one.cmp(&other),
+        ))
         .into_iter()
         .map(|(at, _)| GOODS[at].0)
         .collect()
@@ -675,7 +999,8 @@ mod tests {
             let least = row.into_iter().min().unwrap();
             let fits = FULL * small(word.len() - least) / small(word.len());
             let points = if fits < 600 { 0 } else { fits * fits / FULL };
-            assert_eq!(near(&Burmese::new(word.to_vec()), &name), points);
+            let word = Burmese::new(word.to_vec());
+            assert_eq!(Fitting::new(&word).near(&name, 0), points);
         }
     }
 
@@ -705,10 +1030,9 @@ mod tests {
         ];
         for one in texts {
             for other in texts {
-                let goods = Goods::new(one, other, one);
-                let text = crate::text::search_text([other, one, one]);
-                find(&[(&goods, &text)], one, &[], 1, |_, _| Ordering::Equal);
-                find(&[(&goods, &text)], other, &[], 0, |_, _| Ordering::Equal);
+                let shelf = shelf(&[(one, other, one)]);
+                shelf.find(one, &[], 1, |_| true, |_, _| Ordering::Equal);
+                shelf.find(other, &[], 0, |_| true, |_, _| Ordering::Equal);
             }
         }
     }

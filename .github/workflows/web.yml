@@ -24,6 +24,9 @@ jobs:
         with:
           persist-credentials: false
       - run: npm ci --ignore-scripts
+      # The phone's search is the server's, built from src/likely.rs.
+      - run: rustup target add wasm32-unknown-unknown
+      - run: cargo fmt --check --manifest-path search/Cargo.toml
       - run: npm run check
       - run: npm test
       - run: npm run build

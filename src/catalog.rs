@@ -3,30 +3,27 @@
 //! The database stays the only truth. Each search first asks it for the newest product
 //! revision, inside its own snapshot, and reads the names again when that has moved on.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::db::Connection;
 use crate::error::{ApiError, ApiResult};
-use crate::likely::{self, Goods};
+use crate::likely::{Goods, Shelf};
 use crate::short_names;
 
 #[derive(Default)]
-pub struct Catalog(Mutex<Arc<Names>>);
+pub struct Catalog {
+    held: Mutex<Arc<Names>>,
+    /// Held while the names are read, because a change makes every search want them at once.
+    reading: Mutex<()>,
+}
 
-/// Every product's search text in one piece, in the order that results are shown.
+/// Every product, in the order that results are shown.
 #[derive(Default)]
 struct Names {
     revision: i64,
-    text: String,
-    products: Vec<Entry>,
-}
-
-struct Entry {
-    id: i64,
-    goods: Goods,
-    /// Where this product's text ends. It starts where the one before ends.
-    end: usize,
-    active: bool,
+    shelf: Shelf,
+    /// Their numbers, and whether they are still sold.
+    products: Vec<(i64, bool)>,
 }
 
 /// The names as one request finds them, read only once and only if it has to look inside them.
@@ -49,8 +46,10 @@ impl Reader<'_> {
         let names = match &self.names {
             Some(names) => names,
             None => {
-                self.short_names = short_names::all(db)?;
-                self.names.insert(self.catalog.names(db)?)
+                let short_names = short_names::ask(db)?;
+                let names = self.catalog.names(db)?;
+                self.short_names = short_names.all()?;
+                self.names.insert(names)
             }
         };
         Ok(names.find(typed, &self.short_names, self.with_inactive, limit))
@@ -73,7 +72,12 @@ impl Catalog {
             (),
             |row| row.get(0),
         )?;
-        let held = self.0.lock().map_err(ApiError::internal)?.clone();
+        let held = self.held()?;
+        if held.revision == revision {
+            return Ok(held);
+        }
+        let _reading = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = self.held()?;
         if held.revision == revision {
             return Ok(held);
         }
@@ -83,39 +87,40 @@ impl Catalog {
         // standby can lose it too, but whoever takes over starts with no names at all.
         db.flush_here()?;
         // A search that began before the latest change must not put older names back.
-        let mut held = self.0.lock().map_err(ApiError::internal)?;
+        let mut held = self.held.lock().map_err(ApiError::internal)?;
         if held.revision < revision {
             *held = read.clone();
         }
         Ok(read)
     }
+
+    fn held(&self) -> ApiResult<Arc<Names>> {
+        Ok(self.held.lock().map_err(ApiError::internal)?.clone())
+    }
 }
 
 impl Names {
     fn read(db: &Connection, revision: i64) -> ApiResult<Self> {
-        let mut names = Self {
+        let all: Vec<(i64, bool, [String; 4])> = db.query(
+            "SELECT id, active, code, name, COALESCE(brand, ''), search_text
+             FROM products ORDER BY name, id",
+            (),
+            |row| {
+                let texts = [row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?];
+                Ok((row.get(0)?, row.get(1)?, texts))
+            },
+        )?;
+        let goods = all.iter().map(|(_, _, [code, name, brand, text])| Goods {
+            code,
+            name,
+            brand,
+            text,
+        });
+        Ok(Self {
             revision,
-            ..Self::default()
-        };
-        let all = "SELECT id, search_text, active, code, name, COALESCE(brand, '')
-            FROM products ORDER BY name, id";
-        db.stream(all, (), |row| {
-            names.text.push_str(&row.get::<String>(1)?);
-            names.products.push(Entry {
-                id: row.get(0)?,
-                end: names.text.len(),
-                active: row.get(2)?,
-                goods: Goods::new(
-                    &row.get::<String>(3)?,
-                    &row.get::<String>(4)?,
-                    &row.get::<String>(5)?,
-                ),
-            });
-            Ok(())
-        })?;
-        names.text.shrink_to_fit();
-        names.products.shrink_to_fit();
-        Ok(names)
+            shelf: Shelf::new(goods),
+            products: all.iter().map(|(id, active, _)| (*id, *active)).collect(),
+        })
     }
 
     fn find(
@@ -125,26 +130,19 @@ impl Names {
         with_inactive: bool,
         limit: usize,
     ) -> Vec<(i64, i32)> {
-        let mut start = 0;
-        let mut ids = Vec::with_capacity(self.products.len());
-        let mut goods = Vec::with_capacity(self.products.len());
-        for product in &self.products {
-            let text = &self.text[start..product.end];
-            start = product.end;
-            if product.active || with_inactive {
-                ids.push(product.id);
-                goods.push((&product.goods, text));
-            }
-        }
+        let shown = |at: usize| with_inactive || self.products[at].1;
         if crate::text::words(typed).is_empty() {
-            return ids.into_iter().take(limit).map(|id| (id, 0)).collect();
+            let shown = (0..self.products.len()).filter(|at| shown(*at));
+            let ids = shown.map(|at| (self.products[at].0, 0));
+            return ids.take(limit).collect();
         }
         // They are in the order of their names already.
-        likely::find(&goods, typed, short_names, limit, |one, other| {
-            one.cmp(&other)
-        })
-        .into_iter()
-        .map(|(at, points)| (ids[at], points))
-        .collect()
+        (self.shelf)
+            .find(typed, short_names, limit, shown, |one, other| {
+                one.cmp(&other)
+            })
+            .into_iter()
+            .map(|(at, points)| (self.products[at].0, points))
+            .collect()
     }
 }

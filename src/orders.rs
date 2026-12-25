@@ -21,6 +21,7 @@ use crate::people::{When, scanned};
 use crate::photos::{self, Kind};
 use crate::rights::Right;
 use crate::sent;
+use crate::steps;
 use crate::vouchers::{Edit, Replaced, parse, post_once, require_all};
 
 /// Lines in an order, orders on a delivery, and photos of one.
@@ -622,6 +623,7 @@ pub async fn collected(
             "UPDATE orders SET status = 'delivered', closed_on = $2 WHERE id = $1",
             params![id, clock::text(clock::today())],
         )?;
+        steps::collected(db, session, id)?;
         Ok(Json(json!({ "id": id })))
     })
     .await
@@ -853,14 +855,17 @@ pub async fn deliver(
         if release(db, id, Some(&came_back))? != came_back.len() as u64 {
             return Err(ApiError::invalid("unknown_reference"));
         }
-        let delivered = db.execute(
-            "UPDATE orders SET status = 'delivered', closed_on = $2 WHERE delivery_id = $1",
+        let delivered: Vec<i64> = db.query(
+            "UPDATE orders SET status = 'delivered', closed_on = $2 WHERE delivery_id = $1
+             RETURNING id",
             params![id, clock::text(clock::today())],
+            |row| row.get(0),
         )?;
-        if delivered == 0 {
+        if delivered.is_empty() {
             // Then it is a cancelled one, with a reason.
             return Err(ApiError::invalid("nothing_delivered"));
         }
+        steps::brought(db, session, &delivered)?;
         Ok(Json(json!({ "id": id })))
     })
     .await

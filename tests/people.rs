@@ -236,6 +236,49 @@ async fn stock_is_not_corrected_by_two_people() {
 }
 
 #[tokio::test]
+async fn many_goods_are_not_corrected_by_two_people() {
+    let world = world().await;
+    let mut shops = Shops::of(&world);
+    let line = |product: i64, seen: i64| json!({ "product_id": product, "qty_change": 2, "unit_cost_cents": 300, "seen_qty": seen });
+    let body = |lines: Value| json!({ "shop_id": 1, "reason": "count", "lines": lines });
+    let (pens, cups) = (shops.stock(PEN, 1).await, shops.stock(CUP, 1).await);
+    let one = body(json!([line(PEN, pens)]));
+    shops.ok(HERE, "POST", "/stock-adjustments", &one).await;
+    let both = body(json!([line(CUP, cups), line(PEN, pens)]));
+    let refused = ("POST", "/stock-adjustments", &both);
+    let now = shops.refused(HERE, refused, "stock_changed").await;
+    // Only the pens have to be looked at again.
+    let expected = json!([{ "product_id": PEN, "seen_qty": pens + 2 }]);
+    assert_eq!(now["lines"], expected);
+    let both = body(json!([line(CUP, cups), line(PEN, pens + 2)]));
+    shops.ok(HERE, "POST", "/stock-adjustments", &both).await;
+    shops.close();
+}
+
+#[tokio::test]
+async fn nobody_takes_back_a_step_that_they_have_not_seen() {
+    let world = world().await;
+    let mut shops = Shops::of(&world);
+    let sale = format!("/sales/{}", world.ids.credit_sale);
+    let (steps, gate) = (format!("{sale}/steps"), json!({ "step": "at_gate" }));
+    let first = id(&shops.ok(HERE, "POST", &steps, &gate).await);
+    // Two people who both mark it make one mark.
+    let same = id(&shops.ok(HERE, "POST", &steps, &gate).await);
+    assert_eq!(first, same);
+    let back = format!("/sale-steps/{first}/take-back");
+    shops.ok(HERE, "POST", &back, &Value::Null).await;
+    assert_eq!(
+        shops.look(&sale).await["steps"].as_array().unwrap().len(),
+        1
+    );
+    // Now it really is there. Whoever still sees the first mark leaves the new one alone.
+    let second = id(&shops.ok(HERE, "POST", &steps, &gate).await);
+    shops.ok(HERE, "POST", &back, &Value::Null).await;
+    assert_eq!(shops.look(&sale).await["steps"][1]["id"], second);
+    shops.close();
+}
+
+#[tokio::test]
 async fn goods_sold_while_they_are_counted_are_counted_again() {
     let world = world().await;
     let mut shops = Shops::of(&world);

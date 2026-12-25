@@ -2,6 +2,7 @@
 # Builds the demo into dist-demo, from a server that dev/seed.mjs has filled.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+npm run search
 npx vite build --mode demo --outDir dist-demo
 node dev/record.mjs "${1:-http://127.0.0.1:8088}" dist-demo/data.json
 cd dist-demo
