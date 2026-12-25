@@ -57,7 +57,9 @@ if [ ! -x "/opt/node-$node-linux-x64/bin/node" ]; then
   tar -xJf "$work/node-$node-linux-x64.tar.xz" -C /opt
   rm -r "$work"
 fi
-export PATH="/opt/node-$node-linux-x64/bin:$PATH"
+export PATH="/opt/node-$node-linux-x64/bin:/root/.cargo/bin:$PATH"
+# The web app searches on the phone with the server's own code.
+rustup target add wasm32-unknown-unknown
 (cd web && npm ci --no-audit --no-fund && npm run build)
 
 # As in docs/deploy.md.
@@ -89,6 +91,7 @@ systemctl enable embryo-lite.service embryo-backup.timer
 systemctl start embryo-backup.timer
 systemctl restart embryo-lite
 
+rm -rf /var/www/embryo
 install -d /var/www/embryo
 install -m 644 web/dist/* /var/www/embryo/
 rm -f /var/www/embryo/_headers
