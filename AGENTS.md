@@ -41,7 +41,7 @@ With `-p 127.0.0.1:5432:5432` instead of `--network host`, every question to the
 |---|---|---|
 | A route | A line in `tests/rights.rs` | That test |
 | A route or an error code | [The API guide](docs/api.md) | Nobody yet |
-| A new kind of voucher or edit | An entry in `changes()` in `tests/common/lab.rs`, so that it is cut off and overlapped | Nobody yet |
+| A new kind of voucher or edit | An entry in `changes()` in `tests/common/lab.rs`, so that it is cut off and overlapped | `tests/rights.rs`, if the route is new |
 | A rule for money or goods | `tests/model.rs`, written from the rule by an agent that does not read `src/` | That test, if the rule already exists there |
 
 After a few merged pull requests, [tidy](.claude/skills/tidy/SKILL.md) takes out one thing that gets in the way. It never holds up other work.

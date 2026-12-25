@@ -467,6 +467,9 @@ impl World {
             .await;
         let free = day["only_in_bank"].as_array().unwrap();
         ids.free_lines = [id(&free[0]), id(&free[1])];
+        // Entered after the statement, so only looking again finds it.
+        let late = json!({ "amount_cents": 41, "method_id": 2 });
+        setup.ok(b, "POST", "/customers/2/receipts", late).await;
 
         let mut on_the_way = 0;
         for (stages, kept) in [
@@ -929,6 +932,12 @@ impl World {
                 b,
                 format!("/bank-statements/{}/undo", ids.statement),
                 json!({ "reason": "wrong account" }),
+            ),
+            post(
+                "look for bank matches again",
+                b,
+                "/bank-matches/find".into(),
+                Value::Null,
             ),
             post(
                 "match by hand",
