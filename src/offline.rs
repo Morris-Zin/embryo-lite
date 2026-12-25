@@ -14,6 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::App;
+use crate::activity::{self, Did, Name};
 use crate::auth::{self, Pass, Session};
 use crate::clock;
 use crate::db::{Connection, lock, params};
@@ -52,6 +53,7 @@ pub async fn pass(State(app): State<App>, session: Session) -> ApiResult<Json<Va
                 |row| row.get(0),
             )?
             .ok_or_else(|| ApiError::new(StatusCode::FORBIDDEN, "offline_sales_off"))?;
+        Did::new("offline_pass").numbered(&number).save(db, session)?;
         Ok(Json(
             json!({ "token": token, "number": number, "date": today, "now": now }),
         ))
@@ -105,30 +107,32 @@ pub async fn record(
     let sent = Sent::new(&headers, &route, None, &body)?;
     app.db
         .write(move |db| {
-            let (session, pass) = Session::of_pass(db, &token)?;
-            let slip = Slip {
-                number: format!("{}-{}", pass.number, input.place),
-                sold_at: believed(&pass, input.sold_at, clock::now())?,
-                pass: &pass,
-                sale: &input,
-            };
-            match sent.once(db, || slip.save(db, &session, None)) {
-                Err(error) if error.code == "idempotency_key_reused" => {
-                    let Some(other) = sent_before(db, &session, &sent.key)? else {
-                        return Err(error);
-                    };
-                    if slip.is_in(db, &other)? {
-                        return slip.link(db, &other);
+            activity::told(db, || {
+                let (session, pass) = Session::of_pass(db, &token)?;
+                let slip = Slip {
+                    number: format!("{}-{}", pass.number, input.place),
+                    sold_at: believed(&pass, input.sold_at, clock::now())?,
+                    pass: &pass,
+                    sale: &input,
+                };
+                match sent.once(db, || slip.save(db, &session, None)) {
+                    Err(error) if error.code == "idempotency_key_reused" => {
+                        let Some(other) = sent_before(db, &session, &sent.key)? else {
+                            return Err(error);
+                        };
+                        if slip.is_in(db, &other)? {
+                            return slip.link(db, &session, &other);
+                        }
+                        let again = Sent {
+                            key: format!("{}/slip", sent.key),
+                            fingerprint: sent.fingerprint.clone(),
+                        };
+                        again.once(db, || slip.save(db, &session, Some(other.id)))
                     }
-                    let again = Sent {
-                        key: format!("{}/slip", sent.key),
-                        fingerprint: sent.fingerprint.clone(),
-                    };
-                    again.once(db, || slip.save(db, &session, Some(other.id)))
+                    saved => saved,
                 }
-                saved => saved,
-            }
-            .map(Json)
+                .map(Json)
+            })
         })
         .await
 }
@@ -215,8 +219,9 @@ impl Slip<'_> {
         }))
     }
 
-    fn number_leads_to(&self, db: &Connection, sale: i64) -> ApiResult<()> {
-        db.execute(
+    /// Whether it is new that it does.
+    fn number_leads_to(&self, db: &Connection, sale: i64) -> ApiResult<bool> {
+        let new = db.execute(
             "INSERT INTO offline_sales (sale_id, pass_id, place, number, told_at, recorded_at)
              VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
             params![
@@ -230,15 +235,22 @@ impl Slip<'_> {
         )?;
         let known = "SELECT 1 FROM offline_sales WHERE sale_id = $1 AND number = $2";
         match db.exists(known, params![sale, self.number])? {
-            true => Ok(()),
+            true => Ok(new > 0),
             // Two different sales with the same number on their slips.
             false => Err(ApiError::conflict("offline_number_used")),
         }
     }
 
     /// The usual sale arrived after all, so the number on the slip leads to it.
-    fn link(&self, db: &Connection, other: &Other) -> ApiResult<Json<Value>> {
-        self.number_leads_to(db, other.id)?;
+    fn link(&self, db: &Connection, session: &Session, other: &Other) -> ApiResult<Json<Value>> {
+        match self.number_leads_to(db, other.id)? {
+            false => activity::nothing_new(db),
+            true => Did::new("offline_linked")
+                .of(other.id)
+                .numbered(&other.number)
+                .with("offline_number", self.number.as_str())
+                .save(db, session)?,
+        }
         Ok(Json(json!({
             "id": other.id, "number": other.number, "offline_number": self.number,
             "total_cents": self.sale.paid_cents,
@@ -469,11 +481,19 @@ pub async fn seen(
     session.require_owner()?;
     app.write_as(session, move |db, session| {
         session.require_owner()?;
-        db.execute(
+        let changed = db.execute(
             "UPDATE offline_sales SET open = false, seen_by = $2, seen_at = $3
              WHERE sale_id = $1 AND open",
             params![id, session.user_id, clock::now()],
         )?;
+        match changed {
+            0 => activity::nothing_new(db),
+            _ => Did::new("offline_seen")
+                .of(id)
+                .at_shop_of("sales", id)
+                .called(Name::Number("sales", id))
+                .save(db, session)?,
+        }
         match db.exists("SELECT 1 FROM offline_sales WHERE sale_id = $1", [id])? {
             true => Ok(Json(json!({ "sale_id": id }))),
             false => Err(ApiError::not_found()),
@@ -524,16 +544,23 @@ pub async fn missing_seen(
     let shown: Shown = parse(&body)?;
     app.write_as(session, move |db, session| {
         session.require_owner()?;
-        let changed = db.execute(
+        let changed: Option<bool> = db.query_opt(
             "UPDATE offline_passes SET missing_seen = GREATEST(missing_seen, LEAST($2,
                  (SELECT COALESCE(MAX(place), 0) FROM offline_sales WHERE pass_id = $1)))
-             WHERE id = $1",
+             WHERE id = $1 RETURNING new.missing_seen > old.missing_seen",
             params![id, shown.last],
+            |row| row.get(0),
         )?;
-        match changed {
-            0 => Err(ApiError::not_found()),
-            _ => Ok(Json(json!({ "pass_id": id }))),
+        match changed.ok_or_else(ApiError::not_found)? {
+            false => activity::nothing_new(db),
+            true => Did::new("missing_seen")
+                .of(id)
+                .at_shop_of("offline_passes", id)
+                .called(Name::Number("offline_passes", id))
+                .with("last", shown.last)
+                .save(db, session)?,
         }
+        Ok(Json(json!({ "pass_id": id })))
     })
     .await
 }

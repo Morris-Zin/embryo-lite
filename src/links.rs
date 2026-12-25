@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::App;
+use crate::activity::{self, Did, Name};
 use crate::auth::Session;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
@@ -119,6 +120,20 @@ pub async fn update(
             }
             None => {}
         }
+        let after = Holder::found(db, id)?;
+        if (now.id, now.units) == (after.id, after.units) {
+            activity::nothing_new(db);
+        } else {
+            Did::new("product_link")
+                .of(id)
+                .called(Name::Product(id))
+                .about(
+                    link.as_ref()
+                        .map(|link| Name::Product(link.base_product_id)),
+                )
+                .with("units", link.as_ref().map(|link| link.units))
+                .save(db, session)?;
+        }
         Ok(Json(json!({ "id": id })))
     })
     .await
@@ -176,6 +191,7 @@ fn turn_into_pieces(
             kind: "opening",
             ref_id: None,
             line: None,
+            adjustment: None,
         };
         let holder = Holder { id: base, units };
         let pieces = holder.pieces(qty.abs())?;

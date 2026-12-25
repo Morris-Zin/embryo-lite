@@ -46,6 +46,8 @@ rights! {
     SeeAllVouchers "can_see_all_vouchers" false,
     SeeCosts "can_see_costs" false,
     SeeOtherShopsStock "can_see_other_shops_stock" true,
+    /// See everything that moved the stock of a product in their shop, whoever did it.
+    SeeLedger "can_see_ledger" false,
     /// Today's report.
     SeeTotals "can_see_totals" false,
     /// The profit and debts reports of their own shop.
@@ -74,11 +76,20 @@ rights! {
     CheckBank "can_check_bank" false,
 }
 
+/// Apps that do not know these yet leave them out when they change an account.
+const NEWER: [Right; 1] = [Right::SeeLedger];
+
 /// The rights as database columns, in a fixed order.
 pub static COLUMNS: LazyLock<String> = LazyLock::new(|| names().collect::<Vec<_>>().join(", "));
 
 pub fn names() -> impl Iterator<Item = &'static str> {
     ALL.iter().map(|(_, name, _)| *name)
+}
+
+/// The rights that a change of an account must name.
+pub fn required() -> impl Iterator<Item = &'static str> {
+    let old = ALL.iter().filter(|(right, _, _)| !NEWER.contains(right));
+    old.map(|(_, name, _)| *name)
 }
 
 impl Right {
@@ -115,6 +126,19 @@ impl Rights {
             })
             .collect::<Result<_, _>>()
             .map(Self)
+    }
+
+    /// Leaves those as they were `before` that the request does not name.
+    pub fn keep_unnamed(&mut self, named: &[Right], before: &Self) {
+        for right in NEWER.iter().filter(|right| !named.contains(right)) {
+            self.0[*right as usize] = before.has(*right);
+        }
+    }
+
+    /// Which of the newer rights a request names.
+    pub fn named_in(body: &Value) -> Vec<Right> {
+        let named = |right: &Right| body.get(right.name()).is_some();
+        NEWER.into_iter().filter(named).collect()
     }
 
     pub fn has(&self, right: Right) -> bool {

@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::App;
+use crate::activity::{self, Did, Name, Unusual};
 use crate::auth::{Caller, Session};
 use crate::catalog::{self, Catalog};
 use crate::clock;
@@ -56,14 +57,16 @@ pub struct NewProduct {
     pub active: Option<bool>,
 }
 
+/// Gives the prices that are different now.
 pub fn set_prices(
     db: &Connection,
     session: &Session,
     product: i64,
     prices: &Prices,
-) -> ApiResult<()> {
+) -> ApiResult<Vec<Value>> {
+    let mut changed = Vec::new();
     if prices.is_empty() {
-        return Ok(());
+        return Ok(changed);
     }
     // Two changes of one price at the same time would write down the wrong old one.
     lock::row(db, "products", product)?;
@@ -77,7 +80,7 @@ pub fn set_prices(
             continue;
         }
         session.require(Right::ChangePrices)?;
-        match price {
+        let rows = match price {
             Some(price) => db.execute(
                 "INSERT INTO prices (product_id, level, price_cents) VALUES ($1, $2, $3)
                  ON CONFLICT (product_id, level) DO UPDATE SET price_cents = excluded.price_cents",
@@ -93,8 +96,39 @@ pub fn set_prices(
         if new != old {
             log_price(db, session, product, level, old, new)?;
         }
+        // Also when it costs the same for now, but no longer has a price of its own.
+        if rows > 0 {
+            let name: String = db.query_one(
+                "SELECT CONCAT_WS(' ', code, name) FROM products WHERE id = $1",
+                [product],
+                |row| row.get(0),
+            )?;
+            changed.push(
+                json!({ "product": name, "level": level, "old_cents": old, "new_cents": new }),
+            );
+        }
     }
-    Ok(())
+    Ok(changed)
+}
+
+/// Writes down that somebody changed prices and nothing else.
+pub fn tell_prices(
+    db: &Connection,
+    session: &Session,
+    products: &[i64],
+    changed: Vec<Value>,
+) -> ApiResult<()> {
+    if changed.is_empty() {
+        activity::nothing_new(db);
+        return Ok(());
+    }
+    let mut did = Did::new("price_change");
+    if let [product] = products {
+        did = did.of(*product).called(Name::Product(*product));
+    }
+    did.with("prices", changed)
+        .unusual(Unusual::PriceChanged, true)
+        .save(db, session)
 }
 
 fn log_price(
@@ -257,7 +291,12 @@ pub async fn create(
     Json(input): Json<NewProduct>,
 ) -> ApiResult<Json<Value>> {
     app.write_as(session, move |db, session| {
-        Ok(Json(json!({ "id": insert(db, session, input.clone())? })))
+        let id = insert(db, session, input.clone())?;
+        Did::new("product")
+            .of(id)
+            .called(Name::Product(id))
+            .save(db, session)?;
+        Ok(Json(json!({ "id": id })))
     })
     .await
 }
@@ -303,8 +342,11 @@ pub async fn update(
                     new.photo_url
                 ],
             )?;
-            set_prices(db, session, id, &prices)?;
-            replaced.finish(db)?;
+            let changed = set_prices(db, session, id, &prices)?;
+            let did = Did::new("product_change")
+                .called(Name::Product(id))
+                .unusual(Unusual::PriceChanged, !changed.is_empty());
+            replaced.finish(db, session, did)?;
             Ok(Json(json!({ "id": id })))
         })
         .await
@@ -339,7 +381,8 @@ pub async fn change_prices(
     app.write_as(session, move |db, session| {
         db.query_opt("SELECT 1 FROM products WHERE id = $1", [id], |_| Ok(()))?
             .ok_or_else(ApiError::not_found)?;
-        set_prices(db, session, id, &input)?;
+        let changed = set_prices(db, session, id, &input)?;
+        tell_prices(db, session, &[id], changed)?;
         Ok(Json(json!(prices(db, id)?)))
     })
     .await
