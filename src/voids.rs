@@ -460,6 +460,7 @@ impl PurchaseUndo {
             kind: "void",
             ref_id: Some(self.id),
             line: None,
+            adjustment: None,
         };
         for &(product, qty, value) in &self.goods {
             let became_pieces = db.exists(

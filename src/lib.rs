@@ -298,6 +298,7 @@ fn masters() -> Router<App> {
         .route("/products/{id}/cost", get(price_list::cost))
         .route("/products/{id}/link", put(links::update))
         .route("/products/{id}/moves", get(moves::list))
+        .route("/products/{id}/ledger", get(moves::ledger))
         .route("/products/{id}/recent-sales", get(sales::recent_of_product))
         .route("/products/{id}/stock", get(products::stock_everywhere))
         .route("/stock-below-zero", get(products::below_zero))

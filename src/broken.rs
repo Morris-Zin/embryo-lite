@@ -183,6 +183,7 @@ fn decide(db: &Connection, session: &Session, id: i64, input: &Check) -> ApiResu
             kind: "count",
             ref_id: None,
             line: Some(decision),
+            adjustment: None,
         };
         put_back(db, session, &date, source, id, qty)?;
     }

@@ -383,6 +383,7 @@ impl Undo {
                         kind,
                         ref_id: Some(purchase),
                         line: None,
+                        adjustment: None,
                     };
                     stock.record(source, product, 0, value);
                 }

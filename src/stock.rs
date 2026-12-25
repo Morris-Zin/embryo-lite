@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde_json::json;
 
+use crate::clock;
 use crate::db::{Connection, lock, params};
 use crate::error::{ApiError, ApiResult};
 use crate::layers::{Cost, Held, Layers, scale};
@@ -17,6 +18,8 @@ pub struct Source {
     pub ref_id: Option<i64>,
     /// The sale line, return line or decision about broken goods.
     pub line: Option<i64>,
+    /// What the owner wrote down, when the stock was corrected by hand.
+    pub adjustment: Option<i64>,
 }
 
 struct Shelf {
@@ -46,6 +49,8 @@ pub struct Stock<'a> {
     db: &'a Connection,
     user: i64,
     date: &'a str,
+    /// When the goods moved.
+    at: i64,
     /// By product and shop.
     shelves: BTreeMap<(i64, i64), Shelf>,
     known: BTreeMap<i64, Known>,
@@ -66,6 +71,7 @@ impl<'a> Stock<'a> {
             db,
             user,
             date,
+            at: clock::now(),
             shelves: BTreeMap::new(),
             known: BTreeMap::new(),
             moves: Vec::new(),
@@ -113,7 +119,15 @@ impl<'a> Stock<'a> {
             let known = stock.known(product)?;
             (known.latest, known.certain) = (Some(latest), certain);
         }
+        // Only now, because the goods may have been waited for. So whoever got them later also
+        // has the later time.
+        stock.at = clock::now();
         Ok(stock)
+    }
+
+    /// For goods that moved earlier than now, while the server was away.
+    pub fn moved_at(&mut self, at: i64) {
+        self.at = at;
     }
 
     fn shelf(&mut self, shop: i64, product: i64) -> ApiResult<&mut Shelf> {
@@ -326,11 +340,14 @@ impl<'a> Stock<'a> {
         let kinds: Vec<&str> = moves.iter().map(|step| step.source.kind).collect();
         self.db.later(
             "INSERT INTO stock_moves (shop_id, product_id, business_date, kind, ref_id, line_id,
-                                      qty, value_cents, user_id, guessed)
-             SELECT m.shop, m.product, $8, m.kind, m.ref, m.line, m.qty, m.value, $9, m.guessed
+                                      qty, value_cents, user_id, guessed, created_at,
+                                      adjustment_id)
+             SELECT m.shop, m.product, $8, m.kind, m.ref, m.line, m.qty, m.value, $9, m.guessed,
+                    $11, m.adjustment
              FROM UNNEST($1::BIGINT[], $2::BIGINT[], $3::TEXT[], $4::BIGINT[], $5::BIGINT[],
-                         $6::BIGINT[], $7::BIGINT[], $10::BOOLEAN[]) WITH ORDINALITY
-                 AS m(shop, product, kind, ref, line, qty, value, guessed, position)
+                         $6::BIGINT[], $7::BIGINT[], $10::BOOLEAN[],
+                         $12::BIGINT[]) WITH ORDINALITY
+                 AS m(shop, product, kind, ref, line, qty, value, guessed, adjustment, position)
              ORDER BY m.position",
             params![
                 numbers(|step| step.source.shop),
@@ -342,7 +359,9 @@ impl<'a> Stock<'a> {
                 numbers(|step| step.value),
                 self.date,
                 self.user,
-                moves.iter().map(|step| step.guessed).collect::<Vec<bool>>()
+                moves.iter().map(|step| step.guessed).collect::<Vec<bool>>(),
+                self.at,
+                maybe(|step| step.source.adjustment)
             ],
         )?;
         Ok(())

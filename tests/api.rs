@@ -2145,6 +2145,22 @@ async fn a_short_delivery_stays_open_until_it_is_explained() {
     t.ok("POST", &settle, &t.owner, decide(pen, 1, "found"))
         .await;
     assert_eq!(profits(&t).await, [100, -100]);
+    // The stock ledger says which transfer it was, and what the owner decided.
+    let ledger = format!("/products/{pen}/ledger");
+    let ledger = t.ok("GET", &ledger, &t.owner, Value::Null).await;
+    let decided: Vec<_> = (ledger["moves"].as_array().unwrap().iter())
+        .filter(|row| row["kind"] == "count")
+        .map(|row| (&row["cause"], &row["note"], &row["ref_id"], &row["qty"]))
+        .collect();
+    let (why, of) = (json!("checked"), json!(sent));
+    let (found, lost) = (json!("found"), json!("lost_by_sender"));
+    assert_eq!(
+        decided,
+        [
+            (&found, &why, &of, &json!(1)),
+            (&lost, &why, &of, &json!(-1))
+        ]
+    );
     t.ok(
         "POST",
         &count,
@@ -2917,8 +2933,9 @@ async fn long_searches_and_letter_case_are_handled() {
         "already_exists",
     )
     .await;
-    t.sql("INSERT INTO stock_moves (shop_id, product_id, business_date, kind, ref_id, qty, value_cents, user_id)
-           VALUES (1, 1, '2026-01-01', 'sale', 999, 0, 0, 1)");
+    t.sql("INSERT INTO stock_moves (shop_id, product_id, business_date, kind, ref_id, qty, value_cents, user_id,
+                                    created_at)
+           VALUES (1, 1, '2026-01-01', 'sale', 999, 0, 0, 1, 0)");
     assert_eq!(ops::check(&t.db.address).unwrap().len(), 1);
 }
 
@@ -6417,6 +6434,186 @@ async fn the_balance_goes_on_over_pages_and_counts_a_packing_code_in_pieces() {
     assert_eq!(balance, 0, "before the first line there was nothing");
     assert_eq!(seen.len(), 60);
     assert_eq!(seen[58..], [-12, 200]);
+}
+
+#[tokio::test]
+async fn the_stock_ledger_goes_from_the_opening_to_the_closing_balance_and_says_why() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100 })).await;
+    let dozen = t.product("DOZEN", json!({ "1": 1_100 })).await;
+    let link = json!({ "base_product_id": pen, "units": 12 });
+    t.ok("PUT", &format!("/products/{dozen}/link"), &t.owner, link)
+        .await;
+    let supplier = t.party("suppliers", "1").await;
+    let here = t.staff("a", &[t.retail], false).await;
+    let there = t.staff("b", &[t.wholesale], false).await;
+    t.opening(t.retail, pen, 50, 40).await;
+    t.sql("UPDATE stock_moves SET business_date = business_date - 2");
+
+    let line = |product: i64, qty: i64| json!([{ "product_id": product, "qty": qty }]);
+    let sale = json!({ "lines": line(dozen, 1), "paid_cents": 1_100, "remark": "Gift" });
+    let sale = t.ok("POST", "/sales", &here, sale).await;
+    let sold = format!("/sales/{}", sale["id"]);
+    let sold = t.ok("GET", &sold, &here, Value::Null).await;
+    t.sql("UPDATE stock_moves SET business_date = business_date - 1 WHERE kind = 'sale'");
+    let back = json!({ "sale_id": sale["id"],
+        "lines": [{ "sale_line_id": sold["lines"][0]["id"], "qty": 1 }] });
+    t.ok("POST", "/returns", &here, back).await;
+    let bought = json!({ "supplier_id": supplier, "freight_cents": 60,
+        "lines": [{ "product_id": pen, "qty": 10, "unit_price_cents": 40 },
+                  { "product_id": dozen, "qty": 2, "unit_price_cents": 480 }] });
+    let bought = t.ok("POST", "/purchases", &here, bought).await;
+    t.moved(&here, &there, t.wholesale, pen, 7).await;
+    let lost = json!({ "shop_id": t.retail, "product_id": dozen, "reason": "count",
+        "qty_change": -1, "seen_qty": 77, "note": "Shelf had less" });
+    t.ok("POST", "/stock-adjustments", &t.owner, lost).await;
+    let undo = format!("/purchases/{}/void", bought["id"]);
+    t.ok("POST", &undo, &t.owner, json!({ "reason": "Wrong" }))
+        .await;
+
+    let ledger = async |product: i64, query: String| {
+        let path = format!("/products/{product}/ledger?{query}");
+        t.ok("GET", &path, &t.owner, Value::Null).await
+    };
+    let day = |ago: i64| {
+        let sql = format!(
+            "SELECT (business_date + 2 - {ago})::TEXT FROM stock_moves WHERE kind = 'opening'"
+        );
+        t.db.query::<String>(&sql, |row| row.get(0)).remove(0)
+    };
+    let line = |kind: &str, qty: i64, balance: i64| (kind.to_owned(), qty, balance);
+    let shop = format!("shop_id={}", t.retail);
+
+    // From before anything was there. A packing code answers for its piece.
+    let all = ledger(dozen, format!("{shop}&from=2000-01-01")).await;
+    assert_eq!((&all["code"], &all["unit"]), (&json!("PEN"), &json!("pcs")));
+    assert_eq!(
+        (&all["opening_qty"], &all["closing_qty"]),
+        (&json!(0), &json!(31))
+    );
+    let rows = [
+        line("void", -34, 31),
+        line("count", -12, 65),
+        line("transfer", -7, 77),
+        line("purchase", 34, 84),
+        line("return", 12, 50),
+        line("sale", -12, 38),
+        line("opening", 50, 50),
+    ];
+    assert_eq!(balances(&all), rows);
+    assert_eq!(all["totals"]["sale"], json!({ "in_qty": 0, "out_qty": 12 }));
+    assert_eq!(
+        all["totals"]["purchase"],
+        json!({ "in_qty": 34, "out_qty": 0 })
+    );
+    assert_eq!(all["sold_cents"], 1_100);
+    let moves = &all["moves"];
+    assert_eq!(moves[0]["note"], "Wrong");
+    assert_eq!(moves[1]["note"], "Shelf had less");
+    assert_eq!(moves[1]["goods"][0]["code"], "DOZEN");
+    assert_eq!(
+        (&moves[1]["number"], &moves[1]["username"]),
+        (&Value::Null, &json!("owner"))
+    );
+    assert_ne!(moves[2]["other_shop"], Value::Null);
+    assert_eq!(moves[3]["party"], "Someone");
+    assert_eq!(moves[3]["cost_cents"], 1_420);
+    assert_eq!(
+        moves[3]["goods"],
+        json!([
+            { "code": "PEN", "qty": 10, "unit": "pcs", "unit_price_cents": 40,
+              "amount_cents": 400, "foc": false },
+            { "code": "DOZEN", "qty": 2, "unit": "pcs", "unit_price_cents": 480,
+              "amount_cents": 960, "foc": false },
+        ])
+    );
+    assert_eq!(moves[5]["number"], sale["number"]);
+    assert_eq!(moves[5]["note"], "Gift");
+    assert_eq!(moves[5]["created_at"], sold["created_at"]);
+    assert_eq!(moves[5]["goods"][0]["unit_price_cents"], 1_100);
+
+    // Only some days: the balances are the same as in the whole ledger.
+    let yesterday = ledger(pen, format!("{shop}&from={0}&to={0}", day(1))).await;
+    assert_eq!(balances(&yesterday), rows[5..6]);
+    assert_eq!(
+        (&yesterday["opening_qty"], &yesterday["closing_qty"]),
+        (&json!(50), &json!(38))
+    );
+    let today = ledger(pen, format!("{shop}&from={}", day(0))).await;
+    assert_eq!(balances(&today), rows[..5]);
+    assert_eq!(today["opening_qty"], 38);
+    assert_eq!(today["sold_cents"], 0);
+    let before = ledger(pen, format!("{shop}&from=2000-01-01&to={}", day(3))).await;
+    assert_eq!(before["moves"], json!([]));
+    assert_eq!(before["totals"], json!({}));
+    assert_eq!(
+        (&before["opening_qty"], &before["closing_qty"]),
+        (&json!(0), &json!(0))
+    );
+
+    // Every shop together: what one sends and another receives leaves the sum as it was.
+    let every = ledger(pen, "from=2000-01-01".to_owned()).await;
+    assert_eq!(every["closing_qty"], 38);
+    assert_eq!(
+        every["totals"]["transfer"],
+        json!({ "in_qty": 7, "out_qty": 7 })
+    );
+    assert_eq!(every["moves"][2]["shop_id"], t.wholesale);
+    assert_eq!(every["moves"][2]["balance"], 84);
+
+    let path = format!("/products/{pen}/ledger");
+    t.refused("GET", &path, &here, Value::Null, "forbidden")
+        .await;
+    let turned = format!("{path}?from={}&to={}", day(0), day(1));
+    t.refused("GET", &turned, &t.owner, Value::Null, "invalid_date")
+        .await;
+    t.refused(
+        "GET",
+        "/products/999/ledger",
+        &t.owner,
+        Value::Null,
+        "not_found",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn the_stock_ledger_goes_on_over_pages_and_puts_a_late_sale_where_it_was_made() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100 })).await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    t.opening(t.retail, pen, 500, 40).await;
+    for _ in 0..204 {
+        let sale = json!({ "lines": [{ "product_id": pen, "qty": 1 }], "paid_cents": 100 });
+        t.ok("POST", "/sales", &staff, sale).await;
+    }
+    // The newest arrived last, but was sold right after the opening stock was written down.
+    t.sql(
+        "UPDATE stock_moves SET created_at = 1_000 WHERE kind = 'opening';
+           UPDATE stock_moves SET created_at = 1_001
+           WHERE id = (SELECT MAX(id) FROM stock_moves)",
+    );
+    let path = format!("/products/{pen}/ledger");
+    let first = t.ok("GET", &path, &t.owner, Value::Null).await;
+    assert_eq!(first["more"], true);
+    let rows = first["moves"].as_array().unwrap();
+    assert_eq!((rows.len(), &rows[0]["balance"]), (200, &json!(296)));
+    let next = format!("{path}?before_id={}", rows[199]["id"]);
+    let next = t.ok("GET", &next, &t.owner, Value::Null).await;
+    assert_eq!(next["more"], false);
+    let line = |kind: &str, qty: i64, balance: i64| (kind.to_owned(), qty, balance);
+    assert_eq!(
+        balances(&next),
+        [
+            line("sale", -1, 496),
+            line("sale", -1, 497),
+            line("sale", -1, 498),
+            line("sale", -1, 499),
+            line("opening", 500, 500),
+        ]
+    );
+    let newest = t.number("SELECT MAX(id) FROM stock_moves");
+    assert_eq!(next["moves"][3]["id"], newest);
 }
 
 #[tokio::test]
