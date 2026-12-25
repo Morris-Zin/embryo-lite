@@ -94,7 +94,7 @@
 
 <details class="page">
   <summary>စာဖြင့် ရိုက်ထည့်မည်</summary>
-  <textarea rows="6" bind:value={typedText} aria-label="အော်ဒါ စာရင်း" placeholder={'ဝယ်သူအမည်\nပစ္စည်း သို့မဟုတ် ကုဒ် - 2 ဒါဇင်\nပစ္စည်း သို့မဟုတ် ကုဒ် - 10'}></textarea>
+  <textarea rows="6" bind:value={typedText} aria-label="အော်ဒါ စာရင်း" placeholder={'ဖောက်သည်အမည်\nပစ္စည်း သို့မဟုတ် ကုဒ် - 2 ဒါဇင်\nပစ္စည်း သို့မဟုတ် ကုဒ် - 10'}></textarea>
   <button class="more" disabled={!typedText.trim() || pages.busy || pages.waiting} onclick={() => attempt(write())}>ပစ္စည်းများ ရှာမည်</button>
 </details>
 
@@ -114,12 +114,12 @@
   <section class="order" aria-label={order.customer?.name ?? order.written}>
     <h2>
       <button class="plain" disabled={order.state !== 'open'} onclick={() => search(order, null)}>
-        {order.customer?.name ?? (order.written || 'ဝယ်သူ ရွေးပါ')}
+        {order.customer?.name ?? (order.written || 'ဖောက်သည် ရွေးပါ')}
       </button>
-      {#if !order.customer && order.state !== 'saved'}<small>ဝယ်သူစာရင်းမှ မရွေးရသေးပါ</small>{/if}
+      {#if !order.customer && order.state !== 'saved'}<small>ဖောက်သည်စာရင်းမှ မရွေးရသေးပါ</small>{/if}
     </h2>
     {#if searching?.order === order && !searching.line}
-      {@render searchBox('ဝယ်သူအမည် သို့မဟုတ် ဖုန်း')}
+      {@render searchBox('ဖောက်သည်အမည် သို့မဟုတ် ဖုန်း')}
       {#each results?.customers ?? [] as customer (customer.id)}
         <button class="option" onclick={() => (order.of(customer), (searching = null))}><span>{customer.name}</span><small>{customer.phone}</small></button>
       {/each}

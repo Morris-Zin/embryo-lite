@@ -41,6 +41,14 @@ fn work_routes() -> Vec<Line> {
     let reason = json!({ "reason": "typed wrong" });
     vec![
         ("GET", "/agents", Owner, "", null.clone()),
+        // Every question in it is asked with the rights of whoever sends it. See below.
+        (
+            "POST",
+            "/together",
+            SignedIn,
+            "",
+            json!({ "paths": ["/me"] }),
+        ),
         // Who sees which photo is in tests/photos.rs.
         (
             "GET",
@@ -844,6 +852,13 @@ fn routes(world: &World) -> Vec<Line> {
         ),
         (
             "GET",
+            "/products/{id}/ledger",
+            Staff(&["can_see_ledger"]),
+            "/products/1/ledger",
+            null.clone(),
+        ),
+        (
+            "GET",
             "/products/{id}/recent-purchases",
             Staff(&["can_purchase"]),
             "/products/1/recent-purchases",
@@ -1288,6 +1303,8 @@ fn routes(world: &World) -> Vec<Line> {
             reason,
         ),
         ("GET", "/voids", Owner, "", null.clone()),
+        ("GET", "/activity", Owner, "", null.clone()),
+        ("GET", "/activity/accounts", Owner, "", null.clone()),
         (
             "GET",
             "/reports/today",
@@ -1549,6 +1566,69 @@ async fn every_route_asks_for_its_rights_and_no_others() {
         wrong.join("\n")
     );
     assert!(asked > 1_000, "{asked}");
+}
+
+/// Whoever asks several questions in one trip gets for each what they get for it alone, and is
+/// refused what they are refused alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn questions_asked_together_are_answered_as_if_asked_alone() {
+    let world = World::open().await;
+    let mut table = routes(&world);
+    table.extend(work_routes());
+    table.extend(order_routes());
+    table.extend(stock_check_routes());
+    let paths: Vec<&str> = table
+        .iter()
+        .filter(|(method, ..)| *method == "GET")
+        .map(|(_, route, _, path, _)| if path.is_empty() { *route } else { *path })
+        .collect();
+    assert!((60..=100).contains(&paths.len()), "{}", paths.len());
+    let app = router(App::open(&world.db.address).unwrap());
+    let setup = Setup::new(&app, &world.db);
+    let all = rights(&world.db);
+    let every: BTreeSet<&str> = all.iter().map(String::as_str).collect();
+    let owner = &world.tokens[0];
+    let trusted = staff_with(&setup, owner, "everything", 2, &every, &all).await;
+    let plain = staff_with(&setup, owner, "nothing", 2, &BTreeSet::new(), &all).await;
+
+    let mut outcomes = BTreeMap::new();
+    for token in [owner, &trusted, &plain] {
+        let ask = |method, path: &str, body| Ask {
+            name: "question",
+            who: 0,
+            method,
+            path: path.to_owned(),
+            body,
+        };
+        let body = json!({ "paths": paths });
+        let together = send(&app, token, "", &ask("POST", "/together", body)).await;
+        assert_eq!(together.status, 200, "{together:?}");
+        let answers = together.body["answers"].as_array().unwrap();
+        assert_eq!(answers.len(), paths.len());
+        for (path, answer) in paths.iter().zip(answers) {
+            // Photos, what assistants may do, and what is not JSON.
+            let elsewhere = [
+                "/photos",
+                "/agents",
+                "/authorize",
+                "/.well-known",
+                "/health",
+            ];
+            let elsewhere = elsewhere.iter().any(|start| path.starts_with(start));
+            assert_eq!(answer.is_null(), elsewhere, "{path}: {answer}");
+            if elsewhere {
+                continue;
+            }
+            let mut alone = send(&app, token, "", &ask("GET", path, Value::Null)).await;
+            let mut body = answer["body"].clone();
+            without_times(&mut alone.body);
+            without_times(&mut body);
+            assert_eq!(answer["status"], alone.status, "{path}");
+            assert_eq!(body, alone.body, "{path}");
+            *outcomes.entry(alone.status).or_insert(0) += 1;
+        }
+    }
+    assert!(outcomes[&200] > 100 && outcomes[&403] > 20, "{outcomes:?}");
 }
 
 // ------------------------------------------------------------------ what nobody may learn
@@ -1937,7 +2017,12 @@ async fn nobody_learns_what_goods_cost_without_the_right() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn nobody_learns_what_a_colleague_sold_without_the_right() {
-    let without = ["can_see_all_vouchers", "can_see_totals", "can_see_profit"];
+    let without = [
+        "can_see_all_vouchers",
+        "can_see_ledger",
+        "can_see_totals",
+        "can_see_profit",
+    ];
     cannot_learn(Secret::Colleague, &without).await;
 }
 
@@ -1948,7 +2033,12 @@ async fn only_the_owner_learns_what_people_are_paid() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn whoever_counts_the_drawer_never_learns_what_should_be_in_it() {
-    let without = ["can_see_all_vouchers", "can_see_totals", "can_see_profit"];
+    let without = [
+        "can_see_all_vouchers",
+        "can_see_ledger",
+        "can_see_totals",
+        "can_see_profit",
+    ];
     cannot_learn(Secret::Drawer, &without).await;
 }
 
@@ -1988,7 +2078,8 @@ const NEWEST: &str = "only the newest badge works, and the old one says so at th
 const REPLACED: &str =
     "allowing a person again replaces the first time, and a key nobody received can be ended";
 const DRAFTS: &str = "it only parks, with the name of the draft as the key";
-const NO_RECORD: &str = "signs in or calculates, and changes nothing that anyone works with";
+const NO_RECORD: &str = "signs in or calculates, and changes nothing that anyone works with. Signing in leaves a line in the activity each time";
+const QUESTIONS: &str = "it only asks";
 const ONE_ROW: &str = "saves one row that no voucher counts with";
 
 /// Every changing route needs an `Idempotency-Key`, or it is here with what else keeps it safe.
@@ -2034,6 +2125,7 @@ const WITHOUT_KEY: &[(&str, &str, &str)] = &[
     ("POST", "/staff", UNIQUE),
     ("POST", "/stock-check-lines/{id}/accept", ONCE),
     ("POST", "/switch-shop", NO_RECORD),
+    ("POST", "/together", QUESTIONS),
     ("POST", "/token", NO_RECORD),
     ("PUT", "/arrivals/{id}/purchase", ONCE),
     ("PUT", "/attendance", SAME),
@@ -2085,6 +2177,7 @@ const NOT_IN_THE_LAB: &[(&str, &str, &str)] = &[
     ("POST", "/offline-pass", NO_RECORD),
     ("POST", "/purchases/preview", NO_RECORD),
     ("POST", "/switch-shop", NO_RECORD),
+    ("POST", "/together", QUESTIONS),
     ("PUT", "/password", NO_RECORD),
     ("POST", "/offline-missing/{pass_id}/seen", ONE_ROW),
     ("POST", "/people/{id}/badge", ONE_ROW),

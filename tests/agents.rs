@@ -272,7 +272,7 @@ async fn it_can_change_nothing_but_what_is_parked() {
         .filter(|(name, mark)| before[*name] != **mark)
         .map(|(name, _)| name.as_str())
         .collect();
-    assert_eq!(changed, ["agent_calls", "parked", "requests"]);
+    assert_eq!(changed, ["activity", "agent_calls", "parked", "requests"]);
     // The person finds it once, with the product's real name.
     let (_, parked) = trial.app(1, "GET", "/parked?kind=sale", Value::Null).await;
     let mine: Vec<&Value> = parked
@@ -297,8 +297,13 @@ async fn its_key_opens_nothing_else() {
         ("GET", "/reports/today"),
         ("POST", "/sales"),
         ("POST", "/agents"),
+        ("POST", "/together"),
     ] {
-        let (status, _) = trial.app(place, method, path, json!({})).await;
+        let body = match path {
+            "/together" => json!({ "paths": ["/me", "/reports/today"] }),
+            _ => json!({}),
+        };
+        let (status, _) = trial.app(place, method, path, body).await;
         assert_eq!(status, 401, "{method} {path}");
     }
     // Nor does a person's own sign-in work as an assistant.

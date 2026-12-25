@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::App;
+use crate::activity::{Did, Name};
 use crate::auth::Session;
 use crate::clock;
 use crate::db::{Connection, lock, params};
@@ -118,11 +119,15 @@ pub async fn add_method(
 ) -> ApiResult<Json<Value>> {
     session.require_owner()?;
     let name = required(&input.name, "name_required")?;
-    app.write_as(session, move |db, _| {
+    app.write_as(session, move |db, session| {
         let id = db.insert(
             "INSERT INTO payment_methods (name, active, box) VALUES ($1, $2, $3) RETURNING id",
             params![name, input.active, input.is_box],
         )?;
+        Did::new("payment_method")
+            .of(id)
+            .numbered(&name)
+            .save(db, session)?;
         Ok(Json(json!({ "id": id })))
     })
     .await
@@ -136,7 +141,7 @@ pub async fn update_method(
 ) -> ApiResult<Json<Value>> {
     session.require_owner()?;
     let name = required(&input.name, "name_required")?;
-    app.write_as(session, move |db, _| {
+    app.write_as(session, move |db, session| {
         let replaced = Replaced::lock(db, "payment_methods", id, seen)?;
         let (cash, is_box): (bool, bool) = db
             .query_opt(
@@ -152,7 +157,8 @@ pub async fn update_method(
         if input.is_box && !is_box {
             return Err(ApiError::invalid("box_is_new"));
         }
-        replaced.finish(db)?;
+        let did = Did::new("payment_method_change").numbered(&name);
+        replaced.finish(db, session, did)?;
         Ok(Json(json!({ "id": id })))
     })
     .await
@@ -235,6 +241,19 @@ pub async fn move_cash(
                 input.with_box
             ],
         )?;
+        let direction = match input.direction {
+            Direction::In => "in",
+            Direction::Out => "out",
+        };
+        Did::new("cash_move")
+            .of(id)
+            .numbered(&number)
+            .about(input.other_shop_id.map(Name::Shop))
+            .worth(amount)
+            .with("direction", direction)
+            .with("box", input.with_box.then_some(true))
+            .with("note", note)
+            .save(db, session)?;
         Ok(json!({ "id": id, "number": number }))
     })
     .await
@@ -513,6 +532,11 @@ pub async fn count(
                     clock::now()
                 ],
             )?;
+            Did::new("cash_count")
+                .worth(input.counted_cents)
+                .with("date", date.as_str())
+                .with("expected_cents", day.expected)
+                .save(db, session)?;
             Ok(json!({ "shop_id": shop, "date": date }))
         },
     )
@@ -583,6 +607,12 @@ pub async fn accept(
              WHERE id = $1",
                 params![last.id, session.user_id, reason, clock::now(), day.expected],
             )?;
+            Did::new("cash_accept")
+                .at(input.shop_id)
+                .worth(day.expected)
+                .with("date", date.as_str())
+                .with("reason", reason.as_str())
+                .save(db, session)?;
             Ok(json!({ "shop_id": input.shop_id, "date": date }))
         },
     )

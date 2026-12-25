@@ -6,6 +6,8 @@ Two tills press Save at the same moment, a reply gets lost, or someone acts on a
 
 Use `post_once`. It asks for a key, saves the voucher once, and gives the same answer every time. A route without a key goes into `WITHOUT_KEY`, with what keeps it safe instead.
 
+Whatever is sent twice also counts once in [the activity](../src/activity.rs), where the owner sees who did what. Every change saves one `Did`, and one that changed nothing calls `nothing_new`. The tests answer 500 if a change does neither.
+
 ## 2. What if two people do it at the same moment?
 
 Take the locks in the order that `src/db.rs` gives, before reading what the change depends on. One request is one transaction, so it is saved completely or not at all. Then add the change to `World::changes` in `tests/common/lab.rs`. From then on

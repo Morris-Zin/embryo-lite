@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::App;
+use crate::activity::{self, Did, Name};
 use crate::arrivals::{Cancel, Filter, NOTE, PHOTO, in_shop};
 use crate::auth::{self, Session};
 use crate::clock;
@@ -125,6 +126,12 @@ pub async fn create(
                 });
             }
             photos::attach(db, session, Kind::Order, id, &input.photos)?;
+            Did::new("order")
+                .of(id)
+                .about(input.customer_id.map(Name::Customer))
+                .with("lines", products.len())
+                .with("urgent", input.urgent.then_some(true))
+                .save(db, session)?;
             Ok(json!({ "id": id }))
         },
     )
@@ -309,7 +316,10 @@ pub async fn change(
             return Err(ApiError::conflict("not_open"));
         }
         sent::replace(db, id, &input.sale_ids)?;
-        replaced.finish(db)?;
+        let did = Did::new("order_change")
+            .at(order.shop)
+            .about(order.customer.map(Name::Customer));
+        replaced.finish(db, session, did)?;
         Ok(Json(json!({ "id": id })))
     })
     .await
@@ -446,7 +456,7 @@ pub async fn start(
         let (stage, _) = order.stage()?;
         let (person, name) = scanned(db, session, badge.as_deref(), input.person_id)?;
         // Scanned twice is started once.
-        db.execute(
+        let new = db.execute(
             "INSERT INTO order_work (order_id, stage, person_id, user_id, business_date, started_at)
              VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
             params![
@@ -458,6 +468,15 @@ pub async fn start(
                 clock::now()
             ],
         )?;
+        match new {
+            0 => activity::nothing_new(db),
+            _ => Did::new("order_start")
+                .at(order.shop)
+                .of(id)
+                .about(Name::Person(person))
+                .with("stage", stage)
+                .save(db, session)?,
+        }
         Ok(json!({ "id": id, "stage": stage, "person": { "id": person, "name": name } }))
     })
     .await
@@ -509,6 +528,12 @@ pub async fn finish(
             "UPDATE orders SET status = $2 WHERE id = $1",
             params![id, status],
         )?;
+        Did::new("order_finish")
+            .at(order.shop)
+            .of(id)
+            .about(Name::Person(person))
+            .with("status", status)
+            .save(db, session)?;
         Ok(json!({ "id": id, "status": status }))
     })
     .await
@@ -566,6 +591,12 @@ pub async fn send_back(
             "UPDATE orders SET status = $2 WHERE id = $1",
             params![id, before],
         )?;
+        Did::new("order_back")
+            .at(order.shop)
+            .of(id)
+            .with("status", before)
+            .with("reason", reason.as_str())
+            .save(db, session)?;
         Ok(json!({ "id": id, "status": before }))
     })
     .await
@@ -601,6 +632,12 @@ pub async fn cancel(
              WHERE id = $1",
             params![id, reason, session.user_id, clock::text(clock::today())],
         )?;
+        Did::new("order_cancel")
+            .at(order.shop)
+            .of(id)
+            .about(order.customer.map(Name::Customer))
+            .with("reason", reason.as_str())
+            .save(db, session)?;
         Ok(Json(json!({ "id": id })))
     })
     .await
@@ -624,6 +661,11 @@ pub async fn collected(
             params![id, clock::text(clock::today())],
         )?;
         steps::collected(db, session, id)?;
+        Did::new("order_collected")
+            .at(order.shop)
+            .of(id)
+            .about(order.customer.map(Name::Customer))
+            .save(db, session)?;
         Ok(Json(json!({ "id": id })))
     })
     .await
@@ -737,6 +779,11 @@ pub async fn send_out(
                  SELECT $2::BIGINT, id FROM UNNEST($1::BIGINT[]) id",
                 params![input.order_ids, id],
             )?;
+            Did::new("delivery")
+                .of(id)
+                .about(Name::Person(person))
+                .with("orders", input.order_ids.len())
+                .save(db, session)?;
             Ok(json!({ "id": id }))
         },
     )
@@ -866,6 +913,15 @@ pub async fn deliver(
             return Err(ApiError::invalid("nothing_delivered"));
         }
         steps::brought(db, session, &delivered)?;
+        Did::new("delivery_done")
+            .at_shop_of("deliveries", id)
+            .of(id)
+            .with("orders", delivered.len())
+            .with(
+                "came_back",
+                (!came_back.is_empty()).then_some(came_back.len()),
+            )
+            .save(db, session)?;
         Ok(Json(json!({ "id": id })))
     })
     .await
@@ -905,6 +961,11 @@ pub async fn cancel_delivery(
             return Err(ApiError::conflict("not_open"));
         }
         release(db, id, None)?;
+        Did::new("delivery_cancel")
+            .at_shop_of("deliveries", id)
+            .of(id)
+            .with("reason", reason.as_str())
+            .save(db, session)?;
         Ok(Json(json!({ "id": id })))
     })
     .await

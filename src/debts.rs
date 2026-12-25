@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::App;
+use crate::activity::{Did, Name};
 use crate::auth::Session;
 use crate::cash;
 use crate::clock;
@@ -332,6 +333,16 @@ pub async fn pay(
                         "amount_cents": part, "due_cents": debt.due - part })
             })
             .collect();
+        let numbers: Vec<&str> = (cleared.iter())
+            .map(|(debt, _)| debt.number.as_str())
+            .collect();
+        Did::new("receipt")
+            .of(id)
+            .numbered(&number)
+            .about(Name::Customer(customer))
+            .worth(amount)
+            .with("sales", numbers)
+            .save(db, session)?;
         Ok(json!({ "id": id, "number": number, "due_cents": due - amount, "sales": paid }))
     })
     .await
