@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::App;
+use crate::activity::{self, Did};
 use crate::clock;
 use crate::connect;
 use crate::error::{ApiError, ApiResult};
@@ -307,7 +308,7 @@ impl Session {
                 rights.take_away(&[Right::SeeOtherShopsStock]);
             }
             if !agent.sees_vouchers {
-                rights.take_away(&[Right::SeeAllVouchers]);
+                rights.take_away(&[Right::SeeAllVouchers, Right::SeeLedger]);
             }
             if !agent.sees_money {
                 rights.take_away(&[
@@ -365,7 +366,7 @@ impl App {
         self.db
             .write(move |db| {
                 let session = session.again(db)?;
-                work(db, &session)
+                activity::told(db, || work(db, &session))
             })
             .await
     }
@@ -541,29 +542,32 @@ pub async fn login(
     let shop_id = app
         .db
         .write(move |db| {
-            let shop_id = choose_shop(db, &account, requested)?;
-            db.execute(
-                "DELETE FROM sessions WHERE expires_at <= $1",
-                [clock::now()],
-            )?;
-            connect::tidy(db)?;
-            // Re-checks the password hash, in case it changed while this login was running.
-            let created = db.execute(
-                "INSERT INTO sessions (token_hash, user_id, shop_id, expires_at)
-                 SELECT $1, id, $3::BIGINT, $4::BIGINT FROM users WHERE id = $2 AND active AND password_hash = $5
-                 FOR SHARE",
-                params![
-                    hash,
-                    account.id,
-                    shop_id,
-                    clock::now() + SESSION_SECONDS,
-                    account.hash
-                ],
-            )?;
-            if created == 0 {
-                return Err(ApiError::unauthorized());
-            }
-            Ok(shop_id)
+            activity::told(db, || {
+                let shop_id = choose_shop(db, &account, requested)?;
+                db.execute(
+                    "DELETE FROM sessions WHERE expires_at <= $1",
+                    [clock::now()],
+                )?;
+                connect::tidy(db)?;
+                // Re-checks the password hash, in case it changed while this login was running.
+                let created = db.execute(
+                    "INSERT INTO sessions (token_hash, user_id, shop_id, expires_at)
+                     SELECT $1, id, $3::BIGINT, $4::BIGINT FROM users WHERE id = $2 AND active AND password_hash = $5
+                     FOR SHARE",
+                    params![
+                        hash,
+                        account.id,
+                        shop_id,
+                        clock::now() + SESSION_SECONDS,
+                        account.hash
+                    ],
+                )?;
+                if created == 0 {
+                    return Err(ApiError::unauthorized());
+                }
+                Did::new("sign_in").save_for(db, account.id, shop_id)?;
+                Ok(shop_id)
+            })
         })
         .await?;
     Ok(Json(json!({ "token": token, "shop_id": shop_id })))
@@ -609,21 +613,24 @@ pub async fn switch_shop(
     let shop_id = app
         .db
         .write(move |db| {
-            let account = Account {
-                id: session.user_id,
-                hash: String::new(),
-                owner: session.is_owner(),
-            };
-            let shop_id = choose_shop(db, &account, input.shop_id)?;
-            // The same row, so whatever ends this person's sessions also ends this one.
-            let moved = db.execute(
-                "UPDATE sessions SET token_hash = $2, shop_id = $3 WHERE token_hash = $1",
-                params![session.token_hash, hash, shop_id],
-            )?;
-            if moved == 0 {
-                return Err(ApiError::unauthorized());
-            }
-            Ok(shop_id)
+            activity::told(db, || {
+                let account = Account {
+                    id: session.user_id,
+                    hash: String::new(),
+                    owner: session.is_owner(),
+                };
+                let shop_id = choose_shop(db, &account, input.shop_id)?;
+                // The same row, so whatever ends this person's sessions also ends this one.
+                let moved = db.execute(
+                    "UPDATE sessions SET token_hash = $2, shop_id = $3 WHERE token_hash = $1",
+                    params![session.token_hash, hash, shop_id],
+                )?;
+                if moved == 0 {
+                    return Err(ApiError::unauthorized());
+                }
+                Did::new("switch_shop").save_for(db, session.user_id, shop_id)?;
+                Ok(shop_id)
+            })
         })
         .await?;
     Ok(Json(json!({ "token": token, "shop_id": shop_id })))
@@ -655,8 +662,18 @@ pub async fn logout(State(app): State<App>, parts: Parts) -> ApiResult<StatusCod
     let hash = token_hash(bearer(&parts)?);
     app.db
         .write(move |db| {
-            db.execute("DELETE FROM sessions WHERE token_hash = $1", [&hash])?;
-            Ok(StatusCode::NO_CONTENT)
+            activity::told(db, || {
+                let ended: Option<(i64, Option<i64>)> = db.query_opt(
+                    "DELETE FROM sessions WHERE token_hash = $1 RETURNING user_id, shop_id",
+                    [&hash],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                match ended {
+                    None => activity::nothing_new(db),
+                    Some((user, shop)) => Did::new("sign_out").save_for(db, user, shop)?,
+                }
+                Ok(StatusCode::NO_CONTENT)
+            })
         })
         .await
 }

@@ -246,6 +246,8 @@ async fn a_sale_keeps_its_time_its_price_and_the_number_on_its_slip() {
     let shown = t.get(CLERK, &format!("/sales/{}", id(&saved))).await;
     assert_eq!(shown["date"], json!(yesterday));
     assert_eq!(shown["created_at"], sold_at);
+    let moved = t.number("SELECT created_at FROM stock_moves ORDER BY id DESC LIMIT 1");
+    assert_eq!(moved, sold_at, "the goods left when they were sold");
     assert_eq!(shown["paid_cents"], 2_600);
     assert_eq!(shown["lines"][0]["unit_price_cents"], 1_000);
     assert_eq!(shown["payments"][0]["date"], json!(yesterday));

@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::App;
+use crate::activity::{self, Did, Name};
 use crate::auth::{self, Session};
 use crate::clock;
 use crate::db::{Connection, lock, params};
@@ -107,6 +108,12 @@ pub async fn arrive(
                 ],
             )?;
             photos::attach(db, session, Kind::Arrival, id, &input.photos)?;
+            let from = match (supplier, input.supplier_id, input.transfer_id) {
+                (Some(name), ..) => Some(Name::Text(name)),
+                (_, Some(supplier), _) => Some(Name::Supplier(supplier)),
+                (.., transfer) => transfer.map(|id| Name::Number("transfers", id)),
+            };
+            Did::new("arrival").of(id).about(from).save(db, session)?;
             Ok(json!({ "id": id }))
         },
     )
@@ -230,7 +237,24 @@ pub async fn entered(
                 .ok_or_else(|| ApiError::invalid("unknown_reference"))?;
             to_enter(db, id, supplier, &[purchase])?;
         }
+        let before: Option<i64> = db.query_one(
+            "SELECT purchase_id FROM arrivals WHERE id = $1",
+            [id],
+            |row| row.get(0),
+        )?;
         enter(db, id, input.purchase_id)?;
+        if before == input.purchase_id {
+            activity::nothing_new(db);
+        } else {
+            Did::new("arrival_entered")
+                .of(id)
+                .at(shop)
+                .called(match input.purchase_id {
+                    Some(purchase) => Name::Number("purchases", purchase),
+                    None => Name::Text(String::new()),
+                })
+                .save(db, session)?;
+        }
         Ok(Json(json!({ "id": id })))
     })
     .await
@@ -341,7 +365,7 @@ async fn cancel(
     app.write_as(session, move |db, session| {
         session.require(Right::ReceiveGoods)?;
         let reason = required(&input.reason, "reason_required")?;
-        in_shop(db, session, table, id)?;
+        let shop = in_shop(db, session, table, id)?;
         let changed = db.execute(
             &format!(
                 "UPDATE {table} SET cancelled_reason = $2, cancelled_by = $3
@@ -352,6 +376,15 @@ async fn cancel(
         if changed == 0 {
             return Err(ApiError::conflict("not_open"));
         }
+        let kind = match table {
+            "arrivals" => "arrival_cancel",
+            _ => "owed_cancel",
+        };
+        Did::new(kind)
+            .of(id)
+            .at(shop)
+            .with("reason", reason)
+            .save(db, session)?;
         Ok(Json(json!({ "id": id })))
     })
     .await
@@ -408,6 +441,11 @@ pub async fn owe(
             ],
         )?;
         photos::attach(db, session, Kind::Owed, id, &input.photos)?;
+        Did::new("owed")
+            .of(id)
+            .about(Name::Customer(input.customer_id))
+            .with("note", input.note.as_str())
+            .save(db, session)?;
         Ok(json!({ "id": id }))
     })
     .await
@@ -467,7 +505,7 @@ pub async fn change_owed(
     let input: OwedChange = parse(&body)?;
     app.write_as(session, move |db, session| {
         session.require(Right::ReceiveGoods)?;
-        in_shop(db, session, "owed_goods", id)?;
+        let shop = in_shop(db, session, "owed_goods", id)?;
         let replaced = Replaced::lock(db, "owed_goods", id, seen)?;
         let changed = db.execute(
             "UPDATE owed_goods SET note = $2, photo = $3, receipt_back = $4
@@ -484,7 +522,7 @@ pub async fn change_owed(
         if changed == 0 {
             return Err(ApiError::conflict("not_open"));
         }
-        replaced.finish(db)?;
+        replaced.finish(db, session, Did::new("owed_change").at(shop))?;
         Ok(Json(json!({ "id": id })))
     })
     .await
@@ -505,7 +543,7 @@ pub async fn deliver(
 ) -> ApiResult<Json<Value>> {
     app.write_as(session, move |db, session| {
         session.require(Right::ReceiveGoods)?;
-        in_shop(db, session, "owed_goods", id)?;
+        let shop = in_shop(db, session, "owed_goods", id)?;
         let changed = db.execute(
             "UPDATE owed_goods SET delivered_at = $2, delivered_by = $3, delivered_photo = $4
              WHERE id = $1 AND delivered_at IS NULL AND cancelled_reason IS NULL",
@@ -519,6 +557,10 @@ pub async fn deliver(
         if changed == 0 {
             return Err(ApiError::conflict("not_open"));
         }
+        Did::new("owed_delivered")
+            .of(id)
+            .at(shop)
+            .save(db, session)?;
         Ok(Json(json!({ "id": id })))
     })
     .await

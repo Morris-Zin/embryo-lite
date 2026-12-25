@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::App;
+use crate::activity::{Did, Name};
 use crate::admin::{Adjustment, Reason, post_adjustment};
 use crate::arrivals::{Filter, NOTE, PHOTO};
 use crate::auth::{self, Session};
@@ -141,6 +142,12 @@ pub async fn create(
                 [id],
                 |row| row.get(0),
             )?;
+            Did::new("stock_check")
+                .of(id)
+                .with("products", products.len())
+                .with("differs", differs)
+                .with("note", note.as_str())
+                .save(db, session)?;
             Ok(json!({ "id": id, "differs": differs }))
         },
     )
@@ -395,6 +402,17 @@ pub async fn accept(
                 false => Err(ApiError::not_found()),
             };
         }
+        let (shop, product): (i64, i64) = db.query_one(
+            "SELECT shop_id, product_id FROM stock_check_lines WHERE id = $1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Did::new("stock_check_answer")
+            .of(id)
+            .at(shop)
+            .called(Name::Product(product))
+            .with("note", note.as_str())
+            .save(db, session)?;
         Ok(Json(json!({ "id": id })))
     })
     .await

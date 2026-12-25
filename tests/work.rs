@@ -2416,6 +2416,14 @@ async fn returns_and_broken_goods_can_explain_a_difference() {
     t.post(&format!("/broken/{waiting}/check"), &checker, good)
         .await;
     assert_eq!(since().await, [3, 0]);
+    let ledger = t.get(&format!("/products/{pen}/ledger"), &t.owner).await;
+    let newest = &ledger["moves"][0];
+    assert_eq!(
+        (&newest["kind"], &newest["qty"]),
+        (&json!("count"), &json!(3))
+    );
+    assert_eq!(newest["cause"], "not_broken");
+    assert_eq!(newest["note"], "Nothing wrong");
     // The rest of the sale never happened.
     t.post("/returns", &t.till_a, back(2, false)).await;
     assert_eq!(since().await, [5, 0]);

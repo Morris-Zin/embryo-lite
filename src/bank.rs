@@ -15,6 +15,7 @@ use time::macros::offset;
 use time::{Date, Duration, OffsetDateTime};
 
 use crate::App;
+use crate::activity::{self, Did, Name};
 use crate::auth::Session;
 use crate::clock;
 use crate::db::{Connection, lock, params};
@@ -96,6 +97,10 @@ pub async fn add_account(
                      $2, $3, $4) RETURNING id",
                 params![input.method_id, name, since, until],
             )?;
+            Did::new("bank_account")
+                .of(id)
+                .numbered(&name)
+                .save(db, session)?;
             Ok(json!({ "id": id }))
         },
     )
@@ -116,13 +121,14 @@ pub async fn change_account(
     }
     let name = required(&input.name, "name_required")?;
     let (since, until) = days_of(&input)?;
-    app.write_as(session, move |db, _| {
+    app.write_as(session, move |db, session| {
         let replaced = Replaced::lock(db, "bank_accounts", id, seen)?;
         db.execute(
             "UPDATE bank_accounts SET name = $2, since = $3, until = $4 WHERE id = $1",
             params![id, name, since, until],
         )?;
-        replaced.finish(db)?;
+        let did = Did::new("bank_account_change").numbered(&name);
+        replaced.finish(db, session, did)?;
         Ok(Json(json!({ "id": id })))
     })
     .await
@@ -268,6 +274,17 @@ pub async fn add_statement(
             )?;
             let (from, to) = (day_of(input.from_at)?, day_of(input.to_at)?);
             let found = find(db, &clock::text(from), &clock::text(to))?;
+            let account = db.query_one(
+                "SELECT name FROM bank_accounts WHERE id = $1",
+                [input.account_id],
+                |row| row.get(0),
+            )?;
+            Did::new("bank_statement")
+                .of(id)
+                .called(Name::Text(account))
+                .with("new", new)
+                .with("found", found)
+                .save(db, session)?;
             Ok(json!({
                 "id": id,
                 "new": new,
@@ -352,6 +369,10 @@ pub async fn undo_statement(
             "UPDATE bank_imports SET undone_by = $2, undone_reason = $3 WHERE id = $1",
             params![id, session.user_id, reason],
         )?;
+        Did::new("bank_statement_undo")
+            .of(id)
+            .with("reason", reason.as_str())
+            .save(db, session)?;
         Ok(Json(json!({ "id": id })))
     })
     .await
@@ -409,6 +430,12 @@ pub async fn find_again(
         session.require(Right::CheckBank)?;
         lock::bank(db)?;
         let found = find(db, &clock::text(from), &clock::text(to))?;
+        match found {
+            0 => activity::nothing_new(db),
+            _ => Did::new("bank_find")
+                .with("found", found)
+                .save(db, session)?,
+        }
         Ok(Json(json!({ "found": found })))
     })
     .await
@@ -656,6 +683,13 @@ pub async fn match_by_hand(
                 &input.receipt_ids,
                 &input.line_ids,
             )?;
+            Did::new("bank_match")
+                .of(id)
+                .with("payments", input.receipt_ids.len())
+                .with("lines", input.line_ids.len())
+                .with("difference_cents", (difference != 0).then_some(difference))
+                .with("reason", reason.clone())
+                .save(db, session)?;
             Ok(json!({ "id": id, "difference_cents": difference }))
         },
     )
@@ -684,6 +718,10 @@ pub async fn undo_match(
                 false => Err(ApiError::not_found()),
             };
         }
+        Did::new("bank_match_undo")
+            .of(id)
+            .with("reason", reason.as_str())
+            .save(db, session)?;
         Ok(Json(json!({ "id": id })))
     })
     .await
