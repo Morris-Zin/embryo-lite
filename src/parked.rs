@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::App;
+use crate::activity::{self, Did};
 use crate::auth::Session;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
@@ -102,6 +103,10 @@ pub async fn create(
                     by_agent
                 ],
             )?;
+            Did::new("parked")
+                .of(id)
+                .with("of", input.kind.name())
+                .save(db, session)?;
             Ok(json!({ "id": id }))
         },
     )
@@ -153,7 +158,15 @@ pub async fn update(
             "UPDATE parked SET body = $4 WHERE id = $1 AND user_id = $2 AND shop_id = $3",
             params![id, session.user_id, session.shop()?, input.body.to_string()],
         )?;
-        replaced.finish(db)?;
+        // What was in it is not written down: it is not a voucher yet.
+        match replaced
+            .changes(db)?
+            .as_object()
+            .is_some_and(|changes| changes.is_empty())
+        {
+            true => activity::nothing_new(db),
+            false => Did::new("parked_change").of(id).save(db, session)?,
+        }
         found(changed, id)
     })
     .await
@@ -169,6 +182,7 @@ pub async fn delete(
             "DELETE FROM parked WHERE id = $1 AND user_id = $2 AND shop_id = $3",
             [id, session.user_id, session.shop()?],
         )?;
+        Did::new("parked_delete").of(id).save(db, session)?;
         found(changed, id)
     })
     .await

@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::App;
+use crate::activity::{Did, Name};
 use crate::auth::{self, Session};
 use crate::clock;
 use crate::db::{lock, params};
@@ -72,6 +73,11 @@ pub async fn add(
                     now
                 ],
             )?;
+            Did::new("late_scan")
+                .of(id)
+                .numbered(&name)
+                .with("scanned_at", input.at.min(now))
+                .save(db, session)?;
             Ok(json!({ "id": id, "person": { "id": person, "name": name } }))
         },
     )
@@ -151,6 +157,12 @@ pub async fn answer(
              WHERE id = $1",
             params![id, input.allow, session.user_id, clock::now(), event],
         )?;
+        Did::new("late_scan_answer")
+            .of(id)
+            .at(shop)
+            .called(Name::Person(person))
+            .with("answer", if input.allow { "allowed" } else { "refused" })
+            .save(db, session)?;
         Ok(Json(json!({ "id": id })))
     })
     .await

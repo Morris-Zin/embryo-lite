@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::App;
+use crate::activity::{self, Did};
 use crate::auth::Session;
 use crate::clock;
 use crate::db::{Connection, params};
@@ -186,10 +187,18 @@ pub async fn settle(
     app.write_as(session, move |db, session| {
         session.require(Right::HandleOrders)?;
         Order::lock_to_send(db, session, id)?;
-        db.execute(
-            "UPDATE orders SET settled = $2 WHERE id = $1",
+        let changed = db.execute(
+            "UPDATE orders SET settled = $2 WHERE id = $1 AND settled <> $2",
             params![id, settled],
         )?;
+        match changed {
+            0 => activity::nothing_new(db),
+            _ => Did::new("order_settled")
+                .at_shop_of("orders", id)
+                .of(id)
+                .with("settled", settled)
+                .save(db, session)?,
+        }
         Ok(Json(json!({ "id": id })))
     })
     .await

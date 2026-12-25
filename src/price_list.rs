@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::App;
+use crate::activity::{Did, Unusual};
 use crate::auth::Session;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
@@ -309,9 +310,11 @@ pub async fn typed(
         }
         // A piece comes first, because the prices of its packing codes may follow from it.
         wanted.sort_by_key(|(id, _)| before[id].base.is_some());
+        let mut changed = Vec::new();
         for (id, one) in &wanted {
-            products::set_prices(db, session, *id, one)?;
+            changed.extend(products::set_prices(db, session, *id, one)?);
         }
+        products::tell_prices(db, session, &ids, changed)?;
         let ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
         let mut found = products::named(db, &ids.join(","))?;
         add_prices(db, session, &mut found)?;
@@ -741,6 +744,10 @@ pub async fn change(
             }
             answer["copy_id"] = json!(Copy::keep(db, session, "", Some(&about))?);
             plan.save(db, session)?;
+            Did::new("price_change")
+                .with("many", about)
+                .unusual(Unusual::PriceChanged, true)
+                .save(db, session)?;
             Ok(answer)
         },
     )
@@ -853,7 +860,12 @@ pub async fn keep_copy(
         move |db, session| {
             may_change_many(session)?;
             lock::product_list(db)?;
-            Ok(json!({ "id": Copy::keep(db, session, &name, None)? }))
+            let id = Copy::keep(db, session, &name, None)?;
+            Did::new("price_copy")
+                .of(id)
+                .numbered(&name)
+                .save(db, session)?;
+            Ok(json!({ "id": id }))
         },
     )
     .await

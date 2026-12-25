@@ -24,6 +24,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::App;
+use crate::activity::{self, Did, Name};
 use crate::auth::Session;
 use crate::clock;
 use crate::db::{Connection, lock, params};
@@ -513,6 +514,8 @@ pub async fn add(
     let shown = app
         .write_as(session, move |db, session| {
             let id = keep(db, session, id, &picture)?;
+            // One that waits is told of with the voucher that it is for.
+            let (mut new, mut shop) = (0, None);
             if let Some((kind, of)) = thing {
                 let mut thing = kind.open_to(db, session, of)?;
                 // A manager may have agreed before the photo came.
@@ -525,7 +528,16 @@ pub async fn add(
                 {
                     thing = Kind::Attendance.load(db, event)?.0;
                 }
-                link(db, session, &thing, &[id])?;
+                new = link(db, session, &thing, &[id])?;
+                shop = thing.shop;
+            }
+            match thing.filter(|_| new > 0) {
+                None => activity::nothing_new(db),
+                Some((kind, of)) => Did::new("photo")
+                    .of(of)
+                    .at(shop)
+                    .with("of", kind.rule().name)
+                    .save(db, session)?,
             }
             Ok(json!({ "id": id, "width": picture.width, "height": picture.height }))
         })
@@ -607,7 +619,7 @@ pub fn attach(
         return Ok(());
     }
     let (thing, _, _) = kind.load(db, id)?;
-    link(db, session, &thing, photos)
+    link(db, session, &thing, photos).map(drop)
 }
 
 /// The same for a voucher whose number is known and whose `id` nobody has asked for yet.
@@ -626,7 +638,8 @@ pub fn attach_to_number(
     attach(db, session, kind, id, photos)
 }
 
-fn link(db: &Connection, session: &Session, thing: &Thing, photos: &[i64]) -> ApiResult<()> {
+/// Gives how many of them did not belong to it yet.
+fn link(db: &Connection, session: &Session, thing: &Thing, photos: &[i64]) -> ApiResult<u64> {
     let photos = &once(photos);
     if photos.len() > MOST {
         return Err(ApiError::invalid("too_many_photos"));
@@ -651,7 +664,7 @@ fn link(db: &Connection, session: &Session, thing: &Thing, photos: &[i64]) -> Ap
         }
     }
     // One that was taken off and comes back says who brought it back.
-    db.execute(
+    let new = db.execute(
         "INSERT INTO photo_links (photo_id, kind, of_id, shop_id, business_date, added_at, added_by)
          SELECT photo, $2, $3, $4, $5, $6, $7
          FROM UNNEST($1::BIGINT[]) WITH ORDINALITY AS p(photo, place) ORDER BY place
@@ -677,13 +690,14 @@ fn link(db: &Connection, session: &Session, thing: &Thing, photos: &[i64]) -> Ap
     if all > MOST as i64 {
         return Err(ApiError::invalid("too_many_photos"));
     }
+    let mut first = 0;
     if thing.kind == Kind::Product {
-        db.execute(
+        first = db.execute(
             "UPDATE products SET photo_url = $2 WHERE id = $1 AND photo_url IS NULL",
             params![thing.id, address(photos[0])],
         )?;
     }
-    Ok(())
+    Ok(new.max(first))
 }
 
 /// Somebody may pick the same picture twice, and it has one number then.
@@ -1045,6 +1059,13 @@ pub async fn remove(
                 "UPDATE photo_links SET removed_at = $2, removed_by = $3 WHERE id = $1",
                 [link, clock::now(), session.user_id],
             )?;
+            Did::new("photo_remove")
+                .of(of)
+                .at(thing.shop)
+                .with("of", name)
+                .save(db, session)?;
+        } else {
+            activity::nothing_new(db);
         }
         if kind == Kind::Product {
             // Another one stands for the product then.
@@ -1071,16 +1092,22 @@ pub async fn make_first(
     app.write_as(session, move |db, session| {
         session.require(Right::ChangePrices)?;
         lock::product_list(db)?;
-        let changed = db.execute(
+        let changed: Option<bool> = db.query_opt(
             "UPDATE products SET photo_url = $3 WHERE id = $1 AND EXISTS (
                  SELECT 1 FROM photo_links WHERE kind = 'product' AND of_id = $1
-                   AND photo_id = $2 AND removed_at IS NULL)",
+                   AND photo_id = $2 AND removed_at IS NULL)
+             RETURNING new.photo_url IS DISTINCT FROM old.photo_url",
             params![product, id, address(id)],
+            |row| row.get(0),
         )?;
-        match changed {
-            0 => Err(ApiError::not_found()),
-            _ => Ok(Json(json!({ "id": id }))),
+        match changed.ok_or_else(ApiError::not_found)? {
+            false => activity::nothing_new(db),
+            true => Did::new("photo_first")
+                .of(product)
+                .called(Name::Product(product))
+                .save(db, session)?,
         }
+        Ok(Json(json!({ "id": id })))
     })
     .await
 }

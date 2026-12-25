@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::App;
+use crate::activity::{Did, Name};
 use crate::auth::Session;
 use crate::clock;
 use crate::db::{lock, params};
@@ -122,6 +123,11 @@ pub async fn create(
                  WHERE id = ANY($1) ORDER BY id",
                 [ids.clone()],
             )?;
+            Did::new("old_debt")
+                .at(shop_id)
+                .worth(money::sum(dues.iter().copied())?)
+                .with("vouchers", numbers.clone())
+                .save(db, session)?;
             Ok(json!({ "ids": ids }))
         },
     )
@@ -214,6 +220,17 @@ pub async fn correct(
             "UPDATE sales SET total_cents = paid_cents + credited_cents + $2 WHERE id = $1",
             [id, wanted],
         )?;
+        let shop: i64 = db.query_one("SELECT shop_id FROM sales WHERE id = $1", [id], |row| {
+            row.get(0)
+        })?;
+        Did::new("old_debt_change")
+            .of(id)
+            .at(shop)
+            .called(Name::Number("sales", id))
+            .about(Name::Customer(customer))
+            .worth(wanted)
+            .with("due_before_cents", due)
+            .save(db, session)?;
         Ok(json!({ "id": id, "due_cents": wanted }))
     })
     .await

@@ -1303,6 +1303,8 @@ fn routes(world: &World) -> Vec<Line> {
             reason,
         ),
         ("GET", "/voids", Owner, "", null.clone()),
+        ("GET", "/activity", Owner, "", null.clone()),
+        ("GET", "/activity/accounts", Owner, "", null.clone()),
         (
             "GET",
             "/reports/today",
@@ -2066,7 +2068,7 @@ const NEWEST: &str = "only the newest badge works, and the old one says so at th
 const REPLACED: &str =
     "allowing a person again replaces the first time, and a key nobody received can be ended";
 const DRAFTS: &str = "it only parks, with the name of the draft as the key";
-const NO_RECORD: &str = "signs in or calculates, and changes nothing that anyone works with";
+const NO_RECORD: &str = "signs in or calculates, and changes nothing that anyone works with. Signing in leaves a line in the activity each time";
 const QUESTIONS: &str = "it only asks";
 const ONE_ROW: &str = "saves one row that no voucher counts with";
 

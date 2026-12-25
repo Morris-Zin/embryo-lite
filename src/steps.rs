@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::App;
+use crate::activity::{self, Did, Name};
 use crate::auth::Session;
 use crate::clock;
 use crate::db::{Connection, lock, params};
@@ -58,7 +59,7 @@ pub async fn mark(
         sales::check_sent(db, session, sale)?;
         lock::row(db, "sales", sale)?;
         let step = input.step.name();
-        db.execute(
+        let new = db.execute(
             "INSERT INTO sale_steps (sale_id, step, marked_at, marked_by) VALUES ($1, $2, $3, $4)
              ON CONFLICT (sale_id, step) WHERE taken_back_at IS NULL DO NOTHING",
             params![sale, step, clock::now(), session.user_id],
@@ -68,6 +69,10 @@ pub async fn mark(
             params![sale, step],
             |row| row.get(0),
         )?;
+        match new {
+            0 => activity::nothing_new(db),
+            _ => told(db, session, "sale_step", sale, step)?,
+        }
         Ok(json!({ "id": id }))
     })
     .await
@@ -82,23 +87,42 @@ pub async fn take_back(
 ) -> ApiResult<Json<Value>> {
     app.write_as(session, move |db, session| {
         session.require(Right::HandleOrders)?;
-        let sale = db
+        let (sale, step): (i64, String) = db
             .query_opt(
-                "SELECT sale_id FROM sale_steps WHERE id = $1",
+                "SELECT sale_id, step FROM sale_steps WHERE id = $1",
                 [id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?
             .ok_or_else(ApiError::not_found)?;
         sales::check_sent(db, session, sale)?;
         lock::row(db, "sales", sale)?;
-        db.execute(
+        let changed = db.execute(
             "UPDATE sale_steps SET taken_back_at = $2, taken_back_by = $3
              WHERE id = $1 AND taken_back_at IS NULL",
             [id, clock::now(), session.user_id],
         )?;
+        match changed {
+            0 => activity::nothing_new(db),
+            _ => told(db, session, "sale_step_back", sale, &step)?,
+        }
         Ok(Json(json!({ "id": id })))
     })
     .await
+}
+
+fn told(
+    db: &Connection,
+    session: &Session,
+    kind: &'static str,
+    sale: i64,
+    step: &str,
+) -> ApiResult<()> {
+    Did::new(kind)
+        .of(sale)
+        .at_shop_of("sales", sale)
+        .called(Name::Number("sales", sale))
+        .with("step", step)
+        .save(db, session)
 }
 
 /// Marks the sales of these orders, which must be locked, as brought. To the buyer, or only to

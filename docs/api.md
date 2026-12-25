@@ -617,6 +617,34 @@ The owner can also settle missing goods before anyone has counted. Lists show a 
 | `found` | Extra | For goods settled as lost that turned up. They join the receiver's stock as a stock count change |
 | `miscounted` | Extra | No stock changes |
 
+## Who did what and when
+
+Every request that changes something for the shops leaves one line, saved together with the change. A request that is sent again, or that asks for what is so already, leaves none. An assistant that renews its access leaves none either, nor does what is done on the server's command line, except a new password. Only the owner reads them.
+
+| Route | Notes |
+|---|---|
+| `GET /activity?user_id=&shop_id=&from=&to=&kind=&unusual=&before_id=` | The newest 100 lines. Without dates, those of today. A question covers at most 366 days. For the next page, send the last one's `id` as `before_id` |
+| `GET /activity/accounts?from=&to=&shop_id=` | Every account, owners first, with `id`, `username`, `owner`, `active`, how many `lines` it left in those days, how many of them are `unusual`, `first_at` and `last_at` |
+
+A line has
+
+- `id`, `at` in seconds since 1970, `user_id`, `username`, `owner`, `shop_id` and `shop`. It is the shop of the voucher, order, stock or person it is about, wherever the owner signed in. For what belongs to no shop, such as a price, it is where they signed in, and empty if they chose none.
+- `kind`, such as `sale`, `purchase`, `stock_correction`, `transfer`, `price_change` or `sign_in`. [activity.rs](../src/activity.rs) has all of them. `kind=sale,return` asks for more than one.
+- `ref_id`, the `id` of what was made or changed, where there is one. `label` is its number or name, and `about` who or what else it concerns, such as the customer, supplier or other shop. Both are as they were then.
+- `amount_cents`, if money is involved.
+- `detail`, with more about it, such as `reason`, `note`, `lines`, or `prices` with the old and new ones (the same twice if a packing code only lost its own price and now follows the piece). An edit has `changes`: each field with what it was and what it is, or `null` if it is only a reference to something else. For a `void`, `of` says what was undone and `entered_by` whose it was. A sale that was made without the server has `sold_at`, because `at` is when it arrived.
+- `unusual`, why the owner should look at it, or `null`. `unusual=true` asks for all of these, and a word from this table for one sort.
+
+| `unusual` | |
+|---|---|
+| `undone` | A voucher was voided, or a purchase replaced by a corrected one |
+| `big_discount` | The customer pays at least 10% less than the goods cost at the price number of the sale. Discounts on a line or the voucher, free goods and a lower typed price all count |
+| `stock_reduced` | Stock was made smaller by hand, or goods lost in a transfer were written off |
+| `price_changed` | The price list changed |
+| `below_zero` | A sale took the stock of something below zero. Later sales of it do not count until there is stock again |
+
+A live list asks for the newest page again every few seconds and shows the lines whose `id` it does not have. Asking only for what is newer would miss a line: one that takes longer to save can appear below a newer one.
+
 ## Expenses and reports
 
 | Route | Notes |
