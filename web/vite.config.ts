@@ -31,7 +31,7 @@ function onePage(): Plugin {
         .replace(/\s*<link rel="stylesheet"[^>]*>/, '')
         .replace('</head>', () => `<style>${style}</style></head>`)
         .replace('</body>', () => `<script type="module">${script}</script></body>`)
-      if (/(src|href)="[^"]*assets\//.test(html)) throw new Error('something was left out of the page')
+      if (/(src|href)="[^"]*\.(js|css)"/.test(html)) throw new Error('something was left out of the page')
       page.source = html
       const rules = [
         "default-src 'none'",
@@ -67,6 +67,6 @@ export default defineConfig(({ mode }) => ({
   plugins: [svelte(), onePage()],
   define: { __DEMO__: JSON.stringify(mode === 'demo') },
   base: mode === 'demo' ? './' : '/',
-  build: { target: ['chrome87', 'safari14', 'firefox78'], modulePreload: false, assetsInlineLimit: 0 },
+  build: { target: ['chrome87', 'safari14', 'firefox78'], modulePreload: false, assetsDir: '', assetsInlineLimit: 0 },
   server: { proxy: { '/api': { target: 'http://127.0.0.1:8088', rewrite: (path) => path.slice(4) } } },
 }))
