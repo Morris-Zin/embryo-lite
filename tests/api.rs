@@ -1131,13 +1131,6 @@ async fn imports_are_whole_or_nothing() {
             .await
             .is_err()
     );
-    // Sold out is no reason to bring in the same goods again.
-    let all = json!({ "paid_cents": 1_500_000,
-                      "lines": [{ "product_id": t.number("SELECT id FROM products"), "qty": 10 }] });
-    let till = t.login("owner", "owner-password", Some(t.retail)).await;
-    t.ok("POST", "/sales", &till, all).await;
-    let again = ops::import(&state, "stock", Some("A"), &file).await;
-    assert_eq!(again, Err("record 1: P1: already_has_stock".into()));
     let found = t
         .ok("GET", "/products?q=885001", &t.owner, Value::Null)
         .await;
@@ -2442,6 +2435,24 @@ async fn only_the_owner_sees_unit_costs_beside_stock() {
     }
     let rows = t.ok("GET", &path, &staff, Value::Null).await;
     assert!(rows[0].get("unit_cost_cents").is_none());
+}
+
+#[tokio::test]
+async fn sold_out_goods_are_not_imported_again() {
+    let t = Shops::open().await;
+    let state = App::open(&t.db.address).unwrap();
+    let file = t.dir.path().join("rows.csv");
+    let pen = t.product("P1", json!({ "1": 1_000 })).await;
+    std::fs::write(&file, "code,qty,unit_cost\nP1,10,5\n").unwrap();
+    assert_eq!(ops::import(&state, "stock", Some("A"), &file).await, Ok(1));
+    let till = t.login("owner", "owner-password", Some(t.retail)).await;
+    let all = json!({ "paid_cents": 10_000, "lines": [{ "product_id": pen, "qty": 10 }] });
+    t.ok("POST", "/sales", &till, all).await;
+    let again = ops::import(&state, "stock", Some("A"), &file).await;
+    assert_eq!(again, Err("record 1: P1: already_has_stock".into()));
+    // Another shop still can.
+    assert_eq!(ops::import(&state, "stock", Some("B"), &file).await, Ok(1));
+    assert_adds_up(&t);
 }
 
 /// PostgreSQL has room for only some thousand locks, so an import cannot take one for each row.
