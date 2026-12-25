@@ -67,21 +67,73 @@ describe('the photo of the page', () => {
     expect(sent(post)).toEqual([['/photos', undefined], ['/orders', [40]], ['/orders', [40]]])
   })
 
-  it('does not hold up the order, which stays the same when it is sent again', async () => {
-    const post = answers(new Failure('busy', 503), new Failure('offline'), { id: 5 })
-    const saving = from(new Page(new Blob()))
-    await expect(saving.save()).rejects.toThrow()
+  it('is never missing from an order without a word', async () => {
+    const post = answers(new Failure('no_answer'), { id: 40 }, { id: 5 })
+    const page = new Page(new Blob())
+    const saving = from(page)
+    await expect(saving.save()).rejects.toThrow('photo_not_sent')
+    // Nothing was saved, so it can still be changed.
+    expect([saving.state, page.failed]).toEqual(['open', true])
     await saving.save()
-    expect(saving.state).toBe('saved')
+    expect([saving.state, saving.bare, page.failed]).toEqual(['saved', false, false])
+    expect(sent(post)).toEqual([['/photos', undefined], ['/photos', undefined], ['/orders', [40]]])
+  })
+
+  it('is left out when somebody says so, and the order stays the same when it is sent again', async () => {
+    const post = answers(new Failure('busy', 503), new Failure('no_answer'), { id: 5 })
+    const saving = from(new Page(new Blob()))
+    await expect(saving.save()).rejects.toThrow('photo_not_sent')
+    await expect(saving.save(false)).rejects.toThrow('no_answer')
+    expect(saving.state).toBe('sent')
+    await saving.save()
+    expect([saving.state, saving.bare]).toEqual(['saved', true])
     expect(sent(post)).toEqual([['/photos', undefined], ['/orders', undefined], ['/orders', undefined]])
   })
 
-  it('is left out when the server no longer has it', async () => {
-    const post = answers({ id: 40 }, new Failure('unknown_photo', 422), { id: 5 })
+  it('has longer than other questions, because it is large', async () => {
+    const post = answers({ id: 40 }, { id: 5 })
+    await from(new Page(new Blob())).save()
+    expect(post.mock.calls[0]![2]!.patience).toBeGreaterThanOrEqual(60_000)
+  })
+
+  it('is sent again when the server no longer has it', async () => {
+    const post = answers({ id: 40 }, new Failure('unknown_photo', 422), { id: 41 }, { id: 5 })
     const saving = from(new Page(new Blob()))
-    await expect(saving.save()).rejects.toThrow()
+    await expect(saving.save()).rejects.toThrow('unknown_photo')
     await saving.save()
-    expect(sent(post)).toEqual([['/photos', undefined], ['/orders', [40]], ['/orders', undefined]])
+    expect(sent(post)).toEqual([['/photos', undefined], ['/orders', [40]], ['/photos', undefined], ['/orders', [41]]])
+  })
+
+  it('that could not be sent keeps its order for whoever comes back to it', async () => {
+    pages.open('three')
+    const [unsaved, untouched] = [from(new Page(new Blob())), order()]
+    pages.orders = [unsaved, untouched]
+    answers(new Failure('no_answer'))
+    await expect(unsaved.save()).rejects.toThrow('photo_not_sent')
+    pages.open('four')
+    pages.open('three')
+    expect(pages.orders).toEqual([unsaved])
+  })
+
+  it('goes only once more when two orders hear that it is gone', async () => {
+    const gone = new Failure('unknown_photo', 422)
+    const page = new Page(new Blob())
+    const [one, two] = [from(page), from(page)]
+    const refusals: ((error: Failure) => void)[] = []
+    const post = answers({ id: 40 })
+    for (let times = 0; times < 2; times++) post.mockImplementationOnce(() => new Promise((_, refuse) => refusals.push(refuse)))
+    const saving = [one.save(), two.save()].map((save) => save.catch(({ code }) => code))
+    await vi.waitFor(() => expect(refusals.length).toBe(2))
+    refusals[0]!(gone)
+    expect(await saving[0]).toBe('unknown_photo')
+    answers({ id: 41 }, { id: 5 })
+    await one.save()
+    refusals[1]!(gone)
+    expect(await saving[1]).toBe('unknown_photo')
+    expect(page.failed).toBe(false)
+    answers({ id: 6 })
+    await two.save()
+    expect(sent(post).at(-1)).toEqual(['/orders', [41]])
   })
 
   it('saves nothing for somebody who has left meanwhile', async () => {
@@ -89,14 +141,6 @@ describe('the photo of the page', () => {
     const saving = from(new Page(new Blob()))
     await expect(saving.save()).rejects.toThrow('left')
     expect([post.mock.calls.length, saving.state]).toEqual([1, 'sent'])
-  })
-
-  it('is not waited for by every order when it cannot be sent', async () => {
-    const busy = new Failure('busy', 503)
-    const page = new Page(new Blob())
-    const post = answers(busy, { id: 5 }, busy, { id: 6 }, { id: 7 })
-    for (let times = 0; times < 3; times++) await from(page).save()
-    expect(sent(post).map(([path]) => path)).toEqual(['/photos', '/orders', '/photos', '/orders', '/orders'])
   })
 })
 

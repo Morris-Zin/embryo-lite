@@ -4457,6 +4457,44 @@ async fn the_owner_sees_what_each_voucher_earned() {
 }
 
 #[tokio::test]
+async fn long_pages_of_what_vouchers_earned_hold_the_same_as_short_ones() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 200, "2": 200 })).await;
+    for shop in [t.retail, t.wholesale] {
+        t.opening(shop, pen, 100, 100).await;
+        let seller = t.login("owner", "owner-password", Some(shop)).await;
+        for qty in 1..=55 {
+            let sale = json!({ "lines": [{ "product_id": pen, "qty": 1 + qty % 2 }],
+                "paid_cents": 200 * (1 + qty % 2) });
+            t.ok("POST", "/sales", &seller, sale).await;
+        }
+    }
+    let ask = async |more: String| {
+        let path = format!("/reports/sales-profit?limit={more}");
+        t.ok("GET", &path, &t.owner, Value::Null).await
+    };
+    let list = |page: &Value| page["vouchers"].as_array().unwrap().clone();
+
+    let short = t
+        .ok("GET", "/reports/sales-profit", &t.owner, Value::Null)
+        .await;
+    let mut all = list(&short);
+    assert_eq!(all.len(), 100);
+    let rest = ask(format!("100&before_id={}", all[99]["id"])).await;
+    all.extend(list(&rest));
+    assert_eq!(all.len(), 110);
+
+    let long = ask("1000".into()).await;
+    assert_eq!(list(&long), all);
+    assert_eq!(long["totals"], short["totals"]);
+    let after = ask(format!("7&before_id={}", all[102]["id"])).await;
+    assert_eq!(list(&after), all[103..]);
+    // Nobody gets more than the server can hold, and nothing breaks over an odd number.
+    assert_eq!(list(&ask("999999".into()).await), all);
+    assert_eq!(list(&ask("-5".into()).await), all[..1]);
+}
+
+#[tokio::test]
 async fn goods_are_browsed_and_old_vouchers_are_searched() {
     let t = Shops::open().await;
     for (code, group, subgroup, brand) in [

@@ -22,6 +22,8 @@ pub struct Filter {
     pub from: Option<String>,
     pub to: Option<String>,
     pub before_id: Option<i64>,
+    /// Only for the report of sale vouchers.
+    pub limit: Option<i64>,
     q: Option<String>,
     #[serde(default)]
     pub unpaid: bool,

@@ -7,6 +7,8 @@ export type Customer = { id: number; name: string; phone: string }
 
 /** Long enough for a model to read a full page. */
 const READING = 90_000
+/** The largest photo takes half a minute on a weak line. */
+const SENDING = 90_000
 /** How many texts the server takes at once. */
 const AT_ONCE = 100
 /** Refused before the server looks whether it was saved: signed out, not allowed, too slow, too often. */
@@ -20,29 +22,38 @@ const LARGEST = 1_500_000
 export class Page {
   readonly #photo: Blob
   #sent: Promise<number> | null = null
-  #failed = 0
+  #id: number | null = null
+  /** The last try did not work, so an order can be saved without it if somebody says so. */
+  failed = $state(false)
 
   constructor(photo: Blob) {
     this.#photo = photo
   }
 
-  /** Its number, or `null` if it could not be sent. The order matters more than its photo. */
-  async id(): Promise<number | null> {
-    // On a line too slow for it, not every order has to wait.
-    if (this.#failed > 1) return null
-    this.#sent ??= session.post<{ id: number }>('/photos', this.#photo).then(({ id }) => id)
+  /** Its number. Whoever saves an order hears about it when the photo cannot be sent. */
+  async id(): Promise<number> {
+    this.#sent ??= session.post<{ id: number }>('/photos', this.#photo, { patience: SENDING }).then(({ id }) => id)
     const sent = this.#sent
     try {
-      return await sent
-    } catch (error) {
-      // Several can wait for the same one.
+      const id = await sent
       if (this.#sent === sent) {
-        this.#sent = null
-        this.#failed++
+        this.#id = id
+        this.failed = false
       }
+      return id
+    } catch (error) {
+      if (this.#sent === sent) this.#sent = null
       if (!(error instanceof Failure) || error.status === 401 || error.code === 'left') throw error
-      return null
+      this.failed = true
+      throw new Failure('photo_not_sent')
     }
+  }
+
+  /** The server does not have it any more, so the next order sends it again, unless another one did. */
+  gone(id: number | null): void {
+    if (id !== this.#id) return
+    this.#sent = null
+    this.failed = true
   }
 }
 
@@ -56,12 +67,17 @@ export class Order {
   readonly #key = crypto.randomUUID()
   /** What was sent and may be saved. */
   #body: unknown = null
-  #page: Page | null
+  #photo: number | null = null
+  /** Somebody wanted it saved, and its photo could not be sent. */
+  #unsaved = false
+  readonly page: Page | null
+  /** Somebody chose to save it although the photo could not be sent. */
+  bare = $state(false)
 
   constructor(written: string, lines: Line[], page: Page | null = null) {
     this.written = written
     this.lines = lines
-    this.#page = page
+    this.page = page
   }
 
   get open(): number {
@@ -82,29 +98,41 @@ export class Order {
   get waiting(): boolean {
     return this.state === 'sending' || this.state === 'sent'
   }
+  /** Whoever wanted it saved may not have seen yet that it was not. */
+  get kept(): boolean {
+    return this.waiting || this.#unsaved
+  }
   choose(key: number, product: Choice): void {
     this.change(key, (line) => choose(line, product))
   }
 
-  async save(): Promise<void> {
+  /** Nothing is saved while the photo cannot be sent, unless it is left out on purpose. */
+  async save(withPhoto = true): Promise<void> {
     if (!this.complete || this.state === 'sending' || this.state === 'saved') return
     const again = this.state === 'sent'
     this.state = 'sending'
     // The photo takes a while. The order must not go to the shop that somebody changes to meanwhile.
     const { token } = session
     try {
-      this.#body ??= toSave(this.lines, this.customer, this.written, (await this.#page?.id()) ?? null)
+      if (!this.#body) {
+        this.#photo = this.page && withPhoto ? await this.page.id() : null
+        this.#body = toSave(this.lines, this.customer, this.written, this.#photo)
+        this.bare = this.page !== null && this.#photo === null
+      }
       const { id } = await session.post<{ id: number }>('/orders', this.#body, { key: this.#key, token })
       this.number = id
       this.state = 'saved'
+      this.#unsaved = false
     } catch (error) {
       // Refused means that nothing was saved, so it can be changed. When an earlier try may have
       // been saved, that is only so if the server got as far as looking for it.
       const status = error instanceof Failure ? error.status : 0
-      const refused = status >= 400 && status < 500 && !(again && UNSEEN.includes(status))
+      const code = error instanceof Failure ? error.code : ''
+      const refused = code === 'photo_not_sent' || status >= 400 && status < 500 && !(again && UNSEEN.includes(status))
       this.state = refused ? 'open' : 'sent'
       if (refused) this.#body = null
-      if (error instanceof Failure && error.code === 'unknown_photo') this.#page = null
+      this.#unsaved = code === 'photo_not_sent' || code === 'unknown_photo'
+      if (code === 'unknown_photo') this.page?.gone(this.#photo)
       throw error
     }
   }
@@ -114,7 +142,7 @@ class Pages {
   #person = ''
   /** What is being looked up. Anything else that ends then is too late. */
   #work: object | null = null
-  /** Orders without an answer, for whoever comes back to them. */
+  /** Orders that were not saved, or without an answer, for whoever comes back to them. */
   readonly #left = new Map<string, Order[]>()
   photo = $state('')
   busy = $state(false)
@@ -123,8 +151,8 @@ class Pages {
   /** Another person or shop starts without the pages of the one before. */
   open(person: string): void {
     if (this.#person === person) return
-    const waiting = this.orders?.filter((order) => order.waiting) ?? []
-    if (waiting.length) this.#left.set(this.#person, waiting)
+    const kept = this.orders?.filter((order) => order.kept) ?? []
+    if (kept.length) this.#left.set(this.#person, kept)
     this.clear()
     this.#person = person
     this.orders = this.#left.get(person) ?? null

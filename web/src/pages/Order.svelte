@@ -174,13 +174,17 @@
     {/each}
 
     {#if order.state === 'saved'}
-      <p class="note" role="status">သိမ်းပြီးပါပြီ။ အော်ဒါအမှတ် {order.number}</p>
+      <p class="note" role="status">သိမ်းပြီးပါပြီ။ အော်ဒါအမှတ် {order.number}{order.bare ? '။ ဓာတ်ပုံ မပါဘဲ သိမ်းထားသည်' : ''}</p>
     {:else}
       {#if order.open}<p class="note bad">စစ်ရန် {count(order.open)} ကြောင်း ကျန်သည်</p>{/if}
       {#if order.state === 'sent'}<p class="note bad">သိမ်းပြီး မပြီး မသိရသေးပါ။ ထပ်ပို့ပါ။ နှစ်ခါ မဖြစ်ပါ</p>{/if}
+      {#if order.state === 'open' && order.page?.failed}<p class="note bad">ဓာတ်ပုံကို မပို့နိုင်သေးပါ။ အော်ဒါ သိမ်းလျှင် ထပ်ပို့မည်</p>{/if}
       <button class="main" disabled={!order.complete || order.state === 'sending'} onclick={() => attempt(order.save())}>
         {order.state === 'sending' ? 'သိမ်းနေသည်…' : order.state === 'sent' ? 'ထပ်ပို့မည်' : 'အော်ဒါ သိမ်းမည်'}
       </button>
+      {#if order.state === 'open' && order.page?.failed && order.complete}
+        <button class="more" onclick={() => attempt(order.save(false))}>ဓာတ်ပုံ မပါဘဲ သိမ်းမည်</button>
+      {/if}
     {/if}
   </section>
 {/each}
