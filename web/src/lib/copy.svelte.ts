@@ -119,6 +119,8 @@ class Copy {
   goods = $state.raw<Goods | null>(null)
   as_of = $state(0)
   busy = $state(false)
+  /** Whether it is known what the phone kept. Nothing is fetched before. */
+  ready = $state(false)
   /** Whether the last attempt to bring it up to date did not work. */
   failed = $state(false)
   /** With what is stored, as long as this tab writes. */
@@ -151,6 +153,8 @@ class Copy {
       this.as_of = mark.as_of
     } catch {
       // Some browsers keep nothing in private windows. The server is asked instead.
+    } finally {
+      if (turn === this.#turn) this.ready = true
     }
   }
 
@@ -164,7 +168,7 @@ class Copy {
    * restarted. That is large, so then it only goes on when `whole` allows it.
    */
   async update(get: Get, whole: boolean): Promise<void> {
-    if (this.busy || Date.now() < this.#next) return
+    if (!this.ready || this.busy || Date.now() < this.#next) return
     this.busy = true
     const turn = this.#turn
     /** A new list is built beside the old one, which stays in use until the new one is complete. */
@@ -277,6 +281,7 @@ class Copy {
     this.#next = 0
     this.#keeps = true
     this.goods = null
+    this.ready = false
     this.busy = false
     this.failed = false
   }

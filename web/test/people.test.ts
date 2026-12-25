@@ -152,6 +152,23 @@ it('goes on with a first copy that was interrupted', async () => {
   expect([asked, second.copy.goods?.size, second.copy.failed]).toEqual([['1'], 2, false])
 })
 
+it('fetches nothing while it still reads what the phone kept', async () => {
+  const first = await tab()
+  await first.copy.open('x')
+  await first.copy.update(from(page('1', [1, 2], { anew: true })).get, true)
+  const { copy } = await tab()
+  const { get, asked } = from(page('2', [3]))
+  await copy.update(get, true)
+  const opening = copy.open('x')
+  await copy.update(get, true)
+  expect([asked, copy.ready]).toEqual([[], false])
+  await opening
+  await copy.update(get, true)
+  expect([asked, copy.ready, copy.goods?.size]).toEqual([['1'], true, 3])
+  copy.close()
+  expect(copy.ready).toBe(false)
+})
+
 it('keeps the goods of two people in two tabs apart', async () => {
   const x = await tab()
   await x.copy.open('x')

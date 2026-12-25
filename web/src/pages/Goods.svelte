@@ -126,7 +126,7 @@
     {#if copy.failed}<br /><span class="bad">အသစ် မယူနိုင်သေးပါ။ အင်တာနက်ကို စစ်ပါ</span>{/if}
   {:else if copy.busy}
     ကုန်စာရင်းကို ဖုန်းသို့ ကူးနေသည်…
-  {:else}
+  {:else if copy.ready}
     ကုန်စာရင်းကို ဖုန်းသို့ ကူးထားလျှင် ချက်ချင်း ရှာနိုင်သည်
     <button class="plain" onclick={fetchAll}>ကူးမည်</button>
   {/if}
