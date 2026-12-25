@@ -839,6 +839,8 @@ enum Kind {
     Bought(usize),
     /// Opening stock, a positive count, or goods found again.
     Added,
+    /// Added among many corrections without a cost: guessed like a return without its sale.
+    Guessed,
     Removed,
     /// Onto the way, by transfer index.
     Sent(usize),
@@ -867,7 +869,7 @@ enum Kind {
 
 impl Move {
     /// Whether goods of this value say what the product costs: bought, or entered by opening
-    /// stock or a count, and neither free nor worth nothing.
+    /// stock or a count, and neither free nor worth nothing. A guessed cost was not entered.
     fn is_certain(&self, value: i64) -> bool {
         matches!(self.kind, Kind::Bought(_) | Kind::Added) && value > 0 && !self.free
     }
@@ -963,7 +965,7 @@ impl Replay {
                     replay.put(shop, &[(qty, value)]);
                     value
                 }
-                Kind::Loose | Kind::GoodLoose => {
+                Kind::Loose | Kind::GoodLoose | Kind::Guessed => {
                     let value = replay.loose_cost(moves, i);
                     replay.put(shop, &[(qty, value)]);
                     value
@@ -1039,6 +1041,10 @@ impl Replay {
         let value = worth * qty / units;
         if value != booked && matches!(moves[i].kind, Kind::Loose) {
             self.noted.insert("void re-costing a loose return");
+        }
+        if value != booked && matches!(moves[i].kind, Kind::Guessed) {
+            self.noted
+                .insert("void re-costing goods found without a cost");
         }
         value
     }
@@ -2935,7 +2941,7 @@ impl Model {
     }
 
     /// Corrects the stock of one code by hand. Goods that are added without a cost cost as much
-    /// as the newest known ones.
+    /// as the newest known ones, and are remembered as guessed.
     fn adjust(
         &mut self,
         shop: usize,
@@ -2960,10 +2966,10 @@ impl Model {
             let taken = self.take_held(shop, product, pieces);
             -sum(&taken.ok_or("not_enough_stock")?).1
         };
-        let kind = if change > 0 {
-            Kind::Added
-        } else {
-            Kind::Removed
+        let kind = match unit {
+            _ if change < 0 => Kind::Removed,
+            Some(_) => Kind::Added,
+            None => Kind::Guessed,
         };
         self.record(shop, product, pieces, kind, value.abs());
         if value == 0 && change > 0 {
@@ -3020,7 +3026,11 @@ impl Model {
             let (product, _) = self.stock_of(line.code);
             let costed = line.unit.is_none() && line.change > 0;
             if let Err(code) = self.adjust(shop, line.code, line.change, line.unit, count) {
-                let detail = json!({ "product_id": line.code });
+                let mut detail = json!({ "product_id": line.code });
+                // In whole units of the code that the line names.
+                if code == "not_enough_stock" {
+                    detail["on_hand"] = self.on_hand(shop, line.code).into();
+                }
                 self.refused.push((code, detail));
                 return Err(vec![code]);
             }
@@ -7881,7 +7891,7 @@ async fn perform(
                     _ => (422, "many refused for a line of nothing"),
                 };
                 assert_eq!(status, at, "{body}");
-                if code == "stock_changed" {
+                if code == "stock_changed" || code == "not_enough_stock" {
                     assert_eq!(body["detail"], detail, "{body}");
                     if detail["lines"].as_array().is_some_and(|l| l.len() > 1) {
                         seen.insert(("many refused for several changed stocks", false));
@@ -8125,6 +8135,7 @@ fn the_server_agrees_with_the_reference_model() {
     let situations = [
         "several products corrected at once",
         "many corrections costed by the newest",
+        "void re-costing goods found without a cost",
         "pack among many corrections",
         "pack corrected without a cost",
         "pack stock rounded down after many",
