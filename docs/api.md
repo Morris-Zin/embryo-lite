@@ -374,7 +374,7 @@ Do not sell a result with `"active": false`: it is off sale. Do not pick a resul
 
 - The reply has `lines` with the `product_id` and `on_hand` of each. In `GET /stock-adjustments` each is a row of its own.
 - If the stock of some changed since, the answer is `stock_changed` and `lines` names them all, with the `seen_qty` of now. Only those have to be looked at again.
-- Without `unit_cost_cents`, goods that are added cost as much as the newest known ones. If nobody knows a cost yet, the answer is `cost_unknown`.
+- Without `unit_cost_cents`, goods that are added cost as much as the newest known ones. If those turn out to be a wrong purchase, their cost is worked out again. If nobody knows a cost yet, the answer is `cost_unknown`.
 - Leave out products whose number is right. Two lines for the same stock, such as a dozen and its piece, are refused with `product_repeated`.
 - Every refusal of a line names its `product_id`.
 

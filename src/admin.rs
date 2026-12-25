@@ -542,7 +542,10 @@ pub async fn adjust_stock(
 pub fn post_adjustment(db: &Connection, session: &Session, input: &Adjustment) -> ApiResult<Value> {
     let date = clock::text(clock::today());
     lock::keep_links(db)?;
+    optional(Some(&input.note), 500)?;
+    let qty = money::check_qty(input.qty_change.saturating_abs())?;
     let holder = Holder::of(db, input.product_id)?;
+    holder.pieces(qty)?;
     let mut stock = Stock::lock(db, session.user_id, &date, &[input.shop_id], [holder.id])?;
     if let Some(seen) = input.seen_qty {
         let now = stock.on_hand(input.shop_id, holder.id);
@@ -619,6 +622,9 @@ fn post_adjustments(db: &Connection, session: &Session, input: &Adjustments) -> 
                 false => json!({}),
             };
             detail["product_id"] = json!(line.0);
+            if let Some(pieces) = detail["on_hand"].as_i64() {
+                detail["on_hand"] = json!(pieces.div_euclid(holder.units));
+            }
             error.with(detail)
         })?;
     }
@@ -642,15 +648,14 @@ fn correct(
 ) -> ApiResult<()> {
     let qty = money::check_qty(change.saturating_abs())?;
     let pieces = holder.pieces(qty)?;
-    if change < 0 {
-        stock.take(source, holder.id, pieces)?;
-        return Ok(());
+    match unit_cost {
+        _ if change < 0 => stock.take(source, holder.id, pieces).map(drop),
+        Some(unit) => {
+            let value = money::times(money::check_cents(unit)?, qty)?;
+            stock.put(source, holder.id, pieces, value)
+        }
+        None => stock.put_found(source, holder.id, pieces),
     }
-    let value = match unit_cost {
-        Some(unit) => money::times(money::check_cents(unit)?, qty)?,
-        None => stock.newest_cost(holder.id, pieces)?,
-    };
-    stock.put(source, holder.id, pieces, value)
 }
 
 fn save_adjustments(
