@@ -154,22 +154,23 @@ pub struct Asked {
 
 impl Copies {
     pub fn new() -> Result<Self, getrandom::Error> {
-        let mut start = [0; 8];
-        getrandom::fill(&mut start)?;
         Ok(Self(Mutex::new(Held {
-            start: hex::encode(start),
+            start: new_name()?,
             ..Held::default()
         })))
     }
 
     /// Leaves what is held for the next start.
     pub async fn put_down(&self, file: &Path) -> io::Result<()> {
-        let held = timeout(LAST_READ, self.0.lock()).await?;
+        let mut held = timeout(LAST_READ, self.0.lock()).await?;
         // If nobody asked, the file from before is still as good as it was.
         if held.read.is_none() {
             return Ok(());
         }
         let bytes = held.pack()?;
+        // Whoever is still answered after this gets numbers that the next server does not know.
+        // Under the old name it could take them for its own.
+        held.start = new_name().map_err(|error| io::Error::other(error.to_string()))?;
         let part = file.with_extension("part");
         let written = write(&part, &bytes).and_then(|()| fs::rename(&part, file));
         if written.is_err() {
@@ -177,6 +178,12 @@ impl Copies {
         }
         written
     }
+}
+
+fn new_name() -> Result<String, getrandom::Error> {
+    let mut name = [0; 8];
+    getrandom::fill(&mut name)?;
+    Ok(hex::encode(name))
 }
 
 /// Only this server's own user may read it, because it holds the price list.
@@ -790,6 +797,39 @@ mod tests {
         // The part about the shops somebody sees counts for older numbers too.
         assert!(new.answer(&before, Some(1)).anew);
         assert!(new.answer(&before.replace("all", "1"), None).anew);
+    }
+
+    /// A server that still answers after it wrote its file could leave out what has just changed,
+    /// and it may have changed back before the next one looks.
+    #[tokio::test]
+    async fn nobody_is_answered_under_the_old_name_after_the_file_is_written() {
+        let rows = (0..20_000)
+            .map(|id| ((id, 1), 1))
+            .collect::<BTreeMap<_, _>>();
+        let take = |held: &mut Held, rows: &BTreeMap<_, _>| {
+            held.take(News {
+                short_names: Vec::new(),
+                marks: Marks::default(),
+                products: None,
+                stock: stock(rows),
+                shops: vec![],
+            });
+            held.read = Some(Instant::now());
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("copies");
+        let copies = Copies(Mutex::new(held()));
+        let mut computer = Computer::default();
+        take(&mut *copies.0.lock().await, &rows);
+        assert!(computer.ask(&*copies.0.lock().await));
+        copies.put_down(&file).await.unwrap();
+        let mut meanwhile = rows.clone();
+        meanwhile.insert((10_000, 1), 2);
+        take(&mut *copies.0.lock().await, &meanwhile);
+        assert!(computer.ask(&*copies.0.lock().await));
+        let mut next = began(Some(&fs::read(&file).unwrap()));
+        take(&mut next, &rows);
+        assert_eq!(computer.holds(&next).1, rows);
     }
 
     /// A new copy takes several answers, and what ran out before it was begun is in none of them.
