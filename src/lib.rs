@@ -58,6 +58,7 @@ mod unflushed;
 mod voids;
 mod vouchers;
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -81,6 +82,8 @@ pub struct App {
     db: db::Db,
     catalog: Arc<catalog::Catalog>,
     copies: Arc<copies::Copies>,
+    /// Where they wait for the next start. Without it, every computer then fetches all again.
+    copies_file: Option<Arc<Path>>,
     password_turn: Arc<Semaphore>,
     guesses: Arc<guesses::Guesses>,
     lookups: Arc<guesses::Lookups>,
@@ -123,6 +126,24 @@ impl App {
         self
     }
 
+    /// Names a folder that only this server's user can read, for what the next start goes on with.
+    pub fn kept_in(mut self, folder: &Path) -> Self {
+        self.copies_file = Some(folder.join("copies").into());
+        self
+    }
+
+    /// Call it when the server stops. If it does not work, the next start only has more to send.
+    pub async fn put_down(&self) {
+        if let Some(file) = &self.copies_file
+            && let Err(error) = self.copies.put_down(file).await
+        {
+            eprintln!(
+                "cannot keep the shops' copies in {}: {error}",
+                file.display()
+            );
+        }
+    }
+
     fn over(address: &str) -> Result<Self, String> {
         let decoy =
             auth::hash_password("no account has this").map_err(|error| error.code.to_owned())?;
@@ -130,6 +151,7 @@ impl App {
             db: db::Db::open(address),
             catalog: Arc::default(),
             copies: Arc::new(copies::Copies::new().map_err(|error| error.to_string())?),
+            copies_file: None,
             password_turn: Arc::new(Semaphore::new(1)),
             guesses: Arc::default(),
             lookups: Arc::default(),
