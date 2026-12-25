@@ -2,6 +2,8 @@
 
 These steps are for Ubuntu or Debian. A small rented server (2 cores, 4 GB) is enough.
 
+To try the apps on made-up shops, `deploy/test-server/setup.sh` does all of this on a fresh Ubuntu 24.04 with 1 GB of memory. Then set the passwords with `set-passwords.sh` beside it.
+
 ## Install
 
 Install PostgreSQL 18 from [its own packages](https://www.postgresql.org/download/linux/ubuntu/), because the ones of Ubuntu and Debian can be older. It should only listen on the machine itself, which is how it comes.
