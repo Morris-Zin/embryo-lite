@@ -197,6 +197,17 @@ fn some_seen(rng: &mut Rng) -> Option<i64> {
     }
 }
 
+/// What a return sends as `only_this_sale`: left out, or no, which means the same, or yes.
+/// Its own numbers, so that the run's operations do not depend on what is drawn here.
+fn some_only(rng: &Rng) -> Option<bool> {
+    let mut aside = Rng(rng.0 ^ 0x5A1E_0F1D_5A1E_0F1D);
+    match aside.below(100) {
+        0..55 => None,
+        55..65 => Some(false),
+        _ => Some(true),
+    }
+}
+
 struct Rng(u64);
 
 impl Rng {
@@ -1067,8 +1078,15 @@ enum Op {
     /// Customer, amount, how far off the debt that was seen is, and method.
     CustomerPays(usize, i64, i64, Method),
     /// Sale index, lines of (sale line index, quantity, whether broken), the refund method, and
-    /// how far off the refund that was seen is, where one is sent.
-    Return(usize, Vec<(usize, i64, bool)>, Method, Option<i64>),
+    /// how far off the refund that was seen is, where one is sent. Last whether only this sale is
+    /// touched, where that is sent.
+    Return(
+        usize,
+        Vec<(usize, i64, bool)>,
+        Method,
+        Option<i64>,
+        Option<bool>,
+    ),
     Purchase(Buying),
     SendBack(Returning),
     /// Return index, money that comes later, and method.
@@ -1599,6 +1617,17 @@ impl Model {
         who.map_or(value, |who| (value - self.owed(shop, who)).max(0))
     }
 
+    /// What bringing back goods of this sale hands back in money. With `only`, no other sale of
+    /// the customer counts.
+    fn refund_of_sale(&self, shop: usize, sale: usize, only: bool, value: i64) -> i64 {
+        let record = &self.sales[sale];
+        if only {
+            (value - record.due()).max(0)
+        } else {
+            self.refund_of(shop, record.customer, value)
+        }
+    }
+
     /// The worth of goods brought back with their sale, unless more comes back than was sold.
     fn worth(&self, sale: usize, lines: &[(usize, i64, bool)]) -> Option<i64> {
         let mut sold = self.sales[sale].lines.clone();
@@ -1661,6 +1690,57 @@ impl Model {
         if from.is_none() && who.is_none() {
             self.noted.insert("return without a sale or a customer");
         }
+        let credits = parts.iter().map(|&(i, amount)| self.went_to(i, amount));
+        let credits = credits.collect::<Vec<_>>().into();
+        self.returns.push(Return {
+            id: 0,
+            number: String::new(),
+            shop,
+            refund,
+            credits: parts,
+        });
+        (refund, credits)
+    }
+
+    /// The worth of goods of one sale comes off what that sale still owes, and all of the rest is
+    /// handed back. No other sale of the customer is touched.
+    fn give_back_only(&mut self, shop: usize, own: usize, value: i64) -> (i64, Value) {
+        let sale = &self.sales[own];
+        let part = sale.due().min(value);
+        let refund = value - part;
+        let paid = sale.paid;
+        let other_debts = sale.customer.is_some_and(|who| {
+            let debts = self.debts(shop, who);
+            debts.iter().any(|&i| i != own)
+        });
+        if other_debts && refund > 0 {
+            self.noted
+                .insert("return of only its sale handed back past another debt");
+        }
+        if other_debts && part > 0 {
+            self.noted
+                .insert("return of only its sale taken off it before another debt");
+        }
+        if part > 0 && refund > 0 {
+            self.noted
+                .insert("return of only its sale partly taken off and partly handed back");
+        }
+        if part > 0 && refund == 0 {
+            self.noted
+                .insert("return of only its sale wholly taken off it");
+        }
+        // Goods of another sale had already cleared this one.
+        if refund > paid {
+            self.noted
+                .insert("return of only its sale handing back what other goods had cleared");
+        }
+        let parts = if part > 0 {
+            vec![(own, part)]
+        } else {
+            Vec::new()
+        };
+        self.sales[own].credited += part;
+        self.sales[own].refunded |= refund > 0;
         let credits = parts.iter().map(|&(i, amount)| self.went_to(i, amount));
         let credits = credits.collect::<Vec<_>>().into();
         self.returns.push(Return {
@@ -2679,8 +2759,8 @@ impl Model {
             }
             Op::OldDebts(debts, staff) => self.bring_over(shop, debts, *staff),
             Op::CorrectOld(index, due, staff) => self.correct_old(*index, *due, *staff),
-            Op::Return(sale, lines, method, seeing) => {
-                let fields = self.take_back(shop, *sale, lines)?;
+            Op::Return(sale, lines, method, seeing, only) => {
+                let fields = self.take_back(shop, *sale, lines, only.unwrap_or(false))?;
                 if seeing.is_some_and(|off| off != 0) {
                     return Err(vec!["refund_changed"]);
                 }
@@ -3292,7 +3372,13 @@ impl Model {
         Ok(json!({ "total_cents": total, "paid_cents": paid, "due_cents": total - paid }))
     }
 
-    fn take_back(&mut self, shop: usize, sale: usize, lines: &[(usize, i64, bool)]) -> Outcome {
+    fn take_back(
+        &mut self,
+        shop: usize,
+        sale: usize,
+        lines: &[(usize, i64, bool)],
+        only: bool,
+    ) -> Outcome {
         let mut record = self.sales[sale].clone();
         let (mut total, mut cost) = (0, 0);
         for &(index, qty, broken) in lines {
@@ -3356,10 +3442,18 @@ impl Model {
                 self.record(shop, stock, pieces * units, Kind::Brought, back);
             }
         }
+        // What was paid for it or taken off it, less the goods that already came back.
+        let covered = record.paid + record.credited - record.returned;
         record.returned += total;
         let who = record.customer;
         self.sales[sale] = record;
-        let (refund, credits) = self.give_back(shop, who, Some(sale), total);
+        let (refund, credits) = if only {
+            let given = self.give_back_only(shop, sale, total);
+            assert!(given.0 <= covered.max(0), "handed back more than came in");
+            given
+        } else {
+            self.give_back(shop, who, Some(sale), total)
+        };
         let totals = &mut self.totals[shop];
         totals.returns += total;
         totals.refunded += refund;
@@ -4967,7 +5061,8 @@ impl Model {
                         (index, qty, rng.chance(20))
                     })
                     .collect();
-                Op::Return(sale, lines, some_method(rng), some_seen(rng))
+                let (method, seeing) = (some_method(rng), some_seen(rng));
+                Op::Return(sale, lines, method, seeing, some_only(rng))
             }
             38..45 => {
                 let mut lines: Vec<(usize, i64, i64, bool)> = Vec::new();
@@ -5677,10 +5772,10 @@ impl Server {
                 })
                 .collect();
             // The lines of a return of a sale are looked at one after the other.
-            if let Op::Return(sale, lines, _, _) = op
+            if let Op::Return(sale, lines, _, _, only) = op
                 && model
                     .clone()
-                    .take_back(shop, *sale, &lines[..old.line])
+                    .take_back(shop, *sale, &lines[..old.line], only.unwrap_or(false))
                     .is_err()
             {
                 first.push("returned_more_than_sold");
@@ -5924,10 +6019,11 @@ impl Server {
                 let id = self.customers.get(*who).copied().unwrap_or(MISSING);
                 (format!("/customers/{id}/receipts"), body)
             }
-            Op::Return(index, lines, method, seeing) => {
+            Op::Return(index, lines, method, seeing, only) => {
                 let worth = model.worth(*index, lines);
                 let sale = &model.sales[*index];
-                let refund = worth.map(|worth| model.refund_of(shop, sale.customer, worth));
+                let own = only.unwrap_or(false);
+                let refund = worth.map(|worth| model.refund_of_sale(shop, *index, own, worth));
                 let back = |&(i, qty, broken): &(usize, i64, bool)| {
                     let mut line = json!({ "sale_line_id": sale.lines[i].id, "qty": qty,
                         "seen_returned_qty": sale.lines[i].returned });
@@ -5940,6 +6036,9 @@ impl Server {
                 let mut body = json!({ "sale_id": sale.id, "lines": lines });
                 if let Some(off) = seeing {
                     body["seen_refund_cents"] = seen_sent(refund.unwrap_or(0), *off).into();
+                }
+                if let Some(only) = only {
+                    body["only_this_sale"] = (*only).into();
                 }
                 named(&mut body, "refund_method_id", method);
                 ("/returns".into(), body)
@@ -7351,6 +7450,23 @@ fn goods_coming_in_cover_what_is_owed() {
     assert_eq!(model.stock[0][2].owed, (0, 0));
 }
 
+#[test]
+fn a_return_of_only_its_sale_leaves_other_debts() {
+    let Op::Sale(items, ..) = sold(3) else {
+        unreachable!()
+    };
+    let half_paid = Op::Sale(items, None, None, 300, Some(0), Vec::new());
+    let back = |qty| Op::Return(1, vec![(0, qty, false)], None, None, Some(true));
+    let mut model = after(&[(0, bought(2, 10, 100)), (0, sold(3)), (0, half_paid)]);
+    let first = model.apply(0, &back(2)).unwrap();
+    assert_eq!(first["refund_cents"], 100);
+    assert_eq!(model.returns[0].credits, [(1, 300)]);
+    let second = model.apply(0, &back(1)).unwrap();
+    assert_eq!(second["refund_cents"], 200);
+    assert!(model.returns[1].credits.is_empty());
+    assert_eq!((model.sales[0].due(), model.sales[1].due()), (600, 0));
+}
+
 /// Fixed steps for what random ones reach too seldom, above all a correction upwards on goods
 /// still on the way, a count of exactly the added number, and a void that re-costs both.
 async fn script(seen: &mut Seen) {
@@ -7397,7 +7513,7 @@ async fn script(seen: &mut Seen) {
         (0, bought(4, 1, 100)),
         (0, bought(4, 2, 101)),
         (0, sold_of(4, 3)),
-        (0, Op::Return(0, vec![(0, 3, true)], None, None)),
+        (0, Op::Return(0, vec![(0, 3, true)], None, None, None)),
         (0, Op::Check(1, 1, Outcomes::Good)),
         (0, Op::Check(1, 1, Outcomes::Good)),
     ];
@@ -7408,7 +7524,7 @@ async fn script(seen: &mut Seen) {
         step: 0,
         doing: String::new(),
     };
-    let (mut step, mut drawer_added) = (0, false);
+    let (mut step, mut only_added, mut drawer_added) = (0, false, false);
     while let Some((shop, op)) = steps.pop_front() {
         (trace.step, trace.doing) = (step, format!("shop {shop} {op:?}"));
         let key = format!("script-{step:05}");
@@ -7428,12 +7544,53 @@ async fn script(seen: &mut Seen) {
         server.check_profit(&model).await;
         server.check_drawers(&model).await;
         step += 1;
-        if steps.is_empty() && !drawer_added {
+        if steps.is_empty() && !only_added {
+            steps.extend(only_steps(model.sales.len()));
+            only_added = true;
+        } else if steps.is_empty() && !drawer_added {
             steps.extend(drawer_steps(model.expected(1)));
             drawer_added = true;
         }
     }
     server.check_all(&model).await;
+}
+
+/// Fixed steps for returns that touch only their own sale. `first` is the number of the next sale.
+/// The customer owes nothing yet.
+fn only_steps(first: usize) -> Vec<(usize, Op)> {
+    let sell = |paid| {
+        let Op::Sale(items, ..) = sold_of(4, 3) else {
+            unreachable!()
+        };
+        Op::Sale(items, None, None, paid, Some(1), Vec::new())
+    };
+    let back = |sale, qty, method, off, only| {
+        Op::Return(first + sale, vec![(0, qty, false)], method, off, only)
+    };
+    [
+        bought(4, 12, 100),
+        // The debt that must stay, a paid sale, one paid by half, and one more on credit.
+        sell(0),
+        sell(600),
+        sell(300),
+        sell(0),
+        // Handed back although the customer owes for the first sale.
+        back(1, 1, Some(1), Some(1), Some(true)),
+        back(1, 1, Some(1), Some(0), Some(true)),
+        // First off its own debt, then handed back: as much as was paid.
+        back(2, 2, None, Some(0), Some(true)),
+        back(2, 1, None, Some(0), Some(true)),
+        back(3, 1, None, Some(0), Some(true)),
+        // Usual returns take something off the first sale. Its own goods are then worth more than
+        // it still owes, and nothing was ever paid for it.
+        back(1, 1, None, Some(0), Some(false)),
+        back(1, 1, None, Some(0), None),
+        back(0, 3, None, Some(0), Some(true)),
+        back(0, 1, None, None, Some(true)),
+    ]
+    .into_iter()
+    .map(|op| (0, op))
+    .collect()
 }
 
 /// Fixed steps for the drawer: cash that changes and changes back after a right count, after a
@@ -7621,6 +7778,31 @@ async fn perform(
         }
         seen.insert(("preview", expected.is_ok()));
         server.check_stock(model);
+    }
+    // Only a return that names its sale can be about only that sale. "No" is like leaving it out.
+    if matches!(op, Op::Loose(..)) {
+        match Rng(aside.0 + 1).below(4) {
+            0 => {
+                let mut wrong = call.clone();
+                wrong.key.push_str("-only");
+                wrong.body["only_this_sale"] = true.into();
+                let (status, body) = server.post(&wrong).await;
+                let code = body["error"].as_str().unwrap_or_default();
+                // Which of several broken rules is told first is not said.
+                let also = expected.as_ref().is_err_and(|codes| codes.contains(&code));
+                assert!(
+                    (status, code) == (422, "invalid_request") || also,
+                    "only this sale, without a sale: {status} {body}"
+                );
+                if code == "invalid_request" {
+                    seen.insert(("return of only its sale without a sale", false));
+                }
+                server.check_stock(model);
+                server.check_debts(model);
+            }
+            1 => call.body["only_this_sale"] = false.into(),
+            _ => {}
+        }
     }
     // A sale of an order, or a purchase of what came in at the door.
     let door = server
@@ -7862,10 +8044,15 @@ async fn perform(
                     seen.insert(("customer payment above what is owed", false));
                     Some(json!({ "due_cents": model.owed(shop, *who) }))
                 }
-                Op::Return(sale, lines, ..) if code == "refund_changed" => {
-                    seen.insert(("old refund of a return of a sale", false));
+                Op::Return(sale, lines, _, _, only) if code == "refund_changed" => {
+                    let only = only.unwrap_or(false);
+                    seen.insert(if only {
+                        ("old refund of a return of only its sale", false)
+                    } else {
+                        ("old refund of a return of a sale", false)
+                    });
                     let worth = model.worth(*sale, lines).unwrap();
-                    let refund = model.refund_of(shop, model.sales[*sale].customer, worth);
+                    let refund = model.refund_of_sale(shop, *sale, only, worth);
                     Some(json!({ "seen_refund_cents": refund }))
                 }
                 Op::Loose(lines, who, ..) if code == "refund_changed" => {
@@ -8072,6 +8259,8 @@ fn the_server_agrees_with_the_reference_model() {
         "customer payment above what is owed",
         "unknown customer paying",
         "old refund of a return of a sale",
+        "old refund of a return of only its sale",
+        "return of only its sale without a sale",
         "old refund of a return without a sale",
         "old due of a customer",
         "void of money of a sale without a customer",
@@ -8284,6 +8473,11 @@ fn the_server_agrees_with_the_reference_model() {
         "return partly taken off and partly handed back",
         "money handed back while another shop is owed",
         "return with the right refund seen",
+        "return of only its sale handed back past another debt",
+        "return of only its sale taken off it before another debt",
+        "return of only its sale partly taken off and partly handed back",
+        "return of only its sale wholly taken off it",
+        "return of only its sale handing back what other goods had cleared",
         "sale at a customer's price",
         "shop price where the customer's level has none",
         "sale paid in parts",
