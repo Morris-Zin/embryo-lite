@@ -114,6 +114,7 @@ fn moving(transfer: i64, shop: i64) -> Source {
         kind: "transfer",
         ref_id: Some(transfer),
         line: None,
+        adjustment: None,
     }
 }
 
@@ -650,7 +651,6 @@ fn post_settlement(
     let moving = |shop| moving(transfer.id, shop);
     let counted = |shop| Source {
         kind: "count",
-        ref_id: None,
         ..moving(shop)
     };
     match input.outcome {
