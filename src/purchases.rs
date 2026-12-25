@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::sync::LazyLock;
 
 use crate::App;
+use crate::activity::{Did, Name, Unusual};
 use crate::arrivals;
 use crate::auth::Session;
 use crate::cash;
@@ -320,6 +321,11 @@ static PURCHASE: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+fn number_of(db: &Connection, purchase: i64) -> ApiResult<String> {
+    let sql = "SELECT number FROM purchases WHERE id = $1";
+    Ok(db.query_one(sql, [purchase], |row| row.get(0))?)
+}
+
 fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> ApiResult<Value> {
     session.require(Right::Purchase)?;
     let shop = session.shop()?;
@@ -407,16 +413,29 @@ fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> Api
         stock.put_layers(source, arrival.holder, &goods, !arrival.free)?;
     }
     stock.save()?;
+    let mut prices = Vec::new();
     for (line, asked) in lines.iter().zip(&input.lines) {
-        products::set_prices(db, session, line.holder.id, &asked.base_new_prices)?;
-        if line.holder.id == line.product {
-            products::set_prices(db, session, line.product, &asked.new_prices)?;
+        let (holder, product) = (line.holder.id, line.product);
+        prices.extend(products::set_prices(
+            db,
+            session,
+            holder,
+            &asked.base_new_prices,
+        )?);
+        if holder == product {
+            prices.extend(products::set_prices(
+                db,
+                session,
+                product,
+                &asked.new_prices,
+            )?);
         }
     }
     // Packing codes come last, because the prices they lack follow the pieces.
     for (line, asked) in lines.iter().zip(&input.lines) {
         if line.holder.id != line.product {
-            products::set_prices(db, session, line.product, &asked.new_prices)?;
+            let changed = products::set_prices(db, session, line.product, &asked.new_prices)?;
+            prices.extend(changed);
         }
     }
     let paid = suppliers::pay_new(
@@ -435,6 +454,12 @@ fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> Api
     if let Some(arrival) = input.arrival_id {
         arrivals::bought(db, arrival, id)?;
     }
+    let mut did = match input.replaces_id {
+        None => Did::new("purchase"),
+        Some(replaced) => Did::new("purchase_correction")
+            .with("replaces", number_of(db, replaced)?)
+            .unusual(Unusual::Undone, true),
+    };
     if let Some(undo) = undo {
         // The right goods are in first, so the wrong ones can go even if some were sold.
         let reason = required(
@@ -442,7 +467,21 @@ fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> Api
             "reason_required",
         )?;
         undo.finish(db, session, &reason)?;
+        did = did.with("reason", reason);
     }
+    did.of(id)
+        .numbered(&number)
+        .about(Name::Supplier(input.supplier_id))
+        .worth(goods)
+        .with("lines", lines.len())
+        .with(
+            "discount_cents",
+            (input.discount_cents != 0).then_some(input.discount_cents),
+        )
+        .with("due_cents", (paid < goods).then_some(goods - paid))
+        .unusual(Unusual::PriceChanged, !prices.is_empty())
+        .with("prices", prices)
+        .save(db, session)?;
     for supplier in concerned {
         suppliers::settle(db, supplier, shop, Some(id))?;
     }

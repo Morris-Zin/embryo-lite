@@ -14,6 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::App;
+use crate::activity::{Did, Name, Unusual};
 use crate::auth::Session;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
@@ -104,6 +105,12 @@ fn post_transfer(db: &Connection, session: &Session, input: &NewTransfer) -> Api
         )?;
     }
     stock.save()?;
+    Did::new("transfer")
+        .of(id)
+        .numbered(&number)
+        .about(Name::Shop(input.to_shop_id))
+        .with("lines", lines.len())
+        .save(db, session)?;
     Ok(json!({ "id": id, "number": number }))
 }
 
@@ -435,6 +442,13 @@ pub async fn count(
             );
         }
         transfer.touch(db, &date)?;
+        Did::new("transfer_count")
+            .of(id)
+            .called(Name::Number("transfers", id))
+            .about(Name::Shop(transfer.from))
+            .with("lines", counted.len())
+            .with("note", note)
+            .save(db, session)?;
         Ok(json!({ "id": id, "lines": lines(db, id)? }))
     })
     .await
@@ -505,6 +519,13 @@ pub async fn correct(
         }
         stock.save()?;
         transfer.touch(db, &date)?;
+        Did::new("transfer_correction")
+            .of(id)
+            .called(Name::Number("transfers", id))
+            .about(Name::Shop(transfer.to))
+            .with("lines", corrected.len())
+            .with("note", note)
+            .save(db, session)?;
         Ok(json!({ "id": id, "lines": lines(db, id)? }))
     })
     .await
@@ -622,6 +643,20 @@ pub async fn settle(
         }
         stock.save()?;
         transfer.touch(db, &date)?;
+        let lost = (input.lines.iter()).any(|line| {
+            matches!(
+                line.outcome,
+                Outcome::LostBySender | Outcome::LostByReceiver
+            )
+        });
+        let outcomes = input.lines.iter().map(|line| line.outcome.name());
+        Did::new("transfer_settlement")
+            .of(id)
+            .called(Name::Number("transfers", id))
+            .with("outcomes", outcomes.collect::<Vec<_>>())
+            .with("reason", reason.as_str())
+            .unusual(Unusual::StockReduced, lost)
+            .save(db, session)?;
         Ok(json!({ "id": id, "lines": lines(db, id)? }))
     })
     .await

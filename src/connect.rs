@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::App;
+use crate::activity::Did;
 use crate::auth;
 use crate::clock;
 use crate::db::{Connection, params};
@@ -214,7 +215,9 @@ pub async fn allow(
                     now + CODE_SECONDS
                 ],
             )?;
-            Ok(())
+            Did::new("sign_in")
+                .with("for_assistant", true)
+                .save_for(db, account.id, shop_id)
         })
         .await;
     let text = match made {

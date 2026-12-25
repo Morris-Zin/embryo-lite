@@ -15,6 +15,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::App;
+use crate::activity::{Did, Name};
 use crate::auth::Session;
 use crate::cash;
 use crate::clock;
@@ -356,6 +357,14 @@ fn post(db: &Connection, session: &Session, input: &NewReturn) -> ApiResult<Valu
         [id],
         |row| row.get(0),
     )?;
+    Did::new("purchase_return")
+        .of(id)
+        .numbered(&number)
+        .about(Name::Supplier(supplier))
+        .worth(total)
+        .with("lines", lines.len())
+        .with("received_cents", (received > 0).then_some(received))
+        .save(db, session)?;
     let mut answer = json!({
         "id": id,
         "number": number,
@@ -472,7 +481,8 @@ pub async fn receive(
     let route = format!("purchase-return-money/{id}");
     post_once(&app, session, &headers, &route, body, move |db, session| {
         session.require(Right::PaySuppliers)?;
-        lock::suppliers(db, &[suppliers::supplier_of(db, "purchase_returns", id)?])?;
+        let supplier = suppliers::supplier_of(db, "purchase_returns", id)?;
+        lock::suppliers(db, &[supplier])?;
         lock::keep_links(db)?;
         lock::row(db, "purchase_returns", id)?;
         let open: i64 = db
@@ -497,6 +507,17 @@ pub async fn receive(
             return Err(more_than_due(open));
         }
         let number = receive_money(db, session, id, input.method_id, amount)?;
+        let from: String = db.query_one(
+            "SELECT number FROM purchase_returns WHERE id = $1",
+            [id],
+            |row| row.get(0),
+        )?;
+        Did::new("supplier_refund")
+            .numbered(&number)
+            .about(Name::Supplier(supplier))
+            .worth(amount)
+            .with("purchase_return", from)
+            .save(db, session)?;
         Ok(json!({ "number": number, "open_cents": open - amount }))
     })
     .await

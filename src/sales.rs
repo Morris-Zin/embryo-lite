@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::sync::LazyLock;
 
 use crate::App;
+use crate::activity::{Did, Name, Unusual, is_big_discount};
 use crate::auth::{Caller, Session};
 use crate::cash;
 use crate::clock;
@@ -345,6 +346,9 @@ fn post(
             remark
         ],
     )?;
+    let there: Vec<i64> = (priced.iter().map(|line| line.holder.id))
+        .filter(|holder| stock.on_hand(shop, *holder) >= 0)
+        .collect();
     let mut costs = Vec::with_capacity(priced.len());
     for (line, id) in priced.iter().zip(&ids) {
         let source = Source {
@@ -365,6 +369,27 @@ fn post(
     }
     save_lines(db, sale, &ids, &priced, &shares, &costs)?;
     stock.save()?;
+    // Free goods and prices typed below the list are a discount too.
+    let full: i64 = (priced.iter())
+        .map(|line| line.list_price.unwrap_or(0).max(line.unit_price))
+        .zip(&priced)
+        .map(|(price, line)| price.saturating_mul(line.qty))
+        .fold(0, i64::saturating_add);
+    let discount = full.saturating_sub(total);
+    // Only the first time, or goods that are never counted would hide everything else.
+    let below_zero = there.iter().any(|holder| stock.on_hand(shop, *holder) < 0);
+    Did::new("sale")
+        .of(sale)
+        .numbered(&number)
+        .about(input.customer_id.map(Name::Customer))
+        .worth(total)
+        .with("lines", priced.len())
+        .with("discount_cents", (discount > 0).then_some(discount))
+        .with("due_cents", (due > 0).then_some(due))
+        .with("sold_at", when.over.then_some(when.at))
+        .unusual(Unusual::BigDiscount, is_big_discount(full, discount))
+        .unusual(Unusual::BelowZero, below_zero)
+        .save(db, session)?;
     for (number, (method, amount)) in numbers.zip(parts) {
         record_receipt(db, session, &number, sale, method, amount, date)?;
     }
@@ -929,6 +954,12 @@ pub async fn pay(
         )?;
         record_receipt(db, session, &number, id, input.method_id, amount, &date)?;
         photos::attach_to_number(db, session, Kind::Receipt, &number, &input.photos)?;
+        Did::new("receipt")
+            .numbered(&number)
+            .about(sale.customer_id.map(Name::Customer))
+            .worth(amount)
+            .with("sales", vec![sale.number.as_str()])
+            .save(db, session)?;
         Ok(json!({ "number": number, "due_cents": sale.due() - amount }))
     })
     .await
@@ -1299,6 +1330,17 @@ fn save_return(
         "UPDATE sale_returns SET cost_cents = $2 WHERE id = $1",
         [id, money::sum(costs)?],
     )?;
+    let mut did = Did::new("return")
+        .of(id)
+        .numbered(&number)
+        .about(customer.map(Name::Customer))
+        .worth(total)
+        .with("lines", lines.len())
+        .with("refund_cents", credit.refund)
+        .with("without_voucher", sale.is_none().then_some(true));
+    let broken = lines.iter().filter(|line| line.broken).count();
+    did = did.with("broken", (broken > 0).then_some(broken));
+    did.save(db, session)?;
     Ok(json!({ "id": id, "number": number, "total_cents": total,
                "refund_cents": credit.refund, "credits": credit.shown() }))
 }

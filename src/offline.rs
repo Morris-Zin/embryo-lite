@@ -14,6 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::App;
+use crate::activity::{self, Did, Name};
 use crate::auth::{self, Pass, Session};
 use crate::clock;
 use crate::db::{Connection, lock, params};
@@ -52,6 +53,7 @@ pub async fn pass(State(app): State<App>, session: Session) -> ApiResult<Json<Va
                 |row| row.get(0),
             )?
             .ok_or_else(|| ApiError::new(StatusCode::FORBIDDEN, "offline_sales_off"))?;
+        Did::new("offline_pass").numbered(&number).save(db, session)?;
         Ok(Json(
             json!({ "token": token, "number": number, "date": today, "now": now }),
         ))
@@ -469,11 +471,18 @@ pub async fn seen(
     session.require_owner()?;
     app.write_as(session, move |db, session| {
         session.require_owner()?;
-        db.execute(
+        let changed = db.execute(
             "UPDATE offline_sales SET open = false, seen_by = $2, seen_at = $3
              WHERE sale_id = $1 AND open",
             params![id, session.user_id, clock::now()],
         )?;
+        match changed {
+            0 => activity::nothing_new(db),
+            _ => Did::new("offline_seen")
+                .of(id)
+                .called(Name::Number("sales", id))
+                .save(db, session)?,
+        }
         match db.exists("SELECT 1 FROM offline_sales WHERE sale_id = $1", [id])? {
             true => Ok(Json(json!({ "sale_id": id }))),
             false => Err(ApiError::not_found()),
@@ -524,16 +533,22 @@ pub async fn missing_seen(
     let shown: Shown = parse(&body)?;
     app.write_as(session, move |db, session| {
         session.require_owner()?;
-        let changed = db.execute(
+        let changed: Option<bool> = db.query_opt(
             "UPDATE offline_passes SET missing_seen = GREATEST(missing_seen, LEAST($2,
                  (SELECT COALESCE(MAX(place), 0) FROM offline_sales WHERE pass_id = $1)))
-             WHERE id = $1",
+             WHERE id = $1 RETURNING new.missing_seen > old.missing_seen",
             params![id, shown.last],
+            |row| row.get(0),
         )?;
-        match changed {
-            0 => Err(ApiError::not_found()),
-            _ => Ok(Json(json!({ "pass_id": id }))),
+        match changed.ok_or_else(ApiError::not_found)? {
+            false => activity::nothing_new(db),
+            true => Did::new("missing_seen")
+                .of(id)
+                .called(Name::Number("offline_passes", id))
+                .with("last", shown.last)
+                .save(db, session)?,
         }
+        Ok(Json(json!({ "pass_id": id })))
     })
     .await
 }

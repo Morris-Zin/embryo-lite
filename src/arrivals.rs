@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::App;
+use crate::activity::{self, Did, Name};
 use crate::auth::{self, Session};
 use crate::clock;
 use crate::db::{Connection, lock, params};
@@ -107,6 +108,12 @@ pub async fn arrive(
                 ],
             )?;
             photos::attach(db, session, Kind::Arrival, id, &input.photos)?;
+            let from = match (supplier, input.supplier_id, input.transfer_id) {
+                (Some(name), ..) => Some(Name::Text(name)),
+                (_, Some(supplier), _) => Some(Name::Supplier(supplier)),
+                (.., transfer) => transfer.map(|id| Name::Number("transfers", id)),
+            };
+            Did::new("arrival").of(id).about(from).save(db, session)?;
             Ok(json!({ "id": id }))
         },
     )
@@ -230,7 +237,23 @@ pub async fn entered(
                 .ok_or_else(|| ApiError::invalid("unknown_reference"))?;
             to_enter(db, id, supplier, &[purchase])?;
         }
+        let before: Option<i64> = db.query_one(
+            "SELECT purchase_id FROM arrivals WHERE id = $1",
+            [id],
+            |row| row.get(0),
+        )?;
         enter(db, id, input.purchase_id)?;
+        if before == input.purchase_id {
+            activity::nothing_new(db);
+        } else {
+            Did::new("arrival_entered")
+                .of(id)
+                .called(match input.purchase_id {
+                    Some(purchase) => Name::Number("purchases", purchase),
+                    None => Name::Text(String::new()),
+                })
+                .save(db, session)?;
+        }
         Ok(Json(json!({ "id": id })))
     })
     .await
@@ -352,6 +375,14 @@ async fn cancel(
         if changed == 0 {
             return Err(ApiError::conflict("not_open"));
         }
+        let kind = match table {
+            "arrivals" => "arrival_cancel",
+            _ => "owed_cancel",
+        };
+        Did::new(kind)
+            .of(id)
+            .with("reason", reason)
+            .save(db, session)?;
         Ok(Json(json!({ "id": id })))
     })
     .await
@@ -408,6 +439,11 @@ pub async fn owe(
             ],
         )?;
         photos::attach(db, session, Kind::Owed, id, &input.photos)?;
+        Did::new("owed")
+            .of(id)
+            .about(Name::Customer(input.customer_id))
+            .with("note", input.note.as_str())
+            .save(db, session)?;
         Ok(json!({ "id": id }))
     })
     .await
@@ -484,7 +520,7 @@ pub async fn change_owed(
         if changed == 0 {
             return Err(ApiError::conflict("not_open"));
         }
-        replaced.finish(db)?;
+        replaced.finish(db, session, Did::new("owed_change"))?;
         Ok(Json(json!({ "id": id })))
     })
     .await
@@ -519,6 +555,7 @@ pub async fn deliver(
         if changed == 0 {
             return Err(ApiError::conflict("not_open"));
         }
+        Did::new("owed_delivered").of(id).save(db, session)?;
         Ok(Json(json!({ "id": id })))
     })
     .await

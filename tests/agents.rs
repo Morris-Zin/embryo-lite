@@ -272,7 +272,7 @@ async fn it_can_change_nothing_but_what_is_parked() {
         .filter(|(name, mark)| before[*name] != **mark)
         .map(|(name, _)| name.as_str())
         .collect();
-    assert_eq!(changed, ["agent_calls", "parked", "requests"]);
+    assert_eq!(changed, ["activity", "agent_calls", "parked", "requests"]);
     // The person finds it once, with the product's real name.
     let (_, parked) = trial.app(1, "GET", "/parked?kind=sale", Value::Null).await;
     let mine: Vec<&Value> = parked

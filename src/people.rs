@@ -15,6 +15,7 @@ use time::OffsetDateTime;
 use time::macros::offset;
 
 use crate::App;
+use crate::activity::{self, Did, Name};
 use crate::auth::{self, Session};
 use crate::clock;
 use crate::db::{Connection, Row, lock, params};
@@ -105,6 +106,11 @@ pub async fn create(
                     input.active.unwrap_or(true)
                 ],
             )?;
+            Did::new("person")
+                .of(id)
+                .called(Name::Person(id))
+                .at(input.shop_id)
+                .save(db, session)?;
             Ok(json!({ "id": id }))
         },
     )
@@ -123,7 +129,7 @@ pub async fn update(
         &["name", "shop_id", "joined", "monthly_pay_cents", "active"],
     )?;
     let input: Person = parse(&body)?;
-    app.write_as(session, move |db, _| {
+    app.write_as(session, move |db, session| {
         let (Some(joined), Some(active)) = (&input.joined, input.active) else {
             return Err(ApiError::invalid("invalid_request"));
         };
@@ -144,7 +150,10 @@ pub async fn update(
                 active
             ],
         )?;
-        replaced.finish(db)?;
+        let did = Did::new("person_change")
+            .called(Name::Person(id))
+            .at(input.shop_id);
+        replaced.finish(db, session, did)?;
         Ok(Json(json!({ "id": id })))
     })
     .await
@@ -170,7 +179,10 @@ pub async fn new_badge(
         if changed == 0 {
             return Err(ApiError::not_found());
         }
-        Ok(())
+        Did::new("badge")
+            .of(id)
+            .called(Name::Person(id))
+            .save(db, session)
     })
     .await?;
     Ok(Json(json!({ "badge": badge })))
@@ -209,10 +221,12 @@ pub async fn use_card(
         }
         let sql = "UPDATE people SET badge_hash = NULL WHERE badge_hash = $1 AND NOT active";
         db.execute(sql, [&hash])?;
-        let changed = db.execute(
+        let changed: crate::db::Result<Option<bool>> = db.query_opt(
             "UPDATE people SET badge_hash = $2
-             WHERE id = $1 AND active AND ($3::BIGINT IS NULL OR shop_id = $3)",
+             WHERE id = $1 AND active AND ($3::BIGINT IS NULL OR shop_id = $3)
+             RETURNING new.badge_hash IS DISTINCT FROM old.badge_hash",
             params![id, hash, only_shop(session)?],
+            |row| row.get(0),
         );
         // Somebody else was given it at the same moment.
         if changed
@@ -221,9 +235,13 @@ pub async fn use_card(
         {
             return Err(ApiError::conflict("card_in_use"));
         }
-        let changed = changed?;
-        if changed == 0 {
-            return Err(ApiError::not_found());
+        match changed?.ok_or_else(ApiError::not_found)? {
+            false => activity::nothing_new(db),
+            true => Did::new("badge")
+                .of(id)
+                .called(Name::Person(id))
+                .with("own_card", true)
+                .save(db, session)?,
         }
         Ok(Json(json!({ "id": id })))
     })
@@ -298,7 +316,8 @@ pub async fn set_hours(
     if hours.is_some_and(|(start, end)| start >= end) {
         return Err(ApiError::invalid("invalid_time"));
     }
-    app.write_as(session, move |db, _| {
+    app.write_as(session, move |db, session| {
+        let before = working_hours(db, shop)?;
         match hours {
             None => db.execute("DELETE FROM work_hours WHERE shop_id = $1", [shop])?,
             Some((start, end)) => db.execute(
@@ -308,6 +327,16 @@ pub async fn set_hours(
                 [shop, start, end],
             )?,
         };
+        if before == hours {
+            activity::nothing_new(db);
+        } else {
+            Did::new("working_hours")
+                .of(shop)
+                .at(shop)
+                .with("start", input.start.clone())
+                .with("end", input.end.clone())
+                .save(db, session)?;
+        }
         Ok(Json(json!({ "id": shop })))
     })
     .await
@@ -552,6 +581,14 @@ pub async fn scan(
                     leave(db, session, shop, now, day)?
                 }
             };
+            match event {
+                None => activity::nothing_new(db),
+                Some(_) => Did::new("attendance")
+                    .of(person)
+                    .numbered(&name)
+                    .with("status", status)
+                    .save(db, session)?,
+            }
             Ok(
                 json!({ "status": status, "person": { "id": person, "name": name }, "at": now,
                        "event_id": event }),
@@ -661,11 +698,11 @@ pub async fn answer(
         session.require(Right::ManagePeople)?;
         let note = optional(Some(&input.note), 500)?.unwrap_or_default();
         lock::row(db, "attendance", id)?;
-        let (shop, asked): (i64, Option<i64>) = db
+        let (shop, asked, person): (i64, Option<i64>, i64) = db
             .query_opt(
-                "SELECT shop_id, asked_at FROM attendance WHERE id = $1",
+                "SELECT shop_id, asked_at, person_id FROM attendance WHERE id = $1",
                 [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?
             .ok_or_else(ApiError::not_found)?;
         session.readable_shop(Some(shop))?;
@@ -679,6 +716,13 @@ pub async fn answer(
         )?;
         let kind = if input.allow { "allowed" } else { "refused" };
         tell(db, session, id, kind, Some(asked), shop, &note)?;
+        Did::new("attendance_answer")
+            .of(id)
+            .at(shop)
+            .called(Name::Person(person))
+            .with("answer", kind)
+            .with("note", note)
+            .save(db, session)?;
         Ok(Json(json!({ "id": id, "left_at": left })))
     })
     .await
@@ -737,6 +781,7 @@ pub async fn correct(
             && (before.shop, before.came, before.left, before.asked) == asked_for
         {
             // Sent again after its answer got lost. It was corrected once.
+            activity::nothing_new(db);
             return Ok(Json(json!({ "id": before.id })));
         }
         let id = db.insert(
@@ -754,6 +799,13 @@ pub async fn correct(
         ] {
             tell(db, session, id, kind, at, shop, &reason)?;
         }
+        Did::new("attendance_correction")
+            .of(id)
+            .at(shop)
+            .called(Name::Person(input.person_id))
+            .with("date", date)
+            .with("reason", reason)
+            .save(db, session)?;
         Ok(Json(json!({ "id": id })))
     })
     .await
@@ -843,6 +895,10 @@ pub async fn add_absences(
                         added += 1;
                     }
                 }
+            }
+            match added {
+                0 => activity::nothing_new(db),
+                _ => Did::new("absences").with("days", added).save(db, session)?,
             }
             Ok(json!({ "added": added }))
         },

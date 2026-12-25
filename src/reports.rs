@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::sync::LazyLock;
 
 use crate::App;
+use crate::activity::Did;
 use crate::auth::{Caller, Session};
 use crate::cash;
 use crate::clock;
@@ -83,6 +84,13 @@ pub async fn add_expense(
                 ],
             )?;
             photos::attach(db, session, Kind::Expense, id, &input.photos)?;
+            Did::new("expense")
+                .of(id)
+                .numbered(&number)
+                .worth(amount)
+                .with("category", category)
+                .with("note", note)
+                .save(db, session)?;
             Ok(json!({ "id": id, "number": number }))
         },
     )

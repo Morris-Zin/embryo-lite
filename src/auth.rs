@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::App;
+use crate::activity::{self, Did};
 use crate::clock;
 use crate::connect;
 use crate::error::{ApiError, ApiResult};
@@ -365,7 +366,7 @@ impl App {
         self.db
             .write(move |db| {
                 let session = session.again(db)?;
-                work(db, &session)
+                activity::told(db, || work(db, &session))
             })
             .await
     }
@@ -563,6 +564,7 @@ pub async fn login(
             if created == 0 {
                 return Err(ApiError::unauthorized());
             }
+            Did::new("sign_in").save_for(db, account.id, shop_id)?;
             Ok(shop_id)
         })
         .await?;
@@ -623,6 +625,7 @@ pub async fn switch_shop(
             if moved == 0 {
                 return Err(ApiError::unauthorized());
             }
+            Did::new("switch_shop").save_for(db, session.user_id, shop_id)?;
             Ok(shop_id)
         })
         .await?;
@@ -655,7 +658,14 @@ pub async fn logout(State(app): State<App>, parts: Parts) -> ApiResult<StatusCod
     let hash = token_hash(bearer(&parts)?);
     app.db
         .write(move |db| {
-            db.execute("DELETE FROM sessions WHERE token_hash = $1", [&hash])?;
+            let ended: Option<(i64, Option<i64>)> = db.query_opt(
+                "DELETE FROM sessions WHERE token_hash = $1 RETURNING user_id, shop_id",
+                [&hash],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if let Some((user, shop)) = ended {
+                Did::new("sign_out").save_for(db, user, shop)?;
+            }
             Ok(StatusCode::NO_CONTENT)
         })
         .await

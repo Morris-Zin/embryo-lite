@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use std::sync::LazyLock;
 
 use crate::App;
+use crate::activity::{Did, Name};
 use crate::auth::Session;
 use crate::cash;
 use crate::clock;
@@ -222,7 +223,8 @@ pub async fn pay(
     let route = format!("supplier-payment/{id}");
     post_once(&app, session, &headers, &route, body, move |db, session| {
         session.require(Right::PaySuppliers)?;
-        lock::suppliers(db, &[supplier_of(db, "purchases", id)?])?;
+        let supplier = supplier_of(db, "purchases", id)?;
+        lock::suppliers(db, &[supplier])?;
         lock::keep_links(db)?;
         lock::row(db, "purchases", id)?;
         let due: i64 = db
@@ -247,6 +249,16 @@ pub async fn pay(
         )?;
         let number = record(db, session, id, input.method_id, amount)?;
         photos::attach_to_number(db, session, Kind::SupplierPayment, &number, &input.photos)?;
+        let purchase: String =
+            db.query_one("SELECT number FROM purchases WHERE id = $1", [id], |row| {
+                row.get(0)
+            })?;
+        Did::new("supplier_payment")
+            .numbered(&number)
+            .about(Name::Supplier(supplier))
+            .worth(amount)
+            .with("purchase", purchase)
+            .save(db, session)?;
         Ok(json!({ "number": number, "due_cents": due - amount }))
     })
     .await
