@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Adds about 200 made-up products with English names, with stock in all six made-up shops.
+# Adds the made-up products of english-goods.csv, with stock in all six made-up shops.
 # Nothing else changes. Run as root after setup.sh: bash deploy/test-server/add-english-goods.sh
 set -euo pipefail
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
