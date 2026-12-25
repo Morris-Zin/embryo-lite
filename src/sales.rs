@@ -687,6 +687,8 @@ pub async fn recent_of_product(
                 false => "m.product_id IN ($1, $5)",
             };
             // Read from the newest back, so a busy product's old sales are not touched.
+            // PostgreSQL takes l.product_id = $1 for a rare match, although only linked codes can
+            // differ, and would read them all. The CASE keeps it from guessing.
             let rows: Vec<Value> = db.query(
                 &format!(
                     "SELECT s.id AS sale_id, s.number, s.business_date AS date, c.name AS customer,
@@ -694,7 +696,8 @@ pub async fn recent_of_product(
                      FROM stock_moves m JOIN sales s ON s.id = m.ref_id
                      JOIN sale_lines l ON l.id = m.line_id
                      LEFT JOIN customers c ON c.id = s.customer_id
-                     WHERE {codes} AND m.kind = 'sale' AND m.shop_id = $2 AND l.product_id = $1
+                     WHERE {codes} AND m.kind = 'sale' AND m.shop_id = $2
+                       AND CASE WHEN l.product_id = $1 THEN TRUE ELSE FALSE END
                        AND m.business_date >= $3 AND ($4::BIGINT IS NULL OR s.customer_id = $4)
                        AND ($6::BIGINT IS NULL OR s.user_id = $6)
                      ORDER BY m.id DESC LIMIT 30"

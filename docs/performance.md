@@ -1,10 +1,12 @@
 # Measured speed and memory
 
-Measured with a release build and PostgreSQL 18.7 sharing two processor cores and the settings in `deploy/embryo.conf`. The database held three years of made-up sales: 2.2 million vouchers, 11 million stock movements, 20,000 products and 5,000 customers in 4.8 GB. The load came from the same machine on two other cores, so network time is not included. A rented server will give different numbers, mainly for posting, which waits for its disk.
+Measured with a release build and PostgreSQL 18.7 sharing two processor cores and the settings in `deploy/embryo.conf`. The database held three years of made-up sales: 2.2 million vouchers, 12 million stock movements, 20,000 products and 5,000 customers in 6.1 GB. The load came from the same machine on two other cores, so network time is not included. A rented server will give different numbers, mainly for posting, which waits for its disk.
+
+The table was measured on the evening of 24 December 2026 with database version 16. The machine ran faster then than when earlier tables were made, so don't compare them. Side by side on the same machine, this version posts as many sales as the one from that morning. It scans about a quarter less per second and searches names at a third of the speed, because the search now forgives mistakes.
 
 ## One till
 
-One request at a time, without a pause: half of the 10-line sales were posted within 5.1 ms and 95% within 6.5 ms, and half of the scans took less than 1.0 ms.
+One request at a time, without a pause: half of the 10-line sales were posted within 2.9 ms and 95% within 4.2 ms, and half of the scans took less than 0.8 ms.
 
 ## The limit
 
@@ -12,20 +14,30 @@ One kind of request at a time, as fast as the load tool could send:
 
 | Request | Per second | Half are faster than |
 |---|---|---|
-| Post a 10-line sale | 483 | 33 ms |
-| The same, when everyone sells the same product | 376 | 43 ms |
-| Post a 500-line sale | 37 | 100 ms |
-| Scan a product | 2,940 | 2.5 ms |
-| Search customers by name | 1,734 | 2.1 ms |
-| Search products by name | 904 | 8.6 ms |
-| Prices and stock of 30 products | 581 | 6.7 ms |
-| Today's report | 3,488 | 2.1 ms |
-| The newest 100 sales | 1,791 | 4.3 ms |
-| Profit for one month, all shops | 1,240 | 3.1 ms |
-| What each sale voucher earned, 100 at a time | 150 | 26 ms |
-| All debts | 244 | 32 ms |
+| Post a 10-line sale | 829 | 19 ms |
+| The same, when everyone sells the same product | 700 | 23 ms |
+| Post a 500-line sale | 62 | 62 ms |
+| Scan a product | 3,386 | 2.3 ms |
+| Search customers by name | 2,320 | 1.6 ms |
+| Search products by name | 536 | 15 ms |
+| Prices and stock of 30 products | 442 | 9.0 ms |
+| Today's report | 3,593 | 2.0 ms |
+| The newest 100 sales | 1,718 | 4.5 ms |
+| Profit for one month, all shops | 1,400 | 2.8 ms |
+| What each sale voucher earned, 100 at a time | 233 | 15 ms |
+| All debts | 339 | 23 ms |
 
-The server itself used 47 MB of memory at most. PostgreSQL has its own, about 1 GB with these settings.
+The server itself used 28 MB of memory while selling, and 92 MB at most after changing all prices and saving photos. PostgreSQL has its own, about 1 GB with these settings.
+
+## Bigger jobs
+
+| Job | Time |
+|---|---|
+| Change 93,671 prices at once | 1.6 s, and 0.24 s to show them first |
+| Save photos of 314 KB, 8 at a time | 62 a second; more at once are refused with `busy` and can be sent again |
+| Match a week of bank payments, about 1,900 lines | 0.2 s |
+| Look at 60 days of bank payments again, about 18,000 matches | 0.25 s |
+| The price list, 391 KB | 0.07 s |
 
 ## More than can happen
 
@@ -40,7 +52,7 @@ These ran just before payment methods were added, on the same size of database, 
 
 ## Slow jobs
 
-`check` took 59 seconds and 24 MB of memory. Selling continues while it runs.
+`check` took 64 seconds. Selling continues while it runs.
 
 Undoing a purchase from the start of the three years, of a product with 403,529 stock movements, took 5.5 seconds in an earlier version and has not been measured again.
 
@@ -53,4 +65,5 @@ Undoing a purchase from the start of the three years, of a product with 403,529 
 - The app is usually far from the server, so one request should bring everything a page needs: `ids=` and `stock=all` in `GET /products`.
 - A sale takes six trips to the database. What needs no answer is sent along with the next question (`later` and `ask` in `src/db.rs`).
 - No product stays locked while the disk writes. A voucher is saved first and confirmed only once it is on the disk. Whoever could have seen it earlier waits for the same moment (`src/unflushed.rs`), so nothing shown can disappear in a power cut.
+- PostgreSQL guesses how many rows a step finds, and a wrong guess can turn milliseconds into seconds. It happened right after many rows were added (`look_again` in `src/bank.rs`) and with two conditions that nearly always agree (`recent_of_product` in `src/sales.rs`). Try new queries on a product with tens of thousands of sales, and once before `ANALYZE`.
 - Reports, scans and vouchers have their own connections, so a slow report never makes a till wait for one.
