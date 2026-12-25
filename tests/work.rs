@@ -2097,6 +2097,7 @@ async fn no_till_waits_for_people_who_ask_for_long_lists() {
         .post("/payment-methods", &t.owner, json!({ "name": "Pay A" }))
         .await);
     let bank_days = format!("/bank-days?method_id={method}");
+    let one_buyer = format!("/products/{pen}/recent-sales?customer_id=1");
     let lists = [
         "/assorted?q=pen",
         "/products/lately",
@@ -2105,6 +2106,7 @@ async fn no_till_waits_for_people_who_ask_for_long_lists() {
         "/stock-checks",
         "/sales?from=2020-01-01&q=someone",
         "/receipts?from=2020-01-01&q=someone",
+        &one_buyer,
     ];
     let owner = t.login("owner", "owner-password", Some(t.a)).await;
     for path in lists.into_iter().chain(["/copy"]) {
