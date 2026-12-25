@@ -9,7 +9,7 @@ It is written in Svelte and served by a small Cloudflare Worker, which also pass
 - The whole app is one file of about 45 KB, so it opens in one trip. Afterwards it opens from the phone itself.
 - Every page shows the last figures at once, with their time, and replaces them when the new ones arrive.
 - The goods are copied to the phone (`GET /copy`), and searching happens there. This is done by itself on good internet, and on a slow line when somebody asks for it. Until then the server searches.
-- The search on the phone is the server's own (`src/likely.rs`), built as WebAssembly in `search/`. So both find the same goods in the same order. It is a file of about 110 KB beside the page, fetched together with the goods, which adds about 2 seconds on the slowest line below. In browsers that cannot run it, the server searches.
+- The search on the phone is the server's own (`src/likely.rs`), built as WebAssembly in `search/`. So both find the same goods in the same order. Goods that fit equally well only do so if the database sorts names by `C.UTF-8`, as [docs/deploy.md](../docs/deploy.md) sets it up. It is a file of about 110 KB beside the page, fetched together with the goods, which adds about 2 seconds on the slowest line below. In browsers that cannot run it, the server searches.
 - What a page needs is asked for together, never one after the other.
 
 Measured with 20,000 products in Chromium with a processor four times slower than the test machine. The delays are simulated, so connecting for the first time comes on top.

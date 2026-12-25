@@ -338,6 +338,7 @@ Sending the same photo again gives the same `id`, so it needs no `Idempotency-Ke
 | `GET /products/{id}/recent-purchases` | Needs `can_purchase`. The latest lines of this code, up to 30, from the purchases in this shop that the person also finds in `GET /purchases`. A purchase with a paid and a free line comes twice: `purchase_id`, `number`, `date`, `supplier`, `qty` of `unit`, `stock_qty` of `sale_unit`, `unit_price_cents`, `foc`, and `landed_unit_cost_cents` for one `sale_unit` with transport. With `all_shops=true`, only for the owner, from every shop, and each line names its `shop` |
 | `POST /products` | `code`, `barcode`, `name`, `brand`, `group`, `subgroup`, `sale_unit`, `purchase_unit`, `units_per_purchase_unit`, `photo_url`, `prices`, `active` |
 | `PUT /products/{id}` | The same fields and `version`, all given. `null` empties one. Only `prices` can be left out. Needs `can_change_prices` |
+| `GET /products/{id}/ledger?from=&to=&shop_id=&before_id=` | Owner. The stock ledger: opening balance, everything that came and went with its price, closing balance. See [below](#the-stock-ledger) |
 | `PUT /products/{id}/prices` | `{"1": 50000, "4": null}`. Only the levels given change. `null` or `0` removes one. Needs `can_change_prices` |
 | `GET /products/{id}/prices` | Owner. Who changed which price, and when |
 | `GET /products/{id}/stock` | Quantity in the caller's shop, and with `can_see_other_shops_stock` in every shop. `unit_cost_cents` needs `can_see_costs`. `on_the_way_qty` is on its way to that shop |
@@ -385,9 +386,22 @@ Do not sell a result with `"active": false`: it is off sale. Do not pick a resul
 `GET /products/{id}/moves` gives the owner `moves`, 50 at a time, the newest first, and `more`. For the next page, send the last one's `id` as `before_id`. Without `shop_id` it is the shop the owner signed in to.
 
 - Each has `date`, `username`, `qty`, which is below zero for goods that left, and `balance`, what the shop held after it. `number` is the voucher's and `ref_id` its id.
-- `kind` is `sale`, `return`, `purchase`, `void` for a purchase that was undone, `purchase_return` for goods that went back to the supplier, or came back in because that was undone, `transfer`, with `other_shop`, `opening`, or `count`. The last two have no voucher.
+- `kind` is `sale`, `return`, `purchase`, `void` for a purchase that was undone, `purchase_return` for goods that went back to the supplier, or came back in because that was undone, `transfer`, with `other_shop`, `opening`, or `count`. The last two have no voucher, unless a decision about a transfer made the `count`.
 - A packing code answers for the piece code that holds its stock. `product_id` and `unit` say what is counted.
 - A corrected purchase or transfer has several lines, so that the balances add up. Lines that only changed a value are left out.
+
+### The stock ledger
+
+`GET /products/{id}/ledger` tells the owner what happened to the stock of one product from the day `from` to the day `to`, both included. Without them it is this month so far. Without `shop_id` it is all shops together, wherever the owner signed in.
+
+- `opening_qty` is what was there before the first day, and `closing_qty` what was left after the last.
+- `totals` has `in_qty` and `out_qty` for every kind of movement in those days, such as `"sale": {"in_qty": 0, "out_qty": 120}`. Kinds that did not happen are left out. The opening balance and all of them make the closing balance. `sold_cents` is what the sales came to after discounts, before anything was brought back.
+- `moves` has 200 lines at a time, the newest first, and `more`. For the next page, send the last one's `id` as `before_id`. They are in the order of day and time, so a sale made while the server was away stands where the goods were sold, not where it arrived.
+- Each line has what is described under [What moved the stock](#what-moved-the-stock), and `created_at`, `shop_id`, `shop`, and `party`, the customer or supplier. `cost_cents` is what the goods cost that moved, below zero when they left.
+- `goods` is what the voucher or the correction says: `code`, `qty` and `unit` as they were typed, `unit_price_cents`, `amount_cents` after discounts, and `foc`. A purchase can have several. A price that nobody typed is `null`. Transfers have none.
+- `note` is the remark, the reason for undoing something, or why the stock was corrected.
+- A `count` can come from a decision and not from a correction by hand. `cause` then is `not_broken` for goods that came back as broken and were fine, or `found`, `lost_by_sender` or `lost_by_receiver` for a transfer, whose `number` and `ref_id` it has.
+- Of all shops together, goods on their way between two shops are in neither. Broken goods that a customer brought back never went into stock, so they are not here either.
 
 ### Many prices at once
 

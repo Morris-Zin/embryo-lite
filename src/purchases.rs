@@ -405,6 +405,7 @@ fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> Api
         kind: "purchase",
         ref_id: Some(id),
         line: None,
+        adjustment: None,
     };
     for arrival in &goods_in {
         let goods = Layers::one(arrival.pieces, arrival.landed);
