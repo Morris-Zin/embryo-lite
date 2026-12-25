@@ -93,7 +93,7 @@ describe('reading an order page', () => {
 
   it('asks who it is, and then the reader, which learns nothing about them', async () => {
     let sent: RequestInit = {}
-    servers = { [A]: seller, [READER]: ({ init }) => ((sent = init), Response.json(says({ orders: [{ customer: 'A', lines: [{ ...line, known: 1 }] }] }))) }
+    servers = { [A]: seller, [READER]: ({ init }) => ((sent = init), Response.json(says({ orders: [{ customer: 'A', lines: ['Pen A|1|3|||'] }] }))) }
     const reply = await read()
     expect(await reply.json()).toEqual({ orders: [{ customer: 'A', lines: [{ ...line, code: 'P1' }] }] })
     expect(reply.headers.get('cache-control')).toBe('no-store')
@@ -101,7 +101,8 @@ describe('reading an order page', () => {
     expect(Object.fromEntries(new Headers(sent.headers))).toEqual({ authorization: 'Bearer reader-key', 'content-type': 'application/json' })
     const body = JSON.parse(String(sent.body))
     expect(body.provider.data_collection).toBe('deny')
-    expect(body.messages[0].content).toMatch(/\n1\. Pen A\n2\. Book B$/)
+    expect(body.messages[0].content).toMatch(/\n1\. Pen A\n2\. Book B\n\nCopy the page straight away\./)
+    expect(body.service_tier).toBe('flex')
     expect(body.messages[1].content[0].image_url.url).toBe('data:image/jpeg;base64,/9j/AQID')
   })
 
@@ -125,7 +126,7 @@ describe('reading an order page', () => {
 
   it('reads without the list when there is none', async () => {
     for (const answer of [() => Response.json({ error: 'busy' }, { status: 503 }), () => Response.json(null), () => new Response('nonsense')]) {
-      servers = { [A]: (request) => (request.path === '/me' ? seller(request) : answer()), [READER]: () => Response.json(says({ orders: [{ customer: 'A', lines: [{ ...line, known: 1 }] }] })) }
+      servers = { [A]: (request) => (request.path === '/me' ? seller(request) : answer()), [READER]: () => Response.json(says({ orders: [{ customer: 'A', lines: ['Pen A|1|3|||'] }] })) }
       expect(await (await read()).json()).toEqual({ orders: [{ customer: 'A', lines: [{ ...line, code: null }] }] })
     }
   })
@@ -140,6 +141,17 @@ describe('reading an order page', () => {
     vi.useRealTimers()
   })
 
+  it('pays the usual price only when the cheap reader is full', async () => {
+    const tiers: unknown[] = []
+    const full: Answer = ({ init }) => {
+      tiers.push(JSON.parse(String(init.body)).service_tier)
+      return tiers.length === 1 ? new Response('', { status: 503 }) : Response.json(says({ orders: [] }))
+    }
+    servers = { [A]: seller, [READER]: full }
+    expect((await read()).status).toBe(200)
+    expect(tiers).toEqual(['flex', undefined])
+  })
+
   it('says so when the reader fails', async () => {
     servers = { [A]: seller, [READER]: () => new Response('no money left', { status: 402 }) }
     expect(await (await read()).json()).toEqual({ error: 'reader_busy', detail: null })
@@ -148,16 +160,18 @@ describe('reading an order page', () => {
   })
 
   it('takes nothing on trust from the reader', () => {
-    expect(understand(says({ orders: [{ customer: 'A', lines: [line] }] }, 'length'))).toBeNull()
+    expect(understand(says({ orders: [{ customer: 'A', lines: ['Pen A|1|3|||'] }] }, 'length'))).toBeNull()
     expect(understand(says({ orders: [{ customer: 'A' }] }))).toBeNull()
     expect(understand(null)).toBeNull()
-    const odd = { text: ' Pen ', qty: -4, unit: '', available: 1.5, crossed_out: 'yes', price: 5, known: 7 }
-    expect(understand(says({ orders: [{ customer: 7, lines: [odd, { text: ' ' }, { text: 'B', qty: '3' }] }, { lines: [] }] }))).toEqual([
+    expect(understand(says({ orders: [{ customer: 'A', lines: [{ text: 'Pen' }] }] }))).toBeNull()
+    const odd = [' Pen |7|-4||1.5|yes', '|1|1|||', 'B|3', 'C | D||12| box |6|x']
+    expect(understand(says({ orders: [{ customer: 7, lines: odd }, { lines: [] }] }), goods)).toEqual([
       {
         customer: null,
         lines: [
           { text: 'Pen', qty: null, unit: null, available: null, crossed_out: false, code: null },
           { text: 'B', qty: null, unit: null, available: null, crossed_out: false, code: null },
+          { text: 'C   D', qty: 12, unit: 'box', available: 6, crossed_out: true, code: null },
         ],
       },
     ])
