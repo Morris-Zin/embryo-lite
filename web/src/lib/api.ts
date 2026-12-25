@@ -75,6 +75,9 @@ export function problem(error: unknown): string {
     case 'reader_busy':
     case 'not_read':
       return 'ဓာတ်ပုံကို မဖတ်နိုင်ပါ။ ထပ်လုပ်ပါ သို့မဟုတ် ပိုရှင်းသော ပုံ ရိုက်ပါ'
+    case 'photo_not_sent':
+    case 'unknown_photo':
+      return 'ဓာတ်ပုံကို မပို့နိုင်သေးပါ။ အော်ဒါကို မသိမ်းရသေးပါ'
     case 'photo_too_large':
     case 'not_a_photo':
       return 'ဤဖိုင်ကို ဓာတ်ပုံအဖြစ် မဖွင့်နိုင်ပါ'
