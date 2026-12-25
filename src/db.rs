@@ -33,7 +33,7 @@ use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::unflushed::Unflushed;
 
-pub const SCHEMA_VERSION: i64 = 18;
+pub const SCHEMA_VERSION: i64 = 20;
 
 /// Vouchers saved at the same time. Fewer keep two processor cores and the disk busy, but on a
 /// busy day several wait for goods that another voucher is just taking, and they must not keep a
@@ -495,6 +495,8 @@ pub struct Connection {
     /// Set once a statement failed. PostgreSQL then throws the transaction away, even if
     /// the program asks to keep it.
     failed: Cell<bool>,
+    /// How many lines this request left in the activity. See `activity::told`.
+    pub history_lines: Cell<usize>,
 }
 
 impl Connection {
@@ -529,6 +531,7 @@ impl Connection {
             prepared: RefCell::default(),
             unread: RefCell::default(),
             failed: Cell::new(false),
+            history_lines: Cell::new(0),
         })
     }
 

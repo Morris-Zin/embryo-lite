@@ -6,6 +6,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
 use crate::App;
+use crate::activity::{Did, Name};
 use crate::auth::Session;
 use crate::error::{ApiError, ApiResult};
 use crate::history::object;
@@ -460,12 +461,16 @@ pub async fn update(
         // A form that sends back an old limit is out of date. It asks for no right.
         match saved {
             Err(error) if error.status == StatusCode::FORBIDDEN => {
-                replaced.finish(db)?;
+                replaced.changes(db)?;
                 return Err(error);
             }
             saved => saved?,
         }
-        replaced.finish(db)?;
+        let did = match kind {
+            Kind::Customers => Did::new("customer_change").called(Name::Customer(id)),
+            Kind::Suppliers => Did::new("supplier_change").called(Name::Supplier(id)),
+        };
+        replaced.finish(db, session, did)?;
         Ok(Json(json!({ "id": id })))
     })
     .await
@@ -484,6 +489,11 @@ pub async fn create(
         let id = party.insert(db, kind, input.allow_duplicate)?;
         set_price_level(db, session, kind, id, input.price_level)?;
         input.details.save(db, session, kind, id)?;
+        let did = match kind {
+            Kind::Customers => Did::new("customer"),
+            Kind::Suppliers => Did::new("supplier"),
+        };
+        did.of(id).numbered(&party.name).save(db, session)?;
         Ok(Json(json!({ "id": id })))
     })
     .await

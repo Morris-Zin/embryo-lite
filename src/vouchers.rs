@@ -13,6 +13,7 @@ use std::time::Duration;
 use tokio::time::timeout;
 
 use crate::App;
+use crate::activity::{self, Did};
 use crate::auth::Session;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
@@ -212,6 +213,7 @@ impl Sent {
             if seen != self.fingerprint {
                 return Err(ApiError::conflict("idempotency_key_reused"));
             }
+            activity::nothing_new(db);
             return serde_json::from_str(&response).map_err(ApiError::internal);
         }
         let response = work()?;
@@ -270,8 +272,10 @@ pub struct Replaced {
     table: &'static str,
     id: i64,
     version: i64,
-    /// What it held before, if someone changed it since the person read it.
-    stale: Option<Value>,
+    /// Someone changed it since the person read it.
+    stale: bool,
+    /// What it held before.
+    before: Value,
 }
 
 /// A price is part of a product, and a packing code can get its price from the piece code. A
@@ -303,41 +307,54 @@ impl Replaced {
             table,
             id,
             version,
-            stale: None,
+            stale: version != seen,
+            before: Value::Null,
         };
-        if version != seen {
-            replaced.stale = Some(replaced.content(db)?);
-        }
+        replaced.before = replaced.content(db)?;
         Ok(replaced)
     }
 
     /// Comes after the change. Refuses to undo what the person has not seen, unless it already
-    /// was what they want, as when the same change is sent again after a lost answer.
-    pub fn finish(self, db: &Connection) -> ApiResult<()> {
-        match &self.stale {
-            Some(before) if *before != self.content(db)? => {
-                Err(ApiError::conflict("changed_since").with(json!({ "version": self.version })))
-            }
-            _ => Ok(()),
+    /// was what they want, as when the same change is sent again after a lost answer. Gives what
+    /// changed, field by field.
+    pub fn changes(&self, db: &Connection) -> ApiResult<Value> {
+        let after = self.content(db)?;
+        if self.stale && self.before != after {
+            return Err(
+                ApiError::conflict("changed_since").with(json!({ "version": self.version }))
+            );
         }
+        Ok(activity::differences(&self.before, &after))
+    }
+
+    /// The same, and writes down what the person did, if anything changed.
+    pub fn finish(self, db: &Connection, session: &Session, did: Did) -> ApiResult<()> {
+        match self.changes(db)? {
+            Value::Object(changes) if changes.is_empty() => activity::nothing_new(db),
+            changes => did.of(self.id).with("changes", changes).save(db, session)?,
+        }
+        Ok(())
     }
 
     /// All that the request can replace.
     fn content(&self, db: &Connection) -> ApiResult<Value> {
         let beside = match self.table {
             "users" => {
-                "(SELECT JSONB_AGG(shop_id ORDER BY shop_id) FROM user_shops WHERE user_id = t.id)"
+                "JSONB_BUILD_OBJECT('shops', (SELECT JSONB_AGG(s.code ORDER BY s.id)
+                     FROM user_shops j JOIN shops s ON s.id = j.shop_id WHERE j.user_id = t.id))"
             }
             "products" => {
-                "(SELECT JSONB_AGG(p ORDER BY level) FROM prices p WHERE product_id = t.id)"
+                "JSONB_BUILD_OBJECT('prices', (SELECT JSONB_OBJECT_AGG(level, price_cents)
+                     FROM prices WHERE product_id = t.id))"
             }
             "orders" => {
-                "(SELECT JSONB_AGG(sale_id ORDER BY sale_id) FROM order_sales WHERE order_id = t.id)"
+                "JSONB_BUILD_OBJECT('sales', (SELECT JSONB_AGG(s.number ORDER BY s.id)
+                     FROM order_sales j JOIN sales s ON s.id = j.sale_id WHERE j.order_id = t.id))"
             }
-            _ => "NULL",
+            _ => "'{}'",
         };
         let sql = format!(
-            "SELECT JSONB_BUILD_ARRAY(TO_JSONB(t) - 'version', {beside})::TEXT
+            "SELECT (TO_JSONB(t) - 'version' || {beside})::TEXT
              FROM {} t WHERE id = $1",
             self.table
         );

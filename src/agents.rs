@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 
 use crate::App;
+use crate::activity::{self, Did, Name};
 use crate::auth::{self, Agent, Session};
 use crate::clock;
 use crate::connect;
@@ -125,6 +126,11 @@ pub async fn create(
                     params![hash, id, input.shop_id, now + LASTS],
                 )?;
             }
+            Did::new("assistant")
+                .of(id)
+                .numbered(&name)
+                .about(Name::User(input.user_id))
+                .save(db, session)?;
             Ok(id)
         })
         .await?;
@@ -165,10 +171,18 @@ pub async fn end(
     session.require_owner()?;
     app.write_as(session, move |db, session| {
         session.require_owner()?;
-        db.execute(
-            "UPDATE agents SET ended_at = COALESCE(ended_at, $2) WHERE id = $1",
+        let name: Option<String> = db.query_opt(
+            "UPDATE agents SET ended_at = $2 WHERE id = $1 AND ended_at IS NULL RETURNING name",
             params![id, clock::now()],
+            |row| row.get(0),
         )?;
+        match name {
+            None => activity::nothing_new(db),
+            Some(name) => Did::new("assistant_end")
+                .of(id)
+                .numbered(&name)
+                .save(db, session)?,
+        }
         Ok(StatusCode::NO_CONTENT)
     })
     .await
