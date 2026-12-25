@@ -385,21 +385,57 @@ pub async fn show_purchase(
         .await
 }
 
+/// Where to look for the latest vouchers of a product: in the caller's shop, or in all of them.
+#[derive(Deserialize)]
+pub struct Shops {
+    #[serde(default)]
+    all_shops: bool,
+}
+
+/// The caller's shop, or `None` for all, the first day they may see, and the name of the shop
+/// as one more column of voucher `v` where that is not clear.
+pub struct Scope {
+    pub shop: Option<i64>,
+    pub earliest: String,
+    pub shop_name: &'static str,
+}
+
+impl Shops {
+    pub fn scope(&self, db: &Connection, session: &Session) -> ApiResult<Scope> {
+        if self.all_shops {
+            session.require_owner()?;
+            return Ok(Scope {
+                shop: None,
+                earliest: clock::FIRST_DAY.into(),
+                shop_name: ", (SELECT name FROM shops WHERE id = v.shop_id) AS shop",
+            });
+        }
+        let shop = session.shop()?;
+        Ok(Scope {
+            shop: Some(shop),
+            earliest: session.earliest_visible(db, shop)?,
+            shop_name: "",
+        })
+    }
+}
+
 /// What the shop paid for one product before, the newest first. Shows the purchases that the
 /// caller also finds in the list.
 pub async fn recent_purchases(
     State(app): State<App>,
     session: Session,
     Path(product): Path<i64>,
+    Query(shops): Query<Shops>,
 ) -> ApiResult<Json<Value>> {
     session.require(Right::Purchase)?;
     app.db
         .read(move |db| {
-            let shop = session.shop()?;
+            let scope = shops.scope(db, &session)?;
+            let shop_name = scope.shop_name;
             let mut rows: Vec<Value> = db.query(
-                "SELECT v.id AS purchase_id, v.number, v.business_date AS date, s.name AS supplier,
+                &format!("SELECT v.id AS purchase_id, v.number, v.business_date AS date, s.name AS supplier,
                         l.purchase_qty AS qty, p.purchase_unit AS unit, l.stock_qty, p.sale_unit,
-                        l.unit_price_cents, l.foc, l.units, same.pieces, same.landed
+                        l.unit_price_cents, l.foc, l.units, same.pieces, same.landed{shop_name}
                  FROM purchase_lines l JOIN purchases v ON v.id = l.purchase_id
                  JOIN suppliers s ON s.id = v.supplier_id JOIN products p ON p.id = l.product_id
                  CROSS JOIN LATERAL (
@@ -408,13 +444,14 @@ pub async fn recent_purchases(
                      FROM purchase_lines o WHERE o.purchase_id = l.purchase_id
                        AND COALESCE(o.stock_product_id, o.product_id)
                            = COALESCE(l.stock_product_id, l.product_id)) same
-                 WHERE l.product_id = $1 AND v.shop_id = $2 AND NOT v.voided
+                 WHERE l.product_id = $1 AND ($2::BIGINT IS NULL OR v.shop_id = $2)
+                   AND NOT v.voided
                    AND v.business_date >= $3 AND ($4::BIGINT IS NULL OR v.user_id = $4)
-                 ORDER BY l.id DESC LIMIT 30",
+                 ORDER BY l.id DESC LIMIT 30"),
                 params![
                     product,
-                    shop,
-                    session.earliest_visible(db, shop)?,
+                    scope.shop,
+                    scope.earliest,
                     only_own(&session, &PURCHASES)
                 ],
                 object,

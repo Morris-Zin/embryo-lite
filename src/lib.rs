@@ -23,6 +23,7 @@ mod layers_every_case;
 mod likely;
 mod links;
 mod money;
+mod moves;
 mod offline;
 mod old_debts;
 pub mod ops;
@@ -293,7 +294,9 @@ fn masters() -> Router<App> {
             "/price-list/copies",
             get(price_list::copies).post(price_list::keep_copy),
         )
+        .route("/products/{id}/cost", get(price_list::cost))
         .route("/products/{id}/link", put(links::update))
+        .route("/products/{id}/moves", get(moves::list))
         .route("/products/{id}/recent-sales", get(sales::recent_of_product))
         .route("/products/{id}/stock", get(products::stock_everywhere))
         .route("/stock-below-zero", get(products::below_zero))
