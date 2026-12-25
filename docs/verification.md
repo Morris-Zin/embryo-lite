@@ -18,7 +18,7 @@ All of it uses made-up shops. None of it says that a rule is the right one for a
 
 ## Two people at the same moment
 
-`tests/overlap.rs` stops one change before each message it sends to the database. It lets a second one run in between, and lets the first one finish. The books, and what both people were told, must be the same as if one had come after the other. It takes 74 kinds of change, one example of each, and each of them with every other.
+`tests/overlap.rs` stops one change before each message it sends to the database. It lets a second one run in between, and lets the first one finish. The books, and what both people were told, must be the same as if one had come after the other. It takes every kind of change in `changes()` in `tests/common/lab.rs`, one example of each, and each of them with every other.
 
 - When the second one neither ends nor visibly waits within 0.3 seconds, the first one goes on. The test counts these as unclear. The server itself makes them wait when the first one is saved but not on the disk yet.
 - Not compared: internal numbers and which rows they link, times, stored replies, and the answer to a cash count.
@@ -45,15 +45,15 @@ Two people who both type in the same expense look like two expenses. No program 
 
 | What breaks | What was checked | How sure |
 |---|---|---|
-| The connection to the database, before and after every message of 74 kinds of change. Not cut: messages that only prepare a statement, and the connection that checks who is signed in | Sent again, the change is there once: not lost, not twice, not half | Tried in full for one example of each kind (`tests/faults.rs`) |
+| The connection to the database, before and after every message of the same kinds of change. Not cut: messages that only prepare a statement, and the connection that checks who is signed in | Sent again, the change is there once: not lost, not twice, not half | Tried in full for one example of each kind (`tests/faults.rs`) |
 | The server is killed in a rush of sales | Every confirmed sale is there once | Tested (`tests/crash.rs`) |
 | PostgreSQL is killed in a rush of sales, five times, and keeps in memory what it can | Every sale that was confirmed, or seen in a list, is there right after the restart, and once | Tested (`tests/crash.rs`) |
 | About 80 people in six shops do every kind of everyday work at once, some of them wrongly, while answers get lost and the server is killed | Stock, drawers, debts, reports and the value of all goods are what a second set of books says, which hears only what was accepted | Tested (`tests/busy`). Its first lines say how to make the day longer and heavier |
 | Somebody looks while a sale is not on the disk yet | They wait, or see the books without it | Tried at every step of a sale (`tests/faults.rs`) |
 
-### Kinds of change that are not among the 74
+### Kinds of change that are neither cut nor overlapped
 
-Entering an order. Writing down owed goods. Parking a voucher. Adding products, customers, suppliers, people, shops and staff. Badges, working hours, payment methods and bank accounts. Looking for bank matches again. Passwords, signing in and out, and changing shops. The ordinary tests cover these, without cuts or overlaps at chosen steps.
+`NOT_IN_THE_LAB` in `tests/rights.rs` names their routes, with the reasons. The ordinary tests cover these, without cuts or overlaps at chosen steps. A new route that changes something needs an example or a line on that list, or that file fails. A new kind of change on a route that already has an example is not noticed: whoever writes it has to add the example.
 
 ## Who may see and do what
 

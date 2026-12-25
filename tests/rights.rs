@@ -1976,7 +1976,6 @@ const REPLACED: &str =
 const DRAFTS: &str = "it only parks, with the name of the draft as the key";
 const NO_RECORD: &str = "signs in or calculates, and changes nothing that anyone works with";
 const ONE_ROW: &str = "saves one row that no voucher counts with";
-const FINDS: &str = "the same search runs with every bank statement";
 
 /// Every changing route needs an `Idempotency-Key`, or it is here with what else keeps it safe.
 const WITHOUT_KEY: &[(&str, &str, &str)] = &[
@@ -2072,7 +2071,6 @@ const NOT_IN_THE_LAB: &[(&str, &str, &str)] = &[
     ("POST", "/purchases/preview", NO_RECORD),
     ("POST", "/switch-shop", NO_RECORD),
     ("PUT", "/password", NO_RECORD),
-    ("POST", "/bank-matches/find", FINDS),
     ("POST", "/offline-missing/{pass_id}/seen", ONE_ROW),
     ("POST", "/people/{id}/badge", ONE_ROW),
     ("PUT", "/payment-methods/{id}", ONE_ROW),
