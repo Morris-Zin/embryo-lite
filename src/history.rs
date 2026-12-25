@@ -212,6 +212,39 @@ pub fn start(
     })
 }
 
+/// The shops of a list, with their names. See `Session::shop_or_all`.
+pub fn shops(
+    db: &Connection,
+    session: &Session,
+    named: Option<i64>,
+) -> ApiResult<Vec<(i64, String)>> {
+    Ok(db.query(
+        "SELECT id, name FROM shops WHERE $1::BIGINT IS NULL OR id = $1 ORDER BY id",
+        [session.shop_or_all(named)?],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
+}
+
+/// The newest hundred vouchers of these shops. `read` gives those of one shop, newest first,
+/// because the index of every kind starts with the shop.
+pub fn newest(
+    shops: Vec<(i64, String)>,
+    mut read: impl FnMut(i64) -> ApiResult<Vec<Value>>,
+) -> ApiResult<Json<Value>> {
+    let mut rows = Vec::new();
+    for (shop, name) in shops {
+        for mut row in read(shop)? {
+            row["shop_id"] = json!(shop);
+            row["shop"] = json!(name);
+            rows.push(row);
+        }
+    }
+    let place = |row: &Value| (row["date"].as_str().map(str::to_owned), row["id"].as_i64());
+    rows.sort_by_cached_key(|row| std::cmp::Reverse(place(row)));
+    rows.truncate(100);
+    Ok(Json(json!(rows)))
+}
+
 pub async fn list(
     app: App,
     session: Session,
@@ -220,10 +253,9 @@ pub async fn list(
 ) -> ApiResult<Json<Value>> {
     app.db
         .read(move |db| {
-            let shop = session.readable_shop(filter.shop_id)?;
+            let shops = shops(db, &session, filter.shop_id)?;
             let today = clock::text(clock::today());
-            let from = checked_date(filter.from.as_deref(), today.clone())?
-                .max(session.earliest_visible(db, shop)?);
+            let from = checked_date(filter.from.as_deref(), today.clone())?;
             let to = checked_date(filter.to.as_deref(), today)?;
             let (day, before) = start(db, kind.table, to, filter.before_id)?;
             let select = kind.select;
@@ -233,18 +265,11 @@ pub async fn list(
                    AND (v.business_date, v.id) < ($3, $4) AND ($5::BIGINT IS NULL OR v.user_id = $5) AND {asked}
                  ORDER BY v.business_date DESC, v.id DESC LIMIT 100"
             );
-            let rows: Vec<Value> = db
-                .query(&sql,
-                    params![
-                        shop,
-                        from,
-                        day,
-                        before,
-                        only_own(&session, kind),
-                        filter.typed()
-                    ],
-                    object)?;
-            Ok(Json(json!(rows)))
+            newest(shops, |shop| {
+                let from = from.clone().max(session.earliest_visible(db, shop)?);
+                let own = only_own(&session, kind);
+                Ok(db.query(&sql, params![shop, from, day, before, own, filter.typed()], object)?)
+            })
         })
         .await
 }

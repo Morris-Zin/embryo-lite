@@ -308,6 +308,7 @@ fn masters() -> Router<App> {
             "/products/{id}/recent-purchases",
             get(history::recent_purchases),
         )
+        .route("/next-numbers", get(vouchers::next_numbers))
         .route("/transfers", get(transfers::list).post(transfers::create))
         .route("/transfers/{id}", get(transfers::show))
         .route("/transfers/{id}/count", post(transfers::count))

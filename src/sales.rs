@@ -15,7 +15,7 @@ use crate::clock;
 use crate::debts::Credit;
 use crate::error::{ApiError, ApiResult};
 use crate::guesses::Lookups;
-use crate::history::{Filter, Shops, object, start};
+use crate::history::{self, Filter, Shops, object, start};
 use crate::layers::Layers;
 use crate::links::{self, Code, Holder};
 use crate::money;
@@ -631,10 +631,9 @@ pub async fn list(
 ) -> ApiResult<Json<Value>> {
     app.db
         .read(move |db| {
-            let shop = session.readable_shop(filter.shop_id)?;
+            let shops = history::shops(db, &session, filter.shop_id)?;
             let today = clock::text(clock::today());
-            let from = checked_date(filter.from.as_deref(), today.clone())?
-                .max(session.earliest_visible(db, shop)?);
+            let from = checked_date(filter.from.as_deref(), today.clone())?;
             let to = checked_date(filter.to.as_deref(), today)?;
             let (day, before) = start(db, "sales", to, filter.before_id)?;
             let asked = filter.condition(
@@ -648,18 +647,13 @@ pub async fn list(
                  ORDER BY s.business_date DESC, s.id DESC LIMIT 100",
                 Sale::SELECT
             );
-            let rows: Vec<Value> = db
-                .query(&sql,
-                    params![
-                        shop,
-                        from,
-                        day,
-                        before,
-                        only_own(&session),
-                        filter.typed()
-                    ],
-                    |row| Sale::from_row(row).map(|sale| sale.json(&session)))?;
-            Ok(Json(json!(rows)))
+            history::newest(shops, |shop| {
+                let from = from.clone().max(session.earliest_visible(db, shop)?);
+                let own = only_own(&session);
+                Ok(db.query(&sql, params![shop, from, day, before, own, filter.typed()], |row| {
+                    Sale::from_row(row).map(|sale| sale.json(&session))
+                })?)
+            })
         })
         .await
 }

@@ -147,6 +147,15 @@ impl Session {
         }
     }
 
+    /// The shop of a list. `None` is every shop, for an owner who signed in without one and
+    /// names none.
+    pub fn shop_or_all(&self, requested: Option<i64>) -> ApiResult<Option<i64>> {
+        match (requested, self.shop_id) {
+            (None, None) if self.is_owner() => Ok(None),
+            _ => self.readable_shop(requested).map(Some),
+        }
+    }
+
     /// Earliest voucher date this session may see in `shop`.
     pub fn earliest_visible(&self, db: &Connection, shop: i64) -> ApiResult<String> {
         if self.is_owner() {
