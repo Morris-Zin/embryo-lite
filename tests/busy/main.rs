@@ -1,4 +1,4 @@
-//! A very busy day in six made-up shops: more than a hundred people sell, take back, collect, buy,
+//! A very busy day in six made-up shops: about 80 people sell, take back, collect, buy,
 //! send, count and pack at once, some of them wrongly, while answers get lost and the server is
 //! killed. A second set of books hears only what was accepted, and in the end every figure of the
 //! server has to be the one it worked out.
@@ -20,6 +20,7 @@
 //! | `BUSY_DB` | An existing database, for example with years of sales. New shops are added to it |
 //! | `BUSY_OWNER` | The owner's name there. The password has to be `long-password` |
 //! | `BUSY_SERVER` | Another build of the server |
+//! | `BUSY_CHECK` | 0 leaves out `check` at the end |
 
 mod books;
 mod client;

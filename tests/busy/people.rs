@@ -151,6 +151,14 @@ impl<'a> Person<'a> {
                             .books
                             .complain(format!("{} was signed out", self.name));
                     }
+                    // Else a request with a mistake in it would never test anything, quietly.
+                    if answer.code() == "invalid_request" && self.role != Role::Troublemaker {
+                        let (method, path) = (request.method, request.path);
+                        let body = String::from_utf8_lossy(request.body);
+                        let body: String = body.chars().take(400).collect();
+                        let what = format!("{method} {path} is not a request: {body}");
+                        self.world.books.complain(what);
+                    }
                     return answer;
                 }
                 other => {
@@ -1122,8 +1130,9 @@ impl<'a> Person<'a> {
         let order = &open[self.dice.popular(open.len())];
         let (id, status) = (number(order, "id"), text(order, "status"));
         if self.dice.chance(5) {
-            let body = json!({ "status": status, "reason": "something is missing" });
+            let mut body = json!({ "reason": "something is missing" });
             let step = if self.dice.chance(60) {
+                body["status"] = json!(status);
                 "back"
             } else {
                 "cancel"
@@ -1156,10 +1165,11 @@ impl<'a> Person<'a> {
                 if self.dice.chance(15) {
                     let body = json!({ "reason": "nobody there" });
                     self.save(&format!("{delivery}/cancel"), &body, Value::Null);
+                    return;
                 }
                 let path = format!("{delivery}/deliver");
-                let photos: Vec<i64> = self.send_photo().into_iter().collect();
-                self.save(&path, &json!({ "photos": photos }), Value::Null);
+                let photos = json!({ "photos": ["photos/1.jpg"] });
+                self.save(&path, &photos, Value::Null);
             }
         }
     }
