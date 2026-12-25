@@ -71,10 +71,11 @@ systemctl restart postgresql@18-main
 systemctl daemon-reload
 local_db='postgresql:///embryo?host=/var/run/postgresql'
 if [ -z "$(as postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname = 'embryo'")" ]; then
-  systemctl stop caddy
+  systemctl stop caddy embryo-lite
   # The seed moves vouchers into the past, which only a superuser may, and signs in over TCP.
   seed=$(openssl rand -hex 24)
-  as postgres psql -q <<<"CREATE ROLE embryo LOGIN SUPERUSER PASSWORD '$seed'"
+  if [ -z "$(as postgres psql -tAc "SELECT 1 FROM pg_roles WHERE rolname = 'embryo'")" ]; then as postgres createuser embryo; fi
+  as postgres psql -q <<<"ALTER ROLE embryo SUPERUSER PASSWORD '$seed'"
   as postgres createdb --owner embryo --template template0 --encoding UTF8 --locale-provider builtin --locale C.UTF-8 embryo
   echo owner-password | as embryo env EMBRYO_DB="$local_db" embryo-lite create-owner owner
   systemctl start embryo-lite
