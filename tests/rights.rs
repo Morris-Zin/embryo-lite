@@ -1367,6 +1367,48 @@ fn real_routes() -> BTreeSet<(String, String)> {
     found
 }
 
+/// "/sales/{id}/void" and "/sales/{sale}/void" are the same, whatever the guide calls it.
+fn unnamed(text: &str) -> String {
+    let mut pieces = text.split('{');
+    let mut plain = pieces.next().unwrap().to_owned();
+    for piece in pieces {
+        plain.push_str("{}");
+        plain.push_str(piece.split_once('}').map_or(piece, |(_, rest)| rest));
+    }
+    plain
+}
+
+/// Whoever writes an app or an assistant sees only the guide, not the program.
+#[test]
+fn the_guide_names_every_route() {
+    // Named behind the route that they belong to.
+    let in_short = [
+        "/orders/{id}/finish",
+        "/.well-known/oauth-protected-resource/mcp",
+    ];
+    let guide = unnamed(include_str!("../docs/api.md"));
+    let mut missing = Vec::new();
+    for (method, route) in real_routes() {
+        if in_short.contains(&route.as_str()) {
+            continue;
+        }
+        // The guide explains customers, and says that suppliers are the same.
+        let name = unnamed(&route.replace("{kind}", "customers"));
+        let name = format!("`{method} {name}");
+        let named = guide
+            .match_indices(&name)
+            .any(|(at, _)| guide[at + name.len()..].starts_with(['`', '?', ' ', '[']));
+        if !named {
+            missing.push(format!("`{method} {route}`"));
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "docs/api.md says nothing about {}. Add a line to the table where it belongs",
+        missing.join(", ")
+    );
+}
+
 async fn staff_with(
     setup: &Setup<'_>,
     owner: &str,
