@@ -281,7 +281,9 @@ CREATE TABLE stock_moves (
     line_id BIGINT,
     qty BIGINT NOT NULL,
     value_cents BIGINT NOT NULL,
-    user_id BIGINT NOT NULL REFERENCES users(id)
+    user_id BIGINT NOT NULL REFERENCES users(id),
+    -- Corrected stock for which nobody said a cost, so it has that of the newest known goods.
+    guessed BOOLEAN NOT NULL DEFAULT false
 );
 CREATE INDEX stock_moves_product ON stock_moves(product_id, id);
 CREATE INDEX stock_moves_ref ON stock_moves(kind, ref_id);

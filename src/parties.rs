@@ -1,6 +1,7 @@
 use crate::db::{Connection, Param, Params, lock, params};
 use axum::Json;
 use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
@@ -118,21 +119,34 @@ impl Details {
         for (column, asked, max, right) in [
             ("gate", &self.gate, 200, anyone),
             ("gate_address", &self.gate_address, 500, anyone),
-            ("gate_opens", &self.gate_opens, 5, anyone),
-            ("gate_closes", &self.gate_closes, 5, anyone),
             ("bank_account", &self.bank_account, 500, credit),
         ] {
             let Some(asked) = asked else { continue };
             let value = optional(asked.as_deref(), max)?;
-            if let Some(time) = value.as_deref().filter(|_| max == 5) {
-                minute(time)?;
-            }
             set(
                 db,
                 session,
                 kind,
                 id,
                 (column, &value, value.is_none(), right),
+            )?;
+        }
+        for (column, asked) in [
+            ("gate_opens", &self.gate_opens),
+            ("gate_closes", &self.gate_closes),
+        ] {
+            let Some(asked) = asked else { continue };
+            let value = asked
+                .as_deref()
+                .map(text::clean)
+                .filter(|it| !it.is_empty());
+            value.as_deref().map(minute).transpose()?;
+            set(
+                db,
+                session,
+                kind,
+                id,
+                (column, &value, value.is_none(), anyone),
             )?;
         }
         for (column, asked, max) in [
@@ -441,8 +455,16 @@ pub async fn update(
                 text::search_text([&*party.name])
             ],
         )?;
-        set_price_level(db, session, kind, id, input.price_level)?;
-        input.details.save(db, session, kind, id)?;
+        let saved = set_price_level(db, session, kind, id, input.price_level)
+            .and_then(|()| input.details.save(db, session, kind, id));
+        // A form that sends back an old limit is out of date. It asks for no right.
+        match saved {
+            Err(error) if error.status == StatusCode::FORBIDDEN => {
+                replaced.finish(db)?;
+                return Err(error);
+            }
+            saved => saved?,
+        }
         replaced.finish(db)?;
         Ok(Json(json!({ "id": id })))
     })

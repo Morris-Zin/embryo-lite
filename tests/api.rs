@@ -5267,8 +5267,13 @@ async fn customers_have_a_gate_and_suppliers_a_bank_account() {
         assert_eq!(found["credit_limit_cents"], 500_000);
         assert_eq!(found.get("bank_account"), None);
     }
+    // Whoever has an old limit on the screen learns that, and is not told to ask for a right.
+    let mut old = change(json!({ "address": "Road 2", "credit_limit_cents": null }));
+    old["version"] = json!(1);
+    t.refused("PUT", &path, &staff, old, "changed_since").await;
     for (wrong, code) in [
         (json!({ "gate_opens": "8am" }), "invalid_time"),
+        (json!({ "gate_opens": "08:00 AM" }), "invalid_time"),
         (json!({ "credit_limit_cents": -1 }), "invalid_amount"),
         (json!({ "bank_account": "1" }), "invalid_request"),
     ] {
@@ -5329,6 +5334,11 @@ async fn many_goods_are_corrected_at_once_or_none() {
         let detail = t.refused("POST", path, &t.owner, lines, code).await;
         assert_eq!(detail["product_id"], product, "{code}");
     }
+    let lines = body(vec![line(dozen, -3, 30)]);
+    let detail = t
+        .refused("POST", path, &t.owner, lines, "not_enough_stock")
+        .await;
+    assert_eq!(detail, json!({ "product_id": dozen, "on_hand": 2 }));
     t.refused("POST", path, &t.owner, body(vec![]), "invalid_line_count")
         .await;
     assert_eq!(held(pen).await, 30);
@@ -5355,6 +5365,29 @@ async fn many_goods_are_corrected_at_once_or_none() {
     assert_eq!(listed[0]["code"], "INK");
     assert_eq!(listed[2]["qty_change"], -1);
     assert_eq!(listed[2]["note"], "Shelf 1");
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn found_goods_lose_the_cost_of_a_purchase_that_was_wrong() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 1_000 })).await;
+    let supplier = t.party("suppliers", "09222222").await;
+    t.opening(t.retail, pen, 10, 100).await;
+    let there = t.login("owner", "owner-password", Some(t.retail)).await;
+    let wrong = json!({ "supplier_id": supplier, "paid_cents": 0,
+                        "lines": [{ "product_id": pen, "qty": 10, "unit_price_cents": 1_000 }] });
+    let wrong = t.ok("POST", "/purchases", &there, wrong).await;
+    let found = json!({ "shop_id": t.retail, "reason": "count",
+                        "lines": [{ "product_id": pen, "qty_change": 5, "seen_qty": 20 }] });
+    t.ok("POST", "/stock-adjustments", &there, found).await;
+    let worth = "SELECT value_cents FROM stock WHERE qty > 0";
+    assert_eq!(t.number(worth), 16_000);
+    let void = format!("/purchases/{}/void", wrong["id"]);
+    t.ok("POST", &void, &there, json!({ "reason": "typed wrong" }))
+        .await;
+    assert_eq!(t.number(worth), 1_500);
+    assert_eq!(t.number("SELECT value_cents / qty FROM known_costs"), 100);
     assert_adds_up(&t);
 }
 
