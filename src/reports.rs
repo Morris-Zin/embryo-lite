@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::sync::LazyLock;
 
 use crate::App;
-use crate::auth::Session;
+use crate::auth::{Caller, Session};
 use crate::cash;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
@@ -186,11 +186,12 @@ impl Totals {
 /// first only, and payments for older sales add to the second only.
 pub async fn today(
     State(app): State<App>,
-    session: Session,
+    caller: Caller,
     Query(choice): Query<ShopChoice>,
 ) -> ApiResult<Json<Value>> {
     app.db
         .read(move |db| {
+            let session = caller.ask(db)?.done()?;
             session.require(Right::SeeTotals)?;
             let shop = session.readable_shop(choice.shop_id)?;
             let day = clock::text(clock::today());

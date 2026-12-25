@@ -218,7 +218,7 @@ fn read(db: &Connection, known: Option<&Marks>) -> ApiResult<News> {
     })?;
     Ok(News {
         marks,
-        short_names: short_names::all(db)?,
+        short_names: short_names::ask(db)?.all()?,
         products,
         stock,
         shops,

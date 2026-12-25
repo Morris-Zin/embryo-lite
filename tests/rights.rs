@@ -607,6 +607,20 @@ fn order_routes() -> Vec<Line> {
             "/deliveries/1/cancel",
             reason,
         ),
+        (
+            "POST",
+            "/sales/{id}/steps",
+            Staff(&["can_handle_orders"]),
+            "/sales/1/steps",
+            json!({ "step": "at_gate" }),
+        ),
+        (
+            "POST",
+            "/sale-steps/{id}/take-back",
+            Staff(&["can_handle_orders"]),
+            "/sale-steps/1/take-back",
+            null.clone(),
+        ),
     ]
 }
 
@@ -2087,6 +2101,7 @@ const WITHOUT_KEY: &[(&str, &str, &str)] = &[
     ("POST", "/products/likely", NO_RECORD),
     ("POST", "/purchases/preview", NO_RECORD),
     ("POST", "/shops", UNIQUE),
+    ("POST", "/sale-steps/{id}/take-back", SAME),
     ("POST", "/short-names", UNIQUE),
     ("POST", "/staff", UNIQUE),
     ("POST", "/stock-check-lines/{id}/accept", ONCE),

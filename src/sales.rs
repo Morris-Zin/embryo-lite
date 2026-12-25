@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::db::{self, Connection, Row, lock, params};
+use crate::db::{self, Asked, Connection, Row, lock, params};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::sync::LazyLock;
 
 use crate::App;
-use crate::auth::Session;
+use crate::auth::{Caller, Session};
 use crate::cash;
 use crate::clock;
 use crate::debts::Credit;
@@ -23,12 +23,12 @@ use crate::orders;
 use crate::parked;
 use crate::parties::optional;
 use crate::photos::{self, Kind};
-use crate::products;
+use crate::products::{self, PriceRow};
 use crate::rights::Right;
 use crate::sent;
 use crate::stock::{Source, Stock};
 use crate::text;
-use crate::vouchers::{ask_numbers, next_number, parse, post_once};
+use crate::vouchers::{Sent, ask_numbers, next_number, parse, post_once};
 
 pub const MAX_LINES: usize = 500;
 
@@ -127,15 +127,46 @@ pub fn check_lines<T>(lines: &[T]) -> ApiResult<()> {
 
 pub async fn create(
     State(app): State<App>,
-    session: Session,
+    caller: Caller,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
+    match create_by(&app, caller.clone(), headers, body).await {
+        Err(error) => Err(caller.refusal(&app, error).await),
+        saved => saved,
+    }
+}
+
+async fn create_by(
+    app: &App,
+    caller: Caller,
+    headers: HeaderMap,
+    body: Value,
+) -> ApiResult<Json<Value>> {
     let input: NewSale = parse(&body)?;
-    post_once(&app, session, &headers, "sale", body, move |db, session| {
-        post_sale(db, session, &input, &When::now())
-    })
-    .await
+    if caller.is_agent() || input.order_id.is_some() || input.parked_id.is_some() {
+        let session = caller.session(app).await?;
+        let work =
+            move |db: &Connection, session: &Session| post_sale(db, session, &input, &When::now());
+        return post_once(app, session, &headers, "sale", body, work).await;
+    }
+    // The usual sale. Nothing locks a voucher that others work with, so everything that can be
+    // asked before the answers are known is asked at once.
+    check_lines(&input.lines)?;
+    app.db
+        .write(move |db| {
+            db.keep_plans();
+            let session = caller.ask(db)?;
+            let goods = Goods::ask(db, &input)?;
+            let session = session.done()?;
+            let sent = Sent::new(&headers, "sale", session.shop().ok(), &body)?;
+            let first = sent.ask_first(db)?;
+            let when = When::now();
+            let ready = goods.lock(db, &session, &input, &when)?;
+            sent.if_first(db, first, || post(db, &session, &input, &when, ready))
+                .map(Json)
+        })
+        .await
 }
 
 /// When a sale took place.
@@ -163,40 +194,94 @@ pub fn post_sale(
     input: &NewSale,
     when: &When,
 ) -> ApiResult<Value> {
-    let shop = session.shop()?;
     check_lines(&input.lines)?;
-    if !when.over {
-        session.require(Right::Sell)?;
-    }
     if let Some(order) = input.order_id {
         orders::to_sell(db, session, order, input.customer_id, input.seen_sales)?;
     }
-    lock::keep_links(db)?;
-    let settings = db.ask(
-        "SELECT (SELECT c.price_level FROM customers c
+    let ready = Goods::ask(db, input)?.lock(db, session, input, when)?;
+    post(db, session, input, when, ready)
+}
+
+/// The codes and prices of what is sold, on their way from the database.
+struct Goods<'a> {
+    prices: Asked<'a, PriceRow>,
+    codes: Asked<'a, (i64, Code)>,
+}
+
+/// All that a sale has to know, with the stock locked.
+struct Ready<'a> {
+    settings: Settings,
+    prices: HashMap<i64, BTreeMap<i64, i64>>,
+    codes: HashMap<i64, Code>,
+    stock: Stock<'a>,
+}
+
+impl<'a> Goods<'a> {
+    fn ask(db: &'a Connection, input: &NewSale) -> ApiResult<Self> {
+        lock::keep_links(db)?;
+        let products: Vec<i64> = input.lines.iter().map(|line| line.product_id).collect();
+        Ok(Self {
+            prices: products::ask_prices(db, &products)?,
+            codes: links::ask_codes(db, &products)?,
+        })
+    }
+
+    fn lock(
+        self,
+        db: &'a Connection,
+        session: &Session,
+        input: &NewSale,
+        when: &'a When,
+    ) -> ApiResult<Ready<'a>> {
+        let shop = session.shop()?;
+        let codes: HashMap<i64, Code> = self.codes.all()?.into_iter().collect();
+        let settings = db.ask(
+            "SELECT (SELECT c.price_level FROM customers c
                  WHERE c.id = $2 AND s.uses_customer_prices),
                 s.default_price_level, s.sell_without_stock
          FROM shops s WHERE s.id = $1",
-        params![shop, input.customer_id],
-        |row| {
-            Ok(Settings {
-                customer_level: row.get(0)?,
-                shop_level: row.get(1)?,
-                below_zero: row.get(2)?,
-            })
-        },
-    )?;
-    let products: Vec<i64> = input.lines.iter().map(|line| line.product_id).collect();
-    let prices = products::ask_prices(db, &products)?;
-    let codes = links::codes(db, &products)?;
-    let (mut settings, price_lists) = (settings.one()?, products::price_lists(prices)?);
-    settings.below_zero |= when.over;
-    parked::finish(db, session, parked::Kind::Sale, input.parked_id)?;
-    let remark = optional(input.remark.as_deref(), 500)?;
+            params![shop, input.customer_id],
+            |row| {
+                Ok(Settings {
+                    customer_level: row.get(0)?,
+                    shop_level: row.get(1)?,
+                    below_zero: row.get(2)?,
+                })
+            },
+        )?;
+        parked::finish(db, session, parked::Kind::Sale, input.parked_id)?;
+        let holders: BTreeSet<i64> = codes.values().map(|code| code.holder.id).collect();
+        let stock = Stock::lock(db, session.user_id, &when.date, &[shop], holders)?;
+        let mut settings = settings.one()?;
+        settings.below_zero |= when.over;
+        Ok(Ready {
+            settings,
+            prices: products::price_lists(self.prices)?,
+            codes,
+            stock,
+        })
+    }
+}
 
+fn post(
+    db: &Connection,
+    session: &Session,
+    input: &NewSale,
+    when: &When,
+    ready: Ready,
+) -> ApiResult<Value> {
+    let Ready {
+        settings,
+        prices: price_lists,
+        codes,
+        mut stock,
+    } = ready;
+    let shop = session.shop()?;
+    if !when.over {
+        session.require(Right::Sell)?;
+    }
+    let remark = optional(input.remark.as_deref(), 500)?;
     let date = when.date.as_str();
-    let holders: BTreeSet<i64> = codes.values().map(|code| code.holder.id).collect();
-    let mut stock = Stock::lock(db, session.user_id, date, &[shop], holders)?;
 
     let mut priced = Vec::with_capacity(input.lines.len());
     for line in &input.lines {
@@ -462,13 +547,19 @@ struct Sale {
     offline_number: Option<String>,
     /// Owed since before this system was used.
     old_debt: bool,
+    /// How far the goods are, as JSON.
+    steps: String,
 }
 
 impl Sale {
     const SELECT: &str = "SELECT s.id, s.number, s.customer_id, c.name, s.business_date,
                                  s.total_cents, s.returned_cents, s.paid_cents, c.phone, u.username, s.discount_cents,
                                  s.remark, s.user_id, s.shop_id, s.created_at, o.number, s.credited_cents,
-                                 s.old_debt
+                                 s.old_debt,
+                                 (SELECT COALESCE(JSON_AGG(JSON_BUILD_OBJECT('id', t.id, 'step', t.step,
+                                      'marked_at', t.marked_at, 'marked_by', m.username) ORDER BY t.id), '[]')
+                                  FROM sale_steps t JOIN users m ON m.id = t.marked_by
+                                  WHERE t.sale_id = s.id AND t.taken_back_at IS NULL)::TEXT
                           FROM sales s JOIN users u ON u.id = s.user_id LEFT JOIN customers c ON c.id = s.customer_id
                               LEFT JOIN offline_sales o ON o.sale_id = s.id";
 
@@ -492,6 +583,7 @@ impl Sale {
             offline_number: row.get(15)?,
             credited: row.get(16)?,
             old_debt: row.get(17)?,
+            steps: row.get(18)?,
         })
     }
 
@@ -521,7 +613,11 @@ impl Sale {
     }
 
     fn json(&self, session: &Session) -> Value {
-        let sold_by = (!self.is_closed_to(session)).then_some(&self.sold_by);
+        let closed = self.is_closed_to(session);
+        let sold_by = (!closed).then_some(&self.sold_by);
+        let steps: Option<Value> = (!closed)
+            .then(|| serde_json::from_str(&self.steps).ok())
+            .flatten();
         json!({
             "id": self.id, "number": self.number, "customer_id": self.customer_id,
             "customer": self.customer, "customer_phone": self.customer_phone,
@@ -531,6 +627,7 @@ impl Sale {
             "returned_cents": self.returned, "paid_cents": self.paid,
             "credited_cents": self.credited, "due_cents": self.due(),
             "offline_number": self.offline_number, "old_debt": self.old_debt,
+            "steps": steps,
         })
     }
 
@@ -587,6 +684,14 @@ impl Sale {
     }
 }
 
+/// Refuses a sale that the caller may not see, or that has no goods that could be sent.
+pub fn check_sent(db: &Connection, session: &Session, id: i64) -> ApiResult<()> {
+    match Sale::visible(db, session, id)?.old_debt {
+        true => Err(ApiError::invalid("nothing_sold")),
+        false => Ok(()),
+    }
+}
+
 /// Finds one older sale by the number on the customer's receipt, to take goods back.
 pub async fn find_for_return(
     State(app): State<App>,
@@ -626,11 +731,12 @@ pub fn checked_date(value: Option<&str>, fallback: String) -> ApiResult<String> 
 
 pub async fn list(
     State(app): State<App>,
-    session: Session,
+    caller: Caller,
     Query(filter): Query<Filter>,
 ) -> ApiResult<Json<Value>> {
     app.db
         .read(move |db| {
+            let session = caller.ask(db)?.done()?;
             let shops = history::shops(db, &session, filter.shop_id)?;
             let today = clock::text(clock::today());
             let from = checked_date(filter.from.as_deref(), today.clone())?;

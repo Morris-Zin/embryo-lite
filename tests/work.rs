@@ -1655,6 +1655,91 @@ async fn an_order_is_gathered_checked_packed_and_delivered() {
 }
 
 #[tokio::test]
+async fn goods_are_followed_to_the_gate_and_the_buyer() {
+    let t = Shops::open().await;
+    let (_, badge) = t.person("May", t.a).await;
+    let pen = t.product("PEN").await;
+    let near = t.party("customers", "Near").await;
+    let far = json!({ "name": "Far", "phone": "09777777", "gate": "Gate 4" });
+    let far = id(&t.post("/parties/customers", &t.owner, far).await);
+    let sold = async |customer: i64, order: Value| {
+        let sale = json!({ "customer_id": customer, "lines": [{ "product_id": pen, "qty": 1 }],
+                           "due_cents": 10_000, "order_id": order });
+        id(&t.post("/sales", &t.till_a, sale).await)
+    };
+    let steps = async |sale: i64| {
+        let sale = t.get(&format!("/sales/{sale}"), &t.owner).await;
+        let steps = sale["steps"].as_array().unwrap().clone();
+        let names = steps
+            .iter()
+            .map(|step| step["step"].as_str().unwrap().to_owned());
+        names.collect::<Vec<_>>()
+    };
+
+    // Without an order, staff mark each step.
+    let sale = sold(far, Value::Null).await;
+    assert_eq!(steps(sale).await, [""; 0]);
+    let path = format!("/sales/{sale}/steps");
+    t.post(&path, &t.till_a, json!({ "step": "at_gate" })).await;
+    let wrong = id(&t.post(&path, &t.till_a, json!({ "step": "arrived" })).await);
+    t.post(&path, &t.till_a, json!({ "step": "accepted" }))
+        .await;
+    let back = format!("/sale-steps/{wrong}/take-back");
+    t.refused("POST", &back, &t.till_b, Value::Null, "not_found")
+        .await;
+    t.ok("POST", &back, &t.till_a, Value::Null).await;
+    assert_eq!(steps(sale).await, ["at_gate", "accepted"]);
+    let listed = t.get("/sales", &t.till_a).await;
+    assert_eq!(listed[0]["steps"][1]["marked_by"], "till-a");
+    assert!(listed[0]["steps"][1]["marked_at"].is_i64());
+    t.refused(
+        "POST",
+        &path,
+        &t.till_b,
+        json!({ "step": "arrived" }),
+        "not_found",
+    )
+    .await;
+    t.refused(
+        "POST",
+        &path,
+        &t.till_a,
+        json!({ "step": "lost" }),
+        "invalid_request",
+    )
+    .await;
+
+    // A delivery brings goods to the gate, or to the buyer who has none. What came back is
+    // nowhere, and whoever comes for an order has the goods.
+    let mut orders = Vec::new();
+    for customer in [near, far, near, far] {
+        let order = json!({ "customer_id": customer, "note": "A pen" });
+        let order = id(&t.post("/orders", &t.till_a, order).await);
+        for _ in 0..3 {
+            t.stage(order, &t.till_a, &badge).await;
+        }
+        orders.push((order, sold(customer, json!(order)).await));
+    }
+    let on_it: Vec<i64> = orders[..3].iter().map(|(order, _)| *order).collect();
+    let delivery = json!({ "order_ids": on_it, "badge": badge });
+    let delivery = id(&t.post("/deliveries", &t.till_a, delivery).await);
+    let deliver = format!("/deliveries/{delivery}/deliver");
+    t.post(&deliver, &t.till_a, json!({ "came_back": [on_it[2]] }))
+        .await;
+    t.post(
+        &format!("/orders/{}/collected", orders[3].0),
+        &t.till_a,
+        Value::Null,
+    )
+    .await;
+    let mut found = Vec::new();
+    for (_, sale) in orders {
+        found.push(steps(sale).await.concat());
+    }
+    assert_eq!(found, ["arrived", "at_gate", "", "arrived"]);
+}
+
+#[tokio::test]
 async fn an_order_is_on_one_delivery_at_a_time() {
     let t = Shops::open().await;
     let (_, badge) = t.person("May", t.a).await;

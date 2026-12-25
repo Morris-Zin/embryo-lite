@@ -492,6 +492,13 @@ impl Books {
                         add(Figure::Box(shop), amount);
                     }
                 }
+                ("stock-adjustments", None, _) if body["lines"].is_array() => {
+                    for line in list(body, "lines") {
+                        let (product, qty) =
+                            goods.pieces(number(line, "product_id"), number(line, "qty_change"));
+                        add(Figure::Stock(number(body, "shop_id"), product), qty);
+                    }
+                }
                 ("stock-adjustments", None, _) => {
                     let (product, qty) =
                         goods.pieces(number(body, "product_id"), number(body, "qty_change"));

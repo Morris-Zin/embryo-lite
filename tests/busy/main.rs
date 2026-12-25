@@ -18,7 +18,8 @@
 //! | `BUSY_TROUBLE` | Troublemakers in each shop, 1 |
 //! | `BUSY_SEED` | Another day |
 //! | `BUSY_DB` | An existing database, for example with years of sales. New shops are added to it |
-//! | `BUSY_OWNER` | The owner's name there. The password has to be `long-password` |
+//! | `BUSY_OWNER` | The owner's name there |
+//! | `BUSY_PASSWORD` | The owner's password, `long-password` |
 //! | `BUSY_SERVER` | Another build of the server |
 //! | `BUSY_CHECK` | 0 leaves out `check` at the end |
 
@@ -59,6 +60,7 @@ pub struct Settings {
     trouble: u64,
     seed: u64,
     pub owner: String,
+    pub password: String,
     server: String,
 }
 
@@ -80,6 +82,7 @@ impl Settings {
             trouble: set("BUSY_TROUBLE", 1),
             seed: set("BUSY_SEED", 1),
             owner: env::var("BUSY_OWNER").unwrap_or_else(|_| "owner".to_owned()),
+            password: env::var("BUSY_PASSWORD").unwrap_or_else(|_| "long-password".to_owned()),
             server: env::var("BUSY_SERVER")
                 .unwrap_or_else(|_| env!("CARGO_BIN_EXE_embryo-lite").to_owned()),
         }
@@ -234,7 +237,9 @@ fn create_owner(settings: &Settings, db: &str) {
         .spawn()
         .unwrap();
     let mut typing = process.stdin.take().unwrap();
-    typing.write_all(b"long-password\n").unwrap();
+    typing
+        .write_all(format!("{}\n", settings.password).as_bytes())
+        .unwrap();
     drop(typing);
     assert!(process.wait().unwrap().success());
 }
@@ -351,7 +356,7 @@ impl Setup {
 /// Six shops with goods, customers, suppliers and everyone who works there. Nothing here is real.
 fn open_shops(settings: Settings, port: u16) -> World {
     let mut setup = Setup::new(port, "");
-    let who = json!({ "username": settings.owner, "password": "long-password" });
+    let who = json!({ "username": settings.owner, "password": settings.password });
     setup.token = text(&setup.ok("POST", "/login", &who), "token");
     let since = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs();
     let prefix = format!("b{:x}", since % 0xff_ffff);
