@@ -218,6 +218,131 @@ it('deletes goods that are too old, also when nobody signs in', async () => {
   expect(again.copy.goods).toBeNull()
 })
 
+/** What the phone holds, by store. */
+async function stores(change?: (store: (name: string) => IDBObjectStore) => void): Promise<Record<string, unknown[]>> {
+  const names = ['products', 'stock', 'marks']
+  const db = await new Promise<IDBDatabase>((done) => {
+    const asked = indexedDB.open('goods', 1)
+    asked.onupgradeneeded = () => names.forEach((name) => asked.result.createObjectStore(name))
+    asked.onsuccess = () => done(asked.result)
+  })
+  const all = db.transaction(names, 'readwrite')
+  change?.((name) => all.objectStore(name))
+  const asked = names.map((name) => all.objectStore(name).getAll())
+  await new Promise((done) => (all.oncomplete = done))
+  db.close()
+  return Object.fromEntries(names.map((name, at) => [name, asked[at]!.result]))
+}
+/** The goods as the app stored them before: one record for each product and each shop. */
+const storeAsBefore = () =>
+  stores((store) => {
+    for (const name of ['products', 'stock', 'marks']) store(name).clear()
+    store('products').put(page('', [1]).products[0], 1)
+    store('stock').put({ row: [1, 1, 5, 0] }, '1-1')
+    store('marks').put({ after: '1', as_of: now, person: 'x', complete: true }, 'copy')
+  })
+
+it('deletes what the app stored before, and begins again', async () => {
+  await storeAsBefore()
+  const { copy } = await tab()
+  await copy.open('x')
+  expect(copy.goods).toBeNull()
+  expect(await stores()).toEqual({ products: [], stock: [], marks: [] })
+  const { get, asked } = from(page('1', [1, 2], { anew: true }))
+  await copy.update(get, true)
+  expect([asked, copy.goods?.size]).toEqual([[''], 2])
+})
+
+it('adds nothing to what a tab with the app as it was before has stored', async () => {
+  const { copy } = await tab()
+  await copy.open('x')
+  await copy.update(from(page('1', [1, 2], { anew: true })).get, true)
+  await storeAsBefore()
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 6_000)
+  await copy.update(from(page('2', [3])).get, true)
+  vi.restoreAllMocks()
+  expect(copy.goods?.size).toBe(3)
+  expect([(await stores()).products!.length, (await stores()).stock!.length]).toEqual([1, 1])
+  // Neither app takes the goods of the other for its own.
+  const again = await tab()
+  await again.copy.open('x')
+  expect(again.copy.goods).toBeNull()
+  await again.copy.update(from(page('1', [1], { anew: true })).get, true)
+  expect((await stores()).marks).not.toMatchObject([{ person: 'x' }])
+})
+
+it('stores neither ever more nor many small pieces, and finds the same after thousands of changes', async () => {
+  let seed = 7
+  const pick = (below: number) => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) % below
+  const products = new Map<number, unknown>()
+  const stock = new Map<number, number>()
+  const ids = Array.from({ length: 900 }, (_, at) => at + 1)
+  /** Changes with new names and stock for these products. */
+  const change = (after: string, ids: number[], more = {}) => {
+    const next = page(after, ids, more)
+    next.products = ids.map((id) => ({ id, name: `n${id}.${pick(1e6)}`, code: `c${id}`, active: true, prices: {}, search_text: `n${id}` }))
+    next.stock = ids.map((id) => [id, 1, pick(1e6), 0])
+    ids.forEach((id, at) => (products.set(id, next.products[at]), stock.set(id, next.stock[at]![2]!)))
+    return next
+  }
+  let { copy } = await tab()
+  await copy.open('x')
+  await copy.update(from(change('0', ids, { anew: true })).get, true)
+  const whole = JSON.stringify((await stores()).products).length
+  let time = Date.now()
+  vi.spyOn(Date, 'now').mockImplementation(() => (time += 6_000))
+  for (let round = 1; round <= 400; round++) {
+    if (round % 40 === 0) {
+      ;({ copy } = await tab())
+      await copy.open('x')
+    }
+    const { get, asked } = from(change(`${round}`, Array.from({ length: 1 + pick(20) }, () => 1 + pick(1000))))
+    await copy.update(get, true)
+    expect(asked).toEqual([`${round - 1}`])
+  }
+  vi.restoreAllMocks()
+  const kept = (await stores()).products!
+  expect(kept.length).toBeLessThan(12)
+  expect(JSON.stringify(kept).length).toBeLessThan(2 * whole)
+  const again = await tab()
+  await again.copy.open('x')
+  for (const { goods } of [copy, again.copy]) {
+    expect(goods!.size).toBe(products.size)
+    for (const [id, product] of products) {
+      expect(goods!.find(`c${id}`, true, 1)).toEqual([product])
+      expect(goods!.inShops(product as never, [1])).toEqual([{ shop_id: 1, qty: stock.get(id), coming: 0 }])
+    }
+  }
+})
+
+it('leaves everything as it was when it is stopped while it stores all again', async () => {
+  const ids = Array.from({ length: 900 }, (_, at) => at + 1)
+  const { copy } = await tab()
+  await copy.open('x')
+  await copy.update(from(page('1', ids, { anew: true })).get, true)
+  const { IDBObjectStore } = await import('fake-indexeddb')
+  const real = IDBObjectStore.prototype.put
+  let cleared = false
+  vi.spyOn(IDBObjectStore.prototype, 'clear').mockImplementationOnce(function (this: IDBObjectStore) {
+    cleared = true
+    return this.clear()
+  })
+  let puts = 0
+  vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, ...given: unknown[]) {
+    if (cleared && ++puts === 2) throw new DOMException('full', 'QuotaExceededError')
+    return real.apply(this, given as never)
+  } as never)
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 6_000)
+  await copy.update(from(page('2', [...ids, 901])).get, true)
+  vi.restoreAllMocks()
+  expect([puts, copy.failed]).toEqual([2, false])
+  const again = await tab()
+  await again.copy.open('x')
+  const { get, asked } = from(page('2', []))
+  await again.copy.update(get, true)
+  expect([asked, again.copy.goods?.size]).toEqual([['2'], 901])
+})
+
 it('saves no order in the shop that somebody changes to while its photo is sent', async () => {
   const { session } = await tab()
   const { Order, Page } = await import('../src/lib/pages.svelte.ts')

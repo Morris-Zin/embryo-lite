@@ -9,6 +9,7 @@ It is written in Svelte and served by a small Cloudflare Worker, which also pass
 - The whole app is one file of about 40 KB, so it opens in one trip. Afterwards it opens from the phone itself.
 - Every page shows the last figures at once, with their time, and replaces them when the new ones arrive.
 - The goods are copied to the phone (`GET /copy`), and searching happens there. This is done by itself on good internet, and on a slow line when somebody asks for it. Until then the server searches.
+- The phone keeps them as the server sent them, in a few dozen long texts and not as a record for each product. They are read back one text at a time when the app opens, so a finger never waits. Small changes are put together, and when they are half as much as the goods, all is stored again.
 - What a page needs is asked for together, never one after the other.
 
 Measured with 20,000 products in Chromium with a processor four times slower than the test machine. The delays are simulated, so connecting for the first time comes on top.
