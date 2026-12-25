@@ -301,7 +301,8 @@ pub async fn sales_profit(
             };
             let to = checked_date(filter.to.as_deref(), today)?;
             let t = Totals::between(db, shop, &from, &to)?;
-            let vouchers = earnings(db, shop, &from, &to, filter.before_id)?;
+            let most = filter.limit.unwrap_or(PAGE).clamp(1, LONG_PAGE);
+            let vouchers = earnings(db, shop, &from, &to, filter.before_id, most)?;
             let mut report = json!({
                 "from": from,
                 "to": to,
@@ -327,13 +328,19 @@ pub async fn sales_profit(
         .await
 }
 
-/// The newest 100 vouchers before the one with the id `before`.
+const PAGE: i64 = 100;
+/// For a report on paper, which needs all of them. Longer answers would take a slow line, and
+/// the memory of a small server, for too long at once.
+const LONG_PAGE: i64 = 1000;
+
+/// The newest `most` vouchers before the one with the id `before`.
 fn earnings(
     db: &Connection,
     shop: Option<i64>,
     from: &str,
     to: &str,
     before: Option<i64>,
+    most: i64,
 ) -> ApiResult<Vec<Value>> {
     let (day, before) = start(db, "sales", to.to_owned(), before)?;
     // The newest of each shop first, because that needs no sorting.
@@ -347,12 +354,12 @@ fn earnings(
                    SELECT * FROM sales
                    WHERE shop_id = h.id AND business_date >= $2 AND NOT old_debt
                      AND (business_date, id) < ($3, $4)
-                   ORDER BY business_date DESC, id DESC LIMIT 100) s
+                   ORDER BY business_date DESC, id DESC LIMIT $5) s
                WHERE $1::BIGINT IS NULL OR h.id = $1
-               ORDER BY s.business_date DESC, s.id DESC LIMIT 100) v
+               ORDER BY s.business_date DESC, s.id DESC LIMIT $5) v
          JOIN users u ON u.id = v.user_id LEFT JOIN customers c ON c.id = v.customer_id
          ORDER BY v.business_date DESC, v.id DESC",
-        params![shop, from, day, before],
+        params![shop, from, day, before, most],
         object,
     )?;
     let ids: Vec<i64> = vouchers.iter().map(|v| number(v, "id")).collect();

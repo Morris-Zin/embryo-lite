@@ -657,7 +657,7 @@ A live list asks for the newest page again every few seconds and shows the lines
 | `POST /expenses/{id}/void` **key** | `{"reason"}` |
 | `GET /reports/today` | Needs `can_see_totals`. Sales, returns, money received and money due for one shop. `paid_to_suppliers_cents` and `received_from_suppliers_cents` are left out without `can_see_costs` or `can_pay_suppliers`, and so is `freight_paid_cents` |
 | `GET /reports/profit?from=&to=&shop_id=` | Needs `can_see_profit`. Profit per shop. Staff only get their own |
-| `GET /reports/sales-profit?from=&to=&shop_id=&before_id=` | What each sale voucher earned. Needs `can_see_profit`, `can_see_all_vouchers` and `can_see_costs`. Staff only get their own shop, within its `history_days` |
+| `GET /reports/sales-profit?from=&to=&shop_id=&before_id=&limit=` | What each sale voucher earned. Needs `can_see_profit`, `can_see_all_vouchers` and `can_see_costs`. Staff only get their own shop, within its `history_days` |
 | `GET /reports/supplier-debts` | Needs `can_pay_suppliers`. What each shop owes each supplier, as `due_cents`, and what the supplier owes for returned goods, as `open_cents`. Staff only get their own shop |
 | `GET /reports/debts` | Needs `can_see_profit`. Who owes what, to which shop. Staff only get their own |
 
@@ -680,7 +680,7 @@ The profit report has one row per shop in `shops`:
 | `received_from_suppliers_cents` | Money that suppliers gave back for returned goods |
 | `freight_paid_cents` | Money paid for transport. It is already in the cost of the goods, once they are sold |
 
-The report of sale vouchers has `totals` for the whole period and `vouchers`, the newest 100 of them. For the next page, send the last one's `id` as `before_id`.
+The report of sale vouchers has `totals` for the whole period and `vouchers`, the newest 100 of them, or up to 1,000 with `limit`. For the next page, send the last one's `id` as `before_id`.
 
 - A voucher has `id`, `number`, `date`, `created_at`, `shop_id`, `shop`, `customer`, `entered_by`, `remark`, `subtotal_cents`, `discount_cents`, `total_cents`, `returned_cents`, `paid_cents`, `credited_cents`, `due_cents`, `cost_cents`, `gross_profit_cents` and `lines`.
 - A line has `id`, `product_id`, `code`, `name`, `unit`, `qty`, `foc`, `price_level`, `unit_price_cents`, `discount_cents`, `amount_cents`, `voucher_discount_cents`, `cost_cents` and `gross_profit_cents`. `amount_cents` is before the voucher's discount, as in `GET /sales/{id}`. The gross profit is after both discounts.
