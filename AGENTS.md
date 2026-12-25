@@ -15,9 +15,9 @@ A back office server for shops, in Rust with PostgreSQL. Start with [README.md](
 - Branch from the latest `main`. One topic per pull request, and only the files the task names.
 - If you find a bug outside the task, describe it in the pull request instead of fixing it. A bug report needs a test that fails because of it. Say plainly in the pull request which test fails and why.
 - Say what you ran and what it printed. If you did not run something, say so.
-- Green tests are not "done". Before you say that something is done, ready or can be merged, do the [last check](.claude/skills/last-check/SKILL.md). It has found faults every single time. Only somebody who did not do the work can clear it for merging.
+- Green tests are not "done". Before you say that a feature or a fix is done, ready or can be merged, do the [last check](.claude/skills/last-check/SKILL.md). It has found faults every single time. Only somebody who did not do the work can clear it for merging.
 - If a rule comes from the program the shops use now, look for it in `docs/` and the project's notes before you write it. What somebody remembers is a hint, not the rule. If the two differ, build what the source says and tell them.
-- Fix the same fault everywhere it is, not only where it was seen.
+- The same fault in other places of the same feature belongs to the task: fix it there too. Describe any other fault in the pull request, as above.
 
 ## Check before you finish
 

@@ -36,7 +36,7 @@ Write each try as a real test through the routes and run it. An idea that you on
 
 ## 3. Repair, and look once more
 
-- Fix the cause, for every place with the same fault. Search for its siblings.
+- Fix the cause, in every place of this feature with the same fault. Search for its siblings. If one is in another feature, describe it in the pull request.
 - If you can start an agent, give a fresh one the diff, what the feature is for, and part 2 of this page. Do not tell it what you found or what you believe. Try its findings out before you fix them.
 - After the last repair, go through part 2 again for what you changed. If that finds something, go round again.
 - Then run the checks in `AGENTS.md`.
