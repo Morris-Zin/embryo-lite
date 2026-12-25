@@ -845,6 +845,7 @@ fn routes(world: &World) -> Vec<Line> {
             json!({ "shop_id": 1, "product_id": 1,
             "reason": "count", "qty_change": -1 }),
         ),
+        ("GET", "/next-numbers", SignedIn, "", null.clone()),
         (
             "GET",
             "/transfers",

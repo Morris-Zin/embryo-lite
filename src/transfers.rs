@@ -719,7 +719,8 @@ fn select() -> String {
     )
 }
 
-/// Transfers sent or received by one shop. The owner can ask for the open ones of all shops.
+/// Transfers sent or received by one shop. An owner who signed in without a shop
+/// gets those of all shops.
 pub async fn list(
     State(app): State<App>,
     session: Session,
@@ -728,14 +729,7 @@ pub async fn list(
     app.db
         .read(move |db| {
             session.require(Right::Transfer)?;
-            let everywhere = filter.open
-                && session.is_owner()
-                && filter.shop_id.is_none()
-                && session.shop().is_err();
-            let shop = match everywhere {
-                true => None,
-                false => Some(session.readable_shop(filter.shop_id)?),
-            };
+            let shop = session.shop_or_all(filter.shop_id)?;
             let today = clock::text(clock::today());
             let mut from = checked_date(filter.from.as_deref(), today.clone())?;
             let mut to = checked_date(filter.to.as_deref(), today)?;

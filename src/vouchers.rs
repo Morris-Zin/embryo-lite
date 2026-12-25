@@ -2,9 +2,10 @@
 
 use crate::db::{Asked, Connection, lock, params};
 use axum::Json;
-use axum::extract::{FromRequest, Request};
+use axum::extract::{FromRequest, Query, Request, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -13,6 +14,11 @@ use crate::App;
 use crate::auth::Session;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
+use crate::rights::Right;
+
+/// How a voucher's number is written: `s` is its shop, `w.kind` its kind, `n` counts.
+const NUMBER: &str = "s.code || '-' || w.kind || '-'
+    || LPAD(n::TEXT, GREATEST(6, LENGTH(n::TEXT)), '0')";
 
 pub fn next_number(db: &Connection, shop: i64, kind: &str) -> ApiResult<String> {
     Ok(ask_numbers(db, shop, &[(kind, 1)])?.one()?)
@@ -29,21 +35,66 @@ pub fn ask_numbers<'a>(
     let (kinds, counts): (Vec<&str>, Vec<i64>) =
         wanted.map(|(kind, count)| (*kind, *count as i64)).unzip();
     Ok(db.ask(
-        "WITH wanted AS (
+        &format!(
+            "WITH wanted AS (
              SELECT * FROM UNNEST($2::TEXT[], $3::BIGINT[]) WITH ORDINALITY AS w(kind, count, place)
          ), taken AS (
              INSERT INTO counters AS c (shop_id, kind, last)
              SELECT $1, kind, count FROM wanted ORDER BY kind
              ON CONFLICT (shop_id, kind) DO UPDATE SET last = c.last + excluded.last
              RETURNING kind, last)
-         SELECT s.code || '-' || w.kind || '-'
-                || LPAD(n::TEXT, GREATEST(6, LENGTH(n::TEXT)), '0')
-         FROM wanted w JOIN taken t ON t.kind = w.kind JOIN shops s ON s.id = $1
+         SELECT {NUMBER} FROM wanted w JOIN taken t ON t.kind = w.kind JOIN shops s ON s.id = $1
          CROSS JOIN LATERAL GENERATE_SERIES(t.last - w.count + 1, t.last) n
-         ORDER BY w.place, n",
+         ORDER BY w.place, n"
+        ),
         params![shop, kinds, counts],
         |row| row.get(0),
     )?)
+}
+
+/// The kinds of voucher that the app numbers on its pages, and who makes them.
+const NUMBERED: [(&str, Right); 10] = [
+    ("S", Right::Sell),
+    ("RT", Right::TakeReturns),
+    ("R", Right::CollectDebts),
+    ("P", Right::Purchase),
+    ("PR", Right::Purchase),
+    ("SP", Right::PaySuppliers),
+    ("SR", Right::PaySuppliers),
+    ("T", Right::Transfer),
+    ("E", Right::EnterExpenses),
+    ("C", Right::MoveCash),
+];
+
+#[derive(Deserialize)]
+pub struct Which {
+    shop_id: Option<i64>,
+}
+
+/// The number that each kind of voucher would get now. Nothing is kept for anybody, so two
+/// tills see the same one until one of them saves.
+pub async fn next_numbers(
+    State(app): State<App>,
+    session: Session,
+    Query(which): Query<Which>,
+) -> ApiResult<Json<Value>> {
+    app.db
+        .read(move |db| {
+            let shop = session.readable_shop(which.shop_id)?;
+            let kinds = NUMBERED.iter().filter(|(_, right)| session.may(*right));
+            let kinds: Vec<&str> = kinds.map(|(kind, _)| *kind).collect();
+            let numbers: Vec<(String, Value)> = db.query(
+                &format!(
+                    "SELECT w.kind, {NUMBER} FROM UNNEST($2::TEXT[]) w(kind) JOIN shops s ON s.id = $1
+                     LEFT JOIN counters c ON c.shop_id = s.id AND c.kind = w.kind
+                     CROSS JOIN LATERAL (SELECT COALESCE(c.last, 0) + 1) next(n)"
+                ),
+                params![shop, kinds],
+                |row| Ok((row.get(0)?, json!(row.get::<String>(1)?))),
+            )?;
+            Ok(Json(Value::Object(numbers.into_iter().collect())))
+        })
+        .await
 }
 
 /// Posts a voucher once. The caller sends an `Idempotency-Key`; sending the same
