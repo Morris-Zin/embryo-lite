@@ -47,6 +47,8 @@ struct Made {
     sales: Mutex<Vec<(usize, i64)>>,
     purchases: Mutex<Vec<(usize, i64)>>,
     sent_back: Mutex<Vec<(usize, i64)>>,
+    /// Those of them that the supplier still had to pay for.
+    unpaid: Mutex<Vec<(usize, i64)>>,
     transfers: Mutex<Vec<(usize, i64)>>,
     broken: Mutex<Vec<i64>>,
     /// How often each kind of request worked, and how often it was refused.
@@ -259,7 +261,8 @@ impl Till {
             None => {
                 let line = json!({ "product_id": dice.number(PRODUCTS), "qty": dice.number(6),
                                    "unit_price_cents": dice.number(900) });
-                (shop, json!({ "supplier_id": 1, "lines": [line] }))
+                // Nothing is owed to this one, so there is money to come.
+                (shop, json!({ "supplier_id": 2, "lines": [line] }))
             }
         };
         body["received_cents"] = json!(dice.roll(2) * 50);
@@ -269,6 +272,9 @@ impl Till {
         if let Some(back) = back {
             let id = back["id"].as_i64().unwrap();
             self.made.sent_back.lock().unwrap().push((shop, id));
+            if back["open_cents"].as_i64().unwrap() > 0 {
+                self.made.unpaid.lock().unwrap().push((shop, id));
+            }
         }
     }
 
@@ -277,6 +283,7 @@ impl Till {
         let what = dice.roll(3);
         let made = match what {
             0 => &self.made.purchases,
+            1 => &self.made.unpaid,
             _ => &self.made.sent_back,
         };
         let Some((shop, id)) = dice.pick(made) else {
@@ -407,10 +414,16 @@ async fn open_shops(db: &Arc<Database>) -> Till {
                            "sale_unit": "pcs", "prices": { "1": 1_000 } });
         till.send(owner, "POST", "/products", 0, &body).await;
     }
-    for kind in ["customers", "suppliers"] {
-        let body = json!({ "name": "Someone", "phone": "0912345678" });
-        till.send(owner, "POST", &format!("/parties/{kind}"), 0, &body)
+    for (kind, phone) in [
+        ("customers", "0912345678"),
+        ("suppliers", "0912345678"),
+        ("suppliers", "0987654321"),
+    ] {
+        let body = json!({ "name": "Someone", "phone": phone });
+        let made = till
+            .send(owner, "POST", &format!("/parties/{kind}"), 0, &body)
             .await;
+        assert!(made["error"].is_null(), "{kind}: {made}");
     }
     for shop in 1..=3 {
         let mut login = login.clone();
@@ -455,6 +468,7 @@ async fn whatever_happens_at_once_the_books_add_up() {
         "sent back",
         "sending back undone",
         "supplier paid",
+        "supplier pays",
         "transfer",
         "count",
         "sent more or less",
