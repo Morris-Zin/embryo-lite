@@ -66,6 +66,7 @@ CREATE TABLE users (
     can_see_all_vouchers BOOLEAN NOT NULL DEFAULT false,
     can_see_costs BOOLEAN NOT NULL DEFAULT false,
     can_see_other_shops_stock BOOLEAN NOT NULL DEFAULT false,
+    can_see_ledger BOOLEAN NOT NULL DEFAULT false,
     can_see_totals BOOLEAN NOT NULL DEFAULT false,
     can_see_profit BOOLEAN NOT NULL DEFAULT false,
     can_check_broken BOOLEAN NOT NULL DEFAULT false,

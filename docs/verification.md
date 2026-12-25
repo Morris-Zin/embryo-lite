@@ -67,7 +67,7 @@ Some rights give a secret away on purpose, so the person in the test does not ha
 |---|---|
 | Another shop, and what people are paid | None. The person has every right that staff can have |
 | Costs | `can_see_costs`, `can_see_profit`, `can_pay_suppliers` |
-| A colleague's sales, and the drawer | `can_see_all_vouchers`, `can_see_totals`, `can_see_profit` |
+| A colleague's sales, and the drawer | `can_see_all_vouchers`, `can_see_ledger`, `can_see_totals`, `can_see_profit` |
 
 Times at which something was entered or read are not compared. Two answers are left out, because they are meant to tell a little: finding a sale by its number, and what a customer owes. `can_check_bank` shows the electronic payments of every shop, which is meant too.
 

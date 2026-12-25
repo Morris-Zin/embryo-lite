@@ -308,8 +308,9 @@ pub async fn update_staff(
 ) -> ApiResult<Json<Value>> {
     session.require_owner()?;
     // A right that is missing here must not quietly fall back to its default.
-    require_all(&body, &rights::names().collect::<Vec<_>>())?;
-    let (input, rights): (StaffUpdate, _) = with_rights(body)?;
+    require_all(&body, &rights::required().collect::<Vec<_>>())?;
+    let named = Rights::named_in(&body);
+    let (input, asked): (StaffUpdate, _) = with_rights(body)?;
     app.write_as(session, move |db, session| {
         let replaced = Replaced::lock(db, "users", input.user_id, seen)?;
         let shops: BTreeSet<i64> = input.shop_ids.iter().copied().collect();
@@ -328,6 +329,10 @@ pub async fn update_staff(
         if changed == 0 {
             return Err(ApiError::not_found());
         }
+        let sql = format!("SELECT {} FROM users WHERE id = $1", *rights::COLUMNS);
+        let before = db.query_one(&sql, [input.user_id], |row| Rights::from_row(row, 0))?;
+        let mut rights = asked.clone();
+        rights.keep_unnamed(&named, &before);
         save_rights(db, input.user_id, &rights)?;
         if !input.active {
             db.execute("DELETE FROM sessions WHERE user_id = $1", [input.user_id])?;

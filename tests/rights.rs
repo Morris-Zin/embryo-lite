@@ -853,7 +853,7 @@ fn routes(world: &World) -> Vec<Line> {
         (
             "GET",
             "/products/{id}/ledger",
-            Owner,
+            Staff(&["can_see_ledger"]),
             "/products/1/ledger",
             null.clone(),
         ),
@@ -2017,7 +2017,12 @@ async fn nobody_learns_what_goods_cost_without_the_right() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn nobody_learns_what_a_colleague_sold_without_the_right() {
-    let without = ["can_see_all_vouchers", "can_see_totals", "can_see_profit"];
+    let without = [
+        "can_see_all_vouchers",
+        "can_see_ledger",
+        "can_see_totals",
+        "can_see_profit",
+    ];
     cannot_learn(Secret::Colleague, &without).await;
 }
 
@@ -2028,7 +2033,12 @@ async fn only_the_owner_learns_what_people_are_paid() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn whoever_counts_the_drawer_never_learns_what_should_be_in_it() {
-    let without = ["can_see_all_vouchers", "can_see_totals", "can_see_profit"];
+    let without = [
+        "can_see_all_vouchers",
+        "can_see_ledger",
+        "can_see_totals",
+        "can_see_profit",
+    ];
     cannot_learn(Secret::Drawer, &without).await;
 }
 
