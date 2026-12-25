@@ -4,15 +4,20 @@
 mod common;
 
 use std::collections::HashMap;
+use std::pin::Pin;
+use std::time::{Duration, Instant};
 
 use common::lab::{Answer, Ask, CLERK, CUP, Copy, OWNER_IN, PEN, Plan, World};
 use embryo_lite::ops;
 use serde_json::{Value, json};
+use tokio::time::sleep;
 
 /// Ten pens. `CUP_BOX` holds its own stock.
 const PEN_BOX: i64 = 3;
 const CUP_BOX: i64 = 4;
 const OWNER: usize = OWNER_IN[1];
+
+type Request = Pin<Box<dyn Future<Output = Answer> + Send>>;
 
 struct Shops {
     copy: Copy,
@@ -329,4 +334,77 @@ async fn purchases_at_the_same_time_write_down_the_right_old_prices() {
         assert_eq!(last[&product], Some(price), "product {product}");
     }
     shops.assert_adds_up();
+}
+
+/// Editing a packing code locks its piece code too, and so does buying it with new prices. If each
+/// of them held one and waited for the other, everybody who sells those goods would wait as well.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_packing_code_is_edited_while_it_is_bought() {
+    let mut shops = Shops::open().await;
+    let kind = |code: &str| {
+        json!({ "code": code, "name": code, "sale_unit": "pcs", "purchase_unit": "pcs",
+                "units_per_purchase_unit": 1, "active": true, "barcode": null,
+                "brand": null, "group": null, "subgroup": null, "photo_url": null })
+    };
+    for edit_first in [true, false] {
+        for step in 0.. {
+            let mut made = Vec::new();
+            for name in ["pack", "piece"] {
+                let body = kind(&format!("{name} {edit_first} {step}"));
+                let product = shops.ok("POST", "/products", body).await;
+                made.push(product["id"].as_i64().unwrap());
+            }
+            let (pack, piece) = (made[0], made[1]);
+            assert!(pack < piece);
+            let path = format!("/products/{pack}");
+            let link = json!({ "base_product_id": piece, "units": 10 });
+            shops.ok("PUT", &format!("{path}/link"), link).await;
+            let mut body = kind(&format!("pack {edit_first} {step}"));
+            // Refused, but the answer tells which version there is.
+            body["name"] = json!("changed");
+            body["version"] = json!(-1);
+            let old = shops.send(OWNER, "PUT", &path, body.clone()).await;
+            body["version"] = old.body["detail"]["version"].clone();
+            assert!(body["version"].is_i64(), "{old:?}");
+            let edit = shops.send(OWNER, "PUT", &path, body);
+            let line = json!({ "product_id": pack, "qty": 1, "unit_price_cents": 100,
+                               "new_prices": { "1": 9_000 }, "base_new_prices": { "1": 950 } });
+            let body = json!({ "supplier_id": 1, "lines": [line] });
+            let purchase = shops.send(OWNER, "POST", "/purchases", body);
+
+            shops.copy.gate.set(Plan::StopBefore(step));
+            let (held, other): (Request, Request) = match edit_first {
+                true => (Box::pin(edit), Box::pin(purchase)),
+                false => (Box::pin(purchase), Box::pin(edit)),
+            };
+            let held = tokio::spawn(held);
+            while !shops.copy.gate.was_reached() && !held.is_finished() {
+                sleep(Duration::from_millis(1)).await;
+            }
+            let last = !shops.copy.gate.was_reached();
+            let other = tokio::spawn(other);
+            let began = Instant::now();
+            while !other.is_finished()
+                && !shops.copy.someone_waits()
+                && began.elapsed() < Duration::from_millis(500)
+            {
+                sleep(Duration::from_millis(1)).await;
+            }
+            shops.copy.gate.release();
+            for answer in [held.await.unwrap(), other.await.unwrap()] {
+                // The edit is refused if it did not see the prices of the purchase.
+                let refused = answer.body["error"] == "changed_since";
+                assert!(answer.worked() || refused, "{answer:?}");
+            }
+            if last {
+                assert!(step > 3);
+                break;
+            }
+        }
+    }
+    shops.assert_adds_up();
+    // The database counts them a moment later.
+    sleep(Duration::from_secs(1)).await;
+    let sql = "SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()";
+    assert_eq!(shops.copy.query(sql, |row| row.get::<_, i64>(0)), [0]);
 }
