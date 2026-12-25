@@ -1,5 +1,6 @@
 //! Who works in the shops, and what they do all day.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::thread;
@@ -16,6 +17,7 @@ pub struct World {
     pub settings: Settings,
     pub port: u16,
     pub prefix: String,
+    pub first_day: String,
     pub clock: Clock,
     pub books: Books,
     pub goods: Goods,
@@ -23,8 +25,10 @@ pub struct World {
     /// Products that can be bought and sold, the popular ones first.
     pub products: Vec<(i64, String, i64)>,
     pub customers: Mutex<Vec<i64>>,
+    /// What was added to a customer's address.
+    pub edits: Mutex<BTreeMap<i64, Vec<String>>>,
     pub suppliers: Vec<i64>,
-    pub wallet: i64,
+
     pub photo: Vec<u8>,
     /// Closed while the figures are compared: whoever wants to save something waits.
     pub gate: RwLock<()>,
@@ -323,7 +327,8 @@ impl<'a> Person<'a> {
                     self.get(&format!("/sales/{sale}"));
                 }
             }
-            95..97 => self.spend(),
+            95 => self.spend(),
+            96 => self.correct_customer(),
             97..99 => {
                 self.get("/copy");
             }
@@ -421,7 +426,7 @@ impl<'a> Person<'a> {
             if paid > 1 && self.dice.chance(25) {
                 let part = if self.dice.chance(50) { paid } else { paid / 2 };
                 let mut payments =
-                    vec![json!({ "method_id": self.world.wallet, "amount_cents": part })];
+                    vec![json!({ "method_id": self.world.goods.wallet, "amount_cents": part })];
                 if part < paid {
                     let cash =
                         json!({ "method_id": self.world.goods.cash, "amount_cents": paid - part });
@@ -507,6 +512,7 @@ impl<'a> Person<'a> {
             "too_many_lookups",
             "not_enough_stock",
             "forbidden",
+            "product_off_sale",
         ];
         if self.role != Role::Troublemaker && !fine.contains(&code) {
             let body: String = body.to_string().chars().take(600).collect();
@@ -633,7 +639,7 @@ impl<'a> Person<'a> {
             (due / 2).max(1)
         };
         let method = match self.dice.chance(40) {
-            true => self.world.wallet,
+            true => self.world.goods.wallet,
             false => self.world.goods.cash,
         };
         let body = json!({ "amount_cents": amount, "seen_due_cents": due, "method_id": method });
@@ -687,11 +693,34 @@ impl<'a> Person<'a> {
         }
     }
 
+    /// Several people correct the same few customers, and none of it may get lost.
+    fn correct_customer(&mut self) {
+        let id = self.world.customers.lock().unwrap()[self.dice.pick(5)];
+        let shown = self.get("/parties/customers?q=Regular");
+        let rows = shown.as_array().cloned().unwrap_or_default();
+        let Some(row) = rows.iter().find(|row| number(row, "id") == id) else {
+            return;
+        };
+        let mut address = text(row, "address");
+        address.truncate(400);
+        let address = format!("{:06x} {address}", self.dice.below(1 << 24));
+        let body = json!({ "name": row["name"], "phone": row["phone"], "address": address,
+                           "version": row["version"] });
+        let world = self.world;
+        let _open = world.gate.read().unwrap();
+        let answer = self.request("PUT", &format!("/parties/customers/{id}"), &body, "");
+        if answer.worked() {
+            let new = address.split(' ').next().unwrap_or_default().to_owned();
+            world.edits.lock().unwrap().entry(id).or_default().push(new);
+        } else {
+            self.unexpected("/parties/customers/#", &body, &answer);
+        }
+    }
     fn spend(&mut self) {
         let what = ["Tea", "Rent", "Bus", "Bags"][self.dice.pick(4)];
         let method = match self.dice.below(3) {
             0 => json!(self.world.goods.box_method),
-            1 => json!(self.world.wallet),
+            1 => json!(self.world.goods.wallet),
             _ => Value::Null,
         };
         let amount = 100 * (1 + self.dice.small(500));
@@ -1092,6 +1121,16 @@ impl<'a> Person<'a> {
         // The first ones are wanted most, so colleagues often take the same.
         let order = &open[self.dice.popular(open.len())];
         let (id, status) = (number(order, "id"), text(order, "status"));
+        if self.dice.chance(5) {
+            let body = json!({ "status": status, "reason": "something is missing" });
+            let step = if self.dice.chance(60) {
+                "back"
+            } else {
+                "cancel"
+            };
+            self.save(&format!("/orders/{id}/{step}"), &body, Value::Null);
+            return;
+        }
         if status != "packed" {
             let body = json!({ "status": status, "badge": self.a_badge() });
             if self
@@ -1113,7 +1152,12 @@ impl<'a> Person<'a> {
             let body = json!({ "order_ids": [id], "badge": self.a_badge() });
             let answer = self.save("/deliveries", &body, Value::Null);
             if answer.worked() {
-                let path = format!("/deliveries/{}/deliver", number(&answer.body, "id"));
+                let delivery = format!("/deliveries/{}", number(&answer.body, "id"));
+                if self.dice.chance(15) {
+                    let body = json!({ "reason": "nobody there" });
+                    self.save(&format!("{delivery}/cancel"), &body, Value::Null);
+                }
+                let path = format!("{delivery}/deliver");
                 let photos: Vec<i64> = self.send_photo().into_iter().collect();
                 self.save(&path, &json!({ "photos": photos }), Value::Null);
             }
@@ -1196,8 +1240,11 @@ impl<'a> Person<'a> {
                 }
             }
             10 => {
-                self.get("/receipts");
-                // Not the money that was taken with a sale itself.
+                let shown = self.get("/receipts");
+                if self.dice.chance(40) {
+                    self.void_first_money(shown.as_array().map_or(&[], Vec::as_slice));
+                    return;
+                }
                 let later = self.here().receipts.lock().unwrap().pop();
                 if let Some(receipt) = later {
                     self.void_from_list("/receipts", &receipt);
@@ -1210,6 +1257,30 @@ impl<'a> Person<'a> {
         }
     }
 
+    /// The money that was written down with a customer's sale never came.
+    fn void_first_money(&mut self, rows: &[Value]) {
+        for row in rows.iter().filter(|row| row["voided"] == false) {
+            let Some(sale) = row["sale_id"].as_i64() else {
+                continue;
+            };
+            let shown = self.get(&format!("/sales/{sale}"));
+            let mut known = row.clone();
+            known["shop_id"] = json!(self.here().id);
+            let first = list(&shown, "payments").first().cloned();
+            let taken_with_it = first.is_some_and(|first| first["number"] == row["number"])
+                && shown["old_debt"] == false
+                && !self.world.books.gave(&text(row, "number"));
+            if !taken_with_it || shown["customer_id"].is_null() || self.dice.chance(50) {
+                continue;
+            }
+            let body = json!({ "reason": "never came" });
+            let answer = self.save(&format!("/receipts/{}/void", row["id"]), &body, known);
+            if !answer.worked() {
+                self.unexpected("/receipts/#/void", &body, &answer);
+            }
+            return;
+        }
+    }
     fn move_cash(&mut self) {
         let amount = 100 * (1 + self.dice.small(5_000));
         let mut body = json!({ "direction": "out", "amount_cents": amount });
@@ -1275,7 +1346,11 @@ impl<'a> Person<'a> {
     // -------------------------------------------------------------- the owner
 
     fn own(&mut self) {
-        match self.dice.below(16) {
+        match self.dice.below(20) {
+            16 => self.enter_old_debts(),
+            17 => self.change_rights(),
+            18 => self.edit_product(),
+            19 => self.look_at_bank(),
             0 => {
                 self.get("/reports/profit");
                 self.get("/reports/debts");
@@ -1373,6 +1448,81 @@ impl<'a> Person<'a> {
         }
     }
 
+    fn enter_old_debts(&mut self) {
+        let shop = &self.world.shops[self.dice.pick(self.world.shops.len())];
+        if self.dice.chance(50) {
+            let number = format!("{}-{}", self.world.prefix, self.dice.below(1 << 40));
+            let due = 100 * (1 + self.dice.small(9_000));
+            let body = json!({ "shop_id": shop.id, "debts": [{ "customer_id": self.a_customer(),
+                "number": number, "date": "2020-01-02", "due_cents": due }] });
+            let answer = self.save("/old-debts", &body, Value::Null);
+            if !answer.worked() {
+                self.unexpected("/old-debts", &body, &answer);
+            }
+            return;
+        }
+        let shown = self.get(&format!("/old-debts?shop_id={}", shop.id));
+        if let Some(debt) = shown.get(self.dice.pick(4)) {
+            let due = number(debt, "due_cents");
+            let body = json!({ "seen_due_cents": due, "due_cents": due / 2 + 100 });
+            let path = format!("/old-debts/{}/correct", debt["id"]);
+            let answer = self.save(&path, &body, Value::Null);
+            if !answer.worked() {
+                self.unexpected("/old-debts/#/correct", &body, &answer);
+            }
+        }
+    }
+
+    /// Takes a right away from somebody at a till, who only notices when it is needed.
+    fn change_rights(&mut self) {
+        let shown = self.get("/staff");
+        let mut tills = shown.as_array().cloned().unwrap_or_default();
+        tills
+            .retain(|row| text(row, "username").starts_with(&format!("{}till", self.world.prefix)));
+        if tills.is_empty() {
+            return;
+        }
+        let mut one = tills.swap_remove(self.dice.pick(tills.len()));
+        one["user_id"] = one["id"].clone();
+        if let Some(fields) = one.as_object_mut() {
+            let sent = ["user_id", "shop_ids", "active", "version"];
+            fields.retain(|name, _| name.starts_with("can_") || sent.contains(&name.as_str()));
+        }
+        let rights = ["can_discount", "can_take_old_returns", "can_collect_debts"];
+        let right = rights[self.dice.pick(3)];
+        one[right] = json!(one[right] != true);
+        let answer = self.request("PUT", "/staff", &one, "");
+        if !answer.worked() {
+            self.unexpected("/staff", &one, &answer);
+        }
+    }
+
+    fn edit_product(&mut self) {
+        let at = self.dice.popular(self.world.products.len());
+        let id = self.world.products[at].0;
+        let mut product = self.get(&format!("/products/{id}"));
+        if product.is_null() {
+            return;
+        }
+        product["active"] = json!(product["active"] != true || self.dice.chance(70));
+        let name = text(&product, "name");
+        product["name"] = json!(format!("{} new", name.trim_end_matches(" new")));
+        if let Some(fields) = product.as_object_mut() {
+            let shown_only = ["id", "base", "packs", "own_prices", "stock_here", "prices"];
+            fields.retain(|name, _| !shown_only.contains(&name.as_str()));
+        }
+        let answer = self.request("PUT", &format!("/products/{id}"), &product, "");
+        if !answer.worked() {
+            self.unexpected("/products/#", &product, &answer);
+        }
+    }
+
+    fn look_at_bank(&mut self) {
+        let wallet = self.world.goods.wallet;
+        self.request("POST", "/bank-matches/find", &Value::Null, "");
+        self.get(&format!("/bank-days?method_id={wallet}"));
+        self.get(&format!("/bank-day?method_id={wallet}"));
+    }
     fn answer_shelf(&mut self) {
         let shown = self.get("/stock-checks?open=true");
         let mut open = Vec::new();

@@ -24,12 +24,16 @@ pub enum Figure {
     Stock(i64, i64),
     Drawer(i64),
     Box(i64),
+    /// What went through the wallet.
+    Wallet(i64),
     /// What a customer owes a shop.
     Customer(i64, i64),
     /// What a shop owes a supplier, less what the supplier owes for returned goods.
     Supplier(i64, i64),
     /// A field of today's report.
     Day(i64, &'static str),
+    /// What all goods that came in cost.
+    Worth,
 }
 
 pub type Figures = BTreeMap<Figure, i64>;
@@ -50,6 +54,7 @@ pub struct Goods {
     pub bought_in: HashMap<i64, i64>,
     pub cash: i64,
     pub box_method: i64,
+    pub wallet: i64,
 }
 
 impl Goods {
@@ -129,6 +134,11 @@ impl Books {
         self.wrong.lock().unwrap().push(what);
     }
 
+    /// Whether a voucher got its number from a request of its own.
+    pub fn gave(&self, number: &str) -> bool {
+        let deeds = self.deeds.lock().unwrap();
+        deeds.iter().any(|deed| deed.answer["number"] == number)
+    }
     pub fn count(&self, path: &str) -> usize {
         let deeds = self.deeds.lock().unwrap();
         deeds.iter().filter(|deed| deed.path == path).count()
@@ -153,6 +163,13 @@ impl Books {
             if !given.is_empty() && !numbers.insert(given.clone()) {
                 self.complain(format!("two vouchers have the number {given}"));
             }
+            if deed.path == "/old-debts" {
+                let ids = list(&deed.answer, "ids").iter();
+                for (id, debt) in ids.zip(list(&deed.body, "debts")) {
+                    let whose = (number(&deed.body, "shop_id"), number(debt, "customer_id"));
+                    sales.insert(id.as_i64().unwrap(), whose);
+                }
+            }
             if deed.path == "/sales" || deed.path == "/offline-sales" {
                 let customer = number(&deed.body, "customer_id");
                 if sales
@@ -169,6 +186,22 @@ impl Books {
             let (shop, body, answer) = (deed.shop, &deed.body, &deed.answer);
             let given = text(answer, "number");
             if undone.contains(&given) {
+                continue;
+            }
+            if deed.path.starts_with("/receipts/")
+                && !numbers.contains(&text(&deed.known, "number"))
+            {
+                // Money that was taken together with its sale, and so has no request of its own.
+                let known = &deed.known;
+                let (amount, home) = (number(known, "amount_cents"), number(known, "shop_id"));
+                let customer = sales[&number(known, "sale_id")].1;
+                add(Figure::Customer(home, customer), amount);
+                add(Figure::Day(home, "received_cents"), -amount);
+                if known["method"] == "Wallet" {
+                    add(Figure::Wallet(home), -amount);
+                } else {
+                    add(Figure::Drawer(home), -amount);
+                }
                 continue;
             }
             let cash = |field: &str| body[field].is_null() || number(body, field) == goods.cash;
@@ -191,11 +224,14 @@ impl Books {
                     add(Figure::Customer(shop, customer), total - paid);
                     let in_cash = payments
                         .iter()
-                        .filter(|part| number(part, "method_id") == goods.cash)
+                        .filter(|part| {
+                            part["method_id"].is_null() || number(part, "method_id") == goods.cash
+                        })
                         .map(|part| number(part, "amount_cents"))
                         .sum::<i64>()
                         + number(body, "paid_cents");
                     add(Figure::Drawer(shop), in_cash);
+                    add(Figure::Wallet(shop), paid - in_cash);
                     add(Figure::Day(shop, "vouchers"), 1);
                     add(Figure::Day(shop, "sales_cents"), total);
                     add(Figure::Day(shop, "received_cents"), paid);
@@ -216,15 +252,28 @@ impl Books {
                     add(Figure::Day(shop, "received_cents"), paid);
                 }
                 ("sales" | "customers", Some(id), Some("receipts")) => {
-                    let customer = if parts[0] == "sales" {
-                        sales[&id].1
-                    } else {
-                        id
-                    };
                     let amount = number(body, "amount_cents");
-                    add(Figure::Customer(shop, customer), -amount);
+                    if parts[0] == "sales" {
+                        let (home, customer) = sales[&id];
+                        add(Figure::Customer(home, customer), -amount);
+                    } else {
+                        // The debt can be another shop's.
+                        let cleared = list(answer, "sales");
+                        if sum(cleared, "amount_cents") != amount {
+                            self.complain(format!("{amount} were paid and cleared {answer}"));
+                        }
+                        for part in cleared {
+                            let (home, customer) = sales[&number(part, "sale_id")];
+                            if customer != id {
+                                self.complain(format!("{id} paid for {customer}: {answer}"));
+                            }
+                            add(Figure::Customer(home, id), -number(part, "amount_cents"));
+                        }
+                    }
                     if cash("method_id") {
                         add(Figure::Drawer(shop), amount);
+                    } else if number(body, "method_id") == goods.wallet {
+                        add(Figure::Wallet(shop), amount);
                     }
                     add(Figure::Day(shop, "received_cents"), amount);
                 }
@@ -276,7 +325,25 @@ impl Books {
                         Some(sale) => sales[&sale].1,
                         None => number(body, "customer_id"),
                     };
-                    add(Figure::Customer(shop, customer), refund - value);
+                    // Only people who may collect debts are told which ones it took something off.
+                    let mut shown = answer.clone();
+                    if refund < value && answer["credits"].is_null() {
+                        shown = look(&format!("/returns/{}", number(answer, "id"))).body;
+                    }
+                    let credits = list(&shown, "credits");
+                    if sum(credits, "amount_cents") != value - refund {
+                        self.complain(format!("return {given} does not add up: {answer}"));
+                    }
+                    for part in credits {
+                        let (home, whose) = sales[&number(part, "sale_id")];
+                        if whose != customer {
+                            self.complain(format!("return {given} credits {whose}: {answer}"));
+                        }
+                        add(
+                            Figure::Customer(home, customer),
+                            -number(part, "amount_cents"),
+                        );
+                    }
                     if cash("method_id") {
                         add(Figure::Drawer(shop), -refund);
                     }
@@ -317,6 +384,7 @@ impl Books {
                     add(Figure::Supplier(shop, supplier), value - paid);
                     add(Figure::Day(shop, "paid_to_suppliers_cents"), paid);
                     add(Figure::Day(shop, "freight_paid_cents"), freight);
+                    add(Figure::Worth, value + freight);
                     if cash("method_id") {
                         add(Figure::Drawer(shop), -paid);
                     }
@@ -375,6 +443,7 @@ impl Books {
                             "return to a supplier {given} gives {value}, not {expected}: {body}"
                         ));
                     }
+                    add(Figure::Worth, -value);
                     let supplier = match &bought {
                         Some(bought) => number(bought, "supplier_id"),
                         None => number(body, "supplier_id"),
@@ -406,6 +475,8 @@ impl Books {
                         add(Figure::Drawer(shop), -amount);
                     } else if number(body, "method_id") == goods.box_method {
                         add(Figure::Box(shop), -amount);
+                    } else {
+                        add(Figure::Wallet(shop), -amount);
                     }
                 }
                 ("cash-moves", None, _) => {
@@ -425,6 +496,9 @@ impl Books {
                     let (product, qty) =
                         goods.pieces(number(body, "product_id"), number(body, "qty_change"));
                     add(Figure::Stock(number(body, "shop_id"), product), qty);
+                    if body["reason"] == "opening" {
+                        add(Figure::Worth, qty * number(body, "unit_cost_cents"));
+                    }
                 }
                 ("stock-check-lines", Some(_), Some("correct")) => {
                     let known = &deed.known;
@@ -435,6 +509,18 @@ impl Books {
                     let (product, qty) =
                         goods.pieces(number(&deed.known, "product_id"), number(body, "qty"));
                     add(Figure::Stock(shop, product), qty);
+                }
+                ("old-debts", None, _) => {
+                    let home = number(body, "shop_id");
+                    for debt in list(body, "debts") {
+                        let at = Figure::Customer(home, number(debt, "customer_id"));
+                        add(at, number(debt, "due_cents"));
+                    }
+                }
+                ("old-debts", Some(id), Some("correct")) => {
+                    let (home, customer) = sales[&id];
+                    let more = number(body, "due_cents") - number(body, "seen_due_cents");
+                    add(Figure::Customer(home, customer), more);
                 }
                 ("transfers", None, _) => {
                     let id = number(answer, "id");

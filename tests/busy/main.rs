@@ -194,6 +194,10 @@ fn a_very_busy_day() {
     let mut owner = Person::new(&world, "busy-no-shop".to_owned(), Role::Owner, 0, 8);
     owner.sign_in();
     let compared = compare_figures(&world, &mut owner, "after the day");
+    if let Some(db) = &db {
+        compare_worth(&world, &mut owner, &db.address);
+    }
+    compare_edits(&world, &mut owner);
     println!("{compared} figures compared");
     close_the_drawers(&world, &mut owner);
     drop(server);
@@ -246,7 +250,8 @@ fn who_works(settings: &Settings) -> Vec<(String, Role, usize)> {
             (Role::Packer, "packer", 2),
             (Role::Door, "door", 1),
             (Role::Manager, "manager", 1),
-            (Role::Offline, "offline", 1),
+            // The last shop never has less than nothing.
+            (Role::Offline, "offline", u64::from(shop != SHOPS - 1)),
             (Role::Troublemaker, "trouble", settings.trouble),
         ] {
             for n in 0..count {
@@ -375,7 +380,7 @@ fn open_shops(settings: Settings, port: u16) -> World {
         let letter = char::from(b'A' + u8::try_from(shop).unwrap());
         let body = json!({ "code": format!("{prefix}{letter}"), "name": format!("Shop {letter}"),
                            "history_days": 4, "sell_without_stock": shop % 3 != 2,
-                           "sells_offline": true });
+                           "sells_offline": true, "takes_all_payments": shop == 0 });
         let id = setup.add("/shops", &body);
         if shop % 2 == 0 {
             let hours = json!({ "start": "00:00", "end": "23:59" });
@@ -400,7 +405,8 @@ fn open_shops(settings: Settings, port: u16) -> World {
     let mut customers = Vec::new();
     for n in 0..60 {
         let phone = format!("08{since}{n}");
-        let body = json!({ "name": format!("Customer {n}"), "phone": phone });
+        let kind = if n < 5 { "Regular" } else { "Customer" };
+        let body = json!({ "name": format!("{kind} {n}"), "phone": phone });
         customers.push(setup.add("/parties/customers", &body));
     }
     let mut goods = Goods {
@@ -408,6 +414,7 @@ fn open_shops(settings: Settings, port: u16) -> World {
         bought_in: HashMap::new(),
         cash,
         box_method: ids["Small box"],
+        wallet: ids["Wallet"],
     };
     let products = add_products(&mut setup, &settings, &prefix, &mut goods);
     let books = Books::default();
@@ -436,18 +443,21 @@ fn open_shops(settings: Settings, port: u16) -> World {
             });
         }
     });
+    let first_day = text(&setup.ok("GET", "/me", &Value::Null), "today");
     World {
         settings,
         port,
         prefix,
+        first_day,
         clock: Clock::default(),
         books,
         goods,
         shops,
         products,
         customers: Mutex::new(customers),
+        edits: Mutex::default(),
         suppliers,
-        wallet: ids["Wallet"],
+
         photo: a_photo(),
         gate: RwLock::new(()),
         evening: AtomicBool::new(false),
@@ -535,6 +545,62 @@ fn a_photo() -> Vec<u8> {
 
 // ------------------------------------------------------------------ comparing
 
+/// What today's report shows. The profit report has the last ones too.
+const FIELDS: [&str; 9] = [
+    "vouchers",
+    "sales_cents",
+    "returns_cents",
+    "received_cents",
+    "refunded_cents",
+    "expenses_cents",
+    "paid_to_suppliers_cents",
+    "received_from_suppliers_cents",
+    "freight_paid_cents",
+];
+
+/// What came in, less what the profit reports say left, has to be what the goods are worth.
+fn compare_worth(world: &World, owner: &mut Person, db: &str) {
+    let mut look = |path: &str| owner.request("GET", path, &Value::Null, "");
+    let came = world.books.add_up(&world.goods, &mut look)[&Figure::Worth];
+    let today = text(&owner.get("/me"), "today");
+    let days = format!("from={}&to={today}", world.first_day);
+    let profit = owner.get(&format!("/reports/profit?{days}"));
+    let expected = list(&profit, "shops").iter().fold(came, |worth, row| {
+        worth - number(row, "cost_of_goods_cents")
+            + number(row, "stock_count_changes_cents")
+            + number(row, "cost_corrections_cents")
+            + number(row, "supplier_returns_cents")
+    });
+    let sql = "SELECT ((SELECT COALESCE(SUM(value_cents), 0) FROM stock)
+                     + (SELECT COALESCE(SUM(left_cents), 0) FROM transfer_lines))::BIGINT";
+    // A connection of its own, because the database may have been killed since the first one.
+    let mut db = postgres::Client::connect(db, postgres::NoTls).unwrap();
+    let worth: i64 = db.query_one(sql, &[]).unwrap().get(0);
+    if worth != expected {
+        let what = format!("the goods are worth {worth} and should be {expected}");
+        world.books.complain(what);
+    }
+}
+
+/// Every correction of a customer added something to what the one before had written.
+fn compare_edits(world: &World, owner: &mut Person) {
+    let shown = owner.get("/parties/customers?q=Regular");
+    for row in shown.as_array().unwrap() {
+        let edits = world.edits.lock().unwrap();
+        let Some(added) = edits.get(&number(row, "id")) else {
+            continue;
+        };
+        let address = text(row, "address");
+        // The oldest ones are cut off when there is no more room.
+        let newest = added.len().saturating_sub(50);
+        for one in &added[newest..] {
+            if !address.contains(one) {
+                let what = format!("{one} was added to {row} and is gone");
+                world.books.complain(what);
+            }
+        }
+    }
+}
 /// Compares every figure with the second set of books. Nobody may save anything meanwhile.
 fn compare_figures(world: &World, owner: &mut Person, when: &str) -> usize {
     let mut ours = {
@@ -549,7 +615,9 @@ fn compare_figures(world: &World, owner: &mut Person, when: &str) -> usize {
     };
     // What a customer owes is only asked of those who are named.
     ours.retain(|figure, _| !matches!(figure, Figure::Customer(_, 0)));
+    ours.remove(&Figure::Worth);
     let mut theirs = Figures::new();
+    let (from, to) = (&world.first_day, &text(&owner.get("/me"), "today"));
     let bases: BTreeSet<i64> = world.goods.base.values().map(|(base, _)| *base).collect();
     let bases: Vec<String> = bases.iter().map(ToString::to_string).collect();
     for some in bases.chunks(400) {
@@ -563,24 +631,52 @@ fn compare_figures(world: &World, owner: &mut Person, when: &str) -> usize {
     }
     for shop in &world.shops {
         let shop = shop.id;
-        let today = owner.get(&format!("/reports/today?shop_id={shop}"));
-        for field in [
-            "vouchers",
-            "sales_cents",
-            "returns_cents",
-            "received_cents",
-            "refunded_cents",
-            "expenses_cents",
-            "paid_to_suppliers_cents",
-            "received_from_suppliers_cents",
-            "freight_paid_cents",
-        ] {
-            theirs.insert(Figure::Day(shop, field), number(&today, field));
+        // The day may have changed since the first voucher.
+        let days = owner.get(&format!("/cash-days?shop_id={shop}&from={from}&to={to}"));
+        let days = days.as_array().unwrap();
+        let expected = days.iter().map(|day| number(day, "expected_cents")).sum();
+        theirs.insert(Figure::Drawer(shop), expected);
+        let mut wallet = 0;
+        for day in days {
+            let day = owner.get(&format!(
+                "/cash-day?shop_id={shop}&date={}",
+                text(day, "date")
+            ));
+            let methods = list(&day, "methods").iter();
+            wallet += methods
+                .filter(|method| number(method, "id") == world.goods.wallet)
+                .map(|method| number(method, "total_cents"))
+                .sum::<i64>();
         }
+        theirs.insert(Figure::Wallet(shop), wallet);
         let small = owner.get(&format!("/box?shop_id={shop}"));
         theirs.insert(Figure::Box(shop), number(&small, "balance_cents"));
-        let days = owner.get(&format!("/cash-days?shop_id={shop}"));
-        theirs.insert(Figure::Drawer(shop), number(&days[0], "expected_cents"));
+        if from == to {
+            let today = owner.get(&format!("/reports/today?shop_id={shop}"));
+            for field in FIELDS {
+                theirs.insert(Figure::Day(shop, field), number(&today, field));
+            }
+        }
+    }
+    let profit = owner.get(&format!("/reports/profit?from={from}&to={to}"));
+    for row in list(&profit, "shops") {
+        let day = |field| Figure::Day(number(row, "shop_id"), field);
+        for (all, plus, minus) in [
+            ("net_sales_cents", "sales_cents", "returns_cents"),
+            ("net_received_cents", "received_cents", "refunded_cents"),
+        ] {
+            let of = |field| ours.get(&day(field)).copied().unwrap_or(0);
+            let expected = of(plus) - of(minus);
+            ours.insert(day(all), expected);
+            theirs.insert(day(all), number(row, all));
+        }
+        for field in FIELDS.iter().copied().skip(5) {
+            theirs.insert(day(field), number(row, field));
+        }
+    }
+    if from != to {
+        let only_today = &FIELDS[..5];
+        ours.retain(|figure, _| !matches!(figure, Figure::Day(_, f) if only_today.contains(f)));
     }
     let ids: BTreeSet<i64> = world.shops.iter().map(|shop| shop.id).collect();
     let debts = owner.get("/reports/debts");
@@ -598,10 +694,18 @@ fn compare_figures(world: &World, owner: &mut Person, when: &str) -> usize {
         Figure::Stock(shop, _)
         | Figure::Drawer(shop)
         | Figure::Box(shop)
+        | Figure::Wallet(shop)
         | Figure::Customer(shop, _)
         | Figure::Supplier(shop, _)
         | Figure::Day(shop, _) => shop,
+        Figure::Worth => 0,
     };
+    let last = world.shops.last().unwrap().id;
+    for (figure, qty) in &theirs {
+        if matches!(figure, Figure::Stock(shop, _) if *shop == last) && *qty < 0 {
+            world.books.complain(format!("{when}, {figure:?} is {qty}"));
+        }
+    }
     let all: BTreeSet<Figure> = ours.keys().chain(theirs.keys()).copied().collect();
     let mut compared = 0;
     for figure in all.iter().filter(|figure| ids.contains(&shop_of(figure))) {
