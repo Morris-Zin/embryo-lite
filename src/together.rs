@@ -60,7 +60,8 @@ struct Answer {
     body: Box<RawValue>,
 }
 
-/// One after another, so that a page never takes more connections to the database than a till.
+/// One after another, so that a page takes no more connections to the database than a till. Only a
+/// question that is given up after `LONGEST` can still hold one while the app asks it again.
 pub async fn answer(
     // Strangers stop here. Whoever is let in is looked up again for every question.
     _: Session,
