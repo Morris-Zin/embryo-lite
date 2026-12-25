@@ -60,6 +60,7 @@ The server itself used 28 MB of memory while selling, and 92 MB at most after ch
 | Job | Time |
 |---|---|
 | Change 93,671 prices at once | 1.6 s, and 0.24 s to show them first |
+| Save a purchase of 500 lines with 1,000 new prices | 0.07 s, and 0.01 s to show it first |
 | Save photos of 314 KB, 8 at a time | 62 a second; more at once are refused with `busy` and can be sent again |
 | Match a week of bank payments, about 1,900 lines | 0.2 s |
 | Look at 60 days of bank payments again, about 18,000 matches | 0.25 s |

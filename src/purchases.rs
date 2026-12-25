@@ -246,12 +246,16 @@ pub async fn preview(
             let lines = cost_lines(db, &input)?;
             let goods_in = coming_in(&lines)?;
             let subtotal = money::sum(lines.iter().map(|line| line.amount))?;
+            let named = lines.iter().map(|line| line.product);
+            let named: Vec<i64> = named.chain(goods_in.iter().map(|it| it.holder)).collect();
+            let prices = products::price_lists(products::ask_prices(db, &named)?)?;
+            let prices_of = |product| prices.get(&product).cloned().unwrap_or_default();
             let mut rows = Vec::with_capacity(lines.len());
             for line in &lines {
                 let mut row = shown(line, &goods_in);
-                row["current_prices"] = json!(products::prices(db, line.product)?);
+                row["current_prices"] = json!(prices_of(line.product));
                 row["base_prices"] = match line.holder.stored(line.product) {
-                    Some(base) => json!(products::prices(db, base)?),
+                    Some(base) => json!(prices_of(base)),
                     None => Value::Null,
                 };
                 rows.push(row);
@@ -330,6 +334,39 @@ fn number_of(db: &Connection, purchase: i64) -> ApiResult<String> {
     Ok(db.query_one(sql, [purchase], |row| row.get(0))?)
 }
 
+fn save_lines(db: &Connection, purchase: i64, lines: &[Costed]) -> ApiResult<()> {
+    let numbers = |of: fn(&Costed) -> i64| lines.iter().map(of).collect::<Vec<i64>>();
+    let stored = lines.iter().map(|line| line.holder.stored(line.product));
+    db.later(
+        "INSERT INTO purchase_lines (purchase_id, product_id, purchase_qty, stock_qty,
+                                     unit_price_cents, amount_cents, freight_cents, discount_cents,
+                                     voucher_discount_cents, foc, stock_product_id, units)
+         SELECT $1, l.product, l.qty, l.stock_qty, l.price, l.amount, l.freight, l.discount,
+                l.voucher_discount, l.foc, l.holder, l.units
+         FROM UNNEST($2::BIGINT[], $3::BIGINT[], $4::BIGINT[], $5::BIGINT[], $6::BIGINT[],
+                     $7::BIGINT[], $8::BIGINT[], $9::BIGINT[], $10::BOOLEAN[], $11::BIGINT[],
+                     $12::BIGINT[]) WITH ORDINALITY
+             AS l(product, qty, stock_qty, price, amount, freight, discount, voucher_discount,
+                  foc, holder, units, position)
+         ORDER BY l.position",
+        params![
+            purchase,
+            numbers(|line| line.product),
+            numbers(|line| line.qty),
+            numbers(|line| line.stock_qty),
+            numbers(|line| line.unit_price),
+            numbers(Costed::net),
+            numbers(|line| line.freight),
+            numbers(|line| line.discount),
+            numbers(|line| line.voucher_discount),
+            lines.iter().map(|line| line.foc).collect::<Vec<bool>>(),
+            stored.collect::<Vec<Option<i64>>>(),
+            numbers(|line| line.holder.units)
+        ],
+    )?;
+    Ok(())
+}
+
 fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> ApiResult<Value> {
     session.require(Right::Purchase)?;
     let shop = session.shop()?;
@@ -383,26 +420,7 @@ fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> Api
             clock::now()
         ],
     )?;
-    for line in &lines {
-        db.execute(
-            "INSERT INTO purchase_lines (purchase_id, product_id, purchase_qty, stock_qty,
-                                         unit_price_cents, amount_cents, freight_cents, discount_cents,
-                                         voucher_discount_cents, foc, stock_product_id, units)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)", params![
-            id,
-            line.product,
-            line.qty,
-            line.stock_qty,
-            line.unit_price,
-            line.net(),
-            line.freight,
-            line.discount,
-            line.voucher_discount,
-            line.foc,
-            line.holder.stored(line.product),
-            line.holder.units,
-        ])?;
-    }
+    save_lines(db, id, &lines)?;
     if let Some(undo) = &undo {
         undo.lock_days(db, &date)?;
     }
@@ -418,31 +436,20 @@ fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> Api
         stock.put_layers(source, arrival.holder, &goods, !arrival.free)?;
     }
     stock.save()?;
-    let mut prices = Vec::new();
+    let mut steps = Vec::new();
     for (line, asked) in lines.iter().zip(&input.lines) {
-        let (holder, product) = (line.holder.id, line.product);
-        prices.extend(products::set_prices(
-            db,
-            session,
-            holder,
-            &asked.base_new_prices,
-        )?);
-        if holder == product {
-            prices.extend(products::set_prices(
-                db,
-                session,
-                product,
-                &asked.new_prices,
-            )?);
+        steps.push((line.holder.id, &asked.base_new_prices));
+        if line.holder.id == line.product {
+            steps.push((line.product, &asked.new_prices));
         }
     }
     // Packing codes come last, because the prices they lack follow the pieces.
     for (line, asked) in lines.iter().zip(&input.lines) {
         if line.holder.id != line.product {
-            let changed = products::set_prices(db, session, line.product, &asked.new_prices)?;
-            prices.extend(changed);
+            steps.push((line.product, &asked.new_prices));
         }
     }
+    let prices = products::set_prices(db, session, &steps)?;
     let paid = suppliers::pay_new(
         db,
         session,

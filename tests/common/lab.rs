@@ -1234,7 +1234,7 @@ pub struct Copy {
 
 impl Copy {
     /// The same `key` means the same voucher sent again.
-    pub fn send(&self, key: &str, ask: &Ask) -> impl Future<Output = Answer> + Send + 'static {
+    pub fn send(&self, key: &str, ask: &Ask) -> impl Future<Output = Answer> + Send + use<> {
         let app = self.app.clone().unwrap();
         let (token, key, ask) = (self.tokens[ask.who].clone(), key.to_owned(), ask.clone());
         async move { send(&app, &token, &key, &ask).await }
@@ -1516,6 +1516,11 @@ impl Gate {
 
     pub fn was_reached(&self) -> bool {
         self.state.lock().unwrap().reached
+    }
+
+    /// How many steps the voucher took, if the plan was to stop it before one it never reached.
+    pub fn steps(&self) -> u64 {
+        self.state.lock().unwrap().steps
     }
 
     fn close(&self) {

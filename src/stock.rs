@@ -332,21 +332,34 @@ impl<'a> Stock<'a> {
     }
 
     fn save_known(&mut self) -> ApiResult<()> {
+        let (mut unknown, mut products) = (Vec::new(), Vec::new());
+        let (mut quantities, mut values, mut certain) = (Vec::new(), Vec::new(), Vec::new());
         for (&product, known) in &mut self.known {
             if !std::mem::take(&mut known.changed) {
                 continue;
             }
             let Some((qty, value)) = known.latest else {
-                self.db
-                    .later("DELETE FROM known_costs WHERE product_id = $1", [product])?;
+                unknown.push(product);
                 continue;
             };
+            products.push(product);
+            quantities.push(qty);
+            values.push(value);
+            certain.push(known.certain);
+        }
+        if !unknown.is_empty() {
+            self.db.later(
+                "DELETE FROM known_costs WHERE product_id = ANY($1)",
+                [unknown],
+            )?;
+        }
+        if !products.is_empty() {
             self.db.later(
                 "INSERT INTO known_costs (product_id, qty, value_cents, certain)
-                     VALUES ($1, $2, $3, $4)
-                     ON CONFLICT (product_id) DO UPDATE SET qty = excluded.qty,
-                         value_cents = excluded.value_cents, certain = excluded.certain",
-                params![product, qty, value, known.certain],
+                 SELECT * FROM UNNEST($1::BIGINT[], $2::BIGINT[], $3::BIGINT[], $4::BOOLEAN[])
+                 ON CONFLICT (product_id) DO UPDATE SET qty = excluded.qty,
+                     value_cents = excluded.value_cents, certain = excluded.certain",
+                params![products, quantities, values, certain],
             )?;
         }
         Ok(())
