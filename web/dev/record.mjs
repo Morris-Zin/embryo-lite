@@ -34,6 +34,7 @@ while (copy.more) {
   const page = await get(owner, `/copy?after=${copy.after}`)
   copy.products.push(...page.products)
   copy.stock.push(...page.stock)
+  copy.short_names = page.short_names ?? copy.short_names
   Object.assign(copy, { after: page.after, more: page.more })
 }
 

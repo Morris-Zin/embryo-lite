@@ -78,6 +78,8 @@ export function problem(error: unknown): string {
     case 'photo_too_large':
     case 'not_a_photo':
       return 'ဤဖိုင်ကို ဓာတ်ပုံအဖြစ် မဖွင့်နိုင်ပါ'
+    case 'old_browser':
+      return 'ဤဖုန်း၏ browser ဟောင်းနေ၍ ကုန်စာရင်းကို ကူး၍ မရပါ။ အင်တာနက်ဖြင့် ရှာနိုင်ပါသည်'
     case 'busy':
     case 'internal':
       return 'ဆာဗာ အလုပ်များနေသည်။ ခဏနေ ထပ်လုပ်ပါ'
