@@ -8,6 +8,7 @@
 pub mod lab;
 pub mod seen;
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::{env, process, thread};
@@ -100,4 +101,28 @@ fn run(address: &str, statements: &str) {
 /// On a thread of its own, because the driver cannot start inside an async test.
 fn apart<T: Send>(work: impl FnOnce() -> T + Send) -> T {
     thread::scope(|scope| scope.spawn(work).join().unwrap())
+}
+
+/// The routes that the program really has, read from its source.
+pub fn real_routes() -> BTreeSet<(String, String)> {
+    let source = include_str!("../../src/lib.rs");
+    let mut found = BTreeSet::new();
+    for piece in source.split(".route(").skip(1) {
+        let path = piece.split('"').nth(1).unwrap();
+        let mut depth = 1;
+        let end = piece
+            .find(|c| {
+                depth += i32::from(c == '(') - i32::from(c == ')');
+                depth == 0
+            })
+            .unwrap();
+        for method in ["get", "post", "put", "delete"] {
+            for before in [" ", ".", "\n"] {
+                if piece[..end].contains(&format!("{before}{method}(")) {
+                    found.insert((method.to_uppercase(), path.to_owned()));
+                }
+            }
+        }
+    }
+    found
 }

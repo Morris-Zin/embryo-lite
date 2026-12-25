@@ -1312,30 +1312,6 @@ fn routes(world: &World) -> Vec<Line> {
     ]
 }
 
-/// The routes that the program really has, read from its source.
-fn real_routes() -> BTreeSet<(String, String)> {
-    let source = include_str!("../src/lib.rs");
-    let mut found = BTreeSet::new();
-    for piece in source.split(".route(").skip(1) {
-        let path = piece.split('"').nth(1).unwrap();
-        let mut depth = 1;
-        let end = piece
-            .find(|c| {
-                depth += i32::from(c == '(') - i32::from(c == ')');
-                depth == 0
-            })
-            .unwrap();
-        for method in ["get", "post", "put", "delete"] {
-            for before in [" ", ".", "\n"] {
-                if piece[..end].contains(&format!("{before}{method}(")) {
-                    found.insert((method.to_uppercase(), path.to_owned()));
-                }
-            }
-        }
-    }
-    found
-}
-
 async fn staff_with(
     setup: &Setup<'_>,
     owner: &str,
@@ -1375,7 +1351,7 @@ async fn every_route_asks_for_its_rights_and_no_others() {
         .iter()
         .map(|(method, path, ..)| ((*method).to_owned(), (*path).to_owned()))
         .collect();
-    let real = real_routes();
+    let real = common::real_routes();
     assert!(real.len() > 60);
     let missing: Vec<_> = real.difference(&listed).collect();
     assert!(
@@ -1774,7 +1750,7 @@ fn questions() -> Vec<(&'static str, String, Value)> {
         "?date=2026-01-05",
     ];
     let mut asked = Vec::new();
-    for (method, route) in real_routes() {
+    for (method, route) in common::real_routes() {
         // Looking for a sale by its number, and at what a customer owes or bought, may show a
         // little of what others sold. tests/api.rs checks how much, and that it is limited.
         let limited = [

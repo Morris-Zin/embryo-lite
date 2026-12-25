@@ -53,7 +53,7 @@ Two people who both type in the same expense look like two expenses. No program 
 
 ### Kinds of change that are not among the 74
 
-Entering an order. Writing down owed goods. Parking a voucher. Adding products, customers, suppliers, people, shops and staff. Badges, working hours, payment methods and bank accounts. Looking for bank matches again. Passwords, signing in and out, and changing shops. The ordinary tests cover these, without cuts or overlaps at chosen steps.
+`NOT_OVERLAPPED` in `tests/overlap.rs` names them, with the reasons: mostly new records that nobody else can know yet, signing in, and records without goods or money in them. The ordinary tests cover these, without cuts or overlaps at chosen steps. A new kind of change is either an example or on that list, or the same file fails.
 
 ## Who may see and do what
 
