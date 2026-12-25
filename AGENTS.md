@@ -29,7 +29,7 @@ That takes several minutes. While you work, run one file or one test: `cargo tes
 The tests need PostgreSQL 18 at the address in `EMBRYO_TEST_DB`, as a user who may create databases. On Cursor's cloud machines it is already running. Where PostgreSQL 18 is installed, `bash .cursor/start.sh` starts one. Otherwise use Docker:
 
 ```bash
-docker run -d --network host --tmpfs /var/lib/postgresql -e POSTGRES_USER=embryo -e POSTGRES_HOST_AUTH_METHOD=trust postgres:18 -c listen_addresses=localhost -c fsync=off
+docker run -d --network host --tmpfs /var/lib/postgresql -e POSTGRES_USER=embryo -e POSTGRES_HOST_AUTH_METHOD=trust postgres:18 -c listen_addresses=localhost -c fsync=off -c max_connections=300
 export EMBRYO_TEST_DB=postgresql://embryo@localhost/postgres
 ```
 
