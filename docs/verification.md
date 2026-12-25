@@ -48,6 +48,7 @@ Two people who both type in the same expense look like two expenses. No program 
 | The connection to the database, before and after every message of 74 kinds of change. Not cut: messages that only prepare a statement, and the connection that checks who is signed in | Sent again, the change is there once: not lost, not twice, not half | Tried in full for one example of each kind (`tests/faults.rs`) |
 | The server is killed in a rush of sales | Every confirmed sale is there once | Tested (`tests/crash.rs`) |
 | PostgreSQL is killed in a rush of sales, five times, and keeps in memory what it can | Every sale that was confirmed, or seen in a list, is there right after the restart, and once | Tested (`tests/crash.rs`) |
+| About 80 people in six shops do every kind of everyday work at once, some of them wrongly, while answers get lost and the server is killed | Stock, drawers, debts, reports and the value of all goods are what a second set of books says, which hears only what was accepted | Tested (`tests/busy`). Its first lines say how to make the day longer and heavier |
 | Somebody looks while a sale is not on the disk yet | They wait, or see the books without it | Tried at every step of a sale (`tests/faults.rs`) |
 
 ### Kinds of change that are not among the 74
