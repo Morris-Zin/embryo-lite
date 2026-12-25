@@ -107,30 +107,32 @@ pub async fn record(
     let sent = Sent::new(&headers, &route, None, &body)?;
     app.db
         .write(move |db| {
-            let (session, pass) = Session::of_pass(db, &token)?;
-            let slip = Slip {
-                number: format!("{}-{}", pass.number, input.place),
-                sold_at: believed(&pass, input.sold_at, clock::now())?,
-                pass: &pass,
-                sale: &input,
-            };
-            match sent.once(db, || slip.save(db, &session, None)) {
-                Err(error) if error.code == "idempotency_key_reused" => {
-                    let Some(other) = sent_before(db, &session, &sent.key)? else {
-                        return Err(error);
-                    };
-                    if slip.is_in(db, &other)? {
-                        return slip.link(db, &other);
+            activity::told(db, || {
+                let (session, pass) = Session::of_pass(db, &token)?;
+                let slip = Slip {
+                    number: format!("{}-{}", pass.number, input.place),
+                    sold_at: believed(&pass, input.sold_at, clock::now())?,
+                    pass: &pass,
+                    sale: &input,
+                };
+                match sent.once(db, || slip.save(db, &session, None)) {
+                    Err(error) if error.code == "idempotency_key_reused" => {
+                        let Some(other) = sent_before(db, &session, &sent.key)? else {
+                            return Err(error);
+                        };
+                        if slip.is_in(db, &other)? {
+                            return slip.link(db, &session, &other);
+                        }
+                        let again = Sent {
+                            key: format!("{}/slip", sent.key),
+                            fingerprint: sent.fingerprint.clone(),
+                        };
+                        again.once(db, || slip.save(db, &session, Some(other.id)))
                     }
-                    let again = Sent {
-                        key: format!("{}/slip", sent.key),
-                        fingerprint: sent.fingerprint.clone(),
-                    };
-                    again.once(db, || slip.save(db, &session, Some(other.id)))
+                    saved => saved,
                 }
-                saved => saved,
-            }
-            .map(Json)
+                .map(Json)
+            })
         })
         .await
 }
@@ -217,8 +219,9 @@ impl Slip<'_> {
         }))
     }
 
-    fn number_leads_to(&self, db: &Connection, sale: i64) -> ApiResult<()> {
-        db.execute(
+    /// Whether it is new that it does.
+    fn number_leads_to(&self, db: &Connection, sale: i64) -> ApiResult<bool> {
+        let new = db.execute(
             "INSERT INTO offline_sales (sale_id, pass_id, place, number, told_at, recorded_at)
              VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
             params![
@@ -232,15 +235,22 @@ impl Slip<'_> {
         )?;
         let known = "SELECT 1 FROM offline_sales WHERE sale_id = $1 AND number = $2";
         match db.exists(known, params![sale, self.number])? {
-            true => Ok(()),
+            true => Ok(new > 0),
             // Two different sales with the same number on their slips.
             false => Err(ApiError::conflict("offline_number_used")),
         }
     }
 
     /// The usual sale arrived after all, so the number on the slip leads to it.
-    fn link(&self, db: &Connection, other: &Other) -> ApiResult<Json<Value>> {
-        self.number_leads_to(db, other.id)?;
+    fn link(&self, db: &Connection, session: &Session, other: &Other) -> ApiResult<Json<Value>> {
+        match self.number_leads_to(db, other.id)? {
+            false => activity::nothing_new(db),
+            true => Did::new("offline_linked")
+                .of(other.id)
+                .numbered(&other.number)
+                .with("offline_number", self.number.as_str())
+                .save(db, session)?,
+        }
         Ok(Json(json!({
             "id": other.id, "number": other.number, "offline_number": self.number,
             "total_cents": self.sale.paid_cents,
@@ -480,6 +490,7 @@ pub async fn seen(
             0 => activity::nothing_new(db),
             _ => Did::new("offline_seen")
                 .of(id)
+                .at_shop_of("sales", id)
                 .called(Name::Number("sales", id))
                 .save(db, session)?,
         }
@@ -544,6 +555,7 @@ pub async fn missing_seen(
             false => activity::nothing_new(db),
             true => Did::new("missing_seen")
                 .of(id)
+                .at_shop_of("offline_passes", id)
                 .called(Name::Number("offline_passes", id))
                 .with("last", shown.last)
                 .save(db, session)?,

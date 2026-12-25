@@ -402,7 +402,7 @@ pub async fn accept(
                 false => Err(ApiError::not_found()),
             };
         }
-        let (shop, product) = db.query_one(
+        let (shop, product): (i64, i64) = db.query_one(
             "SELECT shop_id, product_id FROM stock_check_lines WHERE id = $1",
             [id],
             |row| Ok((row.get(0)?, row.get(1)?)),

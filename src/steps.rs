@@ -119,6 +119,7 @@ fn told(
 ) -> ApiResult<()> {
     Did::new(kind)
         .of(sale)
+        .at_shop_of("sales", sale)
         .called(Name::Number("sales", sale))
         .with("step", step)
         .save(db, session)

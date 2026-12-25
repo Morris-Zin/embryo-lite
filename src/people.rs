@@ -181,6 +181,7 @@ pub async fn new_badge(
         }
         Did::new("badge")
             .of(id)
+            .at_shop_of("people", id)
             .called(Name::Person(id))
             .save(db, session)
     })
@@ -239,6 +240,7 @@ pub async fn use_card(
             false => activity::nothing_new(db),
             true => Did::new("badge")
                 .of(id)
+                .at_shop_of("people", id)
                 .called(Name::Person(id))
                 .with("own_card", true)
                 .save(db, session)?,

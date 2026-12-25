@@ -80,7 +80,7 @@ pub fn set_prices(
             continue;
         }
         session.require(Right::ChangePrices)?;
-        match price {
+        let rows = match price {
             Some(price) => db.execute(
                 "INSERT INTO prices (product_id, level, price_cents) VALUES ($1, $2, $3)
                  ON CONFLICT (product_id, level) DO UPDATE SET price_cents = excluded.price_cents",
@@ -95,6 +95,9 @@ pub fn set_prices(
         let new = price_at(db, product, level)?;
         if new != old {
             log_price(db, session, product, level, old, new)?;
+        }
+        // Also when it costs the same for now, but no longer has a price of its own.
+        if rows > 0 {
             let name: String = db.query_one(
                 "SELECT CONCAT_WS(' ', code, name) FROM products WHERE id = $1",
                 [product],

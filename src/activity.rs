@@ -29,6 +29,7 @@ pub const KINDS: &[&str] = &[
     "parked",
     "parked_change",
     "parked_delete",
+    "offline_linked",
     "offline_seen",
     "missing_seen",
     // Buying.
@@ -208,6 +209,8 @@ impl Name {
 pub struct Did {
     kind: &'static str,
     shop: Option<i64>,
+    /// A record whose shop it is instead.
+    home: Option<(&'static str, i64)>,
     of: Option<i64>,
     label: Option<Name>,
     about: Option<Name>,
@@ -221,6 +224,7 @@ impl Did {
         Self {
             kind,
             shop: None,
+            home: None,
             of: None,
             label: None,
             about: None,
@@ -237,8 +241,15 @@ impl Did {
     }
 
     /// Where it counts. Without this it is the shop the person works in.
-    pub fn at(mut self, shop: i64) -> Self {
-        self.shop = Some(shop);
+    pub fn at(mut self, shop: impl Into<Option<i64>>) -> Self {
+        self.shop = shop.into();
+        self
+    }
+
+    /// Where it counts, when that is the shop of this record. An owner works on those of every
+    /// shop, wherever they signed in.
+    pub fn at_shop_of(mut self, table: &'static str, id: i64) -> Self {
+        self.home = Some((table, id));
         self
     }
 
@@ -289,12 +300,18 @@ impl Did {
         debug_assert!(KINDS.contains(&self.kind), "{} is not known", self.kind);
         let (label_sql, label) = Name::or_nothing(&self.label, 6);
         let (about_sql, about) = Name::or_nothing(&self.about, 7);
+        let (shop_sql, shop) = match self.home {
+            Some((table, id)) => (
+                format!("(SELECT shop_id FROM {table} WHERE id = $3::BIGINT)"),
+                Some(id),
+            ),
+            None => ("$3".to_owned(), self.shop.or(shop)),
+        };
         let sql = format!(
             "INSERT INTO activity (at, user_id, shop_id, kind, ref_id, label, about, amount_cents,
                                    detail, unusual)
-             VALUES ($1, $2, $3, $4, $5, {label_sql}, {about_sql}, $8, $9::TEXT::JSON, $10)"
+             VALUES ($1, $2, {shop_sql}, $4, $5, {label_sql}, {about_sql}, $8, $9::TEXT::JSON, $10)"
         );
-        let shop = self.shop.or(shop);
         let detail = (!self.detail.is_empty()).then(|| Value::Object(self.detail).to_string());
         let unusual: Vec<&str> = self.unusual.iter().map(|what| what.name()).collect();
         let unusual = (!unusual.is_empty()).then_some(unusual);

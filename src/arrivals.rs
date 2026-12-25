@@ -248,6 +248,7 @@ pub async fn entered(
         } else {
             Did::new("arrival_entered")
                 .of(id)
+                .at(shop)
                 .called(match input.purchase_id {
                     Some(purchase) => Name::Number("purchases", purchase),
                     None => Name::Text(String::new()),
@@ -364,7 +365,7 @@ async fn cancel(
     app.write_as(session, move |db, session| {
         session.require(Right::ReceiveGoods)?;
         let reason = required(&input.reason, "reason_required")?;
-        in_shop(db, session, table, id)?;
+        let shop = in_shop(db, session, table, id)?;
         let changed = db.execute(
             &format!(
                 "UPDATE {table} SET cancelled_reason = $2, cancelled_by = $3
@@ -381,6 +382,7 @@ async fn cancel(
         };
         Did::new(kind)
             .of(id)
+            .at(shop)
             .with("reason", reason)
             .save(db, session)?;
         Ok(Json(json!({ "id": id })))
@@ -503,7 +505,7 @@ pub async fn change_owed(
     let input: OwedChange = parse(&body)?;
     app.write_as(session, move |db, session| {
         session.require(Right::ReceiveGoods)?;
-        in_shop(db, session, "owed_goods", id)?;
+        let shop = in_shop(db, session, "owed_goods", id)?;
         let replaced = Replaced::lock(db, "owed_goods", id, seen)?;
         let changed = db.execute(
             "UPDATE owed_goods SET note = $2, photo = $3, receipt_back = $4
@@ -520,7 +522,7 @@ pub async fn change_owed(
         if changed == 0 {
             return Err(ApiError::conflict("not_open"));
         }
-        replaced.finish(db, session, Did::new("owed_change"))?;
+        replaced.finish(db, session, Did::new("owed_change").at(shop))?;
         Ok(Json(json!({ "id": id })))
     })
     .await
@@ -541,7 +543,7 @@ pub async fn deliver(
 ) -> ApiResult<Json<Value>> {
     app.write_as(session, move |db, session| {
         session.require(Right::ReceiveGoods)?;
-        in_shop(db, session, "owed_goods", id)?;
+        let shop = in_shop(db, session, "owed_goods", id)?;
         let changed = db.execute(
             "UPDATE owed_goods SET delivered_at = $2, delivered_by = $3, delivered_photo = $4
              WHERE id = $1 AND delivered_at IS NULL AND cancelled_reason IS NULL",
@@ -555,7 +557,10 @@ pub async fn deliver(
         if changed == 0 {
             return Err(ApiError::conflict("not_open"));
         }
-        Did::new("owed_delivered").of(id).save(db, session)?;
+        Did::new("owed_delivered")
+            .of(id)
+            .at(shop)
+            .save(db, session)?;
         Ok(Json(json!({ "id": id })))
     })
     .await

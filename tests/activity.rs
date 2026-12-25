@@ -3,7 +3,7 @@
 mod common;
 
 use common::lab::{
-    Answer, Ask, CLERK, CLERK_OFFLINE, CUP, Copy, OWNER_OFFLINE_IN_C, PEN, World, send,
+    Answer, Ask, CLERK, CLERK_OFFLINE, CUP, Copy, OWNER_OFFLINE_IN_C, PEN, PEN_BOX, World, send,
 };
 use embryo_lite::{App, router};
 use serde_json::{Value, json};
@@ -115,6 +115,14 @@ impl Shops {
             .ok(0, "GET", &format!("/activity{filter}"), Value::Null)
             .await;
         list.as_array().unwrap().clone()
+    }
+
+    fn held(&self, product: i64, shop: i64) -> i64 {
+        let sql = format!(
+            "SELECT COALESCE(SUM(qty), 0)::BIGINT FROM stock
+             WHERE product_id = {product} AND shop_id = {shop}"
+        );
+        self.world.db.query(&sql, |row| row.get(0))[0]
     }
 
     async fn sell(&self, who: usize, body: Value) -> Value {
@@ -351,5 +359,87 @@ async fn only_the_owner_reads_it() {
         assert_eq!(answer.status, 403, "{path}: {answer:?}");
         let answer = shops.ask(CLERK_OFFLINE, "GET", path, Value::Null).await;
         assert_eq!(answer.status, 401, "{path}: {answer:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn it_counts_in_the_shop_it_is_about_and_not_where_the_owner_signed_in() {
+    let shops = Shops::open().await;
+    let ids = shops.world.ids.clone();
+    let reason = json!({ "reason": "Twice" });
+    for (path, kind) in [
+        (
+            format!("/arrivals/{}/cancel", ids.other_arrival),
+            "arrival_cancel",
+        ),
+        (format!("/orders/{}/cancel", ids.order), "order_cancel"),
+        (
+            format!("/sale-steps/{}/take-back", ids.step),
+            "sale_step_back",
+        ),
+    ] {
+        shops.ok(0, "POST", &path, reason.clone()).await;
+        let told = &shops.list("?shop_id=2").await[0];
+        assert_eq!(told["kind"], kind, "{told}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_changes_nothing_on_the_screen_yet_is_told_of_too() {
+    let shops = Shops::open().await;
+    // The box has a price of its own that is what ten pieces cost. Without it, it follows them.
+    for (product, price) in [(PEN_BOX, 9_000), (PEN, 900)] {
+        let path = format!("/products/{product}/prices");
+        shops.ok(1, "PUT", &path, json!({ "1": price })).await;
+    }
+    let path = format!("/products/{PEN_BOX}/prices");
+    for _ in 0..2 {
+        shops.ok(1, "PUT", &path, json!({ "1": null })).await;
+        let told = &shops.list("").await[..2];
+        assert_eq!(told[0]["detail"]["prices"][0]["new_cents"], 9_000);
+        assert_eq!(told[0]["ref_id"], PEN_BOX);
+        assert_eq!(told[1]["ref_id"], PEN);
+    }
+    // The usual sale was saved, but the till never heard of it and sends its slip as well.
+    let sold = shops.world.db.query(
+        "SELECT p.created_at FROM offline_passes p ORDER BY id DESC LIMIT 1",
+        |row| row.get::<_, i64>(0),
+    )[0];
+    let more = json!({ "shop_id": 3, "product_id": CUP, "reason": "count", "qty_change": 5,
+                       "unit_cost_cents": 300, "seen_qty": shops.held(CUP, 3) });
+    shops.ok(1, "POST", "/stock-adjustments", more).await;
+    let line = json!({ "product_id": CUP, "qty": 1, "price_level": 1, "unit_price_cents": 700 });
+    let sale = json!({ "paid_cents": 700, "lines": [line] });
+    let mut slip = sale.clone();
+    slip["place"] = json!(1);
+    slip["sold_at"] = json!(sold);
+    for (who, path, body, kind) in [
+        (2, "/sales", &sale, "sale"),
+        (
+            OWNER_OFFLINE_IN_C,
+            "/offline-sales",
+            &slip,
+            "offline_linked",
+        ),
+        (
+            OWNER_OFFLINE_IN_C,
+            "/offline-sales",
+            &slip,
+            "offline_linked",
+        ),
+    ] {
+        let ask = Ask {
+            name: "slip",
+            who,
+            method: "POST",
+            path: path.into(),
+            body: body.clone(),
+        };
+        let token = &shops.world.tokens[who];
+        let answer = send(&shops.app, token, "the-same", &ask).await;
+        assert!(answer.worked(), "{path}: {answer:?}");
+        let told = shops.list("?shop_id=3").await;
+        assert_eq!(told[0]["kind"], kind, "{told:?}");
+        assert_eq!(told[(kind != "sale") as usize]["kind"], "sale");
     }
 }

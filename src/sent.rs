@@ -194,6 +194,7 @@ pub async fn settle(
         match changed {
             0 => activity::nothing_new(db),
             _ => Did::new("order_settled")
+                .at_shop_of("orders", id)
                 .of(id)
                 .with("settled", settled)
                 .save(db, session)?,

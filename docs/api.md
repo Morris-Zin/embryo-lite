@@ -619,7 +619,7 @@ The owner can also settle missing goods before anyone has counted. Lists show a 
 
 ## Who did what and when
 
-Every request that changes something leaves one line, saved together with the change. A request that is sent again, or that asks for what is so already, leaves none. Only the owner reads them.
+Every request that changes something for the shops leaves one line, saved together with the change. A request that is sent again, or that asks for what is so already, leaves none. An assistant that renews its access leaves none either, nor does what is done on the server's command line, except a new password. Only the owner reads them.
 
 | Route | Notes |
 |---|---|
@@ -628,11 +628,11 @@ Every request that changes something leaves one line, saved together with the ch
 
 A line has
 
-- `id`, `at` in seconds since 1970, `user_id`, `username`, `owner`, `shop_id` and `shop`. The shop is empty for what an owner does without having chosen one. A stock correction names the shop whose stock it is.
+- `id`, `at` in seconds since 1970, `user_id`, `username`, `owner`, `shop_id` and `shop`. It is the shop of the voucher, order, stock or person it is about, wherever the owner signed in. For what belongs to no shop, such as a price, it is where they signed in, and empty if they chose none.
 - `kind`, such as `sale`, `purchase`, `stock_correction`, `transfer`, `price_change` or `sign_in`. [activity.rs](../src/activity.rs) has all of them. `kind=sale,return` asks for more than one.
 - `ref_id`, the `id` of what was made or changed, where there is one. `label` is its number or name, and `about` who or what else it concerns, such as the customer, supplier or other shop. Both are as they were then.
 - `amount_cents`, if money is involved.
-- `detail`, with more about it, such as `reason`, `note`, `lines`, or `prices` with the old and new ones. An edit has `changes`: each field with what it was and what it is, or `null` if it is only a reference to something else. For a `void`, `of` says what was undone and `entered_by` whose it was. A sale that was made without the server has `sold_at`, because `at` is when it arrived.
+- `detail`, with more about it, such as `reason`, `note`, `lines`, or `prices` with the old and new ones (the same twice if a packing code only lost its own price and now follows the piece). An edit has `changes`: each field with what it was and what it is, or `null` if it is only a reference to something else. For a `void`, `of` says what was undone and `entered_by` whose it was. A sale that was made without the server has `sold_at`, because `at` is when it arrived.
 - `unusual`, why the owner should look at it, or `null`. `unusual=true` asks for all of these, and a word from this table for one sort.
 
 | `unusual` | |

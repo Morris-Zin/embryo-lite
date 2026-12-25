@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::sync::LazyLock;
 
 use crate::App;
-use crate::activity::{Did, Name, Unusual, is_big_discount};
+use crate::activity::{self, Did, Name, Unusual, is_big_discount};
 use crate::auth::{Caller, Session};
 use crate::cash;
 use crate::clock;
@@ -156,16 +156,18 @@ async fn create_by(
     check_lines(&input.lines)?;
     app.db
         .write(move |db| {
-            db.keep_plans();
-            let session = caller.ask(db)?;
-            let goods = Goods::ask(db, &input)?;
-            let session = session.done()?;
-            let sent = Sent::new(&headers, "sale", session.shop().ok(), &body)?;
-            let first = sent.ask_first(db)?;
-            let when = When::now();
-            let ready = goods.lock(db, &session, &input, &when)?;
-            sent.if_first(db, first, || post(db, &session, &input, &when, ready))
-                .map(Json)
+            activity::told(db, || {
+                db.keep_plans();
+                let session = caller.ask(db)?;
+                let goods = Goods::ask(db, &input)?;
+                let session = session.done()?;
+                let sent = Sent::new(&headers, "sale", session.shop().ok(), &body)?;
+                let first = sent.ask_first(db)?;
+                let when = When::now();
+                let ready = goods.lock(db, &session, &input, &when)?;
+                sent.if_first(db, first, || post(db, &session, &input, &when, ready))
+                    .map(Json)
+            })
         })
         .await
 }

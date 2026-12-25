@@ -515,7 +515,7 @@ pub async fn add(
         .write_as(session, move |db, session| {
             let id = keep(db, session, id, &picture)?;
             // One that waits is told of with the voucher that it is for.
-            let mut new = 0;
+            let (mut new, mut shop) = (0, None);
             if let Some((kind, of)) = thing {
                 let mut thing = kind.open_to(db, session, of)?;
                 // A manager may have agreed before the photo came.
@@ -529,11 +529,13 @@ pub async fn add(
                     thing = Kind::Attendance.load(db, event)?.0;
                 }
                 new = link(db, session, &thing, &[id])?;
+                shop = thing.shop;
             }
             match thing.filter(|_| new > 0) {
                 None => activity::nothing_new(db),
                 Some((kind, of)) => Did::new("photo")
                     .of(of)
+                    .at(shop)
                     .with("of", kind.rule().name)
                     .save(db, session)?,
             }
@@ -688,13 +690,14 @@ fn link(db: &Connection, session: &Session, thing: &Thing, photos: &[i64]) -> Ap
     if all > MOST as i64 {
         return Err(ApiError::invalid("too_many_photos"));
     }
+    let mut first = 0;
     if thing.kind == Kind::Product {
-        db.execute(
+        first = db.execute(
             "UPDATE products SET photo_url = $2 WHERE id = $1 AND photo_url IS NULL",
             params![thing.id, address(photos[0])],
         )?;
     }
-    Ok(new)
+    Ok(new.max(first))
 }
 
 /// Somebody may pick the same picture twice, and it has one number then.
@@ -1058,6 +1061,7 @@ pub async fn remove(
             )?;
             Did::new("photo_remove")
                 .of(of)
+                .at(thing.shop)
                 .with("of", name)
                 .save(db, session)?;
         } else {

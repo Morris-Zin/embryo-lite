@@ -316,7 +316,9 @@ pub async fn change(
             return Err(ApiError::conflict("not_open"));
         }
         sent::replace(db, id, &input.sale_ids)?;
-        let did = Did::new("order_change").about(order.customer.map(Name::Customer));
+        let did = Did::new("order_change")
+            .at(order.shop)
+            .about(order.customer.map(Name::Customer));
         replaced.finish(db, session, did)?;
         Ok(Json(json!({ "id": id })))
     })
@@ -469,6 +471,7 @@ pub async fn start(
         match new {
             0 => activity::nothing_new(db),
             _ => Did::new("order_start")
+                .at(order.shop)
                 .of(id)
                 .about(Name::Person(person))
                 .with("stage", stage)
@@ -526,6 +529,7 @@ pub async fn finish(
             params![id, status],
         )?;
         Did::new("order_finish")
+            .at(order.shop)
             .of(id)
             .about(Name::Person(person))
             .with("status", status)
@@ -588,6 +592,7 @@ pub async fn send_back(
             params![id, before],
         )?;
         Did::new("order_back")
+            .at(order.shop)
             .of(id)
             .with("status", before)
             .with("reason", reason.as_str())
@@ -628,6 +633,7 @@ pub async fn cancel(
             params![id, reason, session.user_id, clock::text(clock::today())],
         )?;
         Did::new("order_cancel")
+            .at(order.shop)
             .of(id)
             .about(order.customer.map(Name::Customer))
             .with("reason", reason.as_str())
@@ -656,6 +662,7 @@ pub async fn collected(
         )?;
         steps::collected(db, session, id)?;
         Did::new("order_collected")
+            .at(order.shop)
             .of(id)
             .about(order.customer.map(Name::Customer))
             .save(db, session)?;
@@ -907,6 +914,7 @@ pub async fn deliver(
         }
         steps::brought(db, session, &delivered)?;
         Did::new("delivery_done")
+            .at_shop_of("deliveries", id)
             .of(id)
             .with("orders", delivered.len())
             .with(
@@ -954,6 +962,7 @@ pub async fn cancel_delivery(
         }
         release(db, id, None)?;
         Did::new("delivery_cancel")
+            .at_shop_of("deliveries", id)
             .of(id)
             .with("reason", reason.as_str())
             .save(db, session)?;

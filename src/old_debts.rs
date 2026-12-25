@@ -220,7 +220,7 @@ pub async fn correct(
             "UPDATE sales SET total_cents = paid_cents + credited_cents + $2 WHERE id = $1",
             [id, wanted],
         )?;
-        let shop = db.query_one("SELECT shop_id FROM sales WHERE id = $1", [id], |row| {
+        let shop: i64 = db.query_one("SELECT shop_id FROM sales WHERE id = $1", [id], |row| {
             row.get(0)
         })?;
         Did::new("old_debt_change")

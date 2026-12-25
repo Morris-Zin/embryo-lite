@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::App;
-use crate::activity::Did;
+use crate::activity::{self, Did};
 use crate::auth;
 use crate::clock;
 use crate::db::{Connection, params};
@@ -171,37 +171,38 @@ pub async fn allow(
     let made = app
         .db
         .write(move |db| {
-            let now = clock::now();
-            let (agent, all_shops): (i64, bool) = db
-                .query_opt(
-                    // The password again, in case it changed while this was running.
-                    "SELECT a.id, a.sees_vouchers AND a.sees_money AND NOT a.prepares
+            activity::told(db, || {
+                let now = clock::now();
+                let (agent, all_shops): (i64, bool) = db
+                    .query_opt(
+                        // The password again, in case it changed while this was running.
+                        "SELECT a.id, a.sees_vouchers AND a.sees_money AND NOT a.prepares
                      FROM agents a JOIN users u ON u.id = a.user_id
                      WHERE u.id = $1 AND NOT a.has_key AND a.ended_at IS NULL
                        AND a.expires_at > $2 AND u.active AND u.password_hash = $3
                      FOR SHARE OF u",
-                    params![account.id, now, account.hash],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )?
-                .ok_or_else(ApiError::forbidden)?;
-            let asked: Option<i64> = match shop.is_empty() {
-                true => None,
-                false => Some(
-                    db.query_opt(
-                        "SELECT id FROM shops WHERE LOWER(code) = LOWER($1)",
-                        [&shop],
-                        |row| row.get(0),
+                        params![account.id, now, account.hash],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
                     )?
-                    .ok_or_else(|| ApiError::invalid("choose_a_shop"))?,
-                ),
-            };
-            let shop_id = auth::choose_shop(db, &account, asked)
-                .map_err(|_| ApiError::invalid("choose_a_shop"))?;
-            // Only an owner's assistant that sees everything works without one.
-            if shop_id.is_none() && !all_shops {
-                return Err(ApiError::invalid("choose_a_shop"));
-            }
-            db.execute(
+                    .ok_or_else(ApiError::forbidden)?;
+                let asked: Option<i64> = match shop.is_empty() {
+                    true => None,
+                    false => Some(
+                        db.query_opt(
+                            "SELECT id FROM shops WHERE LOWER(code) = LOWER($1)",
+                            [&shop],
+                            |row| row.get(0),
+                        )?
+                        .ok_or_else(|| ApiError::invalid("choose_a_shop"))?,
+                    ),
+                };
+                let shop_id = auth::choose_shop(db, &account, asked)
+                    .map_err(|_| ApiError::invalid("choose_a_shop"))?;
+                // Only an owner's assistant that sees everything works without one.
+                if shop_id.is_none() && !all_shops {
+                    return Err(ApiError::invalid("choose_a_shop"));
+                }
+                db.execute(
                 "INSERT INTO agent_codes (code_hash, agent_id, shop_id, client_id, redirect_uri,
                                           challenge, expires_at)
                  VALUES ($1, $2, $3, $4, $5, $6, $7)",
@@ -215,9 +216,10 @@ pub async fn allow(
                     now + CODE_SECONDS
                 ],
             )?;
-            Did::new("sign_in")
-                .with("for_assistant", true)
-                .save_for(db, account.id, shop_id)
+                Did::new("sign_in")
+                    .with("for_assistant", true)
+                    .save_for(db, account.id, shop_id)
+            })
         })
         .await;
     let text = match made {
