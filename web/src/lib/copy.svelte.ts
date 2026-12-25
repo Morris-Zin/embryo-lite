@@ -163,6 +163,11 @@ class Copy {
     return this.goods !== null
   }
 
+  /** Whether a copy was begun and stopped in the middle, so that somebody still waits for it. */
+  get cut(): boolean {
+    return this.failed && !this.goods
+  }
+
   /**
    * Fetches what changed. The first time that is everything, and also after the server was
    * restarted. That is large, so then it only goes on when `whole` allows it.
@@ -183,6 +188,7 @@ class Copy {
           this.goods = null
           this.#held = null
           this.#mark = null
+          this.failed = false
           return
         }
         if (page.anew && this.goods) anew = { goods: new Goods(), after: '' }

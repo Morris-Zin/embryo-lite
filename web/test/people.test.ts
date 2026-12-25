@@ -143,13 +143,17 @@ it('goes on with a first copy that was interrupted', async () => {
   const first = await tab()
   await first.copy.open('x')
   await expect(first.copy.update(from(page('1', [1], { anew: true, more: true }), new Error('gone')).get, true)).rejects.toThrow('gone')
-  expect([first.copy.goods, first.copy.failed]).toEqual([null, true])
+  expect([first.copy.goods, first.copy.failed, first.copy.cut]).toEqual([null, true, true])
   const second = await tab()
   await second.copy.open('x')
   expect(second.copy.goods).toBeNull()
   const { get, asked } = from(page('2', [2]))
   await second.copy.update(get, true)
   expect([asked, second.copy.goods?.size, second.copy.failed]).toEqual([['1'], 2, false])
+  // Without opening the app again as well.
+  const rest = from(page('2', [2]))
+  await first.copy.update(rest.get, false)
+  expect([rest.asked, first.copy.goods?.size, first.copy.cut]).toEqual([['1'], 2, false])
 })
 
 it('fetches nothing while it still reads what the phone kept', async () => {
@@ -221,7 +225,7 @@ it('keeps the old list until a new one is complete, and starts none on a slow li
   await copy.update(get, true)
   expect([asked, copy.goods?.size, copy.goods?.find('n1', false, 9)]).toEqual([['1', 'n1'], 2, []])
   await copy.update(from(page('m1', [9], { anew: true, more: true })).get, false)
-  expect([copy.goods, copy.started]).toEqual([null, false])
+  expect([copy.goods, copy.started, copy.cut]).toEqual([null, false, false])
   vi.restoreAllMocks()
 })
 
