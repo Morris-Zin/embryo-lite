@@ -9,6 +9,8 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::time::Duration;
+use tokio::time::timeout;
 
 use crate::App;
 use crate::auth::Session;
@@ -116,6 +118,39 @@ where
         sent.once(db, || work(db, session)).map(axum::Json)
     })
     .await
+}
+
+/// Whether the answer to a new voucher should also have the voucher as its own page shows it.
+/// That spares the till a second trip.
+#[derive(Deserialize)]
+pub struct Then {
+    #[serde(default)]
+    show: bool,
+}
+
+/// How long the answer about a saved voucher may wait for this.
+const SHOWN_WITHIN: Duration = Duration::from_secs(1);
+
+impl Then {
+    /// Adds the `voucher` as `look` finds it now that it is saved. It is not kept with the key, so
+    /// the same key sent again shows what became of the voucher since. Leaves it out when it
+    /// cannot be shown: the voucher is saved, and that is what the answer has to say.
+    pub async fn show<F>(
+        self,
+        Json(mut saved): Json<Value>,
+        look: impl FnOnce(i64) -> F,
+    ) -> Json<Value>
+    where
+        F: Future<Output = ApiResult<Json<Value>>>,
+    {
+        if self.show
+            && let Some(id) = saved["id"].as_i64()
+            && let Ok(Ok(Json(voucher))) = timeout(SHOWN_WITHIN, look(id)).await
+        {
+            saved["voucher"] = voucher;
+        }
+        Json(saved)
+    }
 }
 
 /// A voucher as it was sent, to recognise it when it is sent again.

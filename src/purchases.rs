@@ -1,6 +1,6 @@
 use crate::db::{Connection, lock, params};
 use axum::Json;
-use axum::extract::State;
+use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -12,6 +12,7 @@ use crate::auth::Session;
 use crate::cash;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
+use crate::history;
 use crate::layers::Layers;
 use crate::links::{self, Holder};
 use crate::money;
@@ -24,7 +25,7 @@ use crate::sales::{check_lines, line_amount, share_discount};
 use crate::stock::{Source, Stock};
 use crate::suppliers;
 use crate::voids::{self, PurchaseUndo};
-use crate::vouchers::{next_number, parse, post_once};
+use crate::vouchers::{Then, next_number, parse, post_once};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -268,19 +269,22 @@ pub async fn preview(
 pub async fn create(
     State(app): State<App>,
     session: Session,
+    Query(then): Query<Then>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let input: NewPurchase = parse(&body)?;
-    post_once(
+    let saved = post_once(
         &app,
-        session,
+        session.clone(),
         &headers,
         "purchase",
         body,
         move |db, session| post_purchase(db, session, &input),
     )
-    .await
+    .await?;
+    let look = |id| history::show_purchase(State(app), session, Path(id));
+    Ok(then.show(saved, look).await)
 }
 
 /// Staff may correct what they entered themselves, on the same day. The owner always may,

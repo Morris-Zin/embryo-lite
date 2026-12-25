@@ -320,6 +320,74 @@ async fn retrying_a_lost_reply_posts_once() {
     );
 }
 
+#[tokio::test]
+async fn a_saved_voucher_comes_back_as_its_page_shows_it() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 1_000 })).await;
+    let cap = t.product("CAP", json!({ "1": 500 })).await;
+    t.opening(t.retail, pen, 20, 600).await;
+    t.opening(t.retail, cap, 20, 300).await;
+    let rights = ["sell", "discount", "take_returns"];
+    let staff = t.staff("a", &[t.retail], false).await;
+    let other = t.staff("b", &[t.retail], false).await;
+    t.trust("a", t.retail, &rights).await;
+    let customer = t.party("customers", "09111111").await;
+    let sale = json!({ "customer_id": customer, "paid_cents": 1_000, "due_cents": 1_600,
+        "discount_cents": 200, "remark": "for the school",
+        "lines": [{ "product_id": pen, "qty": 3, "discount_cents": 200 },
+                  { "product_id": cap, "qty": 1, "foc": true }] });
+
+    // Whoever does not ask for it gets what they always got.
+    let (_, plain) = t
+        .send("POST", "/sales", &staff, "show-key-1", sale.clone())
+        .await;
+    assert!(plain["id"].is_i64() && plain.get("voucher").is_none());
+
+    let post = "/sales?show=true";
+    let (_, first) = t
+        .send("POST", post, &staff, "show-key-2", sale.clone())
+        .await;
+    let page = format!("/sales/{}", first["id"]);
+    let shown = t.ok("GET", &page, &staff, Value::Null).await;
+    assert_eq!(first["voucher"], shown);
+    assert_eq!(shown["due_cents"], 1_600);
+
+    // The answer was lost, and goods came back before the same sale was sent again.
+    let back = json!({ "sale_id": first["id"],
+        "lines": [{ "sale_line_id": shown["lines"][0]["id"], "qty": 1 }] });
+    t.ok("POST", "/returns", &staff, back).await;
+    let (_, again) = t
+        .send("POST", post, &staff, "show-key-2", sale.clone())
+        .await;
+    let now = t.ok("GET", &page, &staff, Value::Null).await;
+    assert_ne!(now, shown);
+    assert_eq!(again["voucher"], now);
+    let known = |answer: &Value| {
+        let mut answer = answer.clone();
+        answer.as_object_mut().unwrap().remove("voucher");
+        answer
+    };
+    assert_eq!(known(&again), known(&first));
+
+    // A colleague may send it again, but not see it.
+    let (status, theirs) = t.send("POST", post, &other, "show-key-2", sale).await;
+    assert_eq!((status, &theirs), (StatusCode::OK, &known(&first)));
+    let nothing = json!({ "lines": [], "paid_cents": 0 });
+    t.refused("POST", post, &staff, nothing, "invalid_line_count")
+        .await;
+
+    let supplier = t.party("suppliers", "09222222").await;
+    let purchase = json!({ "supplier_id": supplier, "freight_cents": 300, "discount_cents": 100,
+        "paid_cents": 500, "lines": [{ "product_id": pen, "qty": 5, "unit_price_cents": 600 }] });
+    let post = "/purchases?show=true";
+    let buyer = t.login("owner", "owner-password", Some(t.retail)).await;
+    let (_, bought) = t.send("POST", post, &buyer, "show-key-3", purchase).await;
+    let page = format!("/purchases/{}", bought["id"]);
+    let shown = t.ok("GET", &page, &t.owner, Value::Null).await;
+    assert_eq!(bought["voucher"], shown);
+    assert_eq!(shown["lines"][0]["product_id"], pen);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn two_tills_cannot_sell_the_same_last_item() {
     let t = Shops::open().await;

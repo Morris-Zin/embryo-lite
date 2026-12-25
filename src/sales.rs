@@ -28,7 +28,7 @@ use crate::rights::Right;
 use crate::sent;
 use crate::stock::{Source, Stock};
 use crate::text;
-use crate::vouchers::{Sent, ask_numbers, next_number, parse, post_once};
+use crate::vouchers::{Sent, Then, ask_numbers, next_number, parse, post_once};
 
 pub const MAX_LINES: usize = 500;
 
@@ -128,12 +128,19 @@ pub fn check_lines<T>(lines: &[T]) -> ApiResult<()> {
 pub async fn create(
     State(app): State<App>,
     caller: Caller,
+    Query(then): Query<Then>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     match create_by(&app, caller.clone(), headers, body).await {
         Err(error) => Err(caller.refusal(&app, error).await),
-        saved => saved,
+        Ok(saved) => {
+            let look = async |id| {
+                let session = caller.session(&app).await?;
+                show(State(app), session, Path(id)).await
+            };
+            Ok(then.show(saved, look).await)
+        }
     }
 }
 
