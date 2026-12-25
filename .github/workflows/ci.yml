@@ -3,7 +3,9 @@ name: CI
 on:
   push:
     branches: [main]
+  # The web app is checked in web.yml. Nothing here reads it.
   pull_request:
+    paths-ignore: ["web/**"]
 
 permissions:
   contents: read
@@ -67,18 +69,3 @@ jobs:
       # one that is 40 further. The log says which.
       - run: echo "OVERLAP_PART=$((GITHUB_RUN_NUMBER % 40 + 1 + ${{ matrix.half || 0 }}))/80" | tee -a "$GITHUB_ENV"
       - run: ${{ matrix.run }}
-
-  web:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    defaults:
-      run:
-        working-directory: web
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-      - run: npm ci --ignore-scripts
-      - run: npm run check
-      - run: npm test
-      - run: npm run build
