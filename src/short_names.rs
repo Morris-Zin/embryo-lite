@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::App;
+use crate::activity::Did;
 use crate::auth::Session;
 use crate::db::{Asked, Connection, params};
 use crate::error::{ApiError, ApiResult};
@@ -77,7 +78,7 @@ pub async fn add(
 ) -> ApiResult<Json<Value>> {
     session.require_owner()?;
     let (short, means) = new.checked()?;
-    app.write_as(session, move |db, _| {
+    app.write_as(session, move |db, session| {
         let sql = "SELECT COUNT(*) FROM short_names";
         if db.query_one(sql, (), |row| row.get::<i64>(0))? >= MOST {
             return Err(ApiError::invalid("too_many_short_names"));
@@ -86,6 +87,11 @@ pub async fn add(
             "INSERT INTO short_names (short, means, active) VALUES ($1, $2, $3) RETURNING id",
             params![short, means, new.active],
         )?;
+        Did::new("short_name")
+            .of(id)
+            .numbered(&short)
+            .with("means", means.as_str())
+            .save(db, session)?;
         Ok(Json(json!({ "id": id })))
     })
     .await
@@ -99,13 +105,13 @@ pub async fn update(
 ) -> ApiResult<Json<Value>> {
     session.require_owner()?;
     let (short, means) = new.checked()?;
-    app.write_as(session, move |db, _| {
+    app.write_as(session, move |db, session| {
         let replaced = Replaced::lock(db, "short_names", id, seen)?;
         db.execute(
             "UPDATE short_names SET short = $2, means = $3, active = $4 WHERE id = $1",
             params![id, short, means, new.active],
         )?;
-        replaced.finish(db)?;
+        replaced.finish(db, session, Did::new("short_name_change").numbered(&short))?;
         Ok(Json(json!({ "id": id })))
     })
     .await

@@ -12,6 +12,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::App;
+use crate::activity::{Did, Name, Unusual};
 use crate::auth::{Session, hash_password, password_job, password_matches};
 use crate::clock;
 use crate::connect;
@@ -110,7 +111,7 @@ pub async fn update_shop(
         return Err(ApiError::invalid("all_fields_required"));
     }
     let new = input.checked()?;
-    app.write_as(session, move |db, _| {
+    app.write_as(session, move |db, session| {
         // No voucher takes a number meanwhile.
         lock::change_links(db)?;
         let replaced = Replaced::lock(db, "shops", id, seen)?;
@@ -147,7 +148,8 @@ pub async fn update_shop(
                 new.sells_offline
             ],
         )?;
-        replaced.finish(db)?;
+        let did = Did::new("shop_change").at(id).numbered(&new.name);
+        replaced.finish(db, session, did)?;
         Ok(Json(json!({ "id": id })))
     })
     .await
@@ -160,7 +162,7 @@ pub async fn create_shop(
 ) -> ApiResult<Json<Value>> {
     session.require_owner()?;
     let new = input.checked()?;
-    app.write_as(session, move |db, _| {
+    app.write_as(session, move |db, session| {
         let id = db.insert(
             "INSERT INTO shops (code, name, history_days, default_price_level, scan_asks_qty,
                                     sell_without_stock, takes_all_payments, uses_customer_prices,
@@ -181,6 +183,11 @@ pub async fn create_shop(
                 new.sells_offline
             ],
         )?;
+        Did::new("shop")
+            .of(id)
+            .at(id)
+            .numbered(&new.name)
+            .save(db, session)?;
         Ok(Json(json!({ "id": id })))
     })
     .await
@@ -263,7 +270,7 @@ pub async fn create_staff(
     let username = required(&input.username, "username_required")?.to_lowercase();
     let password = input.password;
     let hash = password_job(&app, move || hash_password(&password)).await?;
-    app.write_as(session, move |db, _| {
+    app.write_as(session, move |db, session| {
         let id = db.insert(
             "INSERT INTO users (username, password_hash, role) VALUES ($1, $2, 'staff')
              RETURNING id",
@@ -276,6 +283,10 @@ pub async fn create_staff(
                 [&id, shop],
             )?;
         }
+        Did::new("account")
+            .of(id)
+            .numbered(&username)
+            .save(db, session)?;
         Ok(Json(json!({ "id": id })))
     })
     .await
@@ -297,9 +308,10 @@ pub async fn update_staff(
 ) -> ApiResult<Json<Value>> {
     session.require_owner()?;
     // A right that is missing here must not quietly fall back to its default.
-    require_all(&body, &rights::names().collect::<Vec<_>>())?;
-    let (input, rights): (StaffUpdate, _) = with_rights(body)?;
-    app.write_as(session, move |db, _| {
+    require_all(&body, &rights::required().collect::<Vec<_>>())?;
+    let named = Rights::named_in(&body);
+    let (input, asked): (StaffUpdate, _) = with_rights(body)?;
+    app.write_as(session, move |db, session| {
         let replaced = Replaced::lock(db, "users", input.user_id, seen)?;
         let shops: BTreeSet<i64> = input.shop_ids.iter().copied().collect();
         // The shops are not on this row, so a change of them has to say so.
@@ -317,6 +329,10 @@ pub async fn update_staff(
         if changed == 0 {
             return Err(ApiError::not_found());
         }
+        let sql = format!("SELECT {} FROM users WHERE id = $1", *rights::COLUMNS);
+        let before = db.query_one(&sql, [input.user_id], |row| Rights::from_row(row, 0))?;
+        let mut rights = asked.clone();
+        rights.keep_unnamed(&named, &before);
         save_rights(db, input.user_id, &rights)?;
         if !input.active {
             db.execute("DELETE FROM sessions WHERE user_id = $1", [input.user_id])?;
@@ -329,7 +345,8 @@ pub async fn update_staff(
                 [&input.user_id, shop],
             )?;
         }
-        replaced.finish(db)?;
+        let did = Did::new("account_change").called(Name::User(input.user_id));
+        replaced.finish(db, session, did)?;
         Ok(Json(json!({ "id": input.user_id })))
     })
     .await
@@ -406,8 +423,12 @@ pub async fn set_password(
         hash_password(&input.password)
     })
     .await?;
-    app.write_as(session, move |db, _| {
+    app.write_as(session, move |db, session| {
         store_password(db, user, &hash)?;
+        Did::new("password")
+            .of(user)
+            .called(Name::User(user))
+            .save(db, session)?;
         Ok(Json(json!({ "user_id": user })))
     })
     .await
@@ -439,7 +460,12 @@ pub async fn reset_password(app: &App, username: &str, password: &str) -> ApiRes
                     |row| row.get(0),
                 )?
                 .ok_or_else(ApiError::not_found)?;
-            store_password(db, user, &hash)
+            store_password(db, user, &hash)?;
+            Did::new("password")
+                .of(user)
+                .called(Name::User(user))
+                .with("at_the_server", true)
+                .save_for(db, user, None)
         })
         .await
 }
@@ -690,6 +716,27 @@ fn write_adjustments(
             &ids
         ],
     )?;
+    let names: Vec<String> = db.query(
+        "SELECT CONCAT_WS(' ', p.code, p.name) FROM UNNEST($1::BIGINT[]) WITH ORDINALITY l(id, place)
+         JOIN products p ON p.id = l.id ORDER BY l.place",
+        params![products],
+        |row| row.get(0),
+    )?;
+    let goods = names.iter().zip(&changes);
+    let goods = goods.map(|(name, change)| json!({ "product": name, "qty_change": change }));
+    let mut did = Did::new("stock_correction");
+    if let [product] = products[..] {
+        did = did.of(product).called(Name::Product(product));
+    }
+    did.at(source.shop)
+        .with("reason", source.kind)
+        .with("goods", goods.collect::<Vec<_>>())
+        .with("note", note)
+        .unusual(
+            Unusual::StockReduced,
+            changes.iter().any(|change| *change < 0),
+        )
+        .save(db, session)?;
     Ok(ids)
 }
 

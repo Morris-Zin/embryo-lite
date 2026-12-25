@@ -14,6 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::App;
+use crate::activity::{Did, Name};
 use crate::auth::Session;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
@@ -191,6 +192,18 @@ fn decide(db: &Connection, session: &Session, id: i64, input: &Check) -> ApiResu
         "UPDATE sale_return_lines SET broken_left = broken_left - $2 WHERE id = $1",
         [id, qty],
     )?;
+    let product = db.query_one(
+        "SELECT product_id FROM sale_return_lines WHERE id = $1",
+        [id],
+        |row| row.get(0),
+    )?;
+    Did::new("broken")
+        .of(id)
+        .called(Name::Product(product))
+        .with("outcome", outcome)
+        .with("qty", qty)
+        .with("note", note)
+        .save(db, session)?;
     Ok(json!({ "id": id, "left_qty": left - qty }))
 }
 

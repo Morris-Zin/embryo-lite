@@ -6578,6 +6578,175 @@ async fn the_stock_ledger_goes_from_the_opening_to_the_closing_balance_and_says_
 }
 
 #[tokio::test]
+async fn the_owner_chooses_who_sees_the_stock_ledger_of_their_shop() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100 })).await;
+    let supplier = t.party("suppliers", "1").await;
+    let here = t.staff("a", &[t.retail], false).await;
+    let there = t.staff("b", &[t.wholesale], false).await;
+    t.opening(t.retail, pen, 50, 40).await;
+    t.opening(t.wholesale, pen, 9, 40).await;
+    let bought = json!({ "supplier_id": supplier, "remark": "Cheap at 35",
+        "lines": [{ "product_id": pen, "qty": 10, "unit_price_cents": 35 }] });
+    t.ok("POST", "/purchases", &here, bought).await;
+    let line = json!([{ "product_id": pen, "qty": 2 }]);
+    let sale = json!({ "lines": line, "paid_cents": 200, "remark": "Gift" });
+    t.ok("POST", "/sales", &here, sale).await;
+    let lost = json!({ "shop_id": t.retail, "product_id": pen, "reason": "count",
+        "qty_change": -1, "seen_qty": 58, "note": "Shelf had less" });
+    t.ok("POST", "/stock-adjustments", &t.owner, lost).await;
+
+    let path = format!("/products/{pen}/ledger");
+    let refused = t
+        .refused("GET", &path, &here, Value::Null, "forbidden")
+        .await;
+    assert_eq!(refused["right"], "can_see_ledger");
+
+    t.trust("a", t.retail, &["see_ledger"]).await;
+    let seen = t.ok("GET", &path, &here, Value::Null).await;
+    assert_eq!(seen["shop_id"], t.retail);
+    assert_eq!(seen["closing_qty"], 57);
+    let kinds = balances(&seen);
+    let kinds: Vec<_> = kinds.iter().map(|(kind, qty, _)| (&**kind, *qty)).collect();
+    let all = [
+        ("count", -1),
+        ("sale", -2),
+        ("purchase", 10),
+        ("opening", 50),
+    ];
+    assert_eq!(kinds, all);
+    // What the shop paid stays hidden, what it sold for and why it was corrected do not.
+    let moves = &seen["moves"];
+    assert_eq!(moves[0]["note"], "Shelf had less");
+    assert_eq!(moves[1]["note"], "Gift");
+    assert_eq!(moves[1]["goods"][0]["unit_price_cents"], 100);
+    for field in ["party", "note"] {
+        assert_eq!(moves[2][field], Value::Null);
+    }
+    for line in moves.as_array().unwrap() {
+        assert_eq!(line["cost_cents"], Value::Null);
+    }
+    for line in [2, 3] {
+        let goods = &moves[line]["goods"][0];
+        assert_eq!(goods["unit_price_cents"], Value::Null);
+        assert_eq!(goods["amount_cents"], Value::Null);
+    }
+    assert_eq!(moves[2]["goods"][0]["qty"], 10);
+    let far = format!("{path}?shop_id={}", t.wholesale);
+    t.refused("GET", &far, &here, Value::Null, "forbidden")
+        .await;
+    t.refused("GET", &path, &there, Value::Null, "forbidden")
+        .await;
+
+    t.trust("a", t.retail, &["see_ledger", "see_costs"]).await;
+    let seen = t.ok("GET", &path, &here, Value::Null).await;
+    assert_eq!(seen["moves"][2]["goods"][0]["unit_price_cents"], 35);
+    assert_eq!(seen["moves"][2]["party"], "Someone");
+
+    // An app that does not know this right yet leaves it as it is. All others must be named.
+    let id = t.number("SELECT id FROM users WHERE username = 'a'");
+    let person = async || {
+        let staff = t.ok("GET", "/staff", &t.owner, Value::Null).await;
+        let mut staff = staff.as_array().unwrap().clone();
+        staff.retain(|person| person["id"] == id);
+        staff.remove(0)
+    };
+    for given in [true, false] {
+        let mut body = person().await;
+        let fields = body.as_object_mut().unwrap();
+        fields.remove("username");
+        fields.remove("id");
+        fields.insert("user_id".into(), json!(id));
+        fields.insert("can_see_ledger".into(), json!(given));
+        t.ok("PUT", "/staff", &t.owner, body.clone()).await;
+        let fields = body.as_object_mut().unwrap();
+        fields.remove("can_see_ledger");
+        fields.insert("version".into(), person().await["version"].clone());
+        fields.insert("can_sell".into(), json!(!given));
+        t.ok("PUT", "/staff", &t.owner, body).await;
+        let person = person().await;
+        assert_eq!(person["can_see_ledger"], given);
+        assert_eq!(person["can_sell"], !given);
+    }
+}
+
+#[tokio::test]
+async fn the_stock_ledger_does_not_tell_staff_who_settled_a_difference_or_why() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100 })).await;
+    t.opening(t.wholesale, pen, 9, 40).await;
+    let sender = t.staff("b", &[t.wholesale], false).await;
+    let receiver = t.staff("a", &[t.retail], false).await;
+    t.trust("b", t.wholesale, &["transfer", "see_ledger"]).await;
+    t.trust(
+        "a",
+        t.retail,
+        &[
+            "transfer",
+            "see_ledger",
+            "check_broken",
+            "sell",
+            "take_returns",
+        ],
+    )
+    .await;
+    let line = |qty: i64| json!([{ "product_id": pen, "qty": qty }]);
+    let send = json!({ "to_shop_id": t.retail, "lines": line(9) });
+    let sent = t.ok("POST", "/transfers", &sender, send).await["id"].clone();
+    let count = format!("/transfers/{sent}/count");
+    t.ok("POST", &count, &receiver, json!({ "lines": line(5) }))
+        .await;
+    let settle = format!("/transfers/{sent}/settle");
+    let path = format!("/products/{pen}/ledger");
+    let settled = [
+        ("lost_by_sender", t.wholesale, &sender, 2),
+        ("lost_by_receiver", t.retail, &receiver, 1),
+        ("found", t.retail, &receiver, 1),
+    ];
+    for (outcome, shop, staff, qty) in settled {
+        if outcome == "found" {
+            t.ok("POST", &count, &receiver, json!({ "lines": line(7) }))
+                .await;
+        }
+        let decided = json!({ "product_id": pen, "qty": qty, "outcome": outcome });
+        let body = json!({ "reason": "I think B took them", "lines": [decided] });
+        t.ok("POST", &settle, &t.owner, body).await;
+        // They see what was decided, as on the transfer itself, and the owner sees everything.
+        let whole = format!("{path}?shop_id={shop}");
+        let told = t.ok("GET", &whole, &t.owner, Value::Null).await;
+        let seen = t.ok("GET", &path, staff, Value::Null).await;
+        let of = |ledger: &Value| {
+            let mut moves = ledger["moves"].as_array().unwrap().iter();
+            moves.find(|line| line["cause"] == outcome).unwrap().clone()
+        };
+        let (told, seen) = (of(&told), of(&seen));
+        assert_eq!(told["note"], "I think B took them");
+        assert_eq!(told["username"], "owner");
+        assert_eq!(seen["note"], Value::Null, "{outcome}");
+        assert_eq!(seen["username"], Value::Null, "{outcome}");
+        assert_eq!(
+            (&seen["qty"], &seen["number"]),
+            (&told["qty"], &told["number"])
+        );
+    }
+
+    // Who decided about broken goods is for the owner too.
+    let sale = json!({ "lines": line(2), "paid_cents": 200 });
+    let sold = t.ok("POST", "/sales", &receiver, sale).await["id"].clone();
+    let back = json!({ "sale_id": sold,
+        "lines": [{ "sale_line_id": 1, "qty": 1, "broken": true }] });
+    t.ok("POST", "/returns", &receiver, back).await;
+    let waiting = t.ok("GET", "/broken", &t.owner, Value::Null).await[0]["id"].clone();
+    let good = json!({ "qty": 1, "outcome": "good", "note": "Not even opened" });
+    t.ok("POST", &format!("/broken/{waiting}/check"), &receiver, good)
+        .await;
+    let seen = t.ok("GET", &path, &receiver, Value::Null).await;
+    assert_eq!(seen["moves"][0]["cause"], "not_broken");
+    assert_eq!(seen["moves"][0]["username"], Value::Null);
+    assert_eq!(seen["moves"][0]["note"], Value::Null);
+}
+
+#[tokio::test]
 async fn the_stock_ledger_goes_on_over_pages_and_puts_a_late_sale_where_it_was_made() {
     let t = Shops::open().await;
     let pen = t.product("PEN", json!({ "1": 100 })).await;

@@ -1255,6 +1255,12 @@ impl Copy {
         let address = self.address.clone();
         apart(move || content(&mut super::connect(&address)))
     }
+
+    pub fn query<T: Send>(&self, sql: &str, read: impl Fn(&postgres::Row) -> T + Send) -> Vec<T> {
+        let rows = |mut client: Client| client.query(sql, &[]).unwrap().iter().map(read).collect();
+        let address = self.address.clone();
+        apart(move || rows(super::connect(&address)))
+    }
 }
 
 /// Copies that are being dropped.

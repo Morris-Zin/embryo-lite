@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::App;
+use crate::activity::{Did, Name, Unusual};
 use crate::auth::Session;
 use crate::clock;
 use crate::costs;
@@ -61,6 +62,14 @@ impl Kind {
             Self::CashMove => "cash_moves",
             Self::PurchaseReturn => "purchase_returns",
             Self::SupplierRefund => "supplier_refunds",
+        }
+    }
+
+    fn amount(self) -> &'static str {
+        match self {
+            Self::Purchase => "goods_cents",
+            Self::PurchaseReturn => "total_cents",
+            _ => "amount_cents",
         }
     }
 
@@ -299,6 +308,28 @@ async fn void(
         if let Some((supplier, shop)) = between {
             suppliers::settle(db, supplier, shop, None)?;
         }
+        let sql = format!(
+            "SELECT v.shop_id, v.{}, v.business_date, u.username
+             FROM {} v JOIN users u ON u.id = v.user_id WHERE v.id = $1",
+            kind.amount(),
+            kind.table()
+        );
+        let (shop, amount, date, entered_by): (i64, i64, String, String) =
+            db.query_one(&sql, [id], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?;
+        Did::new("void")
+            .of(id)
+            .at(shop)
+            .called(Name::Number(kind.table(), id))
+            .about(between.map(|(supplier, _)| Name::Supplier(supplier)))
+            .worth(amount)
+            .with("of", kind.name())
+            .with("date", date)
+            .with("entered_by", entered_by)
+            .with("reason", reason.as_str())
+            .unusual(Unusual::Undone, true)
+            .save(db, session)?;
         Ok(json!({ "id": id, "voided": true }))
     })
     .await

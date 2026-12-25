@@ -92,6 +92,18 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `already_sold` | The order became another sale meanwhile | `sale_id`, the newest one, and `seen_sales` |
 | `sale_of_another_order` | A sale is only for one order | `order_id` |
 
+## Asking several questions in one trip
+
+`POST /together` with `{"paths": ["/me", "/transfers?open=true&shop_id=2"]}` takes up to 100 `GET` questions and answers `{"answers": [{"status": 200, "body": ...}, ...]}` in the same order. Each one is answered as if it had been asked alone, with the same rights, limits and errors. So one can be 403 while the others are 200, and after a sign-out in the middle the rest are 401. They are read one after another, not at the same moment.
+
+An answer can be `null`. Then nothing is known about that question, and it has to be asked alone. That happens
+
+- to routes that cannot be asked here: photos, `/health`, `/agents`, the sign-in pages of assistants, `/together` itself, and addresses that do not exist,
+- when the questions before it took 4 seconds together, or it was not answered by then,
+- when the answers before it came to 512 kB.
+
+It changes nothing, so it can be sent again. A server from before this route answers 404: ask one at a time there. Assistants cannot use it.
+
 ## Posting vouchers safely
 
 Routes marked **key** need an `Idempotency-Key` header of 8 to 100 characters.
@@ -336,7 +348,7 @@ Sending the same photo again gives the same `id`, so it needs no `Idempotency-Ke
 | `GET /products/{id}/recent-purchases` | Needs `can_purchase`. The latest lines of this code, up to 30, from the purchases in this shop that the person also finds in `GET /purchases`. A purchase with a paid and a free line comes twice: `purchase_id`, `number`, `date`, `supplier`, `qty` of `unit`, `stock_qty` of `sale_unit`, `unit_price_cents`, `foc`, and `landed_unit_cost_cents` for one `sale_unit` with transport. With `all_shops=true`, only for the owner, from every shop, and each line names its `shop` |
 | `POST /products` | `code`, `barcode`, `name`, `brand`, `group`, `subgroup`, `sale_unit`, `purchase_unit`, `units_per_purchase_unit`, `photo_url`, `prices`, `active` |
 | `PUT /products/{id}` | The same fields and `version`, all given. `null` empties one. Only `prices` can be left out. Needs `can_change_prices` |
-| `GET /products/{id}/ledger?from=&to=&shop_id=&before_id=` | Owner. The stock ledger: opening balance, everything that came and went with its price, closing balance. See [below](#the-stock-ledger) |
+| `GET /products/{id}/ledger?from=&to=&shop_id=&before_id=` | Needs `can_see_ledger`. The stock ledger: opening balance, everything that came and went with its price, closing balance. See [below](#the-stock-ledger) |
 | `PUT /products/{id}/prices` | `{"1": 50000, "4": null}`. Only the levels given change. `null` or `0` removes one. Needs `can_change_prices` |
 | `GET /products/{id}/prices` | Owner. Who changed which price, and when |
 | `GET /products/{id}/stock` | Quantity in the caller's shop, and with `can_see_other_shops_stock` in every shop. `unit_cost_cents` needs `can_see_costs`. `on_the_way_qty` is on its way to that shop |
@@ -390,7 +402,7 @@ Do not sell a result with `"active": false`: it is off sale. Do not pick a resul
 
 ### The stock ledger
 
-`GET /products/{id}/ledger` tells the owner what happened to the stock of one product from the day `from` to the day `to`, both included. Without them it is this month so far. Without `shop_id` it is all shops together, wherever the owner signed in.
+`GET /products/{id}/ledger` tells what happened to the stock of one product from the day `from` to the day `to`, both included. Without them it is this month so far. Without `shop_id` the owner gets all shops together, wherever they signed in. Others need `can_see_ledger` and get only the shop they signed in to, with what everybody did there on any day. Without `can_see_costs`, what the shop paid is `null`: `cost_cents`, the prices of purchases, returns to suppliers and corrections, and the `party` and `note` of purchases and returns to suppliers. Who sent, counted or settled a transfer, or decided about broken goods, and why, only the owner sees here: for others `username` and `note` of these lines are `null`.
 
 - `opening_qty` is what was there before the first day, and `closing_qty` what was left after the last.
 - `totals` has `in_qty` and `out_qty` for every kind of movement in those days, such as `"sale": {"in_qty": 0, "out_qty": 120}`. Kinds that did not happen are left out. The opening balance and all of them make the closing balance. `sold_cents` is what the sales came to after discounts, before anything was brought back.
@@ -604,6 +616,34 @@ The owner can also settle missing goods before anyone has counted. Lists show a 
 | `also_sent` | Extra | Leaves the sender's stock and joins the receiver's. `sent_qty` grows |
 | `found` | Extra | For goods settled as lost that turned up. They join the receiver's stock as a stock count change |
 | `miscounted` | Extra | No stock changes |
+
+## Who did what and when
+
+Every request that changes something for the shops leaves one line, saved together with the change. A request that is sent again, or that asks for what is so already, leaves none. An assistant that renews its access leaves none either, nor does what is done on the server's command line, except a new password. Only the owner reads them.
+
+| Route | Notes |
+|---|---|
+| `GET /activity?user_id=&shop_id=&from=&to=&kind=&unusual=&before_id=` | The newest 100 lines. Without dates, those of today. A question covers at most 366 days. For the next page, send the last one's `id` as `before_id` |
+| `GET /activity/accounts?from=&to=&shop_id=` | Every account, owners first, with `id`, `username`, `owner`, `active`, how many `lines` it left in those days, how many of them are `unusual`, `first_at` and `last_at` |
+
+A line has
+
+- `id`, `at` in seconds since 1970, `user_id`, `username`, `owner`, `shop_id` and `shop`. It is the shop of the voucher, order, stock or person it is about, wherever the owner signed in. For what belongs to no shop, such as a price, it is where they signed in, and empty if they chose none.
+- `kind`, such as `sale`, `purchase`, `stock_correction`, `transfer`, `price_change` or `sign_in`. [activity.rs](../src/activity.rs) has all of them. `kind=sale,return` asks for more than one.
+- `ref_id`, the `id` of what was made or changed, where there is one. `label` is its number or name, and `about` who or what else it concerns, such as the customer, supplier or other shop. Both are as they were then.
+- `amount_cents`, if money is involved.
+- `detail`, with more about it, such as `reason`, `note`, `lines`, or `prices` with the old and new ones (the same twice if a packing code only lost its own price and now follows the piece). An edit has `changes`: each field with what it was and what it is, or `null` if it is only a reference to something else. For a `void`, `of` says what was undone and `entered_by` whose it was. A sale that was made without the server has `sold_at`, because `at` is when it arrived.
+- `unusual`, why the owner should look at it, or `null`. `unusual=true` asks for all of these, and a word from this table for one sort.
+
+| `unusual` | |
+|---|---|
+| `undone` | A voucher was voided, or a purchase replaced by a corrected one |
+| `big_discount` | The customer pays at least 10% less than the goods cost at the price number of the sale. Discounts on a line or the voucher, free goods and a lower typed price all count |
+| `stock_reduced` | Stock was made smaller by hand, or goods lost in a transfer were written off |
+| `price_changed` | The price list changed |
+| `below_zero` | A sale took the stock of something below zero. Later sales of it do not count until there is stock again |
+
+A live list asks for the newest page again every few seconds and shows the lines whose `id` it does not have. Asking only for what is newer would miss a line: one that takes longer to save can appear below a newer one.
 
 ## Expenses and reports
 
@@ -882,7 +922,7 @@ These are for the owner, except `GET /shops`.
 |---|---|
 | `GET /shops`, `POST /shops`, `PUT /shops/{id}` | `code`, `name`, `history_days`, `default_price_level`, `scan_asks_qty`, `sell_without_stock`, `takes_all_payments`, `uses_customer_prices`, `cash_difference_cents`, `opening_cash_cents`, `sells_offline`. Only the owner gets the two amounts |
 | `GET /staff`, `POST /staff` | `username`, `password`, `shop_ids`, and the rights below |
-| `PUT /staff` | `user_id`, `shop_ids`, `active`, `version`, and all the rights |
+| `PUT /staff` | `user_id`, `shop_ids`, `active`, `version`, and all the rights. `can_see_ledger` stays as it is when it is left out |
 
 `scan_asks_qty` tells the till what a scan does: `true` asks for the quantity, `false` adds one at once. New shops start with `true`, and so does `sell_without_stock`. `takes_all_payments` and `uses_customer_prices` start with `false`. `PUT` needs `version` and every field up to `uses_customer_prices`. The two amounts are explained in [Counting the drawer](#counting-the-drawer) and start with `0`. `sells_offline` starts with `false`, see [Selling while the server cannot be reached](#selling-while-the-server-cannot-be-reached). Left out of a `PUT`, these three stay as they are.
 
@@ -906,6 +946,7 @@ These are for the owner, except `GET /shops`.
 | `can_see_all_vouchers` | Off | Vouchers made by others in the shop. Purchases and returns to suppliers also need `can_see_costs` |
 | `can_see_costs` | Off | What goods cost |
 | `can_see_other_shops_stock` | On | Stock in every shop |
+| `can_see_ledger` | Off | The stock ledger of every product in their shop, with what others sold and at which price |
 | `can_see_totals` | Off | Today's report of their shop |
 | `can_see_profit` | Off | The profit and debts reports of their shop |
 | `can_check_broken` | Off | Seeing the broken goods of every shop and deciding about them |
