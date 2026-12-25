@@ -261,6 +261,7 @@ fn add_stock(db: &Connection, owner: &Session, shop: i64, row: &StockRow) -> Res
             kind: "opening",
             ref_id: None,
             line: None,
+            adjustment: None,
         };
         stock.put(source, product, qty, money::times(unit, qty)?)?;
         stock.save()

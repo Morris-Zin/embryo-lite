@@ -844,6 +844,13 @@ fn routes(world: &World) -> Vec<Line> {
         ),
         (
             "GET",
+            "/products/{id}/ledger",
+            Owner,
+            "/products/1/ledger",
+            null.clone(),
+        ),
+        (
+            "GET",
             "/products/{id}/recent-purchases",
             Staff(&["can_purchase"]),
             "/products/1/recent-purchases",
