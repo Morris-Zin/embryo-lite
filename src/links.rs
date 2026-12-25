@@ -209,14 +209,17 @@ fn remove(db: &Connection, id: i64) -> ApiResult<()> {
     Ok(())
 }
 
-/// Adds `base`, with its stock in the caller's shop, and `packs` to each product. Returns who
-/// holds the stock of each.
-pub fn show(
-    db: &Connection,
+/// The links of some products and their stock in one shop, on their way from the database.
+pub struct Linked<'a> {
     shop: Option<i64>,
-    ids: &[i64],
-    products: &mut [Value],
-) -> ApiResult<HashMap<i64, Holder>> {
+    own: Asked<'a, (i64, i64)>,
+    packs: Asked<'a, (i64, Value)>,
+    codes: Asked<'a, (i64, Code)>,
+    held: Asked<'a, (i64, i64)>,
+}
+
+/// Asks for what `show` needs.
+pub fn ask<'a>(db: &'a Connection, shop: Option<i64>, ids: &[i64]) -> ApiResult<Linked<'a>> {
     let own = db.ask(
         "SELECT product_id, level FROM prices WHERE product_id = ANY($1) ORDER BY level",
         params![ids],
@@ -228,8 +231,38 @@ pub fn show(
         params![ids],
         |row| Ok((row.get::<i64>(5)?, linked(row, row.get(4)?)?)),
     )?;
-    let holders: HashMap<i64, Holder> = codes(db, ids)?
-        .into_iter()
+    let codes = ask_codes(db, ids)?;
+    let held = db.ask(
+        "SELECT p.id, k.qty FROM products p
+         JOIN stock k ON k.product_id = COALESCE(p.base_product_id, p.id) AND k.shop_id = $2
+         WHERE p.id = ANY($1)",
+        params![ids, shop],
+        |row| Ok((row.get::<i64>(0)?, row.get::<i64>(1)?)),
+    )?;
+    Ok(Linked {
+        shop,
+        own,
+        packs,
+        codes,
+        held,
+    })
+}
+
+/// Adds `base`, with its stock in the caller's shop, and `packs` to each product. Returns who
+/// holds the stock of each.
+pub fn show(
+    db: &Connection,
+    asked: Linked,
+    products: &mut [Value],
+) -> ApiResult<HashMap<i64, Holder>> {
+    let Linked {
+        shop,
+        own,
+        packs,
+        codes,
+        held,
+    } = asked;
+    let holders: HashMap<i64, Holder> = (codes.all()?.into_iter())
         .map(|(id, code)| (id, code.holder))
         .collect();
     let mut own_prices: HashMap<i64, Vec<i64>> = HashMap::new();
@@ -241,12 +274,6 @@ pub fn show(
         packs_of.entry(base).or_default().push(pack);
     }
 
-    let held_by: Vec<i64> = holders.values().map(|holder| holder.id).collect();
-    let held = db.ask(
-        "SELECT product_id, qty FROM stock WHERE product_id = ANY($1) AND shop_id = $2",
-        params![held_by, shop],
-        |row| Ok((row.get::<i64>(0)?, row.get::<i64>(1)?)),
-    )?;
     let bases: Vec<i64> = holders
         .iter()
         .filter(|(id, holder)| holder.id != **id)
@@ -270,7 +297,7 @@ pub fn show(
         let holder = *holders
             .get(&id)
             .ok_or_else(|| ApiError::unknown_product(id))?;
-        let held = shop.map(|_| held.get(&holder.id).copied().unwrap_or(0));
+        let held = shop.map(|_| held.get(&id).copied().unwrap_or(0));
         // Only full packs. The loose pieces are sold under their own code.
         product["stock_here"] = json!(held.map(|pieces| pieces.div_euclid(holder.units)));
         product["base"] = Value::Null;

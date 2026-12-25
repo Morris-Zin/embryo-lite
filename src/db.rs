@@ -669,6 +669,14 @@ impl Connection {
         })
     }
 
+    /// Lets PostgreSQL plan each statement once instead of for every use, until this
+    /// transaction ends. For work that happens all the time and finds a few rows by their
+    /// numbers, where planning takes longer than looking. A search with optional conditions, or
+    /// one through a long history, needs a plan of its own.
+    pub fn keep_plans(&self) {
+        self.batch_later("SET LOCAL plan_cache_mode = force_generic_plan");
+    }
+
     /// Runs several statements without values.
     pub fn batch(&self, sql: &str) -> Result<()> {
         self.wait(self.client.batch_execute(sql))

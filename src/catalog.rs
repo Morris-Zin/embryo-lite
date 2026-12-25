@@ -46,8 +46,10 @@ impl Reader<'_> {
         let names = match &self.names {
             Some(names) => names,
             None => {
-                self.short_names = short_names::all(db)?;
-                self.names.insert(self.catalog.names(db)?)
+                let short_names = short_names::ask(db)?;
+                let names = self.catalog.names(db)?;
+                self.short_names = short_names.all()?;
+                self.names.insert(names)
             }
         };
         Ok(names.find(typed, &self.short_names, self.with_inactive, limit))
