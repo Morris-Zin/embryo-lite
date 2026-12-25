@@ -297,8 +297,13 @@ async fn its_key_opens_nothing_else() {
         ("GET", "/reports/today"),
         ("POST", "/sales"),
         ("POST", "/agents"),
+        ("POST", "/together"),
     ] {
-        let (status, _) = trial.app(place, method, path, json!({})).await;
+        let body = match path {
+            "/together" => json!({ "paths": ["/me", "/reports/today"] }),
+            _ => json!({}),
+        };
+        let (status, _) = trial.app(place, method, path, body).await;
         assert_eq!(status, 401, "{method} {path}");
     }
     // Nor does a person's own sign-in work as an assistant.
