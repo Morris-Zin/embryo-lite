@@ -32,12 +32,19 @@ pub fn look(db: &Database, method: &str, path: &str, body: &mut Value) {
             }
         }
         ("POST", ["stock-adjustments"]) => {
-            let (shop, product) = (of(body, "shop_id"), of(body, "product_id"));
-            let held = number(format!(
-                "SELECT s.qty FROM stock s JOIN products p ON s.product_id = COALESCE(p.base_product_id, p.id)
-                 WHERE p.id = {product} AND s.shop_id = {shop}"
-            ));
-            add(body, "seen_qty", held);
+            let shop = of(body, "shop_id");
+            let look = |line: &mut Value| {
+                let product = of(line, "product_id");
+                let held = number(format!(
+                    "SELECT s.qty FROM stock s JOIN products p ON s.product_id = COALESCE(p.base_product_id, p.id)
+                     WHERE p.id = {product} AND s.shop_id = {shop}"
+                ));
+                add(line, "seen_qty", held);
+            };
+            match body.get_mut("lines").and_then(Value::as_array_mut) {
+                Some(lines) => lines.iter_mut().for_each(look),
+                None => look(body),
+            }
         }
         ("POST", ["sales", id, "receipts"] | ["old-debts", id, "correct"]) => {
             let sql = "SELECT total_cents - paid_cents - credited_cents FROM sales WHERE id =";
