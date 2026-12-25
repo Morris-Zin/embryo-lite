@@ -114,6 +114,8 @@ Routes marked **key** need an `Idempotency-Key` header of 8 to 100 characters.
 
 A refused request does not use up its key. A key that was used for different content, or in another shop, is refused with `idempotency_key_reused`. Staff who changed shops before a reply came must sign in to the first shop again to resend.
 
+`POST /sales?show=true` and `POST /purchases?show=true` add `voucher` to the answer: the saved voucher as `GET /sales/{id}` or `GET /purchases/{id}` gives it, read after it was saved. With a key that was sent before, it shows the voucher as it is now. It is left out when this person may not see the voucher or it cannot be read at once, and by older servers. Then ask for it.
+
 Routes without **key** can be sent again too. They change nothing the second time, and some then answer 409, such as `already_answered`, `already_undone` or `not_open`. After a lost reply that means it worked.
 
 ## Saying what the person saw
