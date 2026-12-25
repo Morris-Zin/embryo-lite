@@ -11,6 +11,7 @@ const USAGE: &str = "usage:
   embryo-lite reset-password <username>
   embryo-lite import products|customers|suppliers <file.csv>
   embryo-lite import stock <shop code> <file.csv>
+  embryo-lite import debts <shop code> <file.csv>
   embryo-lite check
   embryo-lite save-photos <folder>
   embryo-lite restore-photos <folder>
