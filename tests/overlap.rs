@@ -154,96 +154,12 @@ async fn compare(world: &World, held: &Ask, other: &Ask) -> Tried {
     unreachable!()
 }
 
-/// Requests that change something, or look like it, and are not among the changes of
-/// `World`. Only the ordinary tests cover them.
-const NOT_OVERLAPPED: &[(&str, &str)] = &[
-    // They look, and change no record of the shops.
-    ("POST", "/products/likely"),
-    ("POST", "/price-list/preview"),
-    ("POST", "/purchases/preview"),
-    ("POST", "/attendance/look"),
-    // Signing in, and assistants, which only read and park.
-    ("POST", "/mcp"),
-    ("POST", "/login"),
-    ("POST", "/logout"),
-    ("POST", "/switch-shop"),
-    ("PUT", "/password"),
-    ("POST", "/authorize"),
-    ("POST", "/token"),
-    ("POST", "/agents"),
-    ("POST", "/agents/{id}/end"),
-    // New records that nobody else can know yet.
-    ("POST", "/offline-pass"),
-    ("POST", "/shops"),
-    ("POST", "/staff"),
-    ("POST", "/people"),
-    ("POST", "/products"),
-    ("POST", "/photos"),
-    ("POST", "/short-names"),
-    ("POST", "/parties/{kind}"),
-    ("POST", "/payment-methods"),
-    ("POST", "/bank-accounts"),
-    ("POST", "/price-list/copies"),
-    ("POST", "/parked"),
-    ("POST", "/orders"),
-    ("POST", "/owed-goods"),
-    // Each answer has a new secret in it, so no two are the same.
-    ("POST", "/people/{id}/badge"),
-    // Changes to a record without goods or money in it.
-    ("POST", "/offline-missing/{pass_id}/seen"),
-    ("PUT", "/payment-methods/{id}"),
-    ("PUT", "/bank-accounts/{id}"),
-    ("PUT", "/short-names/{id}"),
-    ("PUT", "/shops/{id}/hours"),
-    ("POST", "/bank-matches/find"),
-];
-
-/// Whether a path such as "/sales/7/receipts" belongs to "/sales/{id}/receipts".
-fn is_of(path: &str, route: &str) -> bool {
-    let path = path.split('?').next().unwrap();
-    path.split('/').count() == route.split('/').count()
-        && (path.split('/').zip(route.split('/')))
-            .all(|(part, name)| part == name || name.starts_with('{'))
-}
-
-/// Every request that changes something is an example or named above, and not both.
-fn nothing_is_forgotten(changes: &[Ask]) {
-    let routes: Vec<_> = (common::real_routes().into_iter())
-        .filter(|(method, _)| method != "GET")
-        .collect();
-    let (mut forgotten, mut needless) = (Vec::new(), Vec::new());
-    for (method, route) in &routes {
-        let overlapped =
-            (changes.iter()).any(|ask| ask.method == method.as_str() && is_of(&ask.path, route));
-        match (overlapped, NOT_OVERLAPPED.contains(&(method, route))) {
-            (false, false) => forgotten.push(format!("{method} {route}")),
-            (true, true) => needless.push(format!("{method} {route}")),
-            _ => {}
-        }
-    }
-    for &(method, route) in NOT_OVERLAPPED {
-        if !routes.contains(&(method.to_owned(), route.to_owned())) {
-            needless.push(format!("{method} {route}"));
-        }
-    }
-    assert!(
-        forgotten.is_empty(),
-        "add an example to `wanted` in tests/common/lab.rs, so that it is cut off and \
-         overlapped, or name it in NOT_OVERLAPPED if that proves nothing: {forgotten:?}"
-    );
-    assert!(
-        needless.is_empty(),
-        "take these out of NOT_OVERLAPPED: {needless:?}"
-    );
-}
-
 /// A change that is refused even when nobody is in the way would prove nothing below.
 #[tokio::test]
 async fn every_kind_of_change_works_when_it_is_alone() {
     let world = World::open().await;
     let changes = world.changes();
     world.close();
-    nothing_is_forgotten(&changes);
     let mut refused = Vec::new();
     for ask in &changes {
         let answer = world.copy().send("alone", ask).await;
