@@ -29,6 +29,8 @@ The server listens on `127.0.0.1:8088`. Change that with `EMBRYO_BIND`. `EMBRYO_
 | `import stock <shop code> <file.csv>` | Adds opening stock for one shop |
 | `import debts <shop code> <file.csv>` | Adds what customers already owed one shop, a row for each unpaid voucher |
 | `check` | Recalculates every total from the vouchers and reports differences |
+| `save-photos <folder>` | Writes the photos that the folder does not have yet, for a backup |
+| `restore-photos <folder>` | Puts photos that the database lost back from that folder, and names those that are missing or damaged there |
 
 CSV columns are listed in [the API guide](docs/api.md#csv-files).
 

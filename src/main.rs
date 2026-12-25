@@ -162,3 +162,24 @@ async fn stop_signal() {
     }
     let _ = tokio::signal::ctrl_c().await;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::USAGE;
+
+    #[test]
+    fn the_readme_lists_every_command() {
+        // A bar would end the cell of the table there.
+        let readme = include_str!("../README.md").replace("\\|", "|");
+        let commands = USAGE
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("embryo-lite "));
+        let missing: Vec<_> = commands
+            .filter(|command| !readme.contains(&format!("| `{command}` |")))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "add these to the table of commands in README.md, written as in USAGE: {missing:?}"
+        );
+    }
+}
