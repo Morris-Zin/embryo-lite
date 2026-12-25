@@ -76,6 +76,17 @@ These ran just before payment methods were added, on the same size of database, 
 - **6,000 connections that send nothing or stop halfway.** Tills were still served, with waits of up to 4 s.
 - **A disk that needs 5 ms more for each write.** 421 sales a second from 16 tills.
 
+## A restart
+
+A computer or phone in a shop then asks for what changed. Measured with 20,000 products in six shops, 200 changed quantities and 20 changed prices, over a line that is slow on purpose:
+
+| Line | Fetching everything | After `systemctl restart` |
+|---|---|---|
+| 400 ms there and back, 0.4 Mbit/s | 62 s, 40 requests, 2.2 MB | 1.4 s, one request, 4 KB |
+| 150 ms there and back, 1.6 Mbit/s | 19 s | 0.8 s |
+
+The first column still counts for a new computer, and for all of them after a crash or when another server took over.
+
 ## Slow jobs
 
 `check` took 64 seconds. Selling continues while it runs.
@@ -93,4 +104,4 @@ Undoing a purchase from the start of the three years, of a product with 403,529 
 - A sale takes five trips to the database, with finding out who asks. What needs no answer is sent along with the next question (`later` and `ask` in `src/db.rs`).
 - No product stays locked while the disk writes. A voucher is saved first and confirmed only once it is on the disk. Whoever could have seen it earlier waits for the same moment (`src/unflushed.rs`), so nothing shown can disappear in a power cut.
 - PostgreSQL guesses how many rows a step finds, and a wrong guess can turn milliseconds into seconds. It happened right after many rows were added (`look_again` in `src/bank.rs`) and with two conditions that nearly always agree (`recent_of_product` in `src/sales.rs`). Try new queries on a product with tens of thousands of sales, and once before `ANALYZE`.
-- Reports, scans and vouchers have their own connections, so a slow report never makes a till wait for one.
+- Reports, scans, vouchers and lists that take long have their own connections (`Db` in `src/db.rs`), so neither a report nor four people who write orders make a till wait for one. What reads a long history or many goods belongs to `list`, not `read`.

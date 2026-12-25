@@ -114,6 +114,8 @@ Routes marked **key** need an `Idempotency-Key` header of 8 to 100 characters.
 
 A refused request does not use up its key. A key that was used for different content, or in another shop, is refused with `idempotency_key_reused`. Staff who changed shops before a reply came must sign in to the first shop again to resend.
 
+`POST /sales?show=true` and `POST /purchases?show=true` add `voucher` to the answer: the saved voucher as `GET /sales/{id}` or `GET /purchases/{id}` gives it, read after it was saved. With a key that was sent before, it shows the voucher as it is now. It is left out when this person may not see the voucher or it cannot be read at once, and by older servers. Then ask for it.
+
 Routes without **key** can be sent again too. They change nothing the second time, and some then answer 409, such as `already_answered`, `already_undone` or `not_open`. After a lost reply that means it worked.
 
 ## Saying what the person saw
@@ -454,7 +456,7 @@ The preview has `seen`, the first 500 products as `lines` with their `prices` (`
 
 `GET /copy` gives every product with its prices, and the stock, in pages of at most a few hundred kilobytes. Send `after` from the last reply to get only what changed since. While `more` is true, ask again at once. After that, every 15 seconds is plenty: the server looks for changes at most every 5 seconds.
 
-- `anew` true means: throw the old copy away, this is the start of a new one. That happens after a restart of the server, or when the person may see other shops than before.
+- `anew` true means: throw the old copy away, this is the start of a new one. That happens when the person may see other shops than before, after another server took over or this one crashed, and after a restart that could not keep what the server held.
 - `products` have the fields of `GET /products` without the stock and without empty fields, and `search_text`, which holds the name, code and brand in the spelling that searches use.
 - `short_names` has pairs of a word and what it stands for. It comes with a new copy and whenever one has changed, and then holds all of them.
 - `stock` has rows of product, shop, quantity and quantity on its way, in the units the stock is held in. A product or shop that is missing has none.

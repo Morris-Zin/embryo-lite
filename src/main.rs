@@ -2,7 +2,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::{env, io};
 
-use embryo_lite::{App, admin, ops, photo_copies, router, serve, standby};
+use embryo_lite::{App, THREADS, admin, ops, photo_copies, router, serve, standby};
 
 const DATABASE: &str = "postgresql://embryo@localhost/embryo";
 const USAGE: &str = "usage:
@@ -22,7 +22,7 @@ EMBRYO_URL is where the internet finds this server, for AI assistants that sign 
 fn main() -> ExitCode {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .max_blocking_threads(20)
+        .max_blocking_threads(THREADS)
         .enable_all()
         .build();
     let result = match runtime {
@@ -122,6 +122,12 @@ async fn start(database: &str) -> Result<(), String> {
     if let Ok(url) = env::var("EMBRYO_URL") {
         app = app.found_at(&url);
     }
+    // systemd names the folder of the service.
+    if let Some(folders) = env::var_os("STATE_DIRECTORY")
+        && let Some(folder) = env::split_paths(&folders).next()
+    {
+        app = app.kept_in(&folder);
+    }
     let address = env::var("EMBRYO_BIND").unwrap_or_else(|_| "127.0.0.1:8088".to_owned());
     let listener = tokio::net::TcpListener::bind(&address)
         .await
@@ -136,7 +142,8 @@ async fn start(database: &str) -> Result<(), String> {
             }
         }
     };
-    serve::serve(listener, router(app), stop).await;
+    serve::serve(listener, router(app.clone()), stop).await;
+    app.put_down().await;
     Ok(())
 }
 
