@@ -1598,8 +1598,13 @@ impl<'a> Person<'a> {
                 let key = self.key();
                 let first = self.save_as(&path, &body, known.clone(), &key);
                 self.dice.spoil(&mut body);
+                if !first.worked() {
+                    // A refused request leaves its key free.
+                    self.save_as(&path, &body, known, &key);
+                    return;
+                }
                 let second = self.request("POST", &path, &body, &key);
-                if first.worked() && second.worked() && first != second {
+                if second.worked() && first != second {
                     let what = format!("one key for two things at {path}: {body}");
                     self.world.books.complain(what);
                 }
