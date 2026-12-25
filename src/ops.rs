@@ -147,7 +147,7 @@ fn import_rows(
     match kind {
         "products" => {
             let mut links = Vec::new();
-            let count = each(bytes, |row: ProductRow| {
+            let count = each(db, bytes, |row: ProductRow| {
                 add_product(db, &owner, row, &mut links)
             })?;
             // The piece may come after its packing code in the file.
@@ -156,16 +156,20 @@ fn import_rows(
             }
             Ok(count)
         }
-        "customers" => each(bytes, |row: PartyRow| add_party(db, Kind::Customers, &row)),
-        "suppliers" => each(bytes, |row: PartyRow| add_party(db, Kind::Suppliers, &row)),
+        "customers" => each(db, bytes, |row: PartyRow| {
+            add_party(db, Kind::Customers, &row)
+        }),
+        "suppliers" => each(db, bytes, |row: PartyRow| {
+            add_party(db, Kind::Suppliers, &row)
+        }),
         "stock" => {
             let shop = shop_id(db, kind, shop)?;
-            each(bytes, |row: StockRow| add_stock(db, &owner, shop, &row))
+            each(db, bytes, |row: StockRow| add_stock(db, &owner, shop, &row))
         }
         "debts" => {
             let shop = shop_id(db, kind, shop)?;
             let mut debts = Vec::new();
-            let count = each(bytes, |row: DebtRow| {
+            let count = each(db, bytes, |row: DebtRow| {
                 debts.push(old_debt(db, &row)?);
                 Ok(())
             })?;
@@ -180,6 +184,12 @@ fn import_rows(
         _ => Err(format!("cannot import \"{kind}\"")),
     }
 }
+
+/// PostgreSQL plans a question by how much there is, and keeps the plan. In a new database it
+/// would go on reading whole tables for each row, so it looks again when they have grown.
+const LOOK_AGAIN_AT: [usize; 3] = [500, 5_000, 50_000];
+const GROWING: &str = "products, prices, price_changes, customers, suppliers, stock, stock_moves,
+    known_costs";
 
 fn shop_id(db: &Connection, kind: &str, shop: Option<&str>) -> Result<i64, String> {
     let code = shop.ok_or_else(|| format!("name the shop: import {kind} <shop code> <file>"))?;
@@ -212,6 +222,7 @@ fn old_debt(db: &Connection, row: &DebtRow) -> Result<Debt, String> {
 }
 
 fn each<T: serde::de::DeserializeOwned>(
+    db: &Connection,
     bytes: &[u8],
     mut add: impl FnMut(T) -> Result<(), String>,
 ) -> Result<usize, String> {
@@ -226,6 +237,10 @@ fn each<T: serde::de::DeserializeOwned>(
             .and_then(&mut add)
             .map_err(|message| format!("record {}: {message}", index + 1))?;
         count += 1;
+        if LOOK_AGAIN_AT.contains(&count) {
+            db.execute(&format!("ANALYZE {GROWING}"), ())
+                .map_err(|error| error.to_string())?;
+        }
     }
     Ok(count)
 }
@@ -331,8 +346,15 @@ fn add_stock(db: &Connection, owner: &Session, shop: i64, row: &StockRow) -> Res
             return Err(ApiError::invalid("enter_stock_in_pieces"));
         }
         let date = clock::text(clock::today());
-        let mut stock = Stock::lock(db, owner.user_id, &date, &[shop], [product])?;
-        if stock.on_hand(shop, product) > 0 {
+        let mut stock =
+            Stock::while_nobody_sells(db, owner.user_id, &date, &[shop], vec![product])?;
+        // It may be sold out since. The same file again would bring in the goods twice.
+        let had_some = db.exists(
+            "SELECT 1 FROM stock_moves
+             WHERE product_id = $1 AND shop_id = $2 AND kind = 'opening'",
+            [product, shop],
+        )?;
+        if had_some || stock.on_hand(shop, product) > 0 {
             return Err(ApiError::conflict("already_has_stock"));
         }
         let qty = money::check_qty(row.qty)?;

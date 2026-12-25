@@ -184,7 +184,7 @@ fn turn_into_pieces(
     )?;
     let shops: Vec<i64> = held.iter().map(|(shop, _)| *shop).collect();
     let date = clock::text(clock::today());
-    let mut stock = Stock::lock(db, session.user_id, &date, &shops, [id, base])?;
+    let mut stock = Stock::while_nobody_sells(db, session.user_id, &date, &shops, vec![id, base])?;
     for (shop, qty) in held {
         let source = Source {
             shop,

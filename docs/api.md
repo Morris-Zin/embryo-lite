@@ -1028,6 +1028,8 @@ The first row must hold these exact column names. Columns can be in any order. A
 | stock | `code`, `qty`, `unit_cost` | |
 | debts | `phone`, `name`, `number`, `date`, `due`. Phone and name must both fit the customer | |
 
+`stock` is refused with `already_has_stock` for a product that ever got opening stock in that shop, even if it is sold out. Linking a code that has stock, or was sold below zero, counts too. Such goods can be added by hand with `POST /stock-adjustments`.
+
 [Debts from before](#debts-from-before) says what becomes of the rows of `debts`. The dates are like `2026-12-01`.
 
 A spreadsheet can spoil a file when it saves it. A code, barcode or phone such as `8.85E+12` and a text with `??` are refused. A lost 0 at the start of a code cannot be noticed.

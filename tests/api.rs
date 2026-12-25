@@ -2438,6 +2438,58 @@ async fn only_the_owner_sees_unit_costs_beside_stock() {
 }
 
 #[tokio::test]
+async fn sold_out_goods_are_not_imported_again() {
+    let t = Shops::open().await;
+    let state = App::open(&t.db.address).unwrap();
+    let file = t.dir.path().join("rows.csv");
+    let pen = t.product("P1", json!({ "1": 1_000 })).await;
+    std::fs::write(&file, "code,qty,unit_cost\nP1,10,5\n").unwrap();
+    assert_eq!(ops::import(&state, "stock", Some("A"), &file).await, Ok(1));
+    let till = t.login("owner", "owner-password", Some(t.retail)).await;
+    let all = json!({ "paid_cents": 10_000, "lines": [{ "product_id": pen, "qty": 10 }] });
+    t.ok("POST", "/sales", &till, all).await;
+    let again = ops::import(&state, "stock", Some("A"), &file).await;
+    assert_eq!(again, Err("record 1: P1: already_has_stock".into()));
+    // Another shop still can.
+    assert_eq!(ops::import(&state, "stock", Some("B"), &file).await, Ok(1));
+    assert_adds_up(&t);
+}
+
+/// PostgreSQL has room for only some thousand locks, so an import cannot take one for each row.
+#[tokio::test]
+async fn a_big_shop_is_imported_at_once_or_not_at_all() {
+    let t = Shops::open().await;
+    let state = App::open(&t.db.address).unwrap();
+    let file = t.dir.path().join("rows.csv");
+    let mut goods = "code,name,sale_unit,pack_of,pack_units\n".to_owned();
+    let mut stock = "code,qty,unit_cost\n".to_owned();
+    const PIECES: i64 = 13_000;
+    for at in 0..PIECES {
+        goods += &format!("P{at},Pen {at},pcs,,\nD{at},Dozen {at},doz,P{at},12\n");
+        stock += &format!("P{at},10,5\n");
+    }
+    std::fs::write(&file, goods).unwrap();
+    let imported = ops::import(&state, "products", None, &file).await;
+    assert_eq!(imported, Ok(2 * PIECES as usize));
+
+    std::fs::write(&file, format!("{stock}P0,10,5\n")).unwrap();
+    let error = ops::import(&state, "stock", Some("A"), &file).await;
+    let expected = format!("record {}: P0: already_has_stock", PIECES + 1);
+    assert_eq!(error, Err(expected));
+    assert_eq!(t.number("SELECT COUNT(*) FROM stock"), 0);
+    assert_eq!(t.number("SELECT COUNT(*) FROM stock_moves"), 0);
+
+    std::fs::write(&file, stock).unwrap();
+    let imported = ops::import(&state, "stock", Some("A"), &file).await;
+    assert_eq!(imported, Ok(PIECES as usize));
+    assert_eq!(
+        t.number("SELECT SUM(value_cents) FROM stock"),
+        PIECES * 5_000
+    );
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
 async fn old_debts_can_be_imported() {
     let t = Shops::open().await;
     let state = App::open(&t.db.address).unwrap();
