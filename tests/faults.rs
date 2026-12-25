@@ -109,6 +109,83 @@ async fn a_broken_connection_never_loses_doubles_or_halves_a_voucher() {
     println!("{} cuts in all", cuts.into_inner());
 }
 
+/// When the line is silent, the counter app sends the same request over a new connection while the
+/// first may still be under way. It does so for these paths, and for all that end in `/receipts`.
+/// Whoever takes the key away from one of them has to take it out of the app first.
+const SENT_BESIDE: [&str; 11] = [
+    "/sales",
+    "/offline-sales",
+    "/returns",
+    "/purchases",
+    "/purchase-returns",
+    "/transfers",
+    "/cash-moves",
+    "/cash-counts",
+    "/expenses",
+    "/orders",
+    "/stock-checks",
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_app_sends_twice_at_once_is_done_once() {
+    let world = World::open().await;
+    let mut changes = world.changes();
+    world.close();
+    changes
+        .retain(|ask| SENT_BESIDE.contains(&ask.path.as_str()) || ask.path.ends_with("/receipts"));
+    changes.push(Ask {
+        name: "write an order",
+        who: common::lab::OWNER_IN[0],
+        method: "POST",
+        path: "/orders".into(),
+        body: serde_json::json!({ "customer_id": 1, "lines": [{ "product_id": 1, "qty": 2 }] }),
+    });
+    for path in SENT_BESIDE {
+        assert!(changes.iter().any(|ask| ask.path == path), "{path}");
+    }
+    let mut met = std::collections::BTreeSet::new();
+    for ask in &changes {
+        let calm = world.copy();
+        let alone = calm.send("same", ask).await;
+        assert!(alone.worked(), "{}: {alone:?}", ask.name);
+        let right = calm.content();
+        // The first has been taken for new, and is not saved yet.
+        let mut shops = world.copy();
+        shops.gate.set(Plan::StopBefore(5));
+        let one = tokio::spawn(shops.send("same", ask));
+        until("stopping the first", || {
+            shops.gate.was_reached() || one.is_finished()
+        })
+        .await;
+        let two = tokio::spawn(shops.send("same", ask));
+        let began = std::time::Instant::now();
+        until("running the second", || {
+            let waits = shops.someone_waits();
+            if waits {
+                met.insert(ask.path.clone());
+            }
+            waits || two.is_finished() || began.elapsed() > Duration::from_millis(500)
+        })
+        .await;
+        shops.gate.release();
+        let (one, two) = (one.await.unwrap(), two.await.unwrap());
+        assert!(one.worked() && two.worked(), "{}: {two:?}", ask.name);
+        if ask.path != "/cash-counts" {
+            // Its answer shows the day as it is by then.
+            assert_eq!(one.body, two.body, "{}", ask.name);
+        }
+        let content = shops.content();
+        assert!(
+            content == right,
+            "{}:\n{}",
+            ask.name,
+            difference(&right, &content)
+        );
+    }
+    println!("{} kinds met on their way", met.len());
+    assert!(met.len() > 8, "{met:?}");
+}
+
 /// While a sale is saved but not yet on the disk, a crash can still lose it. So whoever looks
 /// is not shown it before it is there.
 #[tokio::test(flavor = "multi_thread")]
