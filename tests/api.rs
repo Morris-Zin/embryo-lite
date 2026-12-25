@@ -6671,6 +6671,82 @@ async fn the_owner_chooses_who_sees_the_stock_ledger_of_their_shop() {
 }
 
 #[tokio::test]
+async fn the_stock_ledger_does_not_tell_staff_who_settled_a_difference_or_why() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100 })).await;
+    t.opening(t.wholesale, pen, 9, 40).await;
+    let sender = t.staff("b", &[t.wholesale], false).await;
+    let receiver = t.staff("a", &[t.retail], false).await;
+    t.trust("b", t.wholesale, &["transfer", "see_ledger"]).await;
+    t.trust(
+        "a",
+        t.retail,
+        &[
+            "transfer",
+            "see_ledger",
+            "check_broken",
+            "sell",
+            "take_returns",
+        ],
+    )
+    .await;
+    let line = |qty: i64| json!([{ "product_id": pen, "qty": qty }]);
+    let send = json!({ "to_shop_id": t.retail, "lines": line(9) });
+    let sent = t.ok("POST", "/transfers", &sender, send).await["id"].clone();
+    let count = format!("/transfers/{sent}/count");
+    t.ok("POST", &count, &receiver, json!({ "lines": line(5) }))
+        .await;
+    let settle = format!("/transfers/{sent}/settle");
+    let path = format!("/products/{pen}/ledger");
+    let settled = [
+        ("lost_by_sender", t.wholesale, &sender, 2),
+        ("lost_by_receiver", t.retail, &receiver, 1),
+        ("found", t.retail, &receiver, 1),
+    ];
+    for (outcome, shop, staff, qty) in settled {
+        if outcome == "found" {
+            t.ok("POST", &count, &receiver, json!({ "lines": line(7) }))
+                .await;
+        }
+        let decided = json!({ "product_id": pen, "qty": qty, "outcome": outcome });
+        let body = json!({ "reason": "I think B took them", "lines": [decided] });
+        t.ok("POST", &settle, &t.owner, body).await;
+        // They see what was decided, as on the transfer itself, and the owner sees everything.
+        let whole = format!("{path}?shop_id={shop}");
+        let told = t.ok("GET", &whole, &t.owner, Value::Null).await;
+        let seen = t.ok("GET", &path, staff, Value::Null).await;
+        let of = |ledger: &Value| {
+            let mut moves = ledger["moves"].as_array().unwrap().iter();
+            moves.find(|line| line["cause"] == outcome).unwrap().clone()
+        };
+        let (told, seen) = (of(&told), of(&seen));
+        assert_eq!(told["note"], "I think B took them");
+        assert_eq!(told["username"], "owner");
+        assert_eq!(seen["note"], Value::Null, "{outcome}");
+        assert_eq!(seen["username"], Value::Null, "{outcome}");
+        assert_eq!(
+            (&seen["qty"], &seen["number"]),
+            (&told["qty"], &told["number"])
+        );
+    }
+
+    // Who decided about broken goods is for the owner too.
+    let sale = json!({ "lines": line(2), "paid_cents": 200 });
+    let sold = t.ok("POST", "/sales", &receiver, sale).await["id"].clone();
+    let back = json!({ "sale_id": sold,
+        "lines": [{ "sale_line_id": 1, "qty": 1, "broken": true }] });
+    t.ok("POST", "/returns", &receiver, back).await;
+    let waiting = t.ok("GET", "/broken", &t.owner, Value::Null).await[0]["id"].clone();
+    let good = json!({ "qty": 1, "outcome": "good", "note": "Not even opened" });
+    t.ok("POST", &format!("/broken/{waiting}/check"), &receiver, good)
+        .await;
+    let seen = t.ok("GET", &path, &receiver, Value::Null).await;
+    assert_eq!(seen["moves"][0]["cause"], "not_broken");
+    assert_eq!(seen["moves"][0]["username"], Value::Null);
+    assert_eq!(seen["moves"][0]["note"], Value::Null);
+}
+
+#[tokio::test]
 async fn the_stock_ledger_goes_on_over_pages_and_puts_a_late_sale_where_it_was_made() {
     let t = Shops::open().await;
     let pen = t.product("PEN", json!({ "1": 100 })).await;
