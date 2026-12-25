@@ -6,9 +6,10 @@ It is written in Svelte and served by a small Cloudflare Worker, which also pass
 
 ## What makes it fast
 
-- The whole app is one file of about 40 KB, so it opens in one trip. Afterwards it opens from the phone itself.
+- The whole app is one file of about 45 KB, so it opens in one trip. Afterwards it opens from the phone itself.
 - Every page shows the last figures at once, with their time, and replaces them when the new ones arrive.
 - The goods are copied to the phone (`GET /copy`), and searching happens there. This is done by itself on good internet, and on a slow line when somebody asks for it. Until then the server searches.
+- The search on the phone is the server's own (`src/likely.rs`), built as WebAssembly in `search/`. So both find the same goods in the same order. It is a file of about 110 KB beside the page, fetched together with the goods, which adds about 2 seconds on the slowest line below. In browsers that cannot run it, the server searches.
 - What a page needs is asked for together, never one after the other.
 
 Measured with 20,000 products in Chromium with a processor four times slower than the test machine. The delays are simulated, so connecting for the first time comes on top.
@@ -18,7 +19,7 @@ Measured with 20,000 products in Chromium with a processor four times slower tha
 | First visit, until the sign-in page | 1.4 s | 0.4 s |
 | Opened again, until the last figures | 0.25 s | 0.3 s |
 | Opened again, until the newest figures | 0.55 s | 0.3 s |
-| Search on the phone | 0.05 s | 0.05 s |
+| Search on the phone | 0.1 s | 0.1 s |
 | Search through the server | 0.7 s | 0.4 s |
 | Copying the goods, once | 50 s | 19 s |
 
@@ -46,10 +47,11 @@ Photos are off until the Worker knows a reader: `READER_URL` and `READER_MODEL` 
 
 ## Try it
 
-With the server running on this machine (see the [README](../README.md)):
+With the server running on this machine (see the [README](../README.md)), and once `rustup target add wasm32-unknown-unknown`, which building the search needs:
 
 ```bash
 npm ci
+npm run search
 EMBRYO_DB=postgresql://… node dev/seed.mjs   # optional: made-up shops in an empty database
 npm run dev
 ```
