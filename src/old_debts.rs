@@ -14,7 +14,7 @@ use crate::App;
 use crate::activity::{Did, Name};
 use crate::auth::Session;
 use crate::clock;
-use crate::db::{lock, params};
+use crate::db::{Connection, lock, params};
 use crate::error::{ApiError, ApiResult};
 use crate::history::object;
 use crate::money;
@@ -56,82 +56,110 @@ pub async fn create(
     if debts.is_empty() || debts.len() > MOST {
         return Err(ApiError::invalid("invalid_request"));
     }
-    let today = clock::text(clock::today());
-    let mut customers = Vec::with_capacity(debts.len());
-    let mut numbers = Vec::with_capacity(debts.len());
-    let mut dates = Vec::with_capacity(debts.len());
-    let mut dues = Vec::with_capacity(debts.len());
-    for debt in debts {
-        let number = text::code(&debt.number).to_uppercase();
-        if number.is_empty() || number.chars().count() > NUMBER {
-            return Err(ApiError::invalid("invalid_number"));
-        }
-        let date = clock::parse(&debt.date)
-            .map(clock::text)
-            .filter(|date| (EARLIEST..=today.as_str()).contains(&date.as_str()))
-            .ok_or_else(|| ApiError::invalid("invalid_date"))?;
-        if money::check_cents(debt.due_cents)? == 0 {
-            return Err(ApiError::invalid("invalid_amount"));
-        }
-        customers.push(debt.customer_id);
-        // The space keeps it apart from the numbers that this system gives.
-        numbers.push(format!("OLD {number}"));
-        dates.push(date);
-        dues.push(debt.due_cents);
-    }
-    if numbers.iter().collect::<BTreeSet<_>>().len() < numbers.len() {
-        return Err(ApiError::invalid("same_number_twice"));
-    }
+    let debts = debts.into_iter().map(Debt::check);
+    let debts = debts.collect::<ApiResult<Vec<_>>>()?;
+    check_numbers(&debts)?;
     post_once(
         &app,
         session,
         &headers,
         "old-debts",
         body,
-        move |db, session| {
-            lock::customers(db, &customers)?;
-            let known: Vec<String> = db.query(
-                "SELECT SUBSTR(number, 5) FROM sales WHERE number = ANY($1) ORDER BY number",
-                params![numbers],
-                |row| row.get(0),
-            )?;
-            if !known.is_empty() {
-                let known = json!({ "field": "number", "numbers": known });
-                return Err(ApiError::conflict("already_exists").with(known));
-            }
-            let ids: Vec<i64> = db.query(
-                "INSERT INTO sales (number, shop_id, customer_id, user_id, business_date, created_at,
-                                    total_cents, old_debt)
-                 SELECT number, $1, customer, $2, day::DATE, $3, due, true
-                 FROM UNNEST($4::TEXT[], $5::BIGINT[], $6::TEXT[], $7::BIGINT[])
-                     WITH ORDINALITY AS d(number, customer, day, due, place)
-                 ORDER BY place RETURNING id",
-                params![
-                    shop_id,
-                    session.user_id,
-                    clock::now(),
-                    numbers,
-                    customers,
-                    dates,
-                    dues
-                ],
-                |row| row.get(0),
-            )?;
-            db.execute(
-                "INSERT INTO old_debt_changes (sale_id, user_id, created_at, due_before_cents, due_cents)
-                 SELECT id, user_id, created_at, 0, total_cents FROM sales
-                 WHERE id = ANY($1) ORDER BY id",
-                [ids.clone()],
-            )?;
-            Did::new("old_debt")
-                .at(shop_id)
-                .worth(money::sum(dues.iter().copied())?)
-                .with("vouchers", numbers.clone())
-                .save(db, session)?;
-            Ok(json!({ "ids": ids }))
-        },
+        move |db, session| Ok(json!({ "ids": save(db, session, shop_id, &debts)? })),
     )
     .await
+}
+
+/// A debt that can be saved, if the customer exists and the number is new.
+pub struct Debt {
+    customer: i64,
+    number: String,
+    date: String,
+    due: i64,
+}
+
+impl Debt {
+    fn check(debt: NewDebt) -> ApiResult<Self> {
+        Self::new(debt.customer_id, &debt.number, &debt.date, debt.due_cents)
+    }
+
+    pub fn new(customer: i64, number: &str, date: &str, due_cents: i64) -> ApiResult<Self> {
+        let number = text::code(number).to_uppercase();
+        if number.is_empty() || number.chars().count() > NUMBER {
+            return Err(ApiError::invalid("invalid_number"));
+        }
+        let today = clock::text(clock::today());
+        let date = clock::parse(date)
+            .map(clock::text)
+            .filter(|date| (EARLIEST..=today.as_str()).contains(&date.as_str()))
+            .ok_or_else(|| ApiError::invalid("invalid_date"))?;
+        if money::check_cents(due_cents)? == 0 {
+            return Err(ApiError::invalid("invalid_amount"));
+        }
+        Ok(Self {
+            customer,
+            // The space keeps it apart from the numbers that this system gives.
+            number: format!("OLD {number}"),
+            date,
+            due: due_cents,
+        })
+    }
+}
+
+pub fn check_numbers(debts: &[Debt]) -> ApiResult<()> {
+    let numbers: BTreeSet<&str> = debts.iter().map(|debt| &*debt.number).collect();
+    match numbers.len() < debts.len() {
+        true => Err(ApiError::invalid("same_number_twice")),
+        false => Ok(()),
+    }
+}
+
+/// Saves all of them or none, and returns their ids.
+pub fn save(db: &Connection, owner: &Session, shop: i64, debts: &[Debt]) -> ApiResult<Vec<i64>> {
+    let customers: Vec<i64> = debts.iter().map(|debt| debt.customer).collect();
+    let numbers: Vec<String> = debts.iter().map(|debt| debt.number.clone()).collect();
+    let dates: Vec<String> = debts.iter().map(|debt| debt.date.clone()).collect();
+    let dues: Vec<i64> = debts.iter().map(|debt| debt.due).collect();
+    lock::customers(db, &customers)?;
+    let known: Vec<String> = db.query(
+        "SELECT SUBSTR(number, 5) FROM sales WHERE number = ANY($1) ORDER BY number",
+        params![numbers],
+        |row| row.get(0),
+    )?;
+    if !known.is_empty() {
+        let known = json!({ "field": "number", "numbers": known });
+        return Err(ApiError::conflict("already_exists").with(known));
+    }
+    let ids: Vec<i64> = db.query(
+        "INSERT INTO sales (number, shop_id, customer_id, user_id, business_date, created_at,
+                            total_cents, old_debt)
+         SELECT number, $1, customer, $2, day::DATE, $3, due, true
+         FROM UNNEST($4::TEXT[], $5::BIGINT[], $6::TEXT[], $7::BIGINT[])
+             WITH ORDINALITY AS d(number, customer, day, due, place)
+         ORDER BY place RETURNING id",
+        params![
+            shop,
+            owner.user_id,
+            clock::now(),
+            numbers,
+            customers,
+            dates,
+            dues
+        ],
+        |row| row.get(0),
+    )?;
+    db.execute(
+        "INSERT INTO old_debt_changes (sale_id, user_id, created_at, due_before_cents, due_cents)
+         SELECT id, user_id, created_at, 0, total_cents FROM sales
+         WHERE id = ANY($1) ORDER BY id",
+        [ids.clone()],
+    )?;
+    Did::new("old_debt")
+        .at(shop)
+        .worth(money::sum(dues.iter().copied())?)
+        .with("vouchers", numbers.clone())
+        .save(db, owner)?;
+    Ok(ids)
 }
 
 #[derive(Deserialize)]
