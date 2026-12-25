@@ -69,8 +69,8 @@ struct Held {
     /// numbers mean the same here up to there. Whatever one of them gave out after it wrote its
     /// file is unknown here.
     earlier: Vec<(String, u64)>,
-    /// When the first of them began. A file from before this was written down counts from now on.
-    #[serde(default = "clock::now")]
+    /// When the first of them began. Zero in a file from before this was written down.
+    #[serde(default)]
     since: i64,
     last: u64,
     products: Vec<Product>,
@@ -386,6 +386,9 @@ impl Held {
 
     /// Before the first answer. The database is still to be read and compared with it.
     fn go_on_from(&mut self, mut before: Self) {
+        if before.since == 0 {
+            before.since = self.since;
+        }
         // A clock that was wrong when it began is no reason to go on for longer.
         if !(0..RENEWED).contains(&(self.since - before.since)) {
             return;
@@ -845,10 +848,14 @@ mod tests {
         let file = serde_json::to_string(&server).unwrap();
         let since = format!(r#""since":{},"#, server.since);
         assert!(file.contains(&since));
-        let before: Held = serde_json::from_str(&file.replace(&since, "")).unwrap();
         let mut next = held();
+        // As when the server has begun a while before it reads the file.
+        next.since -= 5;
+        let before: Held = serde_json::from_str(&file.replace(&since, "")).unwrap();
         next.go_on_from(before);
         assert!(!next.answer(&computer.after, None).anew);
+        // It counts from this start on.
+        assert!(next.since > 0);
         let mut next = held();
         next.since = began;
         next.go_on_from(server);
