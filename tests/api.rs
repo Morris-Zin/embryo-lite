@@ -6084,10 +6084,6 @@ async fn staff_never_see_goods_on_the_way_between_other_shops() {
     let stranger = t.staff("c", &[elsewhere], false).await;
     for (who, seen) in [(&sender, 1), (&stranger, 0), (&t.owner, 1)] {
         for list in ["/transfers?open=true", "/transfers"] {
-            // The owner is signed in to no shop here, and one day is always of one shop.
-            if who == &t.owner && list == "/transfers" {
-                continue;
-            }
             let shown = t.ok("GET", list, who, Value::Null).await;
             assert_eq!(shown.as_array().unwrap().len(), seen, "{list}");
         }
@@ -6145,4 +6141,123 @@ async fn a_linked_box_still_shows_what_it_sold_for_before() {
             .collect();
         assert_eq!(json!(rows), sold);
     }
+}
+
+#[tokio::test]
+async fn the_next_number_is_the_one_that_the_next_voucher_gets() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100 })).await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    let next = async |token: &str, path: &str| t.ok("GET", path, token, Value::Null).await;
+    let all = format!("/next-numbers?shop_id={}", t.retail);
+    assert_eq!(next(&t.owner, &all).await.as_object().unwrap().len(), 10);
+    let mine = next(&staff, "/next-numbers").await;
+    assert_eq!(mine.get("SP"), None);
+    assert_eq!(mine["S"], "A-S-000001");
+    let sale = json!({ "lines": [{ "product_id": pen, "qty": 1 }], "paid_cents": 100 });
+    for _ in 0..2 {
+        let expected = next(&staff, "/next-numbers").await["S"].clone();
+        let sold = t.ok("POST", "/sales", &staff, sale.clone()).await;
+        assert_eq!(sold["number"], expected);
+    }
+    t.sql("UPDATE counters SET last = 999999 WHERE kind = 'S'");
+    let expected = next(&staff, "/next-numbers").await["S"].clone();
+    assert_eq!(expected, "A-S-1000000");
+    let sold = t.ok("POST", "/sales", &staff, sale).await;
+    assert_eq!(sold["number"], expected);
+
+    let other = format!("/next-numbers?shop_id={}", t.wholesale);
+    t.refused("GET", &other, &staff, Value::Null, "forbidden")
+        .await;
+    assert_eq!(next(&t.owner, &other).await["S"], "B-S-000001");
+    let nowhere = "/next-numbers";
+    t.refused("GET", nowhere, &t.owner, Value::Null, "choose_a_shop")
+        .await;
+}
+
+#[tokio::test]
+async fn an_owner_without_a_shop_sees_the_lists_of_all_shops() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100, "2": 100 })).await;
+    let supplier = t.party("suppliers", "09222222").await;
+    let shops = [t.retail, t.wholesale];
+    let mut tills = Vec::new();
+    for shop in shops {
+        t.opening(shop, pen, 500, 7).await;
+        tills.push(t.login("owner", "owner-password", Some(shop)).await);
+    }
+    let sale = json!({ "lines": [{ "product_id": pen, "qty": 1 }], "paid_cents": 100 });
+    let buy = json!({ "supplier_id": supplier, "freight_cents": 0,
+        "lines": [{ "product_id": pen, "qty": 1, "unit_price_cents": 50 }] });
+    let tea = json!({ "category": "Tea", "amount_cents": 1 });
+    for round in 0..60 {
+        for till in &tills {
+            t.ok("POST", "/sales", till, sale.clone()).await;
+            if round == 0 {
+                let bought = t.ok("POST", "/purchases", till, buy.clone()).await;
+                let back = json!({ "supplier_id": supplier, "purchase_id": bought["id"],
+                    "lines": [{ "purchase_line_id": purchase_line(&t, &bought).await, "qty": 1 }] });
+                t.ok("POST", "/purchase-returns", till, back).await;
+                t.ok("POST", "/expenses", till, tea.clone()).await;
+            }
+        }
+    }
+    let send = json!({ "other_shop_id": t.wholesale, "amount_cents": 5, "direction": "out" });
+    t.ok("POST", "/cash-moves", &tills[0], send).await;
+
+    // A sale of yesterday with the highest number still comes last.
+    t.sql(
+        "UPDATE sales SET business_date = business_date - 1
+         WHERE id IN (SELECT MAX(id) FROM sales GROUP BY shop_id)",
+    );
+    let place = |row: &Value| (row["date"].to_string(), row["id"].as_i64().unwrap());
+    let mut seen = Vec::new();
+    let mut path = "/sales?from=2000-01-01".to_owned();
+    for size in [100, 20, 0] {
+        let page = t.ok("GET", &path, &t.owner, Value::Null).await;
+        let page = page.as_array().unwrap().clone();
+        assert_eq!(page.len(), size);
+        if let Some(last) = page.last() {
+            path = format!("/sales?from=2000-01-01&before_id={}", last["id"]);
+        }
+        seen.extend(page);
+    }
+    assert!(seen.windows(2).all(|two| place(&two[0]) > place(&two[1])));
+    for shop in shops {
+        let own = format!("/sales?from=2000-01-01&shop_id={shop}");
+        let own = t.ok("GET", &own, &t.owner, Value::Null).await;
+        let of_shop: Vec<_> = seen.iter().filter(|row| row["shop_id"] == shop).collect();
+        assert_eq!(json!(of_shop), own);
+    }
+
+    for list in [
+        "purchases",
+        "purchase-returns",
+        "supplier-payments",
+        "expenses",
+    ] {
+        let rows = t
+            .ok("GET", &format!("/{list}"), &t.owner, Value::Null)
+            .await;
+        let names: Vec<_> = (rows.as_array().unwrap().iter())
+            .map(|row| (row["shop_id"].as_i64().unwrap(), row["shop"].clone()))
+            .collect();
+        let expected = [(t.wholesale, json!("Shop B")), (t.retail, json!("Shop A"))];
+        assert_eq!(names, expected, "{list}");
+        let one = t
+            .ok("GET", &format!("/{list}"), &tills[0], Value::Null)
+            .await;
+        assert_eq!(one.as_array().unwrap().len(), 1, "{list}");
+    }
+    let receipts = t.ok("GET", "/receipts", &t.owner, Value::Null).await;
+    assert_eq!(receipts.as_array().unwrap().len(), 100);
+    // Money that went from one shop to the other is one move.
+    let moves = t.ok("GET", "/cash-moves", &t.owner, Value::Null).await;
+    assert_eq!(moves.as_array().unwrap().len(), 1);
+}
+
+/// The first line of a purchase that was just made.
+async fn purchase_line(t: &Shops, bought: &Value) -> Value {
+    let path = format!("/purchases/{}", bought["id"]);
+    t.ok("GET", &path, &t.owner, Value::Null).await["lines"][0]["id"].clone()
 }

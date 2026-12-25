@@ -6,7 +6,7 @@ Requests and replies are JSON. Amounts are whole cents (`150000` is 1,500 kyat).
 
 `POST /login` with `{"username", "password", "shop_id"}` returns `{"token", "shop_id"}`. Send the token as `Authorization: Bearer <token>`. It lasts 16 hours.
 
-`shop_id` can be left out by staff with one shop. Staff with several get `choose_a_shop` and the list to choose from. The owner can leave it out, but needs one to post vouchers. For lists and today's report, an owner who signed in without a shop adds `?shop_id=`.
+`shop_id` can be left out by staff with one shop. Staff with several get `choose_a_shop` and the list to choose from. The owner can leave it out, but needs one to post vouchers. Such an owner gets [lists](#lists) of every shop, and adds `?shop_id=` for one shop, also for today's report.
 
 | Route | Notes |
 |---|---|
@@ -524,7 +524,7 @@ Prices set with `new_prices` stay as they are. Change them back by hand.
 |---|---|
 | `POST /transfers` **key** | `to_shop_id`, `lines` with `product_id`, `qty` and optional `requested_qty`. The sending shop posts it |
 | `GET /transfers` | Sent and received |
-| `GET /transfers?open=true` | Only those that still need someone, however old. An owner signed in without a shop sees every shop's |
+| `GET /transfers?open=true` | Only those that still need someone, however old |
 | `GET /transfers/{id}` | One transfer with its lines and `events` |
 | `POST /transfers/{id}/count` **key** | `lines` with `product_id` and `qty`, and an optional `note`. The receiving shop posts it |
 | `POST /transfers/{id}/correct` **key** | `lines` with `product_id` and `qty`, and an optional `note`. The sending shop posts how many it really sent |
@@ -893,9 +893,21 @@ What it parked is in `GET /parked` of that person, with `prepared_by`, `why` and
 
 `GET /sales`, `/receipts`, `/returns`, `/purchases`, `/purchase-returns`, `/supplier-payments`, `/expenses`, `/cash-moves` and `/transfers` take `from`, `to`, `shop_id` and `before_id`. Without dates they show today. Staff see only what they entered themselves, and cash that came from another shop, within the shop's `history_days`, unless they have `can_see_all_vouchers`. They return up to 100 rows, newest first. For the next page, send the last row's `id` as `before_id`.
 
+An owner who signed in without a shop and sends no `shop_id` gets the newest 100 rows of all shops together, and pages in the same way. Each row has `shop_id` and `shop`, the name. Transfers and cash moves have `from_shop_id`, `from_shop`, `to_shop_id` and `to_shop` instead, and one between two shops comes once.
+
 Sales, purchases and both kinds of return have `created_at`, in seconds since 1970, and returns the `sale_number`.
 
 `q` finds part of the voucher's number, the customer's or supplier's name or phone, or the remark. On sales, purchases and returns to suppliers it also finds the exact total in kyat, such as `41400`. Expenses are found by category and note, and receipts and supplier payments also by the number of a voucher they paid. Spaces and letter case make no difference. `/transfers` and `/cash-moves` have no `q`. With `unpaid=true`, `/sales`, `/purchases` and `/purchase-returns` show only vouchers that still have something owed.
+
+## The next number
+
+`GET /next-numbers` gives the number that each kind of voucher would get now in the caller's shop. The owner can name another with `?shop_id=`, and has to after signing in without one.
+
+```json
+{ "S": "A-S-000007", "RT": "A-RT-000001", "P": "A-P-000003" }
+```
+
+The kinds are `S` sale, `RT` return, `R` receipt, `P` purchase, `PR` goods back to a supplier, `SP` payment to a supplier, `SR` money from a supplier, `T` transfer, `E` expense and `C` cash move. A kind is left out for people who may not enter it. The number is a guess: it is not kept for anybody, so show the one that the voucher got as soon as it is saved.
 
 ## CSV files
 

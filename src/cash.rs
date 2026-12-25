@@ -249,10 +249,12 @@ pub async fn cash_moves(
     session.require(Right::MoveCash)?;
     app.db
         .read(move |db| {
-            let shop = session.readable_shop(filter.shop_id)?;
+            let shop = session.shop_or_all(filter.shop_id)?;
             let today = clock::text(clock::today());
-            let from = checked_date(filter.from.as_deref(), today.clone())?
-                .max(session.earliest_visible(db, shop)?);
+            let mut from = checked_date(filter.from.as_deref(), today.clone())?;
+            if let Some(shop) = shop {
+                from = from.max(session.earliest_visible(db, shop)?);
+            }
             let to = checked_date(filter.to.as_deref(), today)?;
             let own = session.only_own(session.may(Right::SeeAllVouchers));
             let rows: Vec<Value> = db.query(
@@ -261,7 +263,7 @@ pub async fn cash_moves(
                         u.username AS entered_by
                  FROM cash_moves v JOIN users u ON u.id = v.user_id
                  LEFT JOIN shops f ON f.id = v.from_shop_id LEFT JOIN shops t ON t.id = v.to_shop_id
-                 WHERE (v.from_shop_id = $1 OR v.to_shop_id = $1)
+                 WHERE ($1::BIGINT IS NULL OR v.from_shop_id = $1 OR v.to_shop_id = $1)
                    AND v.business_date BETWEEN $2 AND $3 AND v.id < $4
                    AND ($5::BIGINT IS NULL OR v.user_id = $5
                         OR (v.to_shop_id = $1 AND v.from_shop_id IS NOT NULL))
