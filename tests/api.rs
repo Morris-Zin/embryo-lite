@@ -1131,6 +1131,13 @@ async fn imports_are_whole_or_nothing() {
             .await
             .is_err()
     );
+    // Sold out is no reason to bring in the same goods again.
+    let all = json!({ "paid_cents": 1_500_000,
+                      "lines": [{ "product_id": t.number("SELECT id FROM products"), "qty": 10 }] });
+    let till = t.login("owner", "owner-password", Some(t.retail)).await;
+    t.ok("POST", "/sales", &till, all).await;
+    let again = ops::import(&state, "stock", Some("A"), &file).await;
+    assert_eq!(again, Err("record 1: P1: already_has_stock".into()));
     let found = t
         .ok("GET", "/products?q=885001", &t.owner, Value::Null)
         .await;

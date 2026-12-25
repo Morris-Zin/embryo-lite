@@ -268,7 +268,13 @@ fn add_stock(db: &Connection, owner: &Session, shop: i64, row: &StockRow) -> Res
         let date = clock::text(clock::today());
         let mut stock =
             Stock::while_nobody_sells(db, owner.user_id, &date, &[shop], vec![product])?;
-        if stock.on_hand(shop, product) > 0 {
+        // It may be sold out since. The same file again would bring in the goods twice.
+        let had_some = db.exists(
+            "SELECT 1 FROM stock_moves
+             WHERE product_id = $1 AND shop_id = $2 AND kind = 'opening'",
+            [product, shop],
+        )?;
+        if had_some || stock.on_hand(shop, product) > 0 {
             return Err(ApiError::conflict("already_has_stock"));
         }
         let qty = money::check_qty(row.qty)?;
