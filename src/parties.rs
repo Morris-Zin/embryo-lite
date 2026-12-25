@@ -1,6 +1,7 @@
-use crate::db::{Connection, Params, lock, params};
+use crate::db::{Connection, Param, Params, lock, params};
 use axum::Json;
 use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
@@ -8,9 +9,14 @@ use crate::App;
 use crate::auth::Session;
 use crate::error::{ApiError, ApiResult};
 use crate::history::object;
+use crate::money;
+use crate::people::minute;
 use crate::rights::Right;
 use crate::text;
 use crate::vouchers::{Edit, Replaced, parse, require_all};
+
+const MAX_LIMIT: i64 = money::MAX_CENTS;
+const MAX_DAYS: i64 = 3_650;
 
 #[derive(Clone, Copy)]
 pub enum Kind {
@@ -49,6 +55,27 @@ impl Kind {
             Self::Suppliers => "suppliers",
         }
     }
+
+    /// What everyone who finds one sees.
+    fn fields(self) -> &'static str {
+        match self {
+            Self::Customers => {
+                "id, name, phone, address, version, price_level, gate, gate_address, gate_opens,
+                 gate_closes, credit_limit_cents"
+            }
+            Self::Suppliers => {
+                "id, name, phone, address, version, bank_account, credit_limit_cents, credit_days"
+            }
+        }
+    }
+
+    /// What it takes to change how much may be owed, and where to pay a supplier.
+    fn credit_right(self) -> Right {
+        match self {
+            Self::Customers => Right::ChangePrices,
+            Self::Suppliers => Right::PaySuppliers,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -63,10 +90,115 @@ pub struct NewParty {
     /// The price level a customer usually pays. Left out, it stays as it is.
     #[serde(default, deserialize_with = "given")]
     price_level: Option<Option<i64>>,
+    #[serde(flatten)]
+    details: Details,
+}
+
+/// More about a customer or supplier. What is left out stays as it is, and `null` empties it.
+#[derive(Deserialize)]
+struct Details {
+    #[serde(default, deserialize_with = "given")]
+    gate: Option<Option<String>>,
+    #[serde(default, deserialize_with = "given")]
+    gate_address: Option<Option<String>>,
+    #[serde(default, deserialize_with = "given")]
+    gate_opens: Option<Option<String>>,
+    #[serde(default, deserialize_with = "given")]
+    gate_closes: Option<Option<String>>,
+    #[serde(default, deserialize_with = "given")]
+    bank_account: Option<Option<String>>,
+    #[serde(default, deserialize_with = "given")]
+    credit_limit_cents: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "given")]
+    credit_days: Option<Option<i64>>,
+}
+
+impl Details {
+    fn save(&self, db: &Connection, session: &Session, kind: Kind, id: i64) -> ApiResult<()> {
+        let (anyone, credit) = (kind.right(), kind.credit_right());
+        for (column, asked, max, right) in [
+            ("gate", &self.gate, 200, anyone),
+            ("gate_address", &self.gate_address, 500, anyone),
+            ("bank_account", &self.bank_account, 500, credit),
+        ] {
+            let Some(asked) = asked else { continue };
+            let value = optional(asked.as_deref(), max)?;
+            set(
+                db,
+                session,
+                kind,
+                id,
+                (column, &value, value.is_none(), right),
+            )?;
+        }
+        for (column, asked) in [
+            ("gate_opens", &self.gate_opens),
+            ("gate_closes", &self.gate_closes),
+        ] {
+            let Some(asked) = asked else { continue };
+            let value = asked
+                .as_deref()
+                .map(text::clean)
+                .filter(|it| !it.is_empty());
+            value.as_deref().map(minute).transpose()?;
+            set(
+                db,
+                session,
+                kind,
+                id,
+                (column, &value, value.is_none(), anyone),
+            )?;
+        }
+        for (column, asked, max) in [
+            ("credit_limit_cents", self.credit_limit_cents, MAX_LIMIT),
+            ("credit_days", self.credit_days, MAX_DAYS),
+        ] {
+            let Some(value) = asked else { continue };
+            if value.is_some_and(|value| !(0..=max).contains(&value)) {
+                return Err(ApiError::invalid("invalid_amount").with(json!({ "field": column })));
+            }
+            set(
+                db,
+                session,
+                kind,
+                id,
+                (column, &value, value.is_none(), credit),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Changes one field, which takes `right` only if it is another value than before.
+fn set(
+    db: &Connection,
+    session: &Session,
+    kind: Kind,
+    id: i64,
+    (column, value, empty, right): (&str, &dyn Param, bool, Right),
+) -> ApiResult<()> {
+    if !kind.fields().contains(column) {
+        // A form for both kinds can send it empty.
+        return match empty {
+            true => Ok(()),
+            false => Err(ApiError::invalid("invalid_request").with(json!({ "field": column }))),
+        };
+    }
+    let table = kind.table();
+    let changed = db.execute(
+        &format!("UPDATE {table} SET {column} = $2 WHERE id = $1 AND {column} IS DISTINCT FROM $2"),
+        &[&id as &dyn Param, value][..],
+    )?;
+    if changed > 0 {
+        session.require(right)?;
+    }
+    Ok(())
 }
 
 /// Tells `null` apart from a field that was left out.
-fn given<'de, D: Deserializer<'de>>(value: D) -> Result<Option<Option<i64>>, D::Error> {
+fn given<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    value: D,
+) -> Result<Option<Option<T>>, D::Error> {
     Option::deserialize(value).map(Some)
 }
 
@@ -200,12 +332,9 @@ impl Party {
 }
 
 fn find(db: &Connection, kind: Kind, clause: &str, args: impl Params) -> ApiResult<Vec<Value>> {
-    let level = match kind {
-        Kind::Customers => ", price_level",
-        Kind::Suppliers => "",
-    };
     let sql = format!(
-        "SELECT id, name, phone, address, version{level} FROM {} WHERE {clause} ORDER BY name, id LIMIT 30",
+        "SELECT {} FROM {} WHERE {clause} ORDER BY name, id LIMIT 30",
+        kind.fields(),
         kind.table()
     );
     let rows = db.query(&sql, args, object)?;
@@ -228,23 +357,21 @@ fn find_with_debts(
         args.push(shop.to_string());
         shops = format!("shop_id = ${}::TEXT::BIGINT", args.len());
     }
-    let (fields, vouchers, party, due, open) = match kind {
+    let (vouchers, party, due, open) = match kind {
         Kind::Customers => (
-            "id, name, phone, address, version, price_level",
             "sales",
             "customer_id",
             "total_cents - paid_cents - credited_cents",
             "paid_cents + credited_cents < total_cents",
         ),
         Kind::Suppliers => (
-            "id, name, phone, address, version",
             "purchases",
             "supplier_id",
             "goods_cents - paid_cents - credited_cents",
             "NOT voided AND paid_cents + credited_cents < goods_cents",
         ),
     };
-    let table = kind.table();
+    let (table, fields) = (kind.table(), kind.fields());
     let sql = if owing {
         format!(
             "SELECT {fields}, due_cents FROM {table}
@@ -328,7 +455,16 @@ pub async fn update(
                 text::search_text([&*party.name])
             ],
         )?;
-        set_price_level(db, session, kind, id, input.price_level)?;
+        let saved = set_price_level(db, session, kind, id, input.price_level)
+            .and_then(|()| input.details.save(db, session, kind, id));
+        // A form that sends back an old limit is out of date. It asks for no right.
+        match saved {
+            Err(error) if error.status == StatusCode::FORBIDDEN => {
+                replaced.finish(db)?;
+                return Err(error);
+            }
+            saved => saved?,
+        }
         replaced.finish(db)?;
         Ok(Json(json!({ "id": id })))
     })
@@ -347,6 +483,7 @@ pub async fn create(
         session.require(kind.right())?;
         let id = party.insert(db, kind, input.allow_duplicate)?;
         set_price_level(db, session, kind, id, input.price_level)?;
+        input.details.save(db, session, kind, id)?;
         Ok(Json(json!({ "id": id })))
     })
     .await

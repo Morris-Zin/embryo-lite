@@ -1,6 +1,9 @@
 import 'fake-indexeddb/auto'
 import { IDBFactory } from 'fake-indexeddb'
 import { beforeEach, expect, it, vi } from 'vitest'
+import program from '../search/target/wasm32-unknown-unknown/release/search.wasm?url&inline'
+
+const real = fetch
 
 /** One phone: several tabs share what it keeps. */
 let stored: Map<string, string>
@@ -20,6 +23,7 @@ beforeEach(() => {
   vi.stubGlobal('localStorage', storage)
   vi.stubGlobal('indexedDB', new IDBFactory())
   vi.stubGlobal('fetch', async (address: string, init: RequestInit) => {
+    if (address.endsWith('.wasm')) return real(program)
     const token = new Headers(init.headers).get('authorization')?.slice(7)
     calls.push(`${init.method} ${address.slice(4)} ${token ?? ''}`.trim())
     const [status, body] = await server(init.method!, address.slice(4), token)
@@ -123,10 +127,10 @@ it('lets an old tab neither end nor read the session of another one', async () =
 })
 
 // The copy of the goods.
-type Page = { after: string; more: boolean; anew: boolean; as_of: number; products: unknown[]; stock: number[][] }
+type Page = { short_names?: [string, string][]; after: string; more: boolean; anew: boolean; as_of: number; products: unknown[]; stock: number[][] }
 const now = Math.floor(Date.now() / 1000)
-const page = (after: string, ids: number[], more = {}): Page => ({
-  after, more: false, anew: false, as_of: now, products: ids.map((id) => ({ id, name: `n${id}`, code: `c${id}`, active: true, prices: {}, search_text: `n${id}` })), stock: ids.map((id) => [id, 1, id, 0]), ...more,
+const page = (after: string, ids: number[], more: Partial<Page> = {}): Page => ({
+  after, more: false, anew: false, as_of: now, products: ids.map((id) => ({ id, name: `n${id}`, code: `c${id}`, active: true, prices: {}, search_text: `n${id}\nc${id}` })), stock: ids.map((id) => [id, 1, id, 0]), ...(more.anew ? { short_names: [] } : {}), ...more,
 })
 const from = (...pages: (Page | Error)[]) => {
   const asked: string[] = []
@@ -227,6 +231,84 @@ it('keeps the old list until a new one is complete, and starts none on a slow li
   await copy.update(from(page('m1', [9], { anew: true, more: true })).get, false)
   expect([copy.goods, copy.started, copy.cut]).toEqual([null, false, false])
   vi.restoreAllMocks()
+})
+
+it('keeps the short names with the goods, and asks the server while the search is missing', async () => {
+  const { copy } = await tab()
+  await copy.open('x')
+  const usualFetch = fetch
+  vi.stubGlobal('fetch', async () => new Response('', { status: 404 }))
+  const { get } = from(page('1', [1, 2], { anew: true, short_names: [['two', 'n2']] }), page('2', [3]))
+  await expect(copy.update(get, true)).rejects.toThrow('no_answer')
+  expect([copy.goods, copy.failed]).toEqual([null, true])
+  vi.stubGlobal('fetch', usualFetch)
+  await copy.update(get, true)
+  let time = Date.now()
+  vi.spyOn(Date, 'now').mockImplementation(() => (time += 6_000))
+  await copy.update(get, true)
+  vi.restoreAllMocks()
+  const found = (goods: typeof copy.goods) => goods?.find('two', false, 1).map(({ id }) => id)
+  expect(found(copy.goods)).toEqual([2])
+  const again = await tab()
+  await again.copy.open('x')
+  expect([again.copy.goods?.size, found(again.copy.goods)]).toEqual([3, [2]])
+})
+
+it('replaces the short names, also with a new list and when all is stored again', async () => {
+  const { copy } = await tab()
+  await copy.open('x')
+  const ids = Array.from({ length: 900 }, (_, at) => at + 1)
+  await copy.update(from(page('1', ids, { anew: true, short_names: [['first', 'n2']] })).get, true)
+  let time = Date.now()
+  vi.spyOn(Date, 'now').mockImplementation(() => (time += 6_000))
+  const found = async () => {
+    const again = await tab()
+    await again.copy.open('x')
+    const asked = ['first', 'second', 'third'].map((word) => [copy, again.copy].map(({ goods }) => goods!.find(word, false, 1)[0]?.id))
+    return asked
+  }
+  expect(await found()).toEqual([[2, 2], [undefined, undefined], [undefined, undefined]])
+  // Only the names, and then so many changes that all is stored again.
+  await copy.update(from(page('2', [], { short_names: [['second', 'n3']] })).get, true)
+  expect(await found()).toEqual([[undefined, undefined], [3, 3], [undefined, undefined]])
+  await copy.update(from(page('3', ids)).get, true)
+  expect(await found()).toEqual([[undefined, undefined], [3, 3], [undefined, undefined]])
+  // Of a new list, only the first answer has them.
+  await copy.update(from(page('n1', [3], { anew: true, more: true, short_names: [['third', 'n4']] }), page('n2', [4])).get, true)
+  expect(await found()).toEqual([[undefined, undefined], [undefined, undefined], [4, 4]])
+  vi.restoreAllMocks()
+})
+
+it('goes on once the search is there, also without a new copy', async () => {
+  const first = await tab()
+  await first.copy.open('x')
+  await first.copy.update(from(page('1', [1, 2], { anew: true })).get, true)
+  const { copy } = await tab()
+  const usualFetch = fetch
+  vi.stubGlobal('fetch', () => Promise.reject(new TypeError('offline')))
+  await copy.open('x')
+  expect([copy.goods, copy.started]).toEqual([null, true])
+  let answer!: () => void
+  const line = new Promise<void>((resolve) => (answer = resolve))
+  vi.stubGlobal('fetch', async (address: string, init: RequestInit) => (await line, usualFetch(address, init)))
+  const other = await tab()
+  const opening = other.copy.open('x')
+  await settle()
+  const updating = other.copy.update(from(page('1', [])).get, true)
+  answer()
+  await Promise.all([opening, updating])
+  expect(other.copy.goods?.find('n', false, 9).length).toBe(2)
+  await copy.update(from(page('1', [])).get, false)
+  expect(copy.goods?.find('n', false, 9).length).toBe(2)
+})
+
+it('fetches no goods that it could not search', async () => {
+  const { copy } = await tab()
+  await copy.open('x')
+  vi.stubGlobal('fetch', async () => new Response('no program'))
+  const { get, asked } = from()
+  await expect(copy.update(get, true)).rejects.toThrow('old_browser')
+  expect([asked, copy.busy, copy.failed, copy.cut]).toEqual([[], false, true, false])
 })
 
 it('deletes goods that are too old, also when nobody signs in', async () => {
