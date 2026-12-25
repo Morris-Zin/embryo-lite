@@ -148,13 +148,27 @@ impl Sent {
         db: &Connection,
         work: impl FnOnce() -> ApiResult<Value>,
     ) -> ApiResult<Value> {
-        // Added first, so that the same voucher sent twice at once waits here for the other.
-        let first = db.execute(
+        self.if_first(db, self.ask_first(db)?, work)
+    }
+
+    /// Asks whether this is the first time. Added first, so that the same voucher sent twice at
+    /// once waits here for the other.
+    pub fn ask_first<'a>(&self, db: &'a Connection) -> ApiResult<Asked<'a, ()>> {
+        Ok(db.ask(
             "INSERT INTO requests (key, fingerprint, response, created_at) VALUES ($1, $2, '', $3)
-             ON CONFLICT DO NOTHING",
+             ON CONFLICT DO NOTHING RETURNING 1",
             params![self.key, self.fingerprint, clock::now()],
-        )?;
-        if first == 0 {
+            |_| Ok(()),
+        )?)
+    }
+
+    pub fn if_first(
+        &self,
+        db: &Connection,
+        first: Asked<()>,
+        work: impl FnOnce() -> ApiResult<Value>,
+    ) -> ApiResult<Value> {
+        if first.all()?.is_empty() {
             let (seen, response): (String, String) = db.query_one(
                 "SELECT fingerprint, response FROM requests WHERE key = $1",
                 [&self.key],

@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use crate::App;
 use crate::auth::Session;
-use crate::db::{Connection, params};
+use crate::db::{Asked, Connection, params};
 use crate::error::{ApiError, ApiResult};
 use crate::likely;
 use crate::parties::required;
@@ -47,9 +47,9 @@ impl ShortName {
 }
 
 /// Those in use, for the search.
-pub fn all(db: &Connection) -> ApiResult<Vec<(String, String)>> {
+pub fn ask(db: &Connection) -> ApiResult<Asked<'_, (String, String)>> {
     let sql = "SELECT short, means FROM short_names WHERE active ORDER BY short";
-    Ok(db.query(sql, (), |row| Ok((row.get(0)?, row.get(1)?)))?)
+    Ok(db.ask(sql, (), |row| Ok((row.get(0)?, row.get(1)?)))?)
 }
 
 pub async fn list(State(app): State<App>, _: Session) -> ApiResult<Json<Value>> {

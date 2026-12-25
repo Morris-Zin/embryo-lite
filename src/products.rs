@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::App;
-use crate::auth::Session;
+use crate::auth::{Caller, Session};
 use crate::catalog::{self, Catalog};
 use crate::clock;
 use crate::costs;
@@ -114,7 +114,7 @@ fn log_price(
 }
 
 /// The price of a product at one level.
-type PriceRow = (i64, i64, i64);
+pub type PriceRow = (i64, i64, i64);
 
 /// Every price of some products. Where a packing code has none of its own, it costs as much
 /// as the pieces in it.
@@ -372,23 +372,35 @@ impl Search {
 /// lists what is in it, a page at a time.
 pub async fn search(
     State(app): State<App>,
-    session: Session,
+    caller: Caller,
     Query(query): Query<Search>,
 ) -> ApiResult<Json<Value>> {
     let catalog = app.catalog.clone();
-    app.db
+    let asks = caller.clone();
+    let found = (app.db)
         .read(move |db| {
-            let mut names = names_for(&catalog, &session);
+            // A scan has to be quick, so it asks who is there and what it is at once.
+            let browses = query.ids.is_none() && query.browses();
+            if !browses {
+                db.keep_plans();
+            }
+            let session = asks.ask(db)?;
+            let exact = match browses || query.ids.is_some() {
+                true => None,
+                false => Some(ask_exact(db, &query.q, SHOWN)?),
+            };
+            let session = session.done()?;
             let everywhere = match query.stock.as_deref() {
                 None => false,
                 Some("all") => true,
                 Some(_) => return Err(ApiError::invalid("invalid_stock")),
             };
-            let mut found = match &query.ids {
-                Some(ids) => named(db, ids)?,
-                None if query.browses() => browse(db, &session, &query, SHOWN)?,
-                None => {
-                    let found = similar(db, &mut names, &query.q, SHOWN)?;
+            let mut found = match (&query.ids, exact) {
+                (Some(ids), _) => named(db, ids)?,
+                (None, None) => browse(db, &session, &query, SHOWN)?,
+                (None, Some(exact)) => {
+                    let mut names = names_for(&catalog, &session);
+                    let found = similar(db, &mut names, exact, &query.q, SHOWN)?;
                     found.into_iter().map(|(product, _)| product).collect()
                 }
             };
@@ -410,7 +422,11 @@ pub async fn search(
             }
             Ok(Json(json!(found)))
         })
-        .await
+        .await;
+    match found {
+        Err(error) => Err(caller.refusal(&app, error).await),
+        found => found,
+    }
 }
 
 #[derive(Deserialize)]
@@ -434,6 +450,7 @@ pub async fn likely(
     app.db
         .read(move |db| {
             let _turn = &turn;
+            db.keep_plans();
             let mut names = names_for(&catalog, &session);
             let mut lists = Vec::with_capacity(asked.texts.len());
             // Each product once, although several lines can be like it.
@@ -441,7 +458,8 @@ pub async fn likely(
             for text in &asked.texts {
                 let mut likely = Vec::new();
                 if !text::words(text).is_empty() {
-                    for (product, points) in similar(db, &mut names, text, asked.most)? {
+                    let exact = ask_exact(db, text, asked.most)?;
+                    for (product, points) in similar(db, &mut names, exact, text, asked.most)? {
                         likely.push((id_of(&product), product["exact"].clone(), points));
                         products.insert(id_of(&product), product);
                     }
@@ -474,20 +492,15 @@ fn names_for<'a>(catalog: &'a Catalog, session: &Session) -> catalog::Reader<'a>
     catalog.reader(session.may(Right::ChangePrices))
 }
 
-/// The likeliest products for what was typed, with their points.
+/// The likeliest products for what was typed, with their points, once `ask_exact` was sent.
 fn similar(
     db: &Connection,
     names: &mut catalog::Reader,
+    exact: Asked<Value>,
     asked: &str,
     most: usize,
 ) -> ApiResult<Vec<(Value, i32)>> {
-    // A scanned product that is off sale is shown as such, never swapped for a similar one.
-    let mut found = list(
-        db,
-        "LOWER(code) = LOWER($1) OR LOWER(barcode) = LOWER($1)",
-        [text::code(asked)],
-        most,
-    )?;
+    let mut found = exact.all()?;
     let exact = !found.is_empty();
     let mut points = HashMap::new();
     if !exact {
@@ -496,9 +509,7 @@ fn similar(
         found = in_order(db, &ids)?;
         points.extend(likely);
     }
-    for product in &mut found {
-        product["exact"] = json!(exact);
-    }
+    let found = mark(found, exact);
     let points = |product: &Value| points.get(&id_of(product)).copied().unwrap_or(EXACT);
     Ok((found.into_iter())
         .map(|product| {
@@ -506,6 +517,23 @@ fn similar(
             (product, points)
         })
         .collect())
+}
+
+/// A scanned product that is off sale is shown as such, never swapped for a similar one.
+fn ask_exact<'a>(db: &'a Connection, typed: &str, most: usize) -> ApiResult<Asked<'a, Value>> {
+    ask_list(
+        db,
+        "LOWER(code) = LOWER($1) OR LOWER(barcode) = LOWER($1)",
+        [text::code(typed)],
+        most,
+    )
+}
+
+fn mark(mut products: Vec<Value>, exact: bool) -> Vec<Value> {
+    for product in &mut products {
+        product["exact"] = json!(exact);
+    }
+    products
 }
 
 /// Products of a group or brand by name, after the one with the id `after_id`.
@@ -563,6 +591,10 @@ pub async fn choices(State(app): State<App>, _: Session) -> ApiResult<Json<Value
 
 /// The products with these numbers, such as `1,2,3`, in the same order.
 pub fn named(db: &Connection, ids: &str) -> ApiResult<Vec<Value>> {
+    in_order(db, &numbers(ids)?)
+}
+
+fn numbers(ids: &str) -> ApiResult<Vec<i64>> {
     let refused = || ApiError::invalid("invalid_ids");
     if ids.split(',').count() > MAX_LINES {
         return Err(refused());
@@ -574,7 +606,7 @@ pub fn named(db: &Connection, ids: &str) -> ApiResult<Vec<Value>> {
             wanted.push(id);
         }
     }
-    in_order(db, &wanted)
+    Ok(wanted)
 }
 
 /// The products with these numbers, as far as they exist.
@@ -616,7 +648,8 @@ fn complete(
         return Ok(HashMap::new());
     }
     let prices = ask_prices(db, &ids)?;
-    let holders = links::show(db, session.shop().ok(), &ids, products)?;
+    let linked = links::ask(db, session.shop().ok(), &ids)?;
+    let holders = links::show(db, linked, products)?;
     let mut prices = price_lists(prices)?;
     for product in products {
         product["prices"] = json!(prices.remove(&id_of(product)).unwrap_or_default());
@@ -625,12 +658,21 @@ fn complete(
 }
 
 fn list(db: &Connection, clause: &str, args: impl Params, limit: usize) -> ApiResult<Vec<Value>> {
+    Ok(ask_list(db, clause, args, limit)?.all()?)
+}
+
+fn ask_list<'a>(
+    db: &'a Connection,
+    clause: &str,
+    args: impl Params,
+    limit: usize,
+) -> ApiResult<Asked<'a, Value>> {
     let sql = format!(
         "SELECT id, code, barcode, name, brand, product_group, subgroup, sale_unit,
                 purchase_unit, units_per_purchase_unit, active, photo_url, {PRODUCT_VERSION}
          FROM products WHERE {clause} ORDER BY name, id LIMIT {limit}"
     );
-    let rows = db.query(&sql, args, |row| {
+    Ok(db.ask(&sql, args, |row| {
         Ok(json!({
             "id": row.get::<i64>(0)?,
             "code": row.get::<String>(1)?,
@@ -646,18 +688,18 @@ fn list(db: &Connection, clause: &str, args: impl Params, limit: usize) -> ApiRe
             "photo_url": row.get::<Option<String>>(11)?,
             "version": row.get::<i64>(12)?,
         }))
-    })?;
-    Ok(rows)
+    })?)
 }
 
 /// Quantity of one product in every shop the caller may see.
 pub async fn stock_everywhere(
     State(app): State<App>,
-    session: Session,
+    caller: Caller,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     app.db
         .read(move |db| {
+            let session = caller.ask(db)?.done()?;
             let holder = Holder::found(db, id)?;
             let mut stock = shops_stock(db, &session, &HashMap::from([(id, holder)]))?;
             Ok(Json(json!(stock.remove(&id))))

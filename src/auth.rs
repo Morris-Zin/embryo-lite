@@ -1,7 +1,7 @@
 use std::net::IpAddr;
 use std::sync::LazyLock;
 
-use crate::db::{Connection, params};
+use crate::db::{Asked, Connection, params};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
 use axum::Json;
@@ -170,8 +170,79 @@ impl Session {
     }
 }
 
+/// Whoever sent a request, before anybody looked who it is. Work that happens all the time asks
+/// for the session together with its first question, which saves a trip to the database.
+#[derive(Clone)]
+pub enum Caller {
+    Token(String),
+    /// Known already, because an assistant asks.
+    Known(Session),
+}
+
+pub enum AskedSession<'a> {
+    Coming(Asked<'a, Session>, String),
+    Known(Session),
+}
+
+impl Caller {
+    pub fn is_agent(&self) -> bool {
+        matches!(self, Self::Known(_))
+    }
+
+    /// Looks who it is before anything else.
+    pub async fn session(self, app: &App) -> ApiResult<Session> {
+        match self {
+            Self::Known(session) => Ok(session),
+            Self::Token(hash) => {
+                (app.db)
+                    .look_up(move |db| Session::load(db, hash.clone()))
+                    .await
+            }
+        }
+    }
+
+    /// Someone unknown hears only that, not what else was wrong with their request.
+    pub async fn refusal(self, app: &App, error: ApiError) -> ApiError {
+        if !error.status.is_client_error() {
+            return error;
+        }
+        match self.session(app).await {
+            Err(unknown) if unknown.status == StatusCode::UNAUTHORIZED => unknown,
+            _ => error,
+        }
+    }
+
+    pub fn ask<'a>(&self, db: &'a Connection) -> ApiResult<AskedSession<'a>> {
+        Ok(match self {
+            Self::Token(hash) => AskedSession::Coming(Session::ask(db, hash)?, hash.clone()),
+            Self::Known(session) => AskedSession::Known(session.clone()),
+        })
+    }
+}
+
+impl AskedSession<'_> {
+    /// Nothing may be shown before this has said who asks.
+    pub fn done(self) -> ApiResult<Session> {
+        match self {
+            Self::Coming(asked, token_hash) => {
+                let session = asked.all()?.pop().ok_or_else(ApiError::unauthorized)?;
+                Ok(Session {
+                    token_hash,
+                    ..session
+                })
+            }
+            Self::Known(session) => Ok(session),
+        }
+    }
+}
+
 impl Session {
     fn load(db: &Connection, token_hash: String) -> ApiResult<Self> {
+        AskedSession::Coming(Self::ask(db, &token_hash)?, token_hash).done()
+    }
+
+    /// The session without its token.
+    fn ask<'a>(db: &'a Connection, token_hash: &str) -> ApiResult<Asked<'a, Self>> {
         static SELECT: LazyLock<String> = LazyLock::new(|| {
             format!(
                 "SELECT u.id, u.role, s.shop_id, {}
@@ -182,7 +253,7 @@ impl Session {
                 *rights::COLUMNS
             )
         });
-        db.query_opt(&SELECT, params![token_hash, clock::now()], |row| {
+        Ok(db.ask(&SELECT, params![token_hash, clock::now()], |row| {
             let role: String = row.get(1)?;
             let owner = role == "owner";
             Ok(Session {
@@ -193,11 +264,10 @@ impl Session {
                     false => Rights::from_row(row, 3)?,
                 },
                 shop_id: row.get(2)?,
-                token_hash: token_hash.clone(),
+                token_hash: String::new(),
                 agent: None,
             })
-        })?
-        .ok_or_else(ApiError::unauthorized)
+        })?)
     }
 
     /// An assistant that asks for a person. It never has more rights than that person has now.
@@ -305,19 +375,25 @@ impl FromRequestParts<App> for Session {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, app: &App) -> Result<Self, ApiError> {
+        let caller = Caller::from_request_parts(parts, app).await?;
+        caller.session(app).await
+    }
+}
+
+impl FromRequestParts<App> for Caller {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _: &App) -> Result<Self, ApiError> {
         // Only `agents` puts one here. Whatever a tool asks for, all it can change is what is
         // parked for a person to look at.
         if let Some(session) = parts.extensions.get::<Session>() {
             let parks = parts.method == Method::POST && parts.uri.path() == "/parked";
             return match parts.method == Method::GET || parks {
-                true => Ok(session.clone()),
+                true => Ok(Self::Known(session.clone())),
                 false => Err(ApiError::forbidden()),
             };
         }
-        let hash = token_hash(bearer(parts)?);
-        app.db
-            .look_up(move |db| Session::load(db, hash.clone()))
-            .await
+        Ok(Self::Token(token_hash(bearer(parts)?)))
     }
 }
 
@@ -553,9 +629,10 @@ pub async fn switch_shop(
     Ok(Json(json!({ "token": token, "shop_id": shop_id })))
 }
 
-pub async fn me(State(app): State<App>, session: Session) -> ApiResult<Json<Value>> {
+pub async fn me(State(app): State<App>, caller: Caller) -> ApiResult<Json<Value>> {
     app.db
         .read(move |db| {
+            let session = caller.ask(db)?.done()?;
             let username: String = db.query_one(
                 "SELECT username FROM users WHERE id = $1",
                 [session.user_id],
