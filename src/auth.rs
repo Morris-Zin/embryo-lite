@@ -308,7 +308,7 @@ impl Session {
                 rights.take_away(&[Right::SeeOtherShopsStock]);
             }
             if !agent.sees_vouchers {
-                rights.take_away(&[Right::SeeAllVouchers]);
+                rights.take_away(&[Right::SeeAllVouchers, Right::SeeLedger]);
             }
             if !agent.sees_money {
                 rights.take_away(&[

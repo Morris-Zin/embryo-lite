@@ -15,6 +15,7 @@ use crate::db::params;
 use crate::error::{ApiError, ApiResult};
 use crate::history::object;
 use crate::links::Holder;
+use crate::rights::Right;
 use crate::sales::checked_date;
 
 /// Lines in one answer.
@@ -229,14 +230,35 @@ pub struct Days {
     before_id: Option<i64>,
 }
 
-/// Owner only, like the movements.
+/// What the shop paid, and to whom, for those who may not see costs.
+fn hide_costs(line: &mut Value) {
+    line["cost_cents"] = Value::Null;
+    let kind = line["kind"].as_str().unwrap_or_default();
+    if matches!(kind, "sale" | "return") {
+        return;
+    }
+    if kind.starts_with("purchase") || kind == "void" {
+        line["party"] = Value::Null;
+        line["note"] = Value::Null;
+    }
+    for goods in line["goods"].as_array_mut().into_iter().flatten() {
+        goods["unit_price_cents"] = Value::Null;
+        goods["amount_cents"] = Value::Null;
+    }
+}
+
+/// The owner sees every shop, others only the one they signed in to.
 pub async fn ledger(
     State(app): State<App>,
     session: Session,
     Path(product): Path<i64>,
     Query(days): Query<Days>,
 ) -> ApiResult<Json<Value>> {
-    session.require_owner()?;
+    session.require(Right::SeeLedger)?;
+    let shop = match session.is_owner() {
+        true => days.shop_id,
+        false => Some(session.readable_shop(days.shop_id)?),
+    };
     let to = checked_date(days.to.as_deref(), clock::text(clock::today()))?;
     let from = checked_date(days.from.as_deref(), format!("{}-01", &to[..7]))?;
     if from > to {
@@ -245,7 +267,6 @@ pub async fn ledger(
     app.db
         .read(move |db| {
             let holder = Holder::found(db, product)?.id;
-            let shop = days.shop_id;
             let (code, name, unit): (String, String, String) = db.query_one(
                 "SELECT code, name, sale_unit FROM products WHERE id = $1",
                 [holder],
@@ -261,6 +282,9 @@ pub async fn ledger(
             )?;
             answer["more"] = json!(moves.len() > LEDGER_PAGE);
             moves.truncate(LEDGER_PAGE);
+            if !session.may(Right::SeeCosts) {
+                moves.iter_mut().for_each(hide_costs);
+            }
             for (name, value) in [
                 ("product_id", json!(holder)),
                 ("code", json!(code)),
