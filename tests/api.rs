@@ -388,6 +388,49 @@ async fn a_saved_voucher_comes_back_as_its_page_shows_it() {
     assert_eq!(shown["lines"][0]["product_id"], pen);
 }
 
+/// The till hears that a sale is saved even if the voucher cannot be shown, and soon.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_voucher_that_cannot_be_shown_is_still_saved() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100 })).await;
+    t.opening(t.retail, pen, 10, 60).await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    let sale = json!({ "paid_cents": 100, "lines": [{ "product_id": pen, "qty": 1 }] });
+    // Only the page of a sale asks for these. The first time they do not come, then they are gone.
+    let rename = "ALTER TABLE sale_return_lines RENAME TO elsewhere";
+    for (key, broken, whole) in [
+        ("unshown-1", "BEGIN; LOCK TABLE sale_return_lines", "COMMIT"),
+        (
+            "unshown-2",
+            rename,
+            "ALTER TABLE elsewhere RENAME TO sale_return_lines",
+        ),
+    ] {
+        t.sql(broken);
+        let sent = std::time::Instant::now();
+        let (status, saved) = t
+            .send("POST", "/sales?show=true", &staff, key, sale.clone())
+            .await;
+        let took = sent.elapsed();
+        t.sql(whole);
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert!(saved["number"].is_string() && saved.get("voucher").is_none());
+        assert!(took.as_secs() < 4, "{took:?}");
+        // The till asks for it by itself, or sends the same key again. Nothing is sold twice.
+        let (_, again) = t
+            .send("POST", "/sales?show=true", &staff, key, sale.clone())
+            .await;
+        assert_eq!(again["id"], saved["id"]);
+        let page = format!("/sales/{}", saved["id"]);
+        let shown = t.ok("GET", &page, &staff, Value::Null).await;
+        assert_eq!(again["voucher"], shown);
+    }
+    // An app that asks for less, or more, still sends the same sale.
+    let (_, plain) = t.send("POST", "/sales", &staff, "unshown-1", sale).await;
+    assert!(plain["id"].is_i64() && plain.get("voucher").is_none());
+    assert_eq!(t.number("SELECT COUNT(*) FROM sales"), 2);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn two_tills_cannot_sell_the_same_last_item() {
     let t = Shops::open().await;
