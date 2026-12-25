@@ -50,6 +50,17 @@ These ran just before payment methods were added, on the same size of database, 
 - **6,000 connections that send nothing or stop halfway.** Tills were still served, with waits of up to 4 s.
 - **A disk that needs 5 ms more for each write.** 421 sales a second from 16 tills.
 
+## A restart
+
+A computer or phone in a shop then asks for what changed. Measured with 20,000 products in six shops, 200 changed quantities and 20 changed prices, over a line that is slow on purpose:
+
+| Line | Fetching everything | After `systemctl restart` |
+|---|---|---|
+| 400 ms there and back, 0.4 Mbit/s | 62 s, 40 requests, 2.2 MB | 1.4 s, one request, 4 KB |
+| 150 ms there and back, 1.6 Mbit/s | 19 s | 0.8 s |
+
+The first column still counts for a new computer, and for all of them after a crash or when another server took over.
+
 ## Slow jobs
 
 `check` took 64 seconds. Selling continues while it runs.
