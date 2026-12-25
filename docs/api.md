@@ -48,13 +48,13 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `credit_needs_customer` | Money is due but no customer is named | |
 | `paid_more_than_due` | Also for payments to suppliers | `due_cents`, unless it is someone else's sale |
 | `returned_more_than_sold` | | `sale_line_id`, `returnable`, unless it is someone else's sale |
-| `cost_unknown` | A return without its sale, of goods that never had a cost | `product_id` |
+| `cost_unknown` | A return without its sale, or a corrected product, of goods that never had a cost | `product_id` |
 | `possible_duplicate` | The phone number is on file | The matching records |
 | `already_exists` | A code, barcode, name or old number is taken | `product_id` and `name`, or `field`, with `numbers` for old debts |
 | `count_missing` | A product that was sent has no count | `product_ids` |
 | `already_received` | A new count is below what is already in stock | `product_id` |
 | `more_than_the_difference` | Settling more than is open | `product_id`, `open_qty` |
-| `product_repeated` | One product on two transfer lines | `product_id` |
+| `product_repeated` | One product on two transfer lines, or one stock on two lines of a correction | `product_id` |
 | `more_than_bought` | More goods go back to the supplier than are left of that purchase line | `purchase_line_id`, `left_stock_qty` |
 | `more_than_paid` | A price above what was paid for goods that go back to the supplier | `purchase_line_id`, `left_cents` |
 | `received_more_than_due` | More money from a supplier than it owes for returned goods | `due_cents` |
@@ -113,6 +113,8 @@ Two people can work on the same thing without knowing of each other. So whoever 
 | `PUT` of a product, customer, supplier, shop, staff account, person, payment method, bank account, order, parked voucher or owed goods | `version` | The record's `version`. It changes with every change | `changed_since`. If the record already is as it was sent, that counts as saved |
 | `POST /stock-checks`, on every line | `last_move` | `GET /products?counting=true` with `q` or `ids`. Ask when the product is first scanned, before it is counted | `moved_since`, with the `product_ids` to count again |
 | `POST /stock-adjustments` | `seen_qty` | `base_qty` of that shop where there is one, otherwise `qty` | `stock_changed`, with `seen_qty` |
+| `POST /stock-adjustments` with `lines`, on every line | `seen_qty` | The same | `stock_changed`, with `lines`: the `product_id` and `seen_qty` of each one that changed |
+| `POST /sale-steps/{id}/take-back` | The mark's `id`, in the path | The sale's `steps` | Nothing. A mark that a colleague took back stays taken back, and a newer one stays |
 | `POST /sales/{id}/receipts`, `POST /purchases/{id}/payments` | `seen_due_cents` | `due_cents` | `due_changed`, with `seen_due_cents` |
 | `POST /sales` with an `order_id` | `seen_sales`, 0 if left out | The number of the order's `sales` | `already_sold`, with `seen_sales` |
 | `POST /returns`, which may leave it out | `seen_refund_cents` | The value of the goods minus `due_cents` in `GET /customers/{id}/due`, not below 0 | `refund_changed`, with `seen_refund_cents` |
@@ -338,7 +340,7 @@ Sending the same photo again gives the same `id`, so it needs no `Idempotency-Ke
 | `GET /products/{id}/prices` | Owner. Who changed which price, and when |
 | `GET /products/{id}/stock` | Quantity in the caller's shop, and with `can_see_other_shops_stock` in every shop. `unit_cost_cents` needs `can_see_costs`. `on_the_way_qty` is on its way to that shop |
 | `GET /products/{id}/recent-sales?customer_id=` | The latest sales of this product that the caller can see, up to 30 lines. `customer_id` is optional. With `all_shops=true`, only for the owner, from every shop, and each line names its `shop` |
-| `POST /stock-adjustments` **key** | Owner. `shop_id`, `product_id`, `reason`, `qty_change`, `unit_cost_cents`, `seen_qty`, `note` |
+| `POST /stock-adjustments` **key** | Owner. `shop_id`, `product_id`, `reason`, `qty_change`, `unit_cost_cents`, `seen_qty`, `note`. For many products at once, see [below](#correcting-many-products-at-once) |
 | `GET /stock-adjustments` | Owner. What was corrected by hand, with `code`, `name`, `unit`, `entered_by`, `created_at` and `note`. Without `shop_id` in every shop. See [Lists](#lists) |
 
 A product has the fields above plus `id`, `prices` such as `{"1": 50000}`, and `stock_here` for the caller's shop.
@@ -359,6 +361,22 @@ Search looks in the name, code and brand. Spaces, letter case, and Burmese or La
 Do not sell a result with `"active": false`: it is off sale. Do not pick a result with `"exact": false` without asking.
 
 `reason` is `opening` for stock held before this system, or `count` for a counting difference. Only `count` changes profit. Added stock needs `unit_cost_cents`. The one in `GET /products/{id}/stock` is a good suggestion: what the newest goods cost in any shop, rounded down, or `null` when none came in yet. The reply is `{"on_hand"}`.
+
+### Correcting many products at once
+
+`POST /stock-adjustments` also takes up to 500 lines for one shop. All of them are saved, or none.
+
+```json
+{ "shop_id": 1, "reason": "count", "note": "Shelf 4",
+  "lines": [{ "product_id": 7, "qty_change": -2, "seen_qty": 30 },
+            { "product_id": 9, "qty_change": 5, "seen_qty": 0, "unit_cost_cents": 40000 }] }
+```
+
+- The reply has `lines` with the `product_id` and `on_hand` of each. In `GET /stock-adjustments` each is a row of its own.
+- If the stock of some changed since, the answer is `stock_changed` and `lines` names them all, with the `seen_qty` of now. Only those have to be looked at again.
+- Without `unit_cost_cents`, goods that are added cost as much as the newest known ones. If those turn out to be a wrong purchase, their cost is worked out again. If nobody knows a cost yet, the answer is `cost_unknown`.
+- Leave out products whose number is right. Two lines for the same stock, such as a dozen and its piece, are refused with `product_repeated`.
+- Every refusal of a line names its `product_id`.
 
 ### What moved the stock
 
@@ -434,10 +452,21 @@ The preview has `seen`, the first 500 products as `lines` with their `prices` (`
 | Route | Body |
 |---|---|
 | `GET /parties/customers?q=` | Searches names, or phones when `q` has no letters. With `can_see_profit` each has `due_cents`, and `owing=true` lists up to 100 who owe something, the most first |
-| `POST /parties/customers` | `name`, `phone`, `address`, `price_level`, `allow_duplicate` |
-| `PUT /parties/customers/{id}` | `name`, `phone`, `address` and `version`, all given. `price_level` stays as it is if left out |
+| `POST /parties/customers` | `name`, `phone`, `address`, `allow_duplicate`, and any of the fields below |
+| `PUT /parties/customers/{id}` | `name`, `phone`, `address` and `version`, all given. Any of the fields below: one that is left out stays as it is, and `null` empties it |
 
-A customer's `price_level` is the price number they usually pay, or `null`. Changing it needs `can_change_prices`. Suppliers have none.
+| Field | Of | Notes |
+|---|---|---|
+| `price_level` | Customers | The price number they usually pay. Changing it needs `can_change_prices` |
+| `gate`, `gate_address` | Customers | The bus or cargo station that takes their goods |
+| `gate_opens`, `gate_closes` | Customers | Such as `08:00` and `17:30`. One can be known without the other, and it can close after midnight. Otherwise `invalid_time` |
+| `credit_limit_cents` | Both | How much a customer may owe, or how much a supplier lets the shops owe. Only for a warning: no sale or purchase is refused over it. 0 means nothing at all, `null` no limit. Changing it needs `can_change_prices` for a customer and `can_pay_suppliers` for a supplier |
+| `credit_days` | Suppliers | Days until they want their money. Changing it needs `can_pay_suppliers` |
+| `bank_account` | Suppliers | Where to pay them, as they wrote it. Changing it needs `can_pay_suppliers` |
+
+All of them are in the answers of `GET`. A right is only needed for a value that changes, so a form can send everything back. A field of the other kind is refused unless it is `null`.
+
+To warn before a sale, add its `due_cents` to the one in `GET /customers/{id}/due` and compare with `credit_limit_cents`.
 
 `due_cents` is what is still owed to the caller's shop, or to every shop for an owner signed in without one. A shop with `takes_all_payments` also sees only its own here, and finds one customer's debts in all shops with `GET /customers/{id}/unpaid`. For suppliers it needs `can_pay_suppliers`.
 
@@ -753,6 +782,17 @@ An order goes from `ordered` to `gathered`, `checked`, `packed` and `delivered`.
 | `not_open` | It was delivered, collected or cancelled |
 
 Someone who starts and never finishes holds the order up. A manager can finish for them, also after they left the shops, or anyone can send the order `back`. Before anything is gathered, that only stops who was at it. Stopped work does not count in `/order-work`.
+
+### On the way to the buyer
+
+`GET /sales` and `GET /sales/{id}` give each sale its `steps`: `id`, `step`, `marked_at` and `marked_by`, in the order they were marked. The steps are `at_gate` when the goods reached the bus or cargo station, `accepted` when it took them, and `arrived` when the buyer has them. They work with and without an order, in any order, and none is needed. `steps` is `null` for a colleague's sale that was only found by its number.
+
+| Route | Notes |
+|---|---|
+| `POST /sales/{id}/steps` **key** | `step`. A step that is already marked stays as it is, and its `id` is given. The sale must be one that the caller can see. A debt from before has no goods (`nothing_sold`) |
+| `POST /sale-steps/{id}/take-back` | Takes back a wrong mark. No body. Then the step can be marked again |
+
+Both need `can_handle_orders`. `POST /deliveries/{id}/deliver` marks the sales of the orders that did not come back: `at_gate` if the customer has a `gate`, otherwise `arrived`. `POST /orders/{id}/collected` marks `arrived`. A sale that joins its order later is not marked by itself.
 
 ### What was not sent
 

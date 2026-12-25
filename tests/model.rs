@@ -839,6 +839,8 @@ enum Kind {
     Bought(usize),
     /// Opening stock, a positive count, or goods found again.
     Added,
+    /// Added among many corrections without a cost: guessed like a return without its sale.
+    Guessed,
     Removed,
     /// Onto the way, by transfer index.
     Sent(usize),
@@ -867,7 +869,7 @@ enum Kind {
 
 impl Move {
     /// Whether goods of this value say what the product costs: bought, or entered by opening
-    /// stock or a count, and neither free nor worth nothing.
+    /// stock or a count, and neither free nor worth nothing. A guessed cost was not entered.
     fn is_certain(&self, value: i64) -> bool {
         matches!(self.kind, Kind::Bought(_) | Kind::Added) && value > 0 && !self.free
     }
@@ -963,7 +965,7 @@ impl Replay {
                     replay.put(shop, &[(qty, value)]);
                     value
                 }
-                Kind::Loose | Kind::GoodLoose => {
+                Kind::Loose | Kind::GoodLoose | Kind::Guessed => {
                     let value = replay.loose_cost(moves, i);
                     replay.put(shop, &[(qty, value)]);
                     value
@@ -1040,6 +1042,10 @@ impl Replay {
         if value != booked && matches!(moves[i].kind, Kind::Loose) {
             self.noted.insert("void re-costing a loose return");
         }
+        if value != booked && matches!(moves[i].kind, Kind::Guessed) {
+            self.noted
+                .insert("void re-costing goods found without a cost");
+        }
         value
     }
 }
@@ -1102,6 +1108,8 @@ enum Op {
     CashAmounts(Option<i64>, Option<i64>),
     /// Product, quantity change, unit cost, and whether it is a count.
     Adjust(usize, i64, i64, bool),
+    /// Many products of the shop at once, and whether it is a count.
+    AdjustMany(Vec<Correction>, bool),
     /// Receiving shop and lines of (product, quantity, requested quantity).
     Transfer(usize, Vec<(usize, i64, Option<i64>)>),
     /// Transfer index and lines of (product, quantity counted).
@@ -1125,6 +1133,16 @@ enum Op {
     OldDebts(Vec<(usize, String, &'static str, i64)>, bool),
     /// Sale index of a debt from before, what is really owed now, and whether staff try it.
     CorrectOld(usize, i64, bool),
+}
+
+/// One line of a correction of many products: the code named, the change in its units, the cost
+/// of one of them where it is sent, and how far off the stock that was seen is.
+#[derive(Clone, Copy, Debug)]
+struct Correction {
+    code: usize,
+    change: i64,
+    unit: Option<i64>,
+    off: i64,
 }
 
 /// A purchase as it is sent: lines in purchase units, voucher discount, freight, money paid.
@@ -1168,6 +1186,7 @@ impl Op {
             Op::VoidExpense(_) => "void expense",
             Op::Adjust(.., true) => "count",
             Op::Adjust(.., false) => "opening",
+            Op::AdjustMany(..) => "many corrections",
             Op::Transfer(..) => "transfer",
             Op::Count(..) => "transfer count",
             Op::Settle(..) => "settlement",
@@ -1243,6 +1262,8 @@ struct Model {
     short_percent: usize,
     /// Rare situations the accepted operations have reached.
     noted: BTreeSet<&'static str>,
+    /// What the last refused correction of many products says with each code it may name.
+    refused: Vec<(&'static str, Value)>,
 }
 
 /// What can be changed of the shops and the customer.
@@ -2906,38 +2927,132 @@ impl Model {
                 Ok(json!({ "total_cents": total, "refund_cents": refund, "credits": credits }))
             }
             Op::Adjust(code, change, unit, count) => {
-                let (product, units) = self.stock_of(*code);
-                let pieces = change.abs() * units;
-                let value = if *change > 0 {
-                    self.put(shop, product, &[(pieces, change * unit)]);
-                    change * unit
-                } else {
-                    let taken = self.take_held(shop, product, pieces);
-                    -sum(&taken.ok_or(vec!["not_enough_stock"])?).1
-                };
-                let kind = if *change > 0 {
-                    Kind::Added
-                } else {
-                    Kind::Removed
-                };
-                self.record(shop, product, pieces, kind, value.abs());
-                if value == 0 && *change > 0 {
-                    self.noted.insert(if *count {
-                        "zero-cost count"
-                    } else {
-                        "zero-cost opening"
-                    });
-                }
-                if *count {
-                    self.totals[shop].counts += value;
-                }
+                self.adjust(shop, *code, *change, Some(*unit), *count)
+                    .map_err(|code| vec![code])?;
                 // How a packing code's quantity is reported is not specified.
+                let (product, _) = self.stock_of(*code);
                 Ok(match self.links[*code] {
                     Some(_) => json!({}),
                     None => json!({ "on_hand": self.stock[shop][product].total().0 }),
                 })
             }
+            Op::AdjustMany(lines, count) => self.adjust_many(shop, lines, *count),
         }
+    }
+
+    /// Corrects the stock of one code by hand. Goods that are added without a cost cost as much
+    /// as the newest known ones, and are remembered as guessed.
+    fn adjust(
+        &mut self,
+        shop: usize,
+        code: usize,
+        change: i64,
+        unit: Option<i64>,
+        count: bool,
+    ) -> Result<(), &'static str> {
+        if change == 0 {
+            return Err("invalid_quantity");
+        }
+        let (product, units) = self.stock_of(code);
+        let pieces = change.abs() * units;
+        let value = if change > 0 {
+            let value = match unit {
+                Some(unit) => change * unit,
+                None => self.newest_cost(product, pieces).ok_or("cost_unknown")?,
+            };
+            self.put(shop, product, &[(pieces, value)]);
+            value
+        } else {
+            let taken = self.take_held(shop, product, pieces);
+            -sum(&taken.ok_or("not_enough_stock")?).1
+        };
+        let kind = match unit {
+            _ if change < 0 => Kind::Removed,
+            Some(_) => Kind::Added,
+            None => Kind::Guessed,
+        };
+        self.record(shop, product, pieces, kind, value.abs());
+        if value == 0 && change > 0 {
+            self.noted.insert(if count {
+                "zero-cost count"
+            } else {
+                "zero-cost opening"
+            });
+        }
+        if count {
+            self.totals[shop].counts += value;
+        }
+        Ok(())
+    }
+
+    /// All lines are saved or none. Repeated stock is told before stock that changed, and both
+    /// before the first line that cannot be done.
+    fn adjust_many(&mut self, shop: usize, lines: &[Correction], count: bool) -> Outcome {
+        self.refused.clear();
+        if lines.is_empty() || lines.len() > 500 {
+            return Err(vec!["invalid_line_count"]);
+        }
+        let mut named = BTreeSet::new();
+        let repeated = lines
+            .iter()
+            .find(|line| !named.insert(self.stock_of(line.code).0));
+        if let Some(line) = repeated {
+            let detail = json!({ "product_id": line.code });
+            self.refused.push(("product_repeated", detail));
+        } else {
+            let changed: Vec<Value> = lines
+                .iter()
+                .filter(|line| line.off != 0)
+                .map(|line| {
+                    let held = self.stock[shop][self.stock_of(line.code).0].total().0;
+                    json!({ "product_id": line.code, "seen_qty": held })
+                })
+                .collect();
+            if !changed.is_empty() {
+                self.refused
+                    .push(("stock_changed", json!({ "lines": changed })));
+            }
+        }
+        // Whether a line of nothing is told before these two is not said.
+        if !self.refused.is_empty() {
+            if let Some(line) = lines.iter().find(|line| line.change == 0) {
+                let detail = json!({ "product_id": line.code });
+                self.refused.push(("invalid_quantity", detail));
+            }
+            return Err(self.refused.iter().map(|r| r.0).collect());
+        }
+        let mut reply = Vec::new();
+        for line in lines {
+            let (product, _) = self.stock_of(line.code);
+            let costed = line.unit.is_none() && line.change > 0;
+            if let Err(code) = self.adjust(shop, line.code, line.change, line.unit, count) {
+                let mut detail = json!({ "product_id": line.code });
+                // In whole units of the code that the line names.
+                if code == "not_enough_stock" {
+                    detail["on_hand"] = self.on_hand(shop, line.code).into();
+                }
+                self.refused.push((code, detail));
+                return Err(vec![code]);
+            }
+            if costed {
+                self.noted.insert("many corrections costed by the newest");
+                if self.links[line.code].is_some() {
+                    self.noted.insert("pack corrected without a cost");
+                }
+            }
+            if self.links[line.code].is_some() {
+                self.noted.insert("pack among many corrections");
+                if self.stock[shop][product].total().0 % self.stock_of(line.code).1 != 0 {
+                    self.noted.insert("pack stock rounded down after many");
+                }
+            }
+            let on_hand = self.on_hand(shop, line.code);
+            reply.push(json!({ "product_id": line.code, "on_hand": on_hand }));
+        }
+        if lines.len() > 1 {
+            self.noted.insert("several products corrected at once");
+        }
+        Ok(json!({ "lines": reply }))
     }
 
     /// The owner enters what customers owed before. All of them are saved or none.
@@ -4627,6 +4742,62 @@ impl Model {
         Some(Op::CorrectOld(index, due, rng.chance(8)))
     }
 
+    /// A correction of several products, mostly of stock that differs from line to line.
+    fn generate_adjust_many(&self, rng: &mut Rng, shop: usize) -> Op {
+        let many = match rng.below(200) {
+            0..3 => 0,
+            3 => 501,
+            _ => 1 + rng.below(6),
+        };
+        let unpriced = (0..UNITS.len()).find(|&p| self.newest_cost(p, 1).is_none());
+        let mut lines: Vec<Correction> = Vec::new();
+        let mut named = BTreeSet::new();
+        for _ in 0..many {
+            let mut code = match unpriced {
+                Some(code) if rng.chance(15) => code,
+                _ => rng.below(UNITS.len()),
+            };
+            // Mostly stock that no line has named yet.
+            if named.contains(&self.stock_of(code).0) && many <= 6 && !rng.chance(8) {
+                let mut others = (1..UNITS.len()).map(|k| (code + k) % UNITS.len());
+                let Some(other) = others.find(|&p| !named.contains(&self.stock_of(p).0)) else {
+                    break;
+                };
+                code = other;
+            }
+            named.insert(self.stock_of(code).0);
+            let held = self.on_hand(shop, code);
+            let change = if rng.chance(2) {
+                0
+            } else if rng.chance(if held > 0 { 50 } else { 92 }) {
+                rng.pick(&[1, 3, 7, 11])
+            } else if rng.chance(10) {
+                -(held.max(0) + 1)
+            } else {
+                -rng.pick(&[1, 3.min(held.max(1)), held.max(1)])
+            };
+            let unit = if rng.chance(if change > 0 { 40 } else { 60 }) {
+                None
+            } else if rng.chance(10) {
+                Some(0)
+            } else {
+                Some(rng.pick(&PRICES))
+            };
+            let off = if rng.chance(5) {
+                rng.pick(&[1, -1, 7])
+            } else {
+                0
+            };
+            lines.push(Correction {
+                code,
+                change,
+                unit,
+                off,
+            });
+        }
+        Op::AdjustMany(lines, rng.chance(60))
+    }
+
     fn generate(&self, rng: &mut Rng) -> (usize, Op) {
         let mut shop = rng.below(SHOPS);
         if let Some(found) = self.generate_drawer(rng, shop) {
@@ -4712,6 +4883,9 @@ impl Model {
         }
         if !self.purchases.is_empty() && rng.chance(4) {
             return self.generate_replace(rng);
+        }
+        if rng.chance(5) {
+            return (shop, self.generate_adjust_many(rng, shop));
         }
         let choice = rng.below(100);
         let op = match choice {
@@ -6055,6 +6229,26 @@ impl Server {
                 "qty_change": change, "unit_cost_cents": unit,
                 "seen_qty": model.stock[shop][model.stock_of(*product).0].total().0 }),
             ),
+            Op::AdjustMany(lines, count) => {
+                let line = |line: &Correction| {
+                    let held = model.stock[shop][model.stock_of(line.code).0].total().0;
+                    let mut sent = json!({
+                        "product_id": self.products[line.code], "qty_change": line.change,
+                        "seen_qty": held + line.off });
+                    if let Some(unit) = line.unit {
+                        sent["unit_cost_cents"] = unit.into();
+                    }
+                    sent
+                };
+                let lines: Vec<Value> = lines.iter().map(line).collect();
+                (
+                    "/stock-adjustments".into(),
+                    json!({
+                        "shop_id": self.shops[shop],
+                        "reason": if *count { "count" } else { "opening" },
+                        "note": "Shelf A", "lines": lines }),
+                )
+            }
         };
         Call {
             method,
@@ -6063,6 +6257,23 @@ impl Server {
             key,
             body,
             staff,
+        }
+    }
+
+    /// The model names products by their index. This puts in the server's ids.
+    fn name_products(&self, value: &mut Value) {
+        match value {
+            Value::Object(fields) => {
+                for (name, value) in fields {
+                    if name == "product_id" {
+                        *value = self.products[value.as_u64().unwrap() as usize].into();
+                    } else {
+                        self.name_products(value);
+                    }
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|item| self.name_products(item)),
+            _ => {}
         }
     }
 
@@ -7508,8 +7719,11 @@ async fn perform(
     }
     seen.insert((op.kind(), expected.is_ok()));
     match expected {
-        Ok(fields) => {
+        Ok(mut fields) => {
             assert_eq!(status, 200, "model accepts, server says {body}");
+            if matches!(op, Op::AdjustMany(..)) {
+                server.name_products(&mut fields);
+            }
             assert_subset(&fields, &body);
             *model = next;
             model.watch_drawers();
@@ -7664,6 +7878,29 @@ async fn perform(
             if let Some(right) = right {
                 assert_eq!(body["detail"], right, "{body}");
             }
+            if matches!(op, Op::AdjustMany(..)) {
+                let told = next.refused.iter().find(|r| r.0 == code);
+                let mut detail = told.map_or(Value::Null, |r| r.1.clone());
+                server.name_products(&mut detail);
+                let (at, name) = match code {
+                    "invalid_line_count" => (422, "many refused for their number"),
+                    "product_repeated" => (422, "many refused for repeated stock"),
+                    "stock_changed" => (409, "many refused for changed stock"),
+                    "not_enough_stock" => (409, "many refused for too large a taking"),
+                    "cost_unknown" => (422, "many refused for an unknown cost"),
+                    _ => (422, "many refused for a line of nothing"),
+                };
+                assert_eq!(status, at, "{body}");
+                if code == "stock_changed" || code == "not_enough_stock" {
+                    assert_eq!(body["detail"], detail, "{body}");
+                    if detail["lines"].as_array().is_some_and(|l| l.len() > 1) {
+                        seen.insert(("many refused for several changed stocks", false));
+                    }
+                } else if code != "invalid_line_count" {
+                    assert_eq!(body["detail"]["product_id"], detail["product_id"], "{body}");
+                }
+                seen.insert((name, false));
+            }
             if matches!(op, Op::CustomerPays(..)) && code == "not_found" {
                 assert_eq!(status, 404);
                 seen.insert(("unknown customer paying", false));
@@ -7809,8 +8046,16 @@ fn the_server_agrees_with_the_reference_model() {
         "void supplier money",
         "old debts",
         "old debt correction",
+        "many corrections",
     ];
     let refusals = [
+        "many refused for their number",
+        "many refused for repeated stock",
+        "many refused for changed stock",
+        "many refused for several changed stocks",
+        "many refused for too large a taking",
+        "many refused for an unknown cost",
+        "many refused for a line of nothing",
         "reused key",
         "not_enough_stock",
         "total_changed",
@@ -7888,6 +8133,12 @@ fn the_server_agrees_with_the_reference_model() {
         "another rule told before the old value",
     ];
     let situations = [
+        "several products corrected at once",
+        "many corrections costed by the newest",
+        "void re-costing goods found without a cost",
+        "pack among many corrections",
+        "pack corrected without a cost",
+        "pack stock rounded down after many",
         "old version of what is as sent",
         "sale of an order",
         "another sale of an order",

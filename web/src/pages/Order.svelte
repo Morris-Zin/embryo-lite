@@ -33,10 +33,12 @@
   function take(event: Event & { currentTarget: HTMLInputElement }): void {
     const file = event.currentTarget.files?.[0]
     event.currentTarget.value = ''
-    if (file) attempt(pages.read(file))
+    // The next page counts its lines from the start again, so an open search would land on one of them.
+    if (file) (searching = null), attempt(pages.read(file))
   }
 
   async function write(): Promise<void> {
+    searching = null
     await pages.write(typedText)
     if (pages.orders) typedText = ''
   }

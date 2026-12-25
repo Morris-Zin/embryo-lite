@@ -100,7 +100,14 @@ CREATE TABLE customers (
     phone TEXT NOT NULL,
     address TEXT NOT NULL DEFAULT '',
     search_text TEXT NOT NULL,
-    price_level BIGINT CHECK (price_level BETWEEN 1 AND 5)
+    price_level BIGINT CHECK (price_level BETWEEN 1 AND 5),
+    -- The bus or cargo station that takes their goods, and when it is open, such as 08:00.
+    gate TEXT,
+    gate_address TEXT,
+    gate_opens TEXT,
+    gate_closes TEXT,
+    -- Only for a warning. No sale is refused over it.
+    credit_limit_cents BIGINT CHECK (credit_limit_cents >= 0)
 );
 CREATE TRIGGER customers_changed BEFORE UPDATE ON customers
     FOR EACH ROW EXECUTE FUNCTION record_changed();
@@ -112,7 +119,12 @@ CREATE TABLE suppliers (
     name TEXT NOT NULL,
     phone TEXT NOT NULL,
     address TEXT NOT NULL DEFAULT '',
-    search_text TEXT NOT NULL
+    search_text TEXT NOT NULL,
+    -- Where to pay them, as they wrote it.
+    bank_account TEXT,
+    -- How much they let the shops owe them, and for how many days.
+    credit_limit_cents BIGINT CHECK (credit_limit_cents >= 0),
+    credit_days BIGINT CHECK (credit_days >= 0)
 );
 CREATE TRIGGER suppliers_changed BEFORE UPDATE ON suppliers
     FOR EACH ROW EXECUTE FUNCTION record_changed();
@@ -269,7 +281,9 @@ CREATE TABLE stock_moves (
     line_id BIGINT,
     qty BIGINT NOT NULL,
     value_cents BIGINT NOT NULL,
-    user_id BIGINT NOT NULL REFERENCES users(id)
+    user_id BIGINT NOT NULL REFERENCES users(id),
+    -- Corrected stock for which nobody said a cost, so it has that of the newest known goods.
+    guessed BOOLEAN NOT NULL DEFAULT false
 );
 CREATE INDEX stock_moves_product ON stock_moves(product_id, id);
 CREATE INDEX stock_moves_ref ON stock_moves(kind, ref_id);
