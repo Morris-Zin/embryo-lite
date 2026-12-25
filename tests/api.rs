@@ -6093,3 +6093,56 @@ async fn staff_never_see_goods_on_the_way_between_other_shops() {
         }
     }
 }
+
+#[tokio::test]
+async fn correcting_a_purchase_needs_a_right_to_change_how_a_colleague_paid() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100 })).await;
+    let supplier = t.party("suppliers", "09222222").await;
+    let bank = json!({ "name": "Bank", "active": true });
+    let bank = t.ok("POST", "/payment-methods", &t.owner, bank).await["id"].clone();
+    let ann = t.staff("ann", &[t.retail], false).await;
+    let first = t.login("owner", "owner-password", Some(t.retail)).await;
+    let buy = json!({ "supplier_id": supplier, "paid_cents": 0,
+        "lines": [{ "product_id": pen, "qty": 10, "unit_price_cents": 50 }] });
+    let bought = t.ok("POST", "/purchases", &ann, buy.clone()).await["id"].clone();
+    let pay = format!("/purchases/{bought}/payments");
+    t.ok("POST", &pay, &first, json!({ "amount_cents": 500 }))
+        .await;
+    let mut other = buy;
+    other["paid_cents"] = json!(500);
+    other["replaces_id"] = bought;
+    other["reason"] = json!("typo");
+    other["method_id"] = bank;
+    let detail = t
+        .refused("POST", "/purchases", &ann, other.clone(), "forbidden")
+        .await;
+    assert_eq!(detail["right"], "can_pay_suppliers");
+    t.ok("POST", "/purchases", &first, other).await;
+}
+
+#[tokio::test]
+async fn a_linked_box_still_shows_what_it_sold_for_before() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100 })).await;
+    let dozen = t.product("DOZEN", json!({ "1": 1_100 })).await;
+    let first = t.login("owner", "owner-password", Some(t.retail)).await;
+    for product in [pen, dozen] {
+        t.opening(t.retail, product, 50, 7).await;
+    }
+    let sell = |product: i64, qty: i64, paid: i64| json!({ "lines": [{ "product_id": product, "qty": qty }], "paid_cents": paid });
+    t.ok("POST", "/sales", &first, sell(dozen, 1, 1_100)).await;
+    let link = json!({ "base_product_id": pen, "units": 12 });
+    t.ok("PUT", &format!("/products/{dozen}/link"), &first, link)
+        .await;
+    t.ok("POST", "/sales", &first, sell(dozen, 2, 2_200)).await;
+    t.ok("POST", "/sales", &first, sell(pen, 5, 500)).await;
+    for (product, sold) in [(dozen, json!([2, 1])), (pen, json!([5]))] {
+        let path = format!("/products/{product}/recent-sales");
+        let rows = t.ok("GET", &path, &first, Value::Null).await;
+        let rows: Vec<_> = (rows.as_array().unwrap().iter())
+            .map(|row| row["qty"].clone())
+            .collect();
+        assert_eq!(json!(rows), sold);
+    }
+}
