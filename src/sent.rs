@@ -115,35 +115,55 @@ pub async fn missed(
                 params![customer, shop, clock::window_start(DAYS)],
                 |row| row.get(0),
             )?;
-            // A part of a pack is asked for in pieces.
+            // What they ordered and bought since is read once, and then compared with each line. A
+            // part of a pack is asked for in pieces.
             let rows: Vec<Value> = db.query(
                 &format!(
-                    "{LINES} SELECT f.order_id, o.business_date AS date, p.id AS product_id, p.code,
+                    "{LINES}, short AS MATERIALIZED (
+                         SELECT f.*, (SELECT MIN(sale_id) FROM order_sales
+                                      WHERE order_id = f.order_id) AS first_sale
+                         FROM filled f WHERE f.sent < f.pieces
+                     ), ordered AS MATERIALIZED (
+                         SELECT l.product_id, COALESCE(l.stock_product_id, l.product_id) AS holder,
+                                MAX(o.id) AS last
+                         FROM orders o JOIN order_lines l ON l.order_id = o.id
+                         WHERE o.customer_id = $2 AND o.shop_id = $3 AND o.cancelled_reason IS NULL
+                           AND o.id > (SELECT MIN(order_id) FROM short)
+                         GROUP BY 1, 2
+                     ), bought AS MATERIALIZED (
+                         -- A sale belongs to one order at most, and does not count for that one.
+                         SELECT l.product_id, COALESCE(l.stock_product_id, l.product_id) AS holder,
+                                j.order_id, MAX(v.id) AS last
+                         FROM sales v JOIN sale_lines l ON l.sale_id = v.id
+                         LEFT JOIN order_sales j ON j.sale_id = v.id
+                         WHERE v.customer_id = $2 AND v.shop_id = $3
+                           AND v.id > (SELECT MIN(first_sale) FROM short)
+                         GROUP BY 1, 2, 3
+                     )
+                     SELECT f.order_id, o.business_date AS date, p.id AS product_id, p.code,
                             p.name, p.sale_unit AS unit, f.pieces / u.units AS ordered_qty, f.sent / u.units AS sent_qty,
                             (f.pieces - f.sent) / u.units AS missing_qty
-                     FROM filled f JOIN orders o ON o.id = f.order_id
+                     FROM short f JOIN orders o ON o.id = f.order_id
                      CROSS JOIN LATERAL (
                          SELECT CASE WHEN f.sent % f.units = 0 THEN f.units ELSE 1 END AS units) u
                      JOIN products p ON p.id = CASE WHEN u.units = f.units THEN f.product_id
                                                     ELSE f.holder END
-                     WHERE f.sent < f.pieces AND p.active
-                       AND NOT EXISTS (
-                           SELECT 1 FROM orders later JOIN order_lines l ON l.order_id = later.id
-                           WHERE later.customer_id = o.customer_id AND later.shop_id = o.shop_id
-                             AND later.id > o.id AND later.cancelled_reason IS NULL
-                             AND (l.product_id = f.product_id
-                                  OR COALESCE(l.stock_product_id, l.product_id) = f.holder))
-                       AND NOT EXISTS (
-                           SELECT 1 FROM sales v JOIN sale_lines l ON l.sale_id = v.id
-                           WHERE v.customer_id = o.customer_id AND v.shop_id = o.shop_id
-                             AND v.id > (SELECT MIN(sale_id) FROM order_sales WHERE order_id = o.id)
-                             AND NOT EXISTS (SELECT 1 FROM order_sales j
-                                             WHERE j.sale_id = v.id AND j.order_id = o.id)
-                             AND (l.product_id = f.product_id
-                                  OR COALESCE(l.stock_product_id, l.product_id) = f.holder))
+                     WHERE p.active
+                       -- The same code or the same goods. With OR in one of them, PostgreSQL would
+                       -- compare every line with everything.
+                       AND NOT EXISTS (SELECT 1 FROM ordered a
+                                       WHERE a.product_id = f.product_id AND a.last > f.order_id)
+                       AND NOT EXISTS (SELECT 1 FROM ordered a
+                                       WHERE a.holder = f.holder AND a.last > f.order_id)
+                       AND NOT EXISTS (SELECT 1 FROM bought a
+                                       WHERE a.product_id = f.product_id AND a.last > f.first_sale
+                                         AND a.order_id IS DISTINCT FROM f.order_id)
+                       AND NOT EXISTS (SELECT 1 FROM bought a
+                                       WHERE a.holder = f.holder AND a.last > f.first_sale
+                                         AND a.order_id IS DISTINCT FROM f.order_id)
                      ORDER BY f.order_id DESC, f.id"
                 ),
-                params![orders],
+                params![orders, customer, shop],
                 object,
             )?;
             Ok(Json(json!(rows)))

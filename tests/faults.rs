@@ -132,6 +132,11 @@ async fn nobody_is_shown_a_sale_that_a_crash_could_still_lose() {
         look("/products/1/stock"),
         look("/reports/today"),
         look("/cash-day"),
+        Ask {
+            method: "POST",
+            body: serde_json::json!({ "paths": ["/sales"] }),
+            ..look("/together")
+        },
     ];
     let mut waited = 0;
     for step in 0.. {

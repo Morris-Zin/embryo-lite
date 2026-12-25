@@ -52,6 +52,7 @@ mod stock;
 mod stock_checks;
 mod suppliers;
 mod text;
+mod together;
 mod transfers;
 mod unflushed;
 mod voids;
@@ -157,6 +158,11 @@ pub fn router(app: App) -> Router {
         .route("/mcp", post(agents::answer))
         .layer(axum::Extension(shops.clone()))
         .layer(DefaultBodyLimit::max(64 * 1024));
+    // Not one of the routes above, so it cannot be asked by a tool, nor by itself.
+    let together = Router::new()
+        .route("/together", post(together::answer))
+        .layer(axum::Extension(together::Routes::new(questions(&app))))
+        .layer(DefaultBodyLimit::max(64 * 1024));
     // Strangers may write here, so there is little to read, and nothing without an address.
     let sign_in = Router::new()
         .route("/authorize", get(connect::page).post(connect::allow))
@@ -175,20 +181,38 @@ pub fn router(app: App) -> Router {
         )
         .layer(DefaultBodyLimit::max(8 * 1024))
         .layer(from_fn_with_state(app.clone(), connect::only_with_address));
-    let assistants = assistants
+    let others = assistants
         .merge(sign_in)
+        .merge(together)
         .layer(from_fn(serve::body_in_time))
         .with_state(app);
-    shops
-        .merge(assistants)
-        .layer(map_response(error::always_json))
+    shops.merge(others).layer(map_response(error::always_json))
 }
 
 fn everything(app: App) -> Router {
     Router::new()
         .route("/health", get(health))
-        .merge(accounts())
         .merge(assistants())
+        .merge(work())
+        .layer(from_fn(serve::body_in_time))
+        .layer(DefaultBodyLimit::max(serve::MAX_BODY))
+        .merge(pictures())
+        .layer(map_response(error::always_json))
+        .with_state(app)
+}
+
+/// What can be asked together with others: all that answers in JSON, but not what the owner lets
+/// assistants do.
+fn questions(app: &App) -> Router {
+    work()
+        .layer(map_response(error::always_json))
+        .with_state(app.clone())
+}
+
+/// What the shops' apps work with, except photos.
+fn work() -> Router<App> {
+    Router::new()
+        .merge(accounts())
         .merge(masters())
         .merge(selling())
         .merge(buying())
@@ -199,11 +223,6 @@ fn everything(app: App) -> Router {
         .merge(checking_the_bank())
         .merge(orders_and_deliveries())
         .merge(checking_the_shelves())
-        .layer(from_fn(serve::body_in_time))
-        .layer(DefaultBodyLimit::max(serve::MAX_BODY))
-        .merge(pictures())
-        .layer(map_response(error::always_json))
-        .with_state(app)
 }
 
 /// Photos are larger than anything else, so they get more room and more time.
