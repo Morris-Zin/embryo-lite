@@ -81,8 +81,8 @@ if [ -z "$(as postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname = 'emb
   systemctl start embryo-lite
   curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:8088/health
   EMBRYO_DB="postgresql://embryo:$seed@127.0.0.1/embryo" node web/dev/seed.mjs http://127.0.0.1:8088
-  # The seed's passwords are public.
-  as postgres psql -q embryo <<<"UPDATE users SET active = false; ALTER ROLE embryo NOSUPERUSER PASSWORD NULL"
+  # The seed's passwords are public, and it leaves its sign-ins open.
+  as postgres psql -q embryo <<<"UPDATE users SET active = false; DELETE FROM sessions; ALTER ROLE embryo NOSUPERUSER PASSWORD NULL"
 fi
 as embryo env EMBRYO_DB="$local_db" embryo-lite check
 systemctl enable embryo-lite.service embryo-backup.timer
