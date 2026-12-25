@@ -57,58 +57,119 @@ pub struct NewProduct {
     pub active: Option<bool>,
 }
 
-/// Gives the prices that are different now.
+/// Changes prices one after another, in this order, and gives those that are different now. The
+/// database is only asked once and told once, because a purchase can bring a thousand prices.
 pub fn set_prices(
     db: &Connection,
     session: &Session,
-    product: i64,
-    prices: &Prices,
+    steps: &[(i64, &Prices)],
 ) -> ApiResult<Vec<Value>> {
+    let steps = steps.iter().filter(|(_, prices)| !prices.is_empty());
+    let mut ids: Vec<i64> = steps.clone().map(|(product, _)| *product).collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    let (goods, mut own) = lock_prices(db, &ids)?;
+    // What becomes of each price of its own, and what the price history says.
+    let mut wanted: BTreeMap<(i64, i64), Option<i64>> = BTreeMap::new();
+    let mut history: Vec<PriceChange> = Vec::new();
     let mut changed = Vec::new();
-    if prices.is_empty() {
-        return Ok(changed);
-    }
-    // Two changes of one price at the same time would write down the wrong old one.
-    lock::row(db, "products", product)?;
-    for (&level, &price) in prices {
-        if !(1..=5).contains(&level) {
-            return Err(ApiError::invalid("invalid_price_level"));
-        }
-        let price = price.filter(|price| *price != 0);
-        let old = price_at(db, product, level)?;
-        if old == price {
-            continue;
-        }
-        session.require(Right::ChangePrices)?;
-        let rows = match price {
-            Some(price) => db.execute(
-                "INSERT INTO prices (product_id, level, price_cents) VALUES ($1, $2, $3)
-                 ON CONFLICT (product_id, level) DO UPDATE SET price_cents = excluded.price_cents",
-                [product, level, money::check_cents(price)?],
-            )?,
-            None => db.execute(
-                "DELETE FROM prices WHERE product_id = $1 AND level = $2",
-                [product, level],
-            )?,
-        };
-        // Without a price of its own, a packing code follows the piece again.
-        let new = price_at(db, product, level)?;
-        if new != old {
-            log_price(db, session, product, level, old, new)?;
-        }
-        // Also when it costs the same for now, but no longer has a price of its own.
-        if rows > 0 {
-            let name: String = db.query_one(
-                "SELECT CONCAT_WS(' ', code, name) FROM products WHERE id = $1",
-                [product],
-                |row| row.get(0),
-            )?;
-            changed.push(
-                json!({ "product": name, "level": level, "old_cents": old, "new_cents": new }),
-            );
+    for &(product, prices) in steps {
+        let (base, units, name) = goods.get(&product).ok_or(db::Error::NoRow)?;
+        for (&level, &price) in prices {
+            if !(1..=5).contains(&level) {
+                return Err(ApiError::invalid("invalid_price_level"));
+            }
+            let price = price.filter(|price| *price != 0);
+            // Without a price of its own, a packing code follows the piece.
+            let follows = base.and_then(|base| own.get(&(base, level)).map(|cents| cents * units));
+            let before = own.get(&(product, level)).copied();
+            let old = before.or(follows);
+            if old == price {
+                continue;
+            }
+            session.require(Right::ChangePrices)?;
+            match price {
+                Some(price) => own.insert((product, level), money::check_cents(price)?),
+                None => own.remove(&(product, level)),
+            };
+            let new = price.or(follows);
+            if new != old {
+                history.push((product, level, old, new));
+            }
+            // Also when it costs the same for now, but no longer has a price of its own.
+            if price != before {
+                wanted.insert((product, level), price);
+                changed.push(
+                    json!({ "product": name, "level": level, "old_cents": old, "new_cents": new }),
+                );
+            }
         }
     }
+    save_prices(db, wanted)?;
+    log_prices(db, session, &history)?;
     Ok(changed)
+}
+
+/// The piece code of a packing code, how many pieces it is, and what people call it.
+type Priced = (Option<i64>, i64, String);
+/// By product and level, without those that only follow from the piece.
+type OwnPrices = HashMap<(i64, i64), i64>;
+/// Product, level, old and new price.
+type PriceChange = (i64, i64, Option<i64>, Option<i64>);
+
+/// Some products and their prices, and also the prices of their pieces. Two changes of one price
+/// at the same time would write down the wrong old one, so others wait until this is saved.
+fn lock_prices(db: &Connection, ids: &[i64]) -> ApiResult<(HashMap<i64, Priced>, OwnPrices)> {
+    db.later(
+        "SELECT 1 FROM products WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE",
+        params![ids],
+    )?;
+    let goods = db.ask(
+        "SELECT id, base_product_id, base_units, CONCAT_WS(' ', code, name)
+         FROM products WHERE id = ANY($1)",
+        params![ids],
+        |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?, row.get(3)?))),
+    )?;
+    let own = db.ask(
+        "SELECT product_id, level, price_cents FROM prices WHERE product_id = ANY($1)
+         UNION
+         SELECT r.product_id, r.level, r.price_cents
+         FROM products p JOIN prices r ON r.product_id = p.base_product_id
+         WHERE p.id = ANY($1)",
+        params![ids],
+        |row| Ok(((row.get(0)?, row.get(1)?), row.get(2)?)),
+    )?;
+    Ok((
+        goods.all()?.into_iter().collect(),
+        own.all()?.into_iter().collect(),
+    ))
+}
+
+/// `None` takes a price away.
+fn save_prices(db: &Connection, wanted: BTreeMap<(i64, i64), Option<i64>>) -> ApiResult<()> {
+    let (set, gone): (Vec<_>, Vec<_>) = wanted.into_iter().partition(|(_, price)| price.is_some());
+    if !gone.is_empty() {
+        let (ids, levels): (Vec<i64>, Vec<i64>) = gone.into_iter().map(|(at, _)| at).unzip();
+        db.later(
+            "DELETE FROM prices p USING UNNEST($1::BIGINT[], $2::BIGINT[]) n(id, level)
+             WHERE p.product_id = n.id AND p.level = n.level",
+            params![ids, levels],
+        )?;
+    }
+    if !set.is_empty() {
+        let (at, prices): (Vec<_>, Vec<Option<i64>>) = set.into_iter().unzip();
+        let (ids, levels): (Vec<i64>, Vec<i64>) = at.into_iter().unzip();
+        db.later(
+            "INSERT INTO prices (product_id, level, price_cents)
+             SELECT * FROM UNNEST($1::BIGINT[], $2::BIGINT[], $3::BIGINT[])
+             ON CONFLICT (product_id, level) DO UPDATE SET price_cents = excluded.price_cents",
+            params![ids, levels, prices],
+        )?;
+    }
+    Ok(())
 }
 
 /// Writes down that somebody changed prices and nothing else.
@@ -131,18 +192,26 @@ pub fn tell_prices(
         .save(db, session)
 }
 
-fn log_price(
-    db: &Connection,
-    session: &Session,
-    product: i64,
-    level: i64,
-    old: Option<i64>,
-    new: Option<i64>,
-) -> ApiResult<()> {
-    db.execute(
+fn log_prices(db: &Connection, session: &Session, history: &[PriceChange]) -> ApiResult<()> {
+    if history.is_empty() {
+        return Ok(());
+    }
+    let numbers = |of: fn(&PriceChange) -> i64| history.iter().map(of).collect::<Vec<_>>();
+    let cents = |of: fn(&PriceChange) -> Option<i64>| history.iter().map(of).collect::<Vec<_>>();
+    db.later(
         "INSERT INTO price_changes (product_id, level, old_cents, new_cents, user_id, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6)",
-        params![product, level, old, new, session.user_id, clock::now()],
+         SELECT c.product, c.level, c.old, c.new, $5, $6
+         FROM UNNEST($1::BIGINT[], $2::BIGINT[], $3::BIGINT[], $4::BIGINT[]) WITH ORDINALITY
+             AS c(product, level, old, new, position)
+         ORDER BY c.position",
+        params![
+            numbers(|step| step.0),
+            numbers(|step| step.1),
+            cents(|step| step.2),
+            cents(|step| step.3),
+            session.user_id,
+            clock::now()
+        ],
     )?;
     Ok(())
 }
@@ -178,10 +247,6 @@ pub fn prices(db: &Connection, product: i64) -> ApiResult<BTreeMap<i64, i64>> {
     Ok(price_lists(ask_prices(db, &[product])?)?
         .remove(&product)
         .unwrap_or_default())
-}
-
-fn price_at(db: &Connection, product: i64, level: i64) -> ApiResult<Option<i64>> {
-    Ok(prices(db, product)?.get(&level).copied())
 }
 
 /// A product's own fields, checked and trimmed.
@@ -281,7 +346,7 @@ pub fn insert(db: &Connection, user: &Session, input: NewProduct) -> ApiResult<i
             new.photo_url
         ],
     )?;
-    set_prices(db, user, id, &prices)?;
+    set_prices(db, user, &[(id, &prices)])?;
     Ok(id)
 }
 
@@ -342,7 +407,7 @@ pub async fn update(
                     new.photo_url
                 ],
             )?;
-            let changed = set_prices(db, session, id, &prices)?;
+            let changed = set_prices(db, session, &[(id, &prices)])?;
             let did = Did::new("product_change")
                 .called(Name::Product(id))
                 .unusual(Unusual::PriceChanged, !changed.is_empty());
@@ -381,7 +446,7 @@ pub async fn change_prices(
     app.write_as(session, move |db, session| {
         db.query_opt("SELECT 1 FROM products WHERE id = $1", [id], |_| Ok(()))?
             .ok_or_else(ApiError::not_found)?;
-        let changed = set_prices(db, session, id, &input)?;
+        let changed = set_prices(db, session, &[(id, &input)])?;
         tell_prices(db, session, &[id], changed)?;
         Ok(Json(json!(prices(db, id)?)))
     })

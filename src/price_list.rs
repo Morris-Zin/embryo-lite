@@ -310,10 +310,8 @@ pub async fn typed(
         }
         // A piece comes first, because the prices of its packing codes may follow from it.
         wanted.sort_by_key(|(id, _)| before[id].base.is_some());
-        let mut changed = Vec::new();
-        for (id, one) in &wanted {
-            changed.extend(products::set_prices(db, session, *id, one)?);
-        }
+        let steps: Vec<_> = wanted.iter().map(|(id, one)| (*id, one)).collect();
+        let changed = products::set_prices(db, session, &steps)?;
         products::tell_prices(db, session, &ids, changed)?;
         let ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
         let mut found = products::named(db, &ids.join(","))?;

@@ -291,8 +291,13 @@ impl Replaced {
             "products" => {
                 // Its prices can come from the piece code, so those stay as they are too.
                 let base = "SELECT base_product_id FROM products WHERE id = $1";
-                if let Some(Some(base)) = db.query_opt(base, [id], |row| row.get(0))? {
-                    lock::row(db, table, base)?;
+                if let Some(Some(base)) =
+                    db.query_opt(base, [id], |row| row.get::<Option<i64>>(0))?
+                {
+                    // By number, as everyone who locks several.
+                    for code in [id.min(base), id.max(base)] {
+                        lock::row(db, table, code)?;
+                    }
                 }
                 PRODUCT_VERSION
             }
