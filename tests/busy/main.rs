@@ -605,9 +605,8 @@ fn compare_new_prices(world: &World, db: &str) {
             .unwrap()
             .get(0);
         if !made {
-            world
-                .books
-                .complain(format!("nobody made the price of {new:?}"));
+            let what = format!("sale {}: nobody made the price of {new:?}", new.sale);
+            world.books.complain(what);
         }
     }
     println!("{} prices were new to a till", new_prices.len());
