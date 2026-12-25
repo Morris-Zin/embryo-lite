@@ -92,6 +92,18 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `already_sold` | The order became another sale meanwhile | `sale_id`, the newest one, and `seen_sales` |
 | `sale_of_another_order` | A sale is only for one order | `order_id` |
 
+## Asking several questions in one trip
+
+`POST /together` with `{"paths": ["/me", "/transfers?open=true&shop_id=2"]}` takes up to 100 `GET` questions and answers `{"answers": [{"status": 200, "body": ...}, ...]}` in the same order. Each one is answered as if it had been asked alone, with the same rights, limits and errors. So one can be 403 while the others are 200, and after a sign-out in the middle the rest are 401. They are read one after another, not at the same moment.
+
+An answer can be `null`. Then nothing is known about that question, and it has to be asked alone. That happens
+
+- to routes that cannot be asked here: photos, `/health`, `/agents`, the sign-in pages of assistants, `/together` itself, and addresses that do not exist,
+- when the questions before it took 4 seconds together, or it was not answered by then,
+- when the answers before it came to 512 kB.
+
+It changes nothing, so it can be sent again. A server from before this route answers 404: ask one at a time there. Assistants cannot use it.
+
 ## Posting vouchers safely
 
 Routes marked **key** need an `Idempotency-Key` header of 8 to 100 characters.
