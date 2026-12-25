@@ -2,7 +2,8 @@
  * Every product with its prices and stock, kept on the phone, so that a search answers while
  * the finger is still on the key. The server says what changed since the last time.
  */
-import { code, words } from './text.ts'
+import { loadSearch, newSearch, type Search, type ShortName } from './search.ts'
+import { code } from './text.ts'
 
 type Units = { id: number; code: string; name: string; sale_unit: string; units: number }
 export type Product = {
@@ -21,12 +22,12 @@ export type Product = {
 type Copied = Product & { search_text: string }
 /** Product, shop, quantity, and what is on its way there. */
 type Row = [number, number, number, number]
-export type Page = { after: string; more: boolean; anew: boolean; as_of: number; products: Copied[]; stock: Row[] }
+export type Page = { after: string; more: boolean; anew: boolean; as_of: number; short_names?: ShortName[]; products: Copied[]; stock: Row[] }
 
 export type InShop = { shop_id: number; qty: number; coming: number }
 export type Found = { product: Product; stock: InShop[] }
 
-type Mark = { after: string; as_of: number; person: string; complete: boolean }
+type Mark = { after: string; as_of: number; person: string; complete: boolean; short_names: ShortName[] }
 
 /** After this long without the server, prices are too old to be shown. */
 const TOO_OLD = 7 * 86_400
@@ -35,15 +36,29 @@ const TOO_OLD = 7 * 86_400
 export class Goods {
   #products = new Map<number, Copied>()
   #stock = new Map<number, Map<number, [number, number]>>()
-  #sorted: Copied[] | null = null
+  #search: Search | null = null
+  /** Which product is at each place of the search. */
+  #places: number[] = []
+  #shortNames: ShortName[] = []
+  /** What the search has not been told yet. */
+  #told = { goods: false, shortNames: false }
 
   get size(): number {
     return this.#products.size
   }
 
-  take(products: Copied[], stock: Row[]): void {
-    for (const product of products) this.#products.set(product.id, product)
-    if (products.length) this.#sorted = null
+  take({ products, stock, short_names }: Pick<Page, 'products' | 'stock' | 'short_names'>): void {
+    for (const product of products) {
+      const old = this.#products.get(product.id)
+      // Prices change often, and the search does not look at them.
+      if (!old || old.search_text !== product.search_text || old.name !== product.name || old.code !== product.code || old.brand !== product.brand || old.active !== product.active)
+        this.#told.goods = false
+      this.#products.set(product.id, product)
+    }
+    if (short_names) {
+      this.#shortNames = short_names
+      this.#told.shortNames = false
+    }
     for (const [product, shop, qty, coming] of stock) {
       let shops = this.#stock.get(product)
       if (!shops) this.#stock.set(product, (shops = new Map()))
@@ -51,23 +66,29 @@ export class Goods {
     }
   }
 
+  /** Has to be done before `find`, and again after `take`. */
+  async prepare(): Promise<void> {
+    if (!this.#search) {
+      const search = await newSearch()
+      // Somebody else may have waited for one too, and has given it the goods.
+      this.#search ??= search
+    }
+    if (!this.#told.goods) {
+      const sorted = [...this.#products.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : a.id - b.id))
+      this.#search.takeGoods(sorted)
+      this.#places = sorted.map(({ id }) => id)
+    }
+    if (!this.#told.shortNames) this.#search.takeShortNames(this.#shortNames)
+    this.#told = { goods: true, shortNames: true }
+  }
+
   /** The same products in the same order as `GET /products?q=`. */
   find(query: string, withInactive: boolean, limit: number): Copied[] {
     const scanned = code(query).toLowerCase()
-    this.#sorted ??= [...this.#products.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : a.id - b.id))
-    const exact = this.#sorted.filter(
-      (product) => product.code.toLowerCase() === scanned || product.barcode?.toLowerCase() === scanned,
-    )
-    if (exact.length) return exact
-    const wanted = words(query)
-    const found: Copied[] = []
-    for (const product of this.#sorted) {
-      if (!product.active && !withInactive) continue
-      if (!wanted.every((word) => product.search_text.includes(word))) continue
-      found.push(product)
-      if (found.length === limit) break
-    }
-    return found
+    const all = this.#places.map((id) => this.#products.get(id)!)
+    const exact = all.filter((product) => product.code.toLowerCase() === scanned || product.barcode?.toLowerCase() === scanned)
+    if (exact.length) return exact.slice(0, limit)
+    return (this.#search?.find(query, withInactive, limit) ?? []).map((place) => all[place]!)
   }
 
   /** A packing has as many full packs as its pieces make. */
@@ -109,27 +130,30 @@ class Copy {
     try {
       const mark = await read<Mark | undefined>('marks', (store) => store.get('copy'))
       if (turn !== this.#turn || !mark) return
-      if (mark.person !== person || tooOld(mark)) return await this.#clear()
+      if (mark.person !== person || tooOld(mark) || !mark.short_names) return await this.#clear()
       const goods = new Goods()
       const [products, stock] = await Promise.all([
         read<Copied[]>('products', (store) => store.getAll()),
         read<{ row: Row }[]>('stock', (store) => store.getAll()),
       ])
-      goods.take(products, stock.map(({ row }) => row))
+      goods.take({ products, stock: stock.map(({ row }) => row), short_names: mark.short_names })
       if (turn !== this.#turn) return
       this.#mark = mark
       this.#held = goods
       if (!mark.complete) return
+      await goods.prepare()
+      if (turn !== this.#turn) return
       this.goods = goods
       this.as_of = mark.as_of
     } catch {
-      // Some browsers keep nothing in private windows. The server is asked instead.
+      // Some browsers keep nothing in private windows, and old ones cannot run the search. The
+      // server is asked instead.
     }
   }
 
   /** Whether only the changes are missing, which is little. */
   get started(): boolean {
-    return this.goods !== null
+    return this.#mark?.complete ?? false
   }
 
   /**
@@ -143,11 +167,14 @@ class Copy {
     /** A new list is built beside the old one, which stays in use until the new one is complete. */
     let anew: Page[] | null = null
     try {
+      // Without it the goods are of no use, and they are much larger.
+      await loadSearch()
+      if (turn !== this.#turn) return
       for (;;) {
         const after = anew?.at(-1)?.after ?? this.#mark?.after ?? ''
         const page = await get<Page>(`/copy?after=${encodeURIComponent(after)}`)
         if (turn !== this.#turn) return
-        if (page.anew && this.goods && !whole) {
+        if (page.anew && this.started && !whole) {
           // The server searches from now on, until somebody asks for the list.
           this.goods = null
           this.#held = null
@@ -163,6 +190,7 @@ class Copy {
             anew: true,
             products: anew.flatMap(({ products }) => products),
             stock: anew.flatMap(({ stock }) => stock),
+            short_names: anew.reduce<ShortName[] | undefined>((names, { short_names }) => short_names ?? names, undefined),
           }
           await this.#take(all, turn)
           break
@@ -171,6 +199,7 @@ class Copy {
         if (turn !== this.#turn) return
         if (!page.more) break
       }
+      await this.#held?.prepare()
       if (turn !== this.#turn) return
       this.goods = this.#held
       this.as_of = this.#mark?.as_of ?? 0
@@ -187,7 +216,7 @@ class Copy {
 
   async #take(page: Page, turn: number): Promise<void> {
     const before = this.#mark
-    const mark = { after: page.after, as_of: page.as_of, person: this.#person, complete: !page.more }
+    const mark = { after: page.after, as_of: page.as_of, person: this.#person, complete: !page.more, short_names: page.short_names ?? before?.short_names ?? [] }
     if (this.#keeps) {
       try {
         const kept = await save(page, mark, before, () => turn === this.#turn)
@@ -201,7 +230,7 @@ class Copy {
     }
     if (page.anew || !this.#held) this.#held = new Goods()
     this.#mark = mark
-    this.#held.take(page.products, page.stock)
+    this.#held.take(page)
   }
 
   async #clear(): Promise<void> {

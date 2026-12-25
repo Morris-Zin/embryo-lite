@@ -41,8 +41,9 @@ enum Kind {
     Transfer,
     /// A purchase, opening stock or a count.
     Entered,
-    /// Broken goods that were fine. They come in like a return.
-    FoundGood,
+    /// Broken goods that were fine, and goods that somebody found and knew no cost for. They come
+    /// in like a return.
+    Found,
     /// To a supplier, or back from there because the return was wrong.
     SupplierReturn,
     Void,
@@ -172,7 +173,7 @@ impl History {
                 let cost = self.sent_back.get(&step.line()?);
                 one(*cost.ok_or_else(missing)?)
             }
-            Kind::Return | Kind::FoundGood => match sold {
+            Kind::Return | Kind::Found => match sold {
                 // Sold before the code was linked, so the sale is in another history.
                 Some(sold) if sold.product != product => one(step.value),
                 Some(sold) => {
@@ -232,7 +233,7 @@ fn first_cost(db: &Connection, product: i64, undone: i64, end: i64) -> ApiResult
             "SELECT m.qty, m.value_cents FROM stock_moves m
              WHERE m.product_id = $1 AND m.id < $3 AND m.qty > 0 AND m.value_cents > 0
                AND m.kind IN ('purchase', 'opening', 'count') AND NOT {FREE} AND NOT {UNDONE}
-               AND m.line_id IS NULL
+               AND m.line_id IS NULL AND NOT m.guessed
              ORDER BY m.id LIMIT 1"
         ),
         [product, undone, end],
@@ -245,7 +246,7 @@ fn first_cost(db: &Connection, product: i64, undone: i64, end: i64) -> ApiResult
 fn moves(which: &str) -> String {
     format!(
         "SELECT m.id, m.shop_id, m.kind, m.ref_id, m.qty, m.value_cents, {FREE} AS free,
-                {UNDONE} AS undone, b.id IS NOT NULL AS found_good, s.id AS line,
+                {UNDONE} AS undone, (b.id IS NOT NULL OR m.guessed) AS found, s.id AS line,
                 COALESCE(s.stock_product_id, s.product_id) AS sold_product,
                 s.qty * s.units AS pieces, COALESCE(c.cost_cents, s.cost_cents) AS booked,
                 CASE WHEN r.id IS NOT NULL THEN s.units * (
@@ -276,7 +277,7 @@ fn play(db: &Connection, product: i64, undone: i64, history: &mut History) -> Ap
 }
 
 fn move_row(row: &Row) -> db::Result<Move> {
-    let found_good: bool = row.get(8)?;
+    let found: bool = row.get(8)?;
     Ok(Move {
         id: row.get(0)?,
         shop: row.get(1)?,
@@ -288,7 +289,7 @@ fn move_row(row: &Row) -> db::Result<Move> {
             "void" => Kind::Void,
             "correction" => Kind::Correction(false),
             "transfer_correction" => Kind::Correction(true),
-            _ if found_good => Kind::FoundGood,
+            _ if found => Kind::Found,
             _ => Kind::Entered,
         },
         ref_id: row.get(3)?,

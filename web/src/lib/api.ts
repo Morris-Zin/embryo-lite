@@ -69,7 +69,7 @@ export function problem(error: unknown): string {
     case 'invalid_date':
       return 'ဤနေ့ကို မရွေးနိုင်ပါ'
     case 'too_many_lookups':
-      return 'ဝယ်သူများ၏ ယခင်ဝယ်မှုကို ကြည့်သည့်အကြိမ် များလွန်းသည်။ တစ်နာရီအတွင်း ထပ်လုပ်ပါ'
+      return 'ဖောက်သည်များ၏ ယခင်ဝယ်မှုကို ကြည့်သည့်အကြိမ် များလွန်းသည်။ တစ်နာရီအတွင်း ထပ်လုပ်ပါ'
     case 'no_reader':
       return 'ဓာတ်ပုံဖတ်ခြင်းကို မဖွင့်ရသေးပါ'
     case 'reader_busy':
@@ -78,6 +78,8 @@ export function problem(error: unknown): string {
     case 'photo_too_large':
     case 'not_a_photo':
       return 'ဤဖိုင်ကို ဓာတ်ပုံအဖြစ် မဖွင့်နိုင်ပါ'
+    case 'old_browser':
+      return 'ဤဖုန်း၏ browser ဟောင်းနေ၍ ကုန်စာရင်းကို ကူး၍ မရပါ။ အင်တာနက်ဖြင့် ရှာနိုင်ပါသည်'
     case 'busy':
     case 'internal':
       return 'ဆာဗာ အလုပ်များနေသည်။ ခဏနေ ထပ်လုပ်ပါ'

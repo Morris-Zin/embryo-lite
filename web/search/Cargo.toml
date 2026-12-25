@@ -1,0 +1,21 @@
+[package]
+name = "search"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "The server's product search, for the phone"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+unicode-normalization = "0.1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Not a part of the server.
+[workspace]

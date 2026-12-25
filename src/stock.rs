@@ -37,6 +37,7 @@ struct Move {
     product: i64,
     qty: i64,
     value: i64,
+    guessed: bool,
 }
 
 /// Some products in some shops. Nobody else can move these products until the voucher is
@@ -222,7 +223,18 @@ impl<'a> Stock<'a> {
             product,
             qty,
             value,
+            guessed: false,
         });
+    }
+
+    /// Goods that somebody found and knows no cost for. They cost as much as the newest known
+    /// ones. `costs` works that out again when a purchase turns out to be wrong.
+    pub fn put_found(&mut self, source: Source, product: i64, qty: i64) -> ApiResult<()> {
+        let goods = Layers::one(qty, self.newest_cost(product, qty)?);
+        let first = self.moves.len();
+        self.put_layers(source, product, &goods, false)?;
+        self.moves[first].guessed = true;
+        Ok(())
     }
 
     /// Sets what a shop holds, as worked out from the history.
@@ -314,11 +326,11 @@ impl<'a> Stock<'a> {
         let kinds: Vec<&str> = moves.iter().map(|step| step.source.kind).collect();
         self.db.later(
             "INSERT INTO stock_moves (shop_id, product_id, business_date, kind, ref_id, line_id,
-                                      qty, value_cents, user_id)
-             SELECT m.shop, m.product, $8, m.kind, m.ref, m.line, m.qty, m.value, $9
+                                      qty, value_cents, user_id, guessed)
+             SELECT m.shop, m.product, $8, m.kind, m.ref, m.line, m.qty, m.value, $9, m.guessed
              FROM UNNEST($1::BIGINT[], $2::BIGINT[], $3::TEXT[], $4::BIGINT[], $5::BIGINT[],
-                         $6::BIGINT[], $7::BIGINT[]) WITH ORDINALITY
-                 AS m(shop, product, kind, ref, line, qty, value, position)
+                         $6::BIGINT[], $7::BIGINT[], $10::BOOLEAN[]) WITH ORDINALITY
+                 AS m(shop, product, kind, ref, line, qty, value, guessed, position)
              ORDER BY m.position",
             params![
                 numbers(|step| step.source.shop),
@@ -329,7 +341,8 @@ impl<'a> Stock<'a> {
                 numbers(|step| step.qty),
                 numbers(|step| step.value),
                 self.date,
-                self.user
+                self.user,
+                moves.iter().map(|step| step.guessed).collect::<Vec<bool>>()
             ],
         )?;
         Ok(())

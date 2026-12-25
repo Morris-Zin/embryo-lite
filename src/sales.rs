@@ -547,13 +547,19 @@ struct Sale {
     offline_number: Option<String>,
     /// Owed since before this system was used.
     old_debt: bool,
+    /// How far the goods are, as JSON.
+    steps: String,
 }
 
 impl Sale {
     const SELECT: &str = "SELECT s.id, s.number, s.customer_id, c.name, s.business_date,
                                  s.total_cents, s.returned_cents, s.paid_cents, c.phone, u.username, s.discount_cents,
                                  s.remark, s.user_id, s.shop_id, s.created_at, o.number, s.credited_cents,
-                                 s.old_debt
+                                 s.old_debt,
+                                 (SELECT COALESCE(JSON_AGG(JSON_BUILD_OBJECT('id', t.id, 'step', t.step,
+                                      'marked_at', t.marked_at, 'marked_by', m.username) ORDER BY t.id), '[]')
+                                  FROM sale_steps t JOIN users m ON m.id = t.marked_by
+                                  WHERE t.sale_id = s.id AND t.taken_back_at IS NULL)::TEXT
                           FROM sales s JOIN users u ON u.id = s.user_id LEFT JOIN customers c ON c.id = s.customer_id
                               LEFT JOIN offline_sales o ON o.sale_id = s.id";
 
@@ -577,6 +583,7 @@ impl Sale {
             offline_number: row.get(15)?,
             credited: row.get(16)?,
             old_debt: row.get(17)?,
+            steps: row.get(18)?,
         })
     }
 
@@ -606,7 +613,11 @@ impl Sale {
     }
 
     fn json(&self, session: &Session) -> Value {
-        let sold_by = (!self.is_closed_to(session)).then_some(&self.sold_by);
+        let closed = self.is_closed_to(session);
+        let sold_by = (!closed).then_some(&self.sold_by);
+        let steps: Option<Value> = (!closed)
+            .then(|| serde_json::from_str(&self.steps).ok())
+            .flatten();
         json!({
             "id": self.id, "number": self.number, "customer_id": self.customer_id,
             "customer": self.customer, "customer_phone": self.customer_phone,
@@ -616,6 +627,7 @@ impl Sale {
             "returned_cents": self.returned, "paid_cents": self.paid,
             "credited_cents": self.credited, "due_cents": self.due(),
             "offline_number": self.offline_number, "old_debt": self.old_debt,
+            "steps": steps,
         })
     }
 
@@ -669,6 +681,14 @@ impl Sale {
             return Err(ApiError::not_found());
         }
         Ok(sale)
+    }
+}
+
+/// Refuses a sale that the caller may not see, or that has no goods that could be sent.
+pub fn check_sent(db: &Connection, session: &Session, id: i64) -> ApiResult<()> {
+    match Sale::visible(db, session, id)?.old_debt {
+        true => Err(ApiError::invalid("nothing_sold")),
+        false => Ok(()),
     }
 }
 

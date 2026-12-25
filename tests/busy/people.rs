@@ -1,6 +1,6 @@
 //! Who works in the shops, and what they do all day.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::thread;
@@ -1117,6 +1117,39 @@ impl<'a> Person<'a> {
         badges[self.dice.pick(badges.len())].1.clone()
     }
 
+    /// Marks how far the goods of a sale are, and now and then that was a mistake.
+    fn follow_goods(&mut self) {
+        let Some(sale) = self.recent_sale() else {
+            return;
+        };
+        let step = ["at_gate", "accepted", "arrived"][self.dice.pick(3)];
+        let body = json!({ "step": step });
+        let answer = self.save(&format!("/sales/{sale}/steps"), &body, Value::Null);
+        if !answer.worked() {
+            if answer.code() != "not_found" {
+                self.unexpected("/sales/#/steps", &body, &answer);
+            }
+            return;
+        }
+        let mark = number(&answer.body, "id");
+        if self.dice.chance(70) {
+            return;
+        }
+        let path = format!("/sale-steps/{mark}/take-back");
+        let answer = self.save(&path, &Value::Null, Value::Null);
+        if !answer.worked() {
+            self.unexpected("/sale-steps/#/take-back", &Value::Null, &answer);
+            return;
+        }
+        let shown = self.get(&format!("/sales/{sale}"));
+        if list(&shown, "steps")
+            .iter()
+            .any(|one| number(one, "id") == mark)
+        {
+            let what = format!("mark {mark} of sale {sale} was taken back and is still there");
+            self.world.books.complain(what);
+        }
+    }
     fn pack(&mut self) {
         if self.dice.chance(25) {
             let wanted = 1 + self.dice.pick(10);
@@ -1131,6 +1164,10 @@ impl<'a> Person<'a> {
             if !answer.worked() {
                 self.unexpected("/orders", &body, &answer);
             }
+            return;
+        }
+        if self.dice.chance(15) {
+            self.follow_goods();
             return;
         }
         let open = self.get("/orders?open=true");
@@ -1401,16 +1438,73 @@ impl<'a> Person<'a> {
                 self.get("/stock-below-zero");
                 self.get("/order-work");
             }
-            14 => {
-                self.get("/copy");
-            }
+            14 => self.correct_many(),
             _ => {
+                self.get("/copy");
                 self.get("/price-list?q=pen");
                 self.get("/attendance/summary");
             }
         }
     }
 
+    /// Someone counted a whole shelf of a shop, and the owner enters all differences at once.
+    fn correct_many(&mut self) {
+        let shops = &self.world.shops;
+        let shop = shops[self.dice.pick(shops.len())].id;
+        let wanted = 2 + self.dice.pick(40);
+        let mut held = BTreeSet::new();
+        for _ in 0..wanted {
+            let at = self.dice.pick(self.world.products.len());
+            held.insert(self.world.goods.base[&self.world.products[at].0].0);
+        }
+        let ids: Vec<String> = held.iter().map(ToString::to_string).collect();
+        let shown = self.get(&format!("/products?ids={}&stock=all", ids.join(",")));
+        let mut lines = Vec::new();
+        for product in shown.as_array().into_iter().flatten() {
+            let rows = list(product, "stock").iter();
+            let seen = rows.filter(|row| row["shop_id"] == shop);
+            let seen: i64 = seen.map(|row| number(row, "qty")).sum();
+            let found = seen < 5 || self.dice.chance(50);
+            let mut line = json!({ "product_id": product["id"], "seen_qty": seen,
+                                   "qty_change": if found { self.dice.small(9) } else { -self.dice.small(3) } });
+            if line["qty_change"] == 0 {
+                line["qty_change"] = json!(1);
+            }
+            if found && self.dice.chance(40) {
+                line["unit_cost_cents"] = json!(1_000 + self.dice.small(90_000));
+            }
+            lines.push(line);
+        }
+        if lines.is_empty() {
+            return;
+        }
+        let mut body =
+            json!({ "shop_id": shop, "reason": "count", "note": "a shelf", "lines": lines });
+        for _ in 0..6 {
+            let answer = self.save("/stock-adjustments", &body, Value::Null);
+            if answer.code() != "stock_changed" {
+                if !answer.worked() && answer.code() != "cost_unknown" {
+                    self.unexpected("/stock-adjustments", &body, &answer);
+                }
+                return;
+            }
+            // Only the ones that somebody sold meanwhile are looked at again.
+            let changed = list(&answer.body["detail"], "lines").to_vec();
+            if changed.is_empty() {
+                let what = format!("a refused correction names no product: {answer:?}");
+                self.world.books.complain(what);
+                return;
+            }
+            for line in body["lines"].as_array_mut().unwrap() {
+                let now = changed
+                    .iter()
+                    .find(|one| one["product_id"] == line["product_id"]);
+                if let Some(now) = now {
+                    line["seen_qty"] = now["seen_qty"].clone();
+                }
+            }
+        }
+    }
     fn settle(&mut self) {
         let open = self.get("/transfers?open=true");
         let rows = open.as_array().cloned().unwrap_or_default();
