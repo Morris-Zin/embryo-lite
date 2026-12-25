@@ -105,7 +105,7 @@ pub async fn missed(
 ) -> ApiResult<Json<Value>> {
     session.require(Right::HandleOrders)?;
     app.db
-        .list(move |db| {
+        .read(move |db| {
             let shop = session.shop()?;
             let orders: Vec<i64> = db.query(
                 "SELECT id FROM orders WHERE customer_id = $1 AND shop_id = $2 AND sales > 0

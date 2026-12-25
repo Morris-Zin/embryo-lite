@@ -2100,7 +2100,6 @@ async fn no_till_waits_for_people_who_ask_for_long_lists() {
     let lists = [
         "/assorted?q=pen",
         "/products/lately",
-        "/customers/1/missed",
         "/cash-days",
         &bank_days,
         "/stock-checks",

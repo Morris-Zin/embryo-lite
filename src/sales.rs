@@ -804,8 +804,10 @@ pub async fn recent_of_product(
     Query(buyer): Query<Buyer>,
     Query(shops): Query<Shops>,
 ) -> ApiResult<Json<Value>> {
+    // The owner sees all days, so a customer who never bought it means reading its whole history.
+    let long = session.is_owner() && buyer.customer_id.is_some();
     app.db
-        .read(move |db| {
+        .read_or_list(long, move |db| {
             let scope = shops.scope(db, &session)?;
             let shop_name = scope.shop_name;
             let holder = Holder::of(db, product)?;
