@@ -110,7 +110,18 @@ pub async fn create(
                 params![id, products, quantities],
             )?;
             if known != products.len() as u64 {
-                return Err(ApiError::invalid("unknown_reference"));
+                // Says which one, because an order can have many lines.
+                let off_sale: Option<i64> = db.query_opt(
+                    "SELECT id FROM products WHERE id = ANY($1) AND NOT active ORDER BY id LIMIT 1",
+                    params![products],
+                    |row| row.get(0),
+                )?;
+                return Err(match off_sale {
+                    Some(id) => {
+                        ApiError::invalid("product_off_sale").with(json!({ "product_id": id }))
+                    }
+                    None => ApiError::invalid("unknown_reference"),
+                });
             }
             photos::attach(db, session, Kind::Order, id, &input.photos)?;
             Ok(json!({ "id": id }))

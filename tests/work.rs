@@ -1824,6 +1824,23 @@ async fn someone_who_left_the_shops_does_not_hold_an_order_up() {
 }
 
 #[tokio::test]
+async fn an_order_says_which_of_its_goods_is_off_sale() {
+    let t = Shops::open().await;
+    let (pen, cup) = (t.product("PEN").await, t.product("CUP").await);
+    t.db.run(&format!(
+        "UPDATE products SET active = false WHERE id = {cup}"
+    ));
+    let order = json!({ "destination": "Market", "lines": [{ "product_id": pen, "qty": 1 },
+                                                           { "product_id": cup, "qty": 1 }] });
+    let (status, answer) = t
+        .send("POST", "/orders", &t.till_a, &new_key(), order)
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(answer["error"], "product_off_sale");
+    assert_eq!(answer["detail"]["product_id"], cup);
+}
+
+#[tokio::test]
 async fn an_order_names_only_a_voucher_that_its_reader_sees() {
     let t = Shops::open().await;
     let pen = t.product("PEN").await;
