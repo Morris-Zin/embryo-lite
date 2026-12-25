@@ -2481,6 +2481,145 @@ async fn only_the_owner_sees_unit_costs_beside_stock() {
 }
 
 #[tokio::test]
+async fn sold_out_goods_are_not_imported_again() {
+    let t = Shops::open().await;
+    let state = App::open(&t.db.address).unwrap();
+    let file = t.dir.path().join("rows.csv");
+    let pen = t.product("P1", json!({ "1": 1_000 })).await;
+    std::fs::write(&file, "code,qty,unit_cost\nP1,10,5\n").unwrap();
+    assert_eq!(ops::import(&state, "stock", Some("A"), &file).await, Ok(1));
+    let till = t.login("owner", "owner-password", Some(t.retail)).await;
+    let all = json!({ "paid_cents": 10_000, "lines": [{ "product_id": pen, "qty": 10 }] });
+    t.ok("POST", "/sales", &till, all).await;
+    let again = ops::import(&state, "stock", Some("A"), &file).await;
+    assert_eq!(again, Err("record 1: P1: already_has_stock".into()));
+    // Another shop still can.
+    assert_eq!(ops::import(&state, "stock", Some("B"), &file).await, Ok(1));
+    assert_adds_up(&t);
+}
+
+/// PostgreSQL has room for only some thousand locks, so an import cannot take one for each row.
+#[tokio::test]
+async fn a_big_shop_is_imported_at_once_or_not_at_all() {
+    let t = Shops::open().await;
+    let state = App::open(&t.db.address).unwrap();
+    let file = t.dir.path().join("rows.csv");
+    let mut goods = "code,name,sale_unit,pack_of,pack_units\n".to_owned();
+    let mut stock = "code,qty,unit_cost\n".to_owned();
+    const PIECES: i64 = 13_000;
+    for at in 0..PIECES {
+        goods += &format!("P{at},Pen {at},pcs,,\nD{at},Dozen {at},doz,P{at},12\n");
+        stock += &format!("P{at},10,5\n");
+    }
+    std::fs::write(&file, goods).unwrap();
+    let imported = ops::import(&state, "products", None, &file).await;
+    assert_eq!(imported, Ok(2 * PIECES as usize));
+
+    std::fs::write(&file, format!("{stock}P0,10,5\n")).unwrap();
+    let error = ops::import(&state, "stock", Some("A"), &file).await;
+    let expected = format!("record {}: P0: already_has_stock", PIECES + 1);
+    assert_eq!(error, Err(expected));
+    assert_eq!(t.number("SELECT COUNT(*) FROM stock"), 0);
+    assert_eq!(t.number("SELECT COUNT(*) FROM stock_moves"), 0);
+
+    std::fs::write(&file, stock).unwrap();
+    let imported = ops::import(&state, "stock", Some("A"), &file).await;
+    assert_eq!(imported, Ok(PIECES as usize));
+    assert_eq!(
+        t.number("SELECT SUM(value_cents) FROM stock"),
+        PIECES * 5_000
+    );
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn old_debts_can_be_imported() {
+    let t = Shops::open().await;
+    let state = App::open(&t.db.address).unwrap();
+    let file = t.dir.path().join("debts.csv");
+    for (name, again) in [("Aye", false), ("Ba", true)] {
+        let one = json!({ "name": name, "phone": "0911111111", "allow_duplicate": again });
+        t.ok("POST", "/parties/customers", &t.owner, one).await;
+    }
+    let good = "0911111111,ba,V1,2026-01-02,\"1,500\"";
+    for (rows, why) in [
+        ("0911111111,,V1,2026-01-02,5", "unknown_customer"),
+        ("0922222222,,V1,2026-01-02,5", "unknown_customer"),
+        ("0911111111,Cho,V1,2026-01-02,5", "unknown_customer"),
+        ("9.11E+08,Ba,V1,2026-01-02,5", "spoiled"),
+        ("0911111111,Ba,V2,2999-01-02,5", "invalid_date"),
+        ("0911111111,Ba,V2,2026-01-02,0", "invalid_amount"),
+        ("0911111111,Aye,v1,2026-01-03,5", "{\"number\":\"V1\"}"),
+    ] {
+        let text = format!("phone,name,number,date,due\n{good}\n{rows}\n");
+        std::fs::write(&file, text).unwrap();
+        let error = ops::import(&state, "debts", Some("A"), &file).await;
+        let error = error.unwrap_err();
+        assert!(error.contains(why), "{error}");
+        assert_eq!(t.number("SELECT COUNT(*) FROM sales"), 0);
+    }
+    std::fs::write(&file, format!("phone,name,number,date,due\n{good}\n")).unwrap();
+    assert_eq!(ops::import(&state, "debts", Some("A"), &file).await, Ok(1));
+    let error = ops::import(&state, "debts", Some("A"), &file).await;
+    assert!(error.unwrap_err().contains("already_exists"));
+    let debts = t.ok("GET", "/old-debts", &t.owner, Value::Null).await;
+    assert_eq!(debts[0]["customer"], "Ba");
+    assert_eq!(debts[0]["due_cents"], 150_000);
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn a_file_spoiled_by_a_spreadsheet_is_refused() {
+    let t = Shops::open().await;
+    let state = App::open(&t.db.address).unwrap();
+    let file = t.dir.path().join("rows.csv");
+    for (kind, text) in [
+        (
+            "products",
+            "code,name,sale_unit,barcode\nP1,Pen,pcs,8.85E+12\n",
+        ),
+        ("products", "code,name,sale_unit\nP1,??????,pcs\n"),
+        ("products", "code,name,sale_unit\nP1,Pen,??\n"),
+        ("customers", "name,phone\nAye,9.71E+09\n"),
+    ] {
+        std::fs::write(&file, text).unwrap();
+        let error = ops::import(&state, kind, None, &file).await.unwrap_err();
+        assert!(error.contains("spoiled"), "{error}");
+    }
+    // A code may look a little like such a number.
+    std::fs::write(&file, "code,name,sale_unit\n8E12,Pen?,pcs\n").unwrap();
+    assert_eq!(ops::import(&state, "products", None, &file).await, Ok(1));
+}
+
+#[tokio::test]
+async fn the_name_that_was_typed_comes_first() {
+    let t = Shops::open().await;
+    for number in 0..40 {
+        let one =
+            json!({ "name": format!("Customer {number}"), "phone": format!("09{number:07}") });
+        t.ok("POST", "/parties/customers", &t.owner, one).await;
+    }
+    let tome = json!({ "name": "Tome", "phone": "0911111111" });
+    t.ok("POST", "/parties/customers", &t.owner, tome).await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    for who in [&t.owner, &staff] {
+        for (typed, first) in [
+            ("tome", "Tome"),
+            ("customer%203", "Customer 3"),
+            ("Customer3", "Customer 3"),
+        ] {
+            let path = format!("/parties/customers?q={typed}");
+            let found = t.ok("GET", &path, who, Value::Null).await;
+            assert_eq!(found[0]["name"], first);
+        }
+        let found = t.ok("GET", "/parties/customers?q=customer%203", who, Value::Null);
+        assert_eq!(found.await[1]["name"], "Customer 30");
+        let all = t.ok("GET", "/parties/customers?q=", who, Value::Null).await;
+        assert_eq!(all[1]["name"], "Customer 1");
+    }
+}
+
+#[tokio::test]
 async fn packing_codes_can_be_imported_before_their_pieces() {
     let t = Shops::open().await;
     let file = t.dir.path().join("products.csv");

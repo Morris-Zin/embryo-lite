@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# Sets up a server for trying the apps on made-up shops, on a fresh Ubuntu 24.04 with 1 GB of
+# memory. Builds from this checkout. Run as root: bash deploy/test-server/setup.sh HOST
+# Nobody can sign in until set-passwords.sh has run. It switches off SSH for root and with a
+# password, so have another way in first. If it stops halfway, run it again.
+set -euo pipefail
+host="${1:?give the host name}"
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+root=$(cd "$here/../.." && pwd)
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a HOME=/root
+apt() { apt-get -yq -o DPkg::Lock::Timeout=600 "$@"; }
+as() { user="$1"; shift; (cd / && runuser -u "$user" -- "$@"); }
+sql() { as postgres psql -qtA -v ON_ERROR_STOP=1 "$@"; }
+
+# Building needs more than 1 GB. Running does not.
+if [ ! -f /swapfile ]; then
+  fallocate -l 4G /swapfile && chmod 600 /swapfile && mkswap /swapfile >/dev/null
+  echo '/swapfile none swap sw 0 0' >> /etc/fstab
+  swapon /swapfile
+  echo 'vm.swappiness=10' > /etc/sysctl.d/90-swap.conf
+  sysctl -q -p /etc/sysctl.d/90-swap.conf
+fi
+
+apt update
+apt install ca-certificates curl gnupg xz-utils build-essential unattended-upgrades fail2ban
+curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor --yes -o /usr/share/keyrings/pgdg.gpg
+echo 'deb [signed-by=/usr/share/keyrings/pgdg.gpg] https://apt.postgresql.org/pub/repos/apt noble-pgdg main' > /etc/apt/sources.list.d/pgdg.list
+curl -fsSL https://dl.cloudsmith.io/public/caddy/stable/gpg.key | gpg --dearmor --yes -o /usr/share/keyrings/caddy.gpg
+echo 'deb [signed-by=/usr/share/keyrings/caddy.gpg] https://dl.cloudsmith.io/public/caddy/stable/deb/debian any-version main' > /etc/apt/sources.list.d/caddy.list
+apt update
+apt install postgresql-18 caddy
+apt upgrade
+
+# Security updates by themselves, also from the two added sources, and a restart at 03:30
+# Myanmar time when one needs it.
+cat > /etc/apt/apt.conf.d/52embryo <<'C'
+Unattended-Upgrade::Origins-Pattern { "site=apt.postgresql.org"; "site=dl.cloudsmith.io"; };
+Unattended-Upgrade::Automatic-Reboot "true";
+Unattended-Upgrade::Automatic-Reboot-Time "21:00";
+C
+cat > /etc/apt/apt.conf.d/20auto-upgrades <<'C'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+C
+printf 'PasswordAuthentication no\nPermitRootLogin no\n' > /etc/ssh/sshd_config.d/10-embryo.conf
+systemctl reload ssh || true
+
+# The programs, with settings that need less memory to build than the usual ones.
+if [ ! -x /root/.cargo/bin/cargo ]; then
+  curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+fi
+cd "$root"
+CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=64 /root/.cargo/bin/cargo build --release --locked
+node=v24.12.0
+if [ ! -x "/opt/node-$node-linux-x64/bin/node" ]; then
+  work=$(mktemp -d)
+  curl -fsSL -o "$work/node-$node-linux-x64.tar.xz" "https://nodejs.org/dist/$node/node-$node-linux-x64.tar.xz"
+  (cd "$work" && curl -fsSL "https://nodejs.org/dist/$node/SHASUMS256.txt" | grep " node-$node-linux-x64.tar.xz\$" | sha256sum --check --quiet)
+  tar -xJf "$work/node-$node-linux-x64.tar.xz" -C /opt
+  rm -r "$work"
+fi
+export PATH="/opt/node-$node-linux-x64/bin:/root/.cargo/bin:$PATH"
+# The web app searches on the phone with the server's own code.
+rustup target add wasm32-unknown-unknown
+(cd web && npm ci --no-audit --no-fund && npm run build)
+
+# As in docs/deploy.md.
+id embryo >/dev/null 2>&1 || useradd --system --home-dir /var/lib/embryo --shell /usr/sbin/nologin embryo
+install -m 755 target/release/embryo-lite deploy/embryo-backup deploy/embryo-restore /usr/local/bin/
+install -m 644 deploy/*.service deploy/*.timer /etc/systemd/system/
+install -d -o embryo -g embryo -m 700 /var/lib/embryo
+install -m 644 deploy/embryo.conf /etc/postgresql/18/main/conf.d/embryo.conf
+install -m 644 "$here/postgresql.conf" /etc/postgresql/18/main/conf.d/embryo-small.conf
+systemctl restart postgresql@18-main
+systemctl daemon-reload
+sockets='host=/var/run/postgresql'
+if [ -z "$(sql -c "SELECT 1 FROM pg_database WHERE datname = 'embryo'")" ]; then
+  systemctl stop caddy embryo-lite
+  if [ -z "$(sql -c "SELECT 1 FROM pg_roles WHERE rolname = 'embryo'")" ]; then as postgres createuser embryo; fi
+  # The seed's passwords are public. So this is called embryo only once nobody can sign in with
+  # them, and what an earlier try left half done never is.
+  stop_seed() {
+    systemctl stop embryo-seed 2>/dev/null || true
+    PGOPTIONS='-c client_min_messages=warning' sql -c 'DROP DATABASE IF EXISTS embryo_seeding WITH (FORCE)' -c 'DROP ROLE IF EXISTS embryo_seeder'
+  }
+  stop_seed
+  trap stop_seed EXIT
+  as postgres createdb --owner embryo --template template0 --encoding UTF8 --locale-provider builtin --locale C.UTF-8 embryo_seeding
+  # The seed moves vouchers into the past, which only a superuser may, and signs in over TCP.
+  seed=$(openssl rand -hex 24)
+  sql <<<"CREATE ROLE embryo_seeder SUPERUSER LOGIN PASSWORD '$seed'"
+  echo owner-password | as embryo env EMBRYO_DB="postgresql:///embryo_seeding?$sockets" embryo-lite create-owner owner
+  systemd-run --quiet --collect --unit embryo-seed --uid embryo --setenv "EMBRYO_DB=postgresql:///embryo_seeding?$sockets" /usr/local/bin/embryo-lite serve
+  curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:8088/health
+  EMBRYO_DB="postgresql://embryo_seeder:$seed@127.0.0.1/embryo_seeding" node web/dev/seed.mjs http://127.0.0.1:8088
+  systemctl stop embryo-seed
+  # The seed also leaves its sign-ins open.
+  sql embryo_seeding -c 'UPDATE users SET active = false' -c 'DELETE FROM sessions'
+  # What the shops' computers hold belongs to the database before this one.
+  rm -f /var/lib/embryo/copies
+  sql -c 'ALTER DATABASE embryo_seeding RENAME TO embryo'
+  trap - EXIT
+  stop_seed
+fi
+as embryo env EMBRYO_DB="postgresql:///embryo?$sockets" embryo-lite check
+systemctl enable embryo-lite.service embryo-backup.timer
+systemctl start embryo-backup.timer
+systemctl restart embryo-lite
+
+rm -rf /var/www/embryo
+install -d /var/www/embryo
+install -m 644 web/dist/* /var/www/embryo/
+rm -f /var/www/embryo/_headers
+# The hash of the script and the style changes with every build.
+policy=$(sed -n 's/^ *Content-Security-Policy: //p' web/dist/_headers)
+awk -v host="$host" -v policy="$policy" '{ gsub(/HOST/, host); gsub(/POLICY/, policy); print }' "$here/Caddyfile" > /etc/caddy/Caddyfile
+systemctl restart caddy
+curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:8088/health
+echo
+echo "setup done"

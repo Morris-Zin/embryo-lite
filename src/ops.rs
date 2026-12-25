@@ -14,7 +14,8 @@ use crate::db::{self, Connection, lock};
 use crate::error::{ApiError, ApiResult};
 use crate::links::{self, Holder};
 use crate::money;
-use crate::parties::{Kind, Party};
+use crate::old_debts::{self, Debt};
+use crate::parties::{Kind, Party, normal_phone};
 use crate::products::{self, NewProduct};
 use crate::stock::{Source, Stock};
 use crate::text;
@@ -58,6 +59,35 @@ struct StockRow {
     unit_cost: String,
 }
 
+/// What a customer owed for one voucher of the program that was used before.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DebtRow {
+    phone: String,
+    /// Must fit too. The list of customers may have left out one of two who share a phone.
+    name: String,
+    number: String,
+    date: String,
+    due: String,
+}
+
+/// Refuses what a spreadsheet spoiled when it saved the file: a long number as `8.85E+12`, and
+/// Burmese as question marks. Neither can be put right afterwards.
+fn unspoiled<'a>(values: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
+    for value in values {
+        let power = value.split_once(['E', 'e']).is_some_and(|(start, power)| {
+            start.parse::<f64>().is_ok()
+                && start.starts_with(|c: char| c.is_ascii_digit())
+                && power.starts_with('+')
+                && power[1..].parse::<u8>().is_ok()
+        });
+        if power || value.contains("??") {
+            return Err(format!("\"{value}\" was spoiled by a spreadsheet"));
+        }
+    }
+    Ok(())
+}
+
 /// Reads kyat such as `1500` or `1500.50` into cents. Anything else is refused.
 fn kyat(value: &str) -> Result<i64, String> {
     let bad = || format!("\"{value}\" is not an amount in kyat");
@@ -83,7 +113,7 @@ fn kyat(value: &str) -> Result<i64, String> {
 }
 
 /// Imports a CSV file whole or not at all. Returns how many rows were added.
-/// `kind` is `products`, `customers`, `suppliers`, or `stock` with a shop code.
+/// `kind` is `products`, `customers`, `suppliers`, or `stock` or `debts` with a shop code.
 pub async fn import(
     app: &App,
     kind: &str,
@@ -117,7 +147,7 @@ fn import_rows(
     match kind {
         "products" => {
             let mut links = Vec::new();
-            let count = each(bytes, |row: ProductRow| {
+            let count = each(db, bytes, |row: ProductRow| {
                 add_product(db, &owner, row, &mut links)
             })?;
             // The piece may come after its packing code in the file.
@@ -126,24 +156,73 @@ fn import_rows(
             }
             Ok(count)
         }
-        "customers" => each(bytes, |row: PartyRow| add_party(db, Kind::Customers, &row)),
-        "suppliers" => each(bytes, |row: PartyRow| add_party(db, Kind::Suppliers, &row)),
+        "customers" => each(db, bytes, |row: PartyRow| {
+            add_party(db, Kind::Customers, &row)
+        }),
+        "suppliers" => each(db, bytes, |row: PartyRow| {
+            add_party(db, Kind::Suppliers, &row)
+        }),
         "stock" => {
-            let code = shop.ok_or("name the shop: import stock <shop code> <file>")?;
-            let shop: i64 = db
-                .query_one(
-                    "SELECT id FROM shops WHERE code = $1",
-                    [text::code(code).to_uppercase()],
-                    |row| row.get(0),
-                )
-                .map_err(|_| format!("there is no shop with code {code}"))?;
-            each(bytes, |row: StockRow| add_stock(db, &owner, shop, &row))
+            let shop = shop_id(db, kind, shop)?;
+            each(db, bytes, |row: StockRow| add_stock(db, &owner, shop, &row))
+        }
+        "debts" => {
+            let shop = shop_id(db, kind, shop)?;
+            let mut debts = Vec::new();
+            let count = each(db, bytes, |row: DebtRow| {
+                debts.push(old_debt(db, &row)?);
+                Ok(())
+            })?;
+            old_debts::check_numbers(&debts)
+                .and_then(|()| old_debts::save(db, &owner, shop, &debts))
+                .map_err(|error| match error.detail {
+                    Value::Null => error.code.to_owned(),
+                    detail => format!("{}: {detail}", error.code),
+                })?;
+            Ok(count)
         }
         _ => Err(format!("cannot import \"{kind}\"")),
     }
 }
 
+/// PostgreSQL plans a question by how much there is, and keeps the plan. In a new database it
+/// would go on reading whole tables for each row, so it looks again when they have grown.
+const LOOK_AGAIN_AT: [usize; 3] = [500, 5_000, 50_000];
+const GROWING: &str = "products, prices, price_changes, customers, suppliers, stock, stock_moves,
+    known_costs";
+
+fn shop_id(db: &Connection, kind: &str, shop: Option<&str>) -> Result<i64, String> {
+    let code = shop.ok_or_else(|| format!("name the shop: import {kind} <shop code> <file>"))?;
+    db.query_one(
+        "SELECT id FROM shops WHERE code = $1",
+        [text::code(code).to_uppercase()],
+        |row| row.get(0),
+    )
+    .map_err(|_| format!("there is no shop with code {code}"))
+}
+
+fn old_debt(db: &Connection, row: &DebtRow) -> Result<Debt, String> {
+    let name = &*row.name;
+    unspoiled([&*row.phone, name, &row.number])?;
+    let due = kyat(&row.due)?;
+    let result = || -> ApiResult<Debt> {
+        let found: Vec<i64> = db.query(
+            "SELECT id FROM customers
+             WHERE phone = $1 AND search_text = $2 ORDER BY id LIMIT 2",
+            [normal_phone(&row.phone), text::search_text([name])],
+            |row| row.get(0),
+        )?;
+        match found[..] {
+            [customer] => Debt::new(customer, &row.number, &row.date, due),
+            [] => Err(ApiError::invalid("unknown_customer")),
+            _ => Err(ApiError::invalid("more_than_one_customer")),
+        }
+    };
+    result().map_err(|error| format!("{} {name} {}: {}", row.number, row.phone, error.code))
+}
+
 fn each<T: serde::de::DeserializeOwned>(
+    db: &Connection,
     bytes: &[u8],
     mut add: impl FnMut(T) -> Result<(), String>,
 ) -> Result<usize, String> {
@@ -158,6 +237,10 @@ fn each<T: serde::de::DeserializeOwned>(
             .and_then(&mut add)
             .map_err(|message| format!("record {}: {message}", index + 1))?;
         count += 1;
+        if LOOK_AGAIN_AT.contains(&count) {
+            db.execute(&format!("ANALYZE {GROWING}"), ())
+                .map_err(|error| error.to_string())?;
+        }
     }
     Ok(count)
 }
@@ -195,6 +278,16 @@ fn add_product(
     row: ProductRow,
     links: &mut Vec<PackRow>,
 ) -> Result<(), String> {
+    let texts = [
+        &row.barcode,
+        &row.brand,
+        &row.group,
+        &row.subgroup,
+        &row.purchase_unit,
+    ];
+    let texts = texts.into_iter().flatten();
+    let texts = texts.chain([&row.name, &row.code, &row.sale_unit]);
+    unspoiled(texts.map(String::as_str))?;
     let mut prices = BTreeMap::new();
     let columns = [row.price1, row.price2, row.price3, row.price4, row.price5];
     for (level, price) in (1..).zip(columns) {
@@ -234,7 +327,9 @@ fn add_product(
 }
 
 fn add_party(db: &Connection, kind: Kind, row: &PartyRow) -> Result<(), String> {
-    Party::check(&row.name, &row.phone, row.address.as_deref().unwrap_or(""))
+    let address = row.address.as_deref().unwrap_or_default();
+    unspoiled([&*row.name, &row.phone, address])?;
+    Party::check(&row.name, &row.phone, address)
         .and_then(|party| party.insert(db, kind, false))
         .map(drop)
         .map_err(|error| format!("{} {}: {}", row.name, row.phone, error.code))
@@ -251,8 +346,15 @@ fn add_stock(db: &Connection, owner: &Session, shop: i64, row: &StockRow) -> Res
             return Err(ApiError::invalid("enter_stock_in_pieces"));
         }
         let date = clock::text(clock::today());
-        let mut stock = Stock::lock(db, owner.user_id, &date, &[shop], [product])?;
-        if stock.on_hand(shop, product) > 0 {
+        let mut stock =
+            Stock::while_nobody_sells(db, owner.user_id, &date, &[shop], vec![product])?;
+        // It may be sold out since. The same file again would bring in the goods twice.
+        let had_some = db.exists(
+            "SELECT 1 FROM stock_moves
+             WHERE product_id = $1 AND shop_id = $2 AND kind = 'opening'",
+            [product, shop],
+        )?;
+        if had_some || stock.on_hand(shop, product) > 0 {
             return Err(ApiError::conflict("already_has_stock"));
         }
         let qty = money::check_qty(row.qty)?;
