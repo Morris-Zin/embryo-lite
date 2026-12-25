@@ -94,6 +94,6 @@ Once you are sure, remove the replaced database with `dropdb`, because it takes 
 2. Keep the old program: `cp /usr/local/bin/embryo-lite /root/embryo-lite.old`.
 3. Install the new one and run `systemctl restart embryo-lite`.
 
-Do this with `systemctl restart` or `stop`, not with `kill -9`. A server that stops in peace leaves the file `/var/lib/embryo/copies`, so that the computers and phones in the shops then fetch only what changed, and not every product again. The file holds the products, their prices and the stock, but no costs, and only the account `embryo` can read it. It may be deleted at any time. Nothing else depends on it.
+Do this with `systemctl restart` or `stop`, not with `kill -9`. A server that stops in peace leaves the file `/var/lib/embryo/copies`, so that the computers and phones in the shops then fetch only what changed, and not every product again. The file holds the products, their prices and the stock, but no costs, and only the account `embryo` can read it. The first restart after a week makes them fetch everything all the same, so that no fault in one of their copies lasts longer. It may be deleted at any time. Nothing else depends on it.
 
 A program refuses to start on tables of another version. To go back, install the old program and restore the backup from step 1. Vouchers entered since then are lost, so decide early.
