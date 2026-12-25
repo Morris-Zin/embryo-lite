@@ -2438,6 +2438,92 @@ async fn only_the_owner_sees_unit_costs_beside_stock() {
 }
 
 #[tokio::test]
+async fn old_debts_can_be_imported() {
+    let t = Shops::open().await;
+    let state = App::open(&t.db.address).unwrap();
+    let file = t.dir.path().join("debts.csv");
+    for (name, again) in [("Aye", false), ("Ba", true)] {
+        let one = json!({ "name": name, "phone": "0911111111", "allow_duplicate": again });
+        t.ok("POST", "/parties/customers", &t.owner, one).await;
+    }
+    let good = "0911111111,ba,V1,2026-01-02,\"1,500\"";
+    for (rows, why) in [
+        ("0911111111,,V1,2026-01-02,5", "more_than_one_customer"),
+        ("0922222222,,V1,2026-01-02,5", "unknown_customer"),
+        ("0911111111,Cho,V1,2026-01-02,5", "unknown_customer"),
+        ("9.11E+08,Ba,V1,2026-01-02,5", "spoiled"),
+        ("0911111111,Ba,V2,2999-01-02,5", "invalid_date"),
+        ("0911111111,Ba,V2,2026-01-02,0", "invalid_amount"),
+        ("0911111111,Aye,v1,2026-01-03,5", "same_number_twice"),
+    ] {
+        let text = format!("phone,name,number,date,due\n{good}\n{rows}\n");
+        std::fs::write(&file, text).unwrap();
+        let error = ops::import(&state, "debts", Some("A"), &file).await;
+        let error = error.unwrap_err();
+        assert!(error.contains(why), "{error}");
+        assert_eq!(t.number("SELECT COUNT(*) FROM sales"), 0);
+    }
+    std::fs::write(&file, format!("phone,name,number,date,due\n{good}\n")).unwrap();
+    assert_eq!(ops::import(&state, "debts", Some("A"), &file).await, Ok(1));
+    let error = ops::import(&state, "debts", Some("A"), &file).await;
+    assert!(error.unwrap_err().contains("already_exists"));
+    let debts = t.ok("GET", "/old-debts", &t.owner, Value::Null).await;
+    assert_eq!(debts[0]["customer"], "Ba");
+    assert_eq!(debts[0]["due_cents"], 150_000);
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn a_file_spoiled_by_a_spreadsheet_is_refused() {
+    let t = Shops::open().await;
+    let state = App::open(&t.db.address).unwrap();
+    let file = t.dir.path().join("rows.csv");
+    for (kind, text) in [
+        (
+            "products",
+            "code,name,sale_unit,barcode\nP1,Pen,pcs,8.85E+12\n",
+        ),
+        ("products", "code,name,sale_unit\nP1,??????,pcs\n"),
+        ("customers", "name,phone\nAye,9.71E+09\n"),
+    ] {
+        std::fs::write(&file, text).unwrap();
+        let error = ops::import(&state, kind, None, &file).await.unwrap_err();
+        assert!(error.contains("spoiled"), "{error}");
+    }
+    // A code may look a little like such a number.
+    std::fs::write(&file, "code,name,sale_unit\n8E12,Pen?,pcs\n").unwrap();
+    assert_eq!(ops::import(&state, "products", None, &file).await, Ok(1));
+}
+
+#[tokio::test]
+async fn the_name_that_was_typed_comes_first() {
+    let t = Shops::open().await;
+    for number in 0..40 {
+        let one =
+            json!({ "name": format!("Customer {number}"), "phone": format!("09{number:07}") });
+        t.ok("POST", "/parties/customers", &t.owner, one).await;
+    }
+    let tome = json!({ "name": "Tome", "phone": "0911111111" });
+    t.ok("POST", "/parties/customers", &t.owner, tome).await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    for who in [&t.owner, &staff] {
+        for (typed, first) in [
+            ("tome", "Tome"),
+            ("customer%203", "Customer 3"),
+            ("Customer3", "Customer 3"),
+        ] {
+            let path = format!("/parties/customers?q={typed}");
+            let found = t.ok("GET", &path, who, Value::Null).await;
+            assert_eq!(found[0]["name"], first);
+        }
+        let found = t.ok("GET", "/parties/customers?q=customer%203", who, Value::Null);
+        assert_eq!(found.await[1]["name"], "Customer 30");
+        let all = t.ok("GET", "/parties/customers?q=", who, Value::Null).await;
+        assert_eq!(all[1]["name"], "Customer 1");
+    }
+}
+
+#[tokio::test]
 async fn packing_codes_can_be_imported_before_their_pieces() {
     let t = Shops::open().await;
     let file = t.dir.path().join("products.csv");
