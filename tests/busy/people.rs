@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::books::{Books, Deed, Goods, list, number, refund, share, text};
+use crate::books::{Books, Deed, Goods, NewPrice, list, number, refund, share, text};
 use crate::client::{Answer, Clock, Line, Request};
 use crate::dice::Dice;
 use crate::{Settings, address};
@@ -411,7 +411,7 @@ impl<'a> Person<'a> {
             if goods.is_empty() {
                 return None;
             }
-            let (mut lines, mut amounts) = (Vec::new(), Vec::new());
+            let (mut lines, mut prices, mut amounts) = (Vec::new(), Vec::new(), Vec::new());
             for product in &goods {
                 let qty = 1 + self.dice.small(if wholesale { 30 } else { 5 });
                 let price = number(&product["prices"], &level.to_string());
@@ -426,6 +426,7 @@ impl<'a> Person<'a> {
                     amount -= off;
                 }
                 lines.push(line);
+                prices.push(price);
                 amounts.push(amount);
             }
             let subtotal: i64 = amounts.iter().sum();
@@ -469,7 +470,7 @@ impl<'a> Person<'a> {
                     let what = format!("sale {id} costs {}, not {total}: {body}", answer.body);
                     self.world.books.complain(what);
                 }
-                self.check_shares(id, discount, &amounts);
+                self.check_shares(id, &body, &prices);
                 let mut sales = self.here().sales.lock().unwrap();
                 if sales.len() > 40 {
                     sales.remove(0);
@@ -502,18 +503,47 @@ impl<'a> Person<'a> {
     }
 
     /// Now and then somebody looks whether the discount was shared as the guide says.
-    fn check_shares(&mut self, sale: i64, discount: i64, amounts: &[i64]) {
+    fn check_shares(&mut self, sale: i64, body: &Value, prices: &[i64]) {
+        let discount = number(body, "discount_cents");
         if discount == 0 {
             return;
         }
         let shown = self.get(&format!("/sales/{sale}"));
-        let lines = list(&shown, "lines");
+        let (sent, lines) = (list(body, "lines"), list(&shown, "lines"));
+        let mut right = sent.len() == lines.len();
+        // Prices can change just before the sale so that the total stays what was expected. Then
+        // the sale is saved, and a line costs something else than the till thought.
+        let mut amounts = Vec::new();
+        for ((sent, line), seen) in sent.iter().zip(lines).zip(prices) {
+            let price = number(line, "unit_price_cents");
+            if price != *seen {
+                let new = NewPrice {
+                    sale,
+                    product: number(sent, "product_id"),
+                    level: number(body, "price_level"),
+                    price,
+                };
+                self.world.books.new_prices.lock().unwrap().push(new);
+            }
+            let amount = match sent["foc"] == true {
+                true => 0,
+                false => number(sent, "qty") * price - number(sent, "discount_cents"),
+            };
+            right &= ["product_id", "qty", "discount_cents"]
+                .iter()
+                .all(|field| number(sent, field) == number(line, field));
+            right &= (sent["foc"] == true) == (line["foc"] == true);
+            right &= number(line, "amount_cents") == amount;
+            amounts.push(amount);
+        }
         let got: Vec<i64> = lines
             .iter()
             .map(|line| number(line, "voucher_discount_cents"))
             .collect();
-        if got != share(discount, amounts) {
-            let what = format!("sale {sale}: {discount} over {amounts:?} became {got:?}");
+        if !right || got != share(discount, &amounts) {
+            let what = format!(
+                "sale {sale}: {discount} over {amounts:?} became {got:?}, {body} became {lines:?}"
+            );
             self.world.books.complain(what);
         }
     }

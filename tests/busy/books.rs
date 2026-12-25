@@ -44,6 +44,16 @@ pub struct Books {
     pub wrong: Mutex<Vec<String>>,
     /// Honest requests that were refused: how often, and the last one.
     pub odd: Mutex<BTreeMap<String, (u32, String)>>,
+    pub new_prices: Mutex<Vec<NewPrice>>,
+}
+
+/// What a product cost in a sale, when the till had seen another price just before.
+#[derive(Debug)]
+pub struct NewPrice {
+    pub sale: i64,
+    pub product: i64,
+    pub level: i64,
+    pub price: i64,
 }
 
 /// What only the shops themselves know.

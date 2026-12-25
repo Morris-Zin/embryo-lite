@@ -202,6 +202,7 @@ fn a_very_busy_day() {
         compare_worth(&world, &mut owner, &db.address);
     }
     compare_edits(&world, &mut owner);
+    compare_new_prices(&world, &db_address);
     println!("{compared} figures compared");
     close_the_drawers(&world, &mut owner);
     drop(server);
@@ -586,6 +587,29 @@ fn compare_worth(world: &World, owner: &mut Person, db: &str) {
         let what = format!("the goods are worth {worth} and should be {expected}");
         world.books.complain(what);
     }
+}
+
+/// Whatever a till had not seen yet, somebody has to have made that price.
+fn compare_new_prices(world: &World, db: &str) {
+    let mut db = postgres::Client::connect(db, postgres::NoTls).unwrap();
+    // A packing code without a price of its own costs what its pieces cost.
+    let sql = "SELECT EXISTS (
+        SELECT 1 FROM price_changes c
+        JOIN products p ON p.id = $1
+        WHERE c.level = $2 AND (c.product_id = p.id AND c.new_cents = $3
+            OR c.product_id = p.base_product_id AND c.new_cents * p.base_units = $3))";
+    let new_prices = world.books.new_prices.lock().unwrap();
+    for new in new_prices.iter() {
+        let made: bool = db
+            .query_one(sql, &[&new.product, &new.level, &new.price])
+            .unwrap()
+            .get(0);
+        if !made {
+            let what = format!("sale {}: nobody made the price of {new:?}", new.sale);
+            world.books.complain(what);
+        }
+    }
+    println!("{} prices were new to a till", new_prices.len());
 }
 
 /// Every correction of a customer added something to what the one before had written.
