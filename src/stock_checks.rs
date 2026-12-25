@@ -226,7 +226,7 @@ pub async fn list(
 ) -> ApiResult<Json<Value>> {
     session.require(Right::CheckStock)?;
     app.db
-        .read(move |db| {
+        .list(move |db| {
             // The owner sees every shop unless one is named.
             let shop = match (session.is_owner(), filter.shop_id) {
                 (true, None) => None,

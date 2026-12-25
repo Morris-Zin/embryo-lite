@@ -114,6 +114,8 @@ Routes marked **key** need an `Idempotency-Key` header of 8 to 100 characters.
 
 A refused request does not use up its key. A key that was used for different content, or in another shop, is refused with `idempotency_key_reused`. Staff who changed shops before a reply came must sign in to the first shop again to resend.
 
+`POST /sales?show=true` and `POST /purchases?show=true` add `voucher` to the answer: the saved voucher as `GET /sales/{id}` or `GET /purchases/{id}` gives it, read after it was saved. With a key that was sent before, it shows the voucher as it is now. It is left out when this person may not see the voucher or it cannot be read at once, and by older servers. Then ask for it.
+
 Routes without **key** can be sent again too. They change nothing the second time, and some then answer 409, such as `already_answered`, `already_undone` or `not_open`. After a lost reply that means it worked.
 
 ## Saying what the person saw
@@ -189,7 +191,7 @@ An arrival and its purchase must be of the same supplier, and an order and its s
 
 ### Debts from before
 
-When a shop begins to use this system, its customers may already owe it something. The owner enters each unpaid voucher with `POST /old-debts` **key**: `shop_id` and up to 500 `debts`, each with `customer_id`, the `number` of the old voucher, its `date`, and `due_cents`, what is still owed for it. All of them are saved or none. The reply has their `ids`. A number can be used once in all shops together (`already_exists`, with `numbers`), also when its debt is 0 by now. Then add something to it, such as a letter. A request with the same number twice gets `same_number_twice`, and an empty number or one of more than 40 letters gets `invalid_number`.
+When a shop begins to use this system, its customers may already owe it something. The owner enters each unpaid voucher with `POST /old-debts` **key**: `shop_id` and up to 500 `debts`, each with `customer_id`, the `number` of the old voucher, its `date`, and `due_cents`, what is still owed for it. All of them are saved or none. The reply has their `ids`. A longer list goes in with [a file](#csv-files) on the server. A number can be used once in all shops together (`already_exists`, with `numbers`), also when its debt is 0 by now. Then add something to it, such as a letter. A request with the same number twice gets `same_number_twice`, with the `number`, and an empty number or one of more than 40 letters gets `invalid_number`.
 
 An old debt is then a sale with `"old_debt": true`, no lines, and the number `OLD` and a space before the old one. Payments and returns clear it like any other, the oldest first. It is not in the sales, vouchers or profit of any day. `GET /sales` does list it on its own date, so leave it out when adding up that list, and `sold_by` is who entered it. Money that comes in for it counts on the day it comes.
 
@@ -402,7 +404,7 @@ Do not sell a result with `"active": false`: it is off sale. Do not pick a resul
 
 ### The stock ledger
 
-`GET /products/{id}/ledger` tells what happened to the stock of one product from the day `from` to the day `to`, both included. Without them it is this month so far. Without `shop_id` the owner gets all shops together, wherever they signed in. Others need `can_see_ledger` and get only the shop they signed in to, with what everybody did there on any day. Without `can_see_costs`, what the shop paid is `null`: `cost_cents`, the prices of purchases, returns to suppliers and corrections, and the `party` and `note` of purchases and returns to suppliers.
+`GET /products/{id}/ledger` tells what happened to the stock of one product from the day `from` to the day `to`, both included. Without them it is this month so far. Without `shop_id` the owner gets all shops together, wherever they signed in. Others need `can_see_ledger` and get only the shop they signed in to, with what everybody did there on any day. Without `can_see_costs`, what the shop paid is `null`: `cost_cents`, the prices of purchases, returns to suppliers and corrections, and the `party` and `note` of purchases and returns to suppliers. Who sent, counted or settled a transfer, or decided about broken goods, and why, only the owner sees here: for others `username` and `note` of these lines are `null`.
 
 - `opening_qty` is what was there before the first day, and `closing_qty` what was left after the last.
 - `totals` has `in_qty` and `out_qty` for every kind of movement in those days, such as `"sale": {"in_qty": 0, "out_qty": 120}`. Kinds that did not happen are left out. The opening balance and all of them make the closing balance. `sold_cents` is what the sales came to after discounts, before anything was brought back.
@@ -454,7 +456,7 @@ The preview has `seen`, the first 500 products as `lines` with their `prices` (`
 
 `GET /copy` gives every product with its prices, and the stock, in pages of at most a few hundred kilobytes. Send `after` from the last reply to get only what changed since. While `more` is true, ask again at once. After that, every 15 seconds is plenty: the server looks for changes at most every 5 seconds.
 
-- `anew` true means: throw the old copy away, this is the start of a new one. That happens after a restart of the server, or when the person may see other shops than before.
+- `anew` true means: throw the old copy away, this is the start of a new one. That happens when the person may see other shops than before, after another server took over or this one crashed, and after a restart that could not keep what the server held.
 - `products` have the fields of `GET /products` without the stock and without empty fields, and `search_text`, which holds the name, code and brand in the spelling that searches use.
 - `short_names` has pairs of a word and what it stands for. It comes with a new copy and whenever one has changed, and then holds all of them.
 - `stock` has rows of product, shop, quantity and quantity on its way, in the units the stock is held in. A product or shop that is missing has none.
@@ -496,7 +498,7 @@ To warn before a sale, add its `due_cents` to the one in `GET /customers/{id}/du
 
 `due_cents` is what is still owed to the caller's shop, or to every shop for an owner signed in without one. A shop with `takes_all_payments` also sees only its own here, and finds one customer's debts in all shops with `GET /customers/{id}/unpaid`. For suppliers it needs `can_pay_suppliers`.
 
-Use `/parties/suppliers` for suppliers. Suppliers need `can_purchase`, and adding or changing customers needs `can_add_customers`. Searches return up to 30. A phone number already on file returns `possible_duplicate` with the matches. Send `"allow_duplicate": true` only after staff have looked at them.
+Use `/parties/suppliers` for suppliers. Suppliers need `can_purchase`, and adding or changing customers needs `can_add_customers`. Searches return up to 30: first the very name that was typed, then names that begin with it, then the others by name. A phone number already on file returns `possible_duplicate` with the matches. Send `"allow_duplicate": true` only after staff have looked at them.
 
 ## Purchases and transport costs
 
@@ -655,7 +657,7 @@ A live list asks for the newest page again every few seconds and shows the lines
 | `POST /expenses/{id}/void` **key** | `{"reason"}` |
 | `GET /reports/today` | Needs `can_see_totals`. Sales, returns, money received and money due for one shop. `paid_to_suppliers_cents` and `received_from_suppliers_cents` are left out without `can_see_costs` or `can_pay_suppliers`, and so is `freight_paid_cents` |
 | `GET /reports/profit?from=&to=&shop_id=` | Needs `can_see_profit`. Profit per shop. Staff only get their own |
-| `GET /reports/sales-profit?from=&to=&shop_id=&before_id=` | What each sale voucher earned. Needs `can_see_profit`, `can_see_all_vouchers` and `can_see_costs`. Staff only get their own shop, within its `history_days` |
+| `GET /reports/sales-profit?from=&to=&shop_id=&before_id=&limit=` | What each sale voucher earned. Needs `can_see_profit`, `can_see_all_vouchers` and `can_see_costs`. Staff only get their own shop, within its `history_days` |
 | `GET /reports/supplier-debts` | Needs `can_pay_suppliers`. What each shop owes each supplier, as `due_cents`, and what the supplier owes for returned goods, as `open_cents`. Staff only get their own shop |
 | `GET /reports/debts` | Needs `can_see_profit`. Who owes what, to which shop. Staff only get their own |
 
@@ -678,7 +680,7 @@ The profit report has one row per shop in `shops`:
 | `received_from_suppliers_cents` | Money that suppliers gave back for returned goods |
 | `freight_paid_cents` | Money paid for transport. It is already in the cost of the goods, once they are sold |
 
-The report of sale vouchers has `totals` for the whole period and `vouchers`, the newest 100 of them. For the next page, send the last one's `id` as `before_id`.
+The report of sale vouchers has `totals` for the whole period and `vouchers`, the newest 100 of them, or up to 1,000 with `limit`. For the next page, send the last one's `id` as `before_id`.
 
 - A voucher has `id`, `number`, `date`, `created_at`, `shop_id`, `shop`, `customer`, `entered_by`, `remark`, `subtotal_cents`, `discount_cents`, `total_cents`, `returned_cents`, `paid_cents`, `credited_cents`, `due_cents`, `cost_cents`, `gross_profit_cents` and `lines`.
 - A line has `id`, `product_id`, `code`, `name`, `unit`, `qty`, `foc`, `price_level`, `unit_price_cents`, `discount_cents`, `amount_cents`, `voucher_discount_cents`, `cost_cents` and `gross_profit_cents`. `amount_cents` is before the voucher's discount, as in `GET /sales/{id}`. The gross profit is after both discounts.
@@ -1024,3 +1026,10 @@ The first row must hold these exact column names. Columns can be in any order. A
 | products | `code`, `name`, `sale_unit` | `barcode`, `brand`, `group`, `subgroup`, `purchase_unit`, `units_per_purchase_unit`, `photo_url`, `price1` to `price5`, `pack_of` with `pack_units` |
 | customers, suppliers | `name`, `phone` | `address` |
 | stock | `code`, `qty`, `unit_cost` | |
+| debts | `phone`, `name`, `number`, `date`, `due`. Phone and name must both fit the customer | |
+
+`stock` is refused with `already_has_stock` for a product that ever got opening stock in that shop, even if it is sold out. Linking a code that has stock, or was sold below zero, counts too. Such goods can be added by hand with `POST /stock-adjustments`.
+
+[Debts from before](#debts-from-before) says what becomes of the rows of `debts`. The dates are like `2026-12-01`.
+
+A spreadsheet can spoil a file when it saves it. A code, barcode or phone such as `8.85E+12` and a text with `??` are refused. A lost 0 at the start of a code cannot be noticed.

@@ -247,6 +247,15 @@ fn hide_costs(line: &mut Value) {
     }
 }
 
+/// Who moved goods between shops or decided about them, and why. Staff do not learn it from the
+/// transfer either.
+fn hide_deciders(line: &mut Value) {
+    if line["kind"] == "transfer" || !line["cause"].is_null() {
+        line["username"] = Value::Null;
+        line["note"] = Value::Null;
+    }
+}
+
 /// The owner sees every shop, others only the one they signed in to.
 pub async fn ledger(
     State(app): State<App>,
@@ -284,6 +293,9 @@ pub async fn ledger(
             moves.truncate(LEDGER_PAGE);
             if !session.may(Right::SeeCosts) {
                 moves.iter_mut().for_each(hide_costs);
+            }
+            if !session.is_owner() {
+                moves.iter_mut().for_each(hide_deciders);
             }
             for (name, value) in [
                 ("product_id", json!(holder)),

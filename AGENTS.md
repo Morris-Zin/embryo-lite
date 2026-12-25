@@ -29,7 +29,7 @@ That takes several minutes. While you work, run one file or one test: `cargo tes
 The tests need PostgreSQL 18 at the address in `EMBRYO_TEST_DB`, as a user who may create databases. On Cursor's cloud machines it is already running. Where PostgreSQL 18 is installed, `bash .cursor/start.sh` starts one. Otherwise use Docker:
 
 ```bash
-docker run -d --network host --tmpfs /var/lib/postgresql -e POSTGRES_USER=embryo -e POSTGRES_HOST_AUTH_METHOD=trust postgres:18 -c listen_addresses=localhost -c fsync=off
+docker run -d --network host --tmpfs /var/lib/postgresql -e POSTGRES_USER=embryo -e POSTGRES_HOST_AUTH_METHOD=trust postgres:18 -c listen_addresses=localhost -c fsync=off -c max_connections=300
 export EMBRYO_TEST_DB=postgresql://embryo@localhost/postgres
 ```
 
@@ -39,8 +39,8 @@ With `-p 127.0.0.1:5432:5432` instead of `--network host`, every question to the
 
 | Change | Also | Noticed by |
 |---|---|---|
-| A route | A line in `tests/rights.rs` | That test |
-| A route or an error code | [The API guide](docs/api.md) | Nobody yet |
+| A route | A line in `tests/rights.rs`, and one in [the API guide](docs/api.md) | That test |
+| An error code, or a field of a route | [The API guide](docs/api.md) | Nobody yet |
 | A new kind of voucher or edit | An entry in `changes()` in `tests/common/lab.rs`, so that it is cut off and overlapped | `tests/rights.rs`, if the route is new |
 | A rule for money or goods | `tests/model.rs`, written from the rule by an agent that does not read `src/` | That test, if the rule already exists there |
 

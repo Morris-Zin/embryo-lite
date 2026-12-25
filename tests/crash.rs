@@ -6,6 +6,7 @@ mod common;
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
@@ -26,8 +27,17 @@ struct Server {
 
 impl Server {
     fn start(db: &str) -> Self {
-        let mut process = Command::new(SERVER)
-            .arg("serve")
+        Self::run(Command::new(SERVER).arg("serve"), db)
+    }
+
+    /// As systemd starts it, with a folder of its own.
+    fn start_in(folder: &Path, db: &str) -> Self {
+        let mut server = Command::new(SERVER);
+        Self::run(server.arg("serve").env("STATE_DIRECTORY", folder), db)
+    }
+
+    fn run(server: &mut Command, db: &str) -> Self {
+        let mut process = server
             .env("EMBRYO_DB", db)
             .env("EMBRYO_BIND", "127.0.0.1:0")
             .stdout(Stdio::piped())
@@ -47,6 +57,13 @@ impl Server {
 
     fn kill(self) {
         drop(self);
+    }
+
+    #[cfg(unix)]
+    fn stop(mut self) {
+        let pid = self.process.id().to_string();
+        assert!(Command::new("kill").arg(pid).status().unwrap().success());
+        assert!(self.process.wait().unwrap().success());
     }
 }
 
@@ -127,16 +144,94 @@ fn open_a_shop(address: &str) -> String {
 fn a_stalled_client_cannot_hold_up_a_restart() {
     let db = Database::new();
     create_owner(&db.address);
-    let mut server = Server::start(&db.address);
+    let server = Server::start(&db.address);
     let mut stalled = TcpStream::connect(&server.address).unwrap();
     stalled.write_all(b"POST /login HTTP/1.1\r\nhost:").unwrap();
     thread::sleep(Duration::from_millis(200));
 
     let asked = Instant::now();
-    let pid = server.process.id().to_string();
-    assert!(Command::new("kill").arg(pid).status().unwrap().success());
-    assert!(server.process.wait().unwrap().success());
+    server.stop();
     assert!(asked.elapsed() < Duration::from_secs(10));
+}
+
+/// `/copy` after a restart brings only what changed, if the server could leave its file, and
+/// everything if not. `src/copies.rs` tries many more orders of this without a real server.
+#[cfg(unix)]
+#[test]
+fn a_restart_does_not_send_every_product_again() {
+    let (db, folder) = (Database::new(), tempfile::tempdir().unwrap());
+    let file = folder.path().join("copies");
+    create_owner(&db.address);
+    let server = Server::start_in(folder.path(), &db.address);
+    let token = open_a_shop(&server.address);
+    let ink = json!({ "code": "INK", "name": "Ink", "sale_unit": "pcs", "prices": { "1": 200 } });
+    post(&server.address, "/products", &token, "", &ink).unwrap();
+    let copy = |server: &Server, after: &Value| {
+        let path = format!("/copy?after={}", after.as_str().unwrap());
+        let (status, page) = ask(&server.address, "GET", &path, &token, "", &Value::Null).unwrap();
+        assert_eq!(status, "200");
+        page
+    };
+    let anew = json!("");
+    let first = copy(&server, &anew);
+    assert_eq!(first["products"].as_array().unwrap().len(), 2);
+    server.stop();
+    let mode = std::os::unix::fs::PermissionsExt::mode(&file.metadata().unwrap().permissions());
+    assert_eq!(mode & 0o777, 0o600, "others can read the price list");
+
+    // Meanwhile a server without a folder sells and changes a price. It knows no number.
+    let server = Server::start(&db.address);
+    assert_eq!(copy(&server, &first["after"])["anew"], true);
+    let sale = json!({ "lines": [{ "product_id": 1, "qty": 3 }], "paid_cents": 300 });
+    post(
+        &server.address,
+        "/sales",
+        &token,
+        "a-sale-of-three-pens",
+        &sale,
+    )
+    .unwrap();
+    let (path, price) = ("/products/2/prices", json!({ "1": 250 }));
+    let (status, _) = ask(&server.address, "PUT", path, &token, "", &price).unwrap();
+    assert_eq!(status, "200");
+    server.stop();
+
+    let only_news = |news: &Value, whole: &Value| {
+        assert_eq!(news["anew"], false);
+        assert_eq!(news["stock"], whole["stock"]);
+        assert_eq!(news["products"], json!([whole["products"][1]]));
+    };
+    let server = Server::start_in(folder.path(), &db.address);
+    let news = copy(&server, &first["after"]);
+    only_news(&news, &copy(&server, &anew));
+    assert_eq!(copy(&server, &news["after"])["products"], json!([]));
+    server.kill();
+    // It left no file, so only the numbers from before are known.
+    let server = Server::start_in(folder.path(), &db.address);
+    only_news(&copy(&server, &first["after"]), &copy(&server, &anew));
+    let whole = copy(&server, &news["after"]);
+    assert_eq!(whole["anew"], true);
+    server.stop();
+
+    let bytes = std::fs::read(&file).unwrap();
+    std::fs::write(&file, &bytes[..bytes.len() / 2]).unwrap();
+    let server = Server::start_in(folder.path(), &db.address);
+    assert_eq!(copy(&server, &whole["after"])["anew"], true);
+    server.kill();
+
+    // The file of a database that had more products. What is gone cannot be taken back.
+    std::fs::write(&file, &bytes).unwrap();
+    let other = Database::new();
+    create_owner(&other.address);
+    let server = Server::start_in(folder.path(), &other.address);
+    let own = open_a_shop(&server.address);
+    let path = format!("/copy?after={}", whole["after"].as_str().unwrap());
+    let (_, page) = ask(&server.address, "GET", &path, &own, "", &Value::Null).unwrap();
+    assert_eq!(page["anew"], true);
+    assert_eq!(page["products"].as_array().unwrap().len(), 1);
+    // A folder that cannot be written is no reason to fail.
+    folder.close().unwrap();
+    server.stop();
 }
 
 #[test]

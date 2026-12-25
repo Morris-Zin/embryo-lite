@@ -302,6 +302,7 @@ impl Party {
             db,
             kind,
             "phone = $1 AND id <> $2",
+            "name, id",
             params![self.phone, own_id],
         )?;
         if matches.is_empty() {
@@ -332,9 +333,15 @@ impl Party {
     }
 }
 
-fn find(db: &Connection, kind: Kind, clause: &str, args: impl Params) -> ApiResult<Vec<Value>> {
+fn find(
+    db: &Connection,
+    kind: Kind,
+    clause: &str,
+    order: &str,
+    args: impl Params,
+) -> ApiResult<Vec<Value>> {
     let sql = format!(
-        "SELECT {} FROM {} WHERE {clause} ORDER BY name, id LIMIT 30",
+        "SELECT {} FROM {} WHERE {clause} ORDER BY {order} LIMIT 30",
         kind.fields(),
         kind.table()
     );
@@ -342,16 +349,17 @@ fn find(db: &Connection, kind: Kind, clause: &str, args: impl Params) -> ApiResu
     Ok(rows)
 }
 
-/// Like `find`, with what is still owed in `shop`, as in the debts report. An owner who is in
-/// none sees what is owed to any of them. A shop that takes payments for all shops looks up one
-/// customer at a time in `debts::unpaid`, which counts the looks.
+/// Like `find`, with what is still owed in `shop`, as in the debts report. Without an `order`,
+/// only those who owe something come, the most first. An owner who is in none sees what is owed
+/// to any of them. A shop that takes payments for all shops looks up one customer at a time in
+/// `debts::unpaid`, which counts the looks.
 fn find_with_debts(
     db: &Connection,
     shop: Option<i64>,
     kind: Kind,
     clause: &str,
+    order: Option<&str>,
     mut args: Vec<String>,
-    owing: bool,
 ) -> ApiResult<Vec<Value>> {
     let mut shops = "true".to_owned();
     if let Some(shop) = shop {
@@ -373,20 +381,19 @@ fn find_with_debts(
         ),
     };
     let (table, fields) = (kind.table(), kind.fields());
-    let sql = if owing {
-        format!(
+    let sql = match order {
+        None => format!(
             "SELECT {fields}, due_cents FROM {table}
              JOIN (SELECT {party} AS party, SUM({due}) AS due_cents FROM {vouchers}
                    WHERE {open} AND {shops} GROUP BY {party}) owed ON owed.party = id
              WHERE {clause} ORDER BY due_cents DESC, id LIMIT 100"
-        )
-    } else {
-        format!(
+        ),
+        Some(order) => format!(
             "SELECT {fields}, (SELECT COALESCE(SUM({due}), 0) FROM {vouchers}
                                WHERE {party} = found.id AND {open} AND {shops}) AS due_cents
-             FROM (SELECT * FROM {table} WHERE {clause} ORDER BY name, id LIMIT 30) found
-             ORDER BY name, id"
-        )
+             FROM (SELECT * FROM {table} WHERE {clause} ORDER BY {order} LIMIT 30) found
+             ORDER BY {order}"
+        ),
     };
     Ok(db.query(&sql, args, object)?)
 }
@@ -416,10 +423,23 @@ pub async fn search(
             }
             if query.owing {
                 session.require(kind.debts_right())?;
+                let shop = session.shop().ok();
+                let rows = find_with_debts(db, shop, kind, &clause, None, args)?;
+                return Ok(Json(json!(rows)));
             }
+            // Enter takes the first one, and only 30 come. So the very name that was typed is
+            // on top, and names that begin with it are next.
+            args.push(text::search_text([&*query.q]));
+            let typed = args.len();
+            let order = format!(
+                "search_text <> ${typed}, NOT STARTS_WITH(search_text, ${typed}), name, id"
+            );
             let rows = match session.may(kind.debts_right()) {
-                true => find_with_debts(db, session.shop().ok(), kind, &clause, args, query.owing)?,
-                false => find(db, kind, &clause, args)?,
+                true => {
+                    let shop = session.shop().ok();
+                    find_with_debts(db, shop, kind, &clause, Some(&order), args)?
+                }
+                false => find(db, kind, &clause, &order, args)?,
             };
             Ok(Json(json!(rows)))
         })

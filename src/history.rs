@@ -22,6 +22,8 @@ pub struct Filter {
     pub from: Option<String>,
     pub to: Option<String>,
     pub before_id: Option<i64>,
+    /// Only for the report of sale vouchers.
+    pub limit: Option<i64>,
     q: Option<String>,
     #[serde(default)]
     pub unpaid: bool,
@@ -49,6 +51,12 @@ impl Filter {
             (true, None) => return Err(ApiError::invalid("invalid_unpaid")),
         };
         Ok(format!("($6 = '' OR {}) AND {owed}", found.join(" OR ")))
+    }
+
+    /// Whether this looks for words in more than a month, which reads every voucher of that time.
+    pub fn takes_long(&self) -> bool {
+        let from = self.from.as_deref();
+        !self.typed().is_empty() && from.is_some_and(|from| *from < *clock::window_start(31))
     }
 
     /// What was typed, without spaces, as in `text::search_text`.
@@ -252,7 +260,7 @@ pub async fn list(
     kind: &'static Kind,
 ) -> ApiResult<Json<Value>> {
     app.db
-        .read(move |db| {
+        .read_or_list(filter.takes_long(), move |db| {
             let shops = shops(db, &session, filter.shop_id)?;
             let today = clock::text(clock::today());
             let from = checked_date(filter.from.as_deref(), today.clone())?;

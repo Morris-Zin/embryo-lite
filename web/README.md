@@ -8,7 +8,8 @@ It is written in Svelte and served by a small Cloudflare Worker, which also pass
 
 - The whole app is one file of about 45 KB, so it opens in one trip. Afterwards it opens from the phone itself.
 - Every page shows the last figures at once, with their time, and replaces them when the new ones arrive.
-- The goods are copied to the phone (`GET /copy`), and searching happens there. This is done by itself on good internet, and on a slow line when somebody asks for it. Until then the server searches.
+- The goods are copied to the phone (`GET /copy`), and searching happens there. This is done by itself on good internet, and on a slow line when somebody asks for it. A copy that was begun goes on by itself after the line was cut. Until then the server searches.
+- The phone keeps them as the server sent them, in a few dozen long texts and not as a record for each product. They are read back one text at a time when the app opens, so a finger does not wait for that. Then the search takes all goods in one go, which holds the page for about half a second with 20,000 products on a slow phone. Small changes are put together, and when they are half as much as the goods, all is stored again.
 - The search on the phone is the server's own (`src/likely.rs`), built as WebAssembly in `search/`. So both find the same goods in the same order. Goods that fit equally well only do so if the database sorts names by `C.UTF-8`, as [docs/deploy.md](../docs/deploy.md) sets it up. It is a file of about 110 KB beside the page, fetched together with the goods, which adds about 2 seconds on the slowest line below. In browsers that cannot run it, the server searches.
 - What a page needs is asked for together, never one after the other.
 
@@ -39,7 +40,7 @@ Somebody with `can_handle_orders` chooses a photo of a handwritten page or of a 
 - For assorted goods the person picks the titles from a list (`GET /assorted`): what the shop has, best sellers first, with what is left and what this customer took last time.
 - A dozen or a pack is the pack size of that product (`units_per_purchase_unit`), and never simply 12. A box or a carton counts as one only if the product is bought in it. The page shows the sum.
 - The order keeps what was ordered, also when the page says that fewer are there. That number is shown beside the line.
-- The photo goes to the company that runs the model, with everything that is on the page, and with the names of those products, the best sellers first. The server keeps it with the orders that were saved from it (`POST /photos`), so that whoever packs them can look at the page. An order is saved without it if it cannot be sent.
+- The photo goes to the company that runs the model, with everything that is on the page, and with the names of those products, the best sellers first. The server keeps it with the orders that were saved from it (`POST /photos`), so that whoever packs them can look at the page. When it cannot be sent, nothing is saved yet: the person is told, and sends it again or saves the order without it.
 
 An order can also be typed during a call, or copied from a chat: the customer on the first line, then a product or a code with its number on each line. No AI model is used for that, so it always works.
 

@@ -320,6 +320,74 @@ async fn retrying_a_lost_reply_posts_once() {
     );
 }
 
+#[tokio::test]
+async fn a_saved_voucher_comes_back_as_its_page_shows_it() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 1_000 })).await;
+    let cap = t.product("CAP", json!({ "1": 500 })).await;
+    t.opening(t.retail, pen, 20, 600).await;
+    t.opening(t.retail, cap, 20, 300).await;
+    let rights = ["sell", "discount", "take_returns"];
+    let staff = t.staff("a", &[t.retail], false).await;
+    let other = t.staff("b", &[t.retail], false).await;
+    t.trust("a", t.retail, &rights).await;
+    let customer = t.party("customers", "09111111").await;
+    let sale = json!({ "customer_id": customer, "paid_cents": 1_000, "due_cents": 1_600,
+        "discount_cents": 200, "remark": "for the school",
+        "lines": [{ "product_id": pen, "qty": 3, "discount_cents": 200 },
+                  { "product_id": cap, "qty": 1, "foc": true }] });
+
+    // Whoever does not ask for it gets what they always got.
+    let (_, plain) = t
+        .send("POST", "/sales", &staff, "show-key-1", sale.clone())
+        .await;
+    assert!(plain["id"].is_i64() && plain.get("voucher").is_none());
+
+    let post = "/sales?show=true";
+    let (_, first) = t
+        .send("POST", post, &staff, "show-key-2", sale.clone())
+        .await;
+    let page = format!("/sales/{}", first["id"]);
+    let shown = t.ok("GET", &page, &staff, Value::Null).await;
+    assert_eq!(first["voucher"], shown);
+    assert_eq!(shown["due_cents"], 1_600);
+
+    // The answer was lost, and goods came back before the same sale was sent again.
+    let back = json!({ "sale_id": first["id"],
+        "lines": [{ "sale_line_id": shown["lines"][0]["id"], "qty": 1 }] });
+    t.ok("POST", "/returns", &staff, back).await;
+    let (_, again) = t
+        .send("POST", post, &staff, "show-key-2", sale.clone())
+        .await;
+    let now = t.ok("GET", &page, &staff, Value::Null).await;
+    assert_ne!(now, shown);
+    assert_eq!(again["voucher"], now);
+    let known = |answer: &Value| {
+        let mut answer = answer.clone();
+        answer.as_object_mut().unwrap().remove("voucher");
+        answer
+    };
+    assert_eq!(known(&again), known(&first));
+
+    // A colleague may send it again, but not see it.
+    let (status, theirs) = t.send("POST", post, &other, "show-key-2", sale).await;
+    assert_eq!((status, &theirs), (StatusCode::OK, &known(&first)));
+    let nothing = json!({ "lines": [], "paid_cents": 0 });
+    t.refused("POST", post, &staff, nothing, "invalid_line_count")
+        .await;
+
+    let supplier = t.party("suppliers", "09222222").await;
+    let purchase = json!({ "supplier_id": supplier, "freight_cents": 300, "discount_cents": 100,
+        "paid_cents": 500, "lines": [{ "product_id": pen, "qty": 5, "unit_price_cents": 600 }] });
+    let post = "/purchases?show=true";
+    let buyer = t.login("owner", "owner-password", Some(t.retail)).await;
+    let (_, bought) = t.send("POST", post, &buyer, "show-key-3", purchase).await;
+    let page = format!("/purchases/{}", bought["id"]);
+    let shown = t.ok("GET", &page, &t.owner, Value::Null).await;
+    assert_eq!(bought["voucher"], shown);
+    assert_eq!(shown["lines"][0]["product_id"], pen);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn two_tills_cannot_sell_the_same_last_item() {
     let t = Shops::open().await;
@@ -2370,6 +2438,145 @@ async fn only_the_owner_sees_unit_costs_beside_stock() {
 }
 
 #[tokio::test]
+async fn sold_out_goods_are_not_imported_again() {
+    let t = Shops::open().await;
+    let state = App::open(&t.db.address).unwrap();
+    let file = t.dir.path().join("rows.csv");
+    let pen = t.product("P1", json!({ "1": 1_000 })).await;
+    std::fs::write(&file, "code,qty,unit_cost\nP1,10,5\n").unwrap();
+    assert_eq!(ops::import(&state, "stock", Some("A"), &file).await, Ok(1));
+    let till = t.login("owner", "owner-password", Some(t.retail)).await;
+    let all = json!({ "paid_cents": 10_000, "lines": [{ "product_id": pen, "qty": 10 }] });
+    t.ok("POST", "/sales", &till, all).await;
+    let again = ops::import(&state, "stock", Some("A"), &file).await;
+    assert_eq!(again, Err("record 1: P1: already_has_stock".into()));
+    // Another shop still can.
+    assert_eq!(ops::import(&state, "stock", Some("B"), &file).await, Ok(1));
+    assert_adds_up(&t);
+}
+
+/// PostgreSQL has room for only some thousand locks, so an import cannot take one for each row.
+#[tokio::test]
+async fn a_big_shop_is_imported_at_once_or_not_at_all() {
+    let t = Shops::open().await;
+    let state = App::open(&t.db.address).unwrap();
+    let file = t.dir.path().join("rows.csv");
+    let mut goods = "code,name,sale_unit,pack_of,pack_units\n".to_owned();
+    let mut stock = "code,qty,unit_cost\n".to_owned();
+    const PIECES: i64 = 13_000;
+    for at in 0..PIECES {
+        goods += &format!("P{at},Pen {at},pcs,,\nD{at},Dozen {at},doz,P{at},12\n");
+        stock += &format!("P{at},10,5\n");
+    }
+    std::fs::write(&file, goods).unwrap();
+    let imported = ops::import(&state, "products", None, &file).await;
+    assert_eq!(imported, Ok(2 * PIECES as usize));
+
+    std::fs::write(&file, format!("{stock}P0,10,5\n")).unwrap();
+    let error = ops::import(&state, "stock", Some("A"), &file).await;
+    let expected = format!("record {}: P0: already_has_stock", PIECES + 1);
+    assert_eq!(error, Err(expected));
+    assert_eq!(t.number("SELECT COUNT(*) FROM stock"), 0);
+    assert_eq!(t.number("SELECT COUNT(*) FROM stock_moves"), 0);
+
+    std::fs::write(&file, stock).unwrap();
+    let imported = ops::import(&state, "stock", Some("A"), &file).await;
+    assert_eq!(imported, Ok(PIECES as usize));
+    assert_eq!(
+        t.number("SELECT SUM(value_cents) FROM stock"),
+        PIECES * 5_000
+    );
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn old_debts_can_be_imported() {
+    let t = Shops::open().await;
+    let state = App::open(&t.db.address).unwrap();
+    let file = t.dir.path().join("debts.csv");
+    for (name, again) in [("Aye", false), ("Ba", true)] {
+        let one = json!({ "name": name, "phone": "0911111111", "allow_duplicate": again });
+        t.ok("POST", "/parties/customers", &t.owner, one).await;
+    }
+    let good = "0911111111,ba,V1,2026-01-02,\"1,500\"";
+    for (rows, why) in [
+        ("0911111111,,V1,2026-01-02,5", "unknown_customer"),
+        ("0922222222,,V1,2026-01-02,5", "unknown_customer"),
+        ("0911111111,Cho,V1,2026-01-02,5", "unknown_customer"),
+        ("9.11E+08,Ba,V1,2026-01-02,5", "spoiled"),
+        ("0911111111,Ba,V2,2999-01-02,5", "invalid_date"),
+        ("0911111111,Ba,V2,2026-01-02,0", "invalid_amount"),
+        ("0911111111,Aye,v1,2026-01-03,5", "{\"number\":\"V1\"}"),
+    ] {
+        let text = format!("phone,name,number,date,due\n{good}\n{rows}\n");
+        std::fs::write(&file, text).unwrap();
+        let error = ops::import(&state, "debts", Some("A"), &file).await;
+        let error = error.unwrap_err();
+        assert!(error.contains(why), "{error}");
+        assert_eq!(t.number("SELECT COUNT(*) FROM sales"), 0);
+    }
+    std::fs::write(&file, format!("phone,name,number,date,due\n{good}\n")).unwrap();
+    assert_eq!(ops::import(&state, "debts", Some("A"), &file).await, Ok(1));
+    let error = ops::import(&state, "debts", Some("A"), &file).await;
+    assert!(error.unwrap_err().contains("already_exists"));
+    let debts = t.ok("GET", "/old-debts", &t.owner, Value::Null).await;
+    assert_eq!(debts[0]["customer"], "Ba");
+    assert_eq!(debts[0]["due_cents"], 150_000);
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn a_file_spoiled_by_a_spreadsheet_is_refused() {
+    let t = Shops::open().await;
+    let state = App::open(&t.db.address).unwrap();
+    let file = t.dir.path().join("rows.csv");
+    for (kind, text) in [
+        (
+            "products",
+            "code,name,sale_unit,barcode\nP1,Pen,pcs,8.85E+12\n",
+        ),
+        ("products", "code,name,sale_unit\nP1,??????,pcs\n"),
+        ("products", "code,name,sale_unit\nP1,Pen,??\n"),
+        ("customers", "name,phone\nAye,9.71E+09\n"),
+    ] {
+        std::fs::write(&file, text).unwrap();
+        let error = ops::import(&state, kind, None, &file).await.unwrap_err();
+        assert!(error.contains("spoiled"), "{error}");
+    }
+    // A code may look a little like such a number.
+    std::fs::write(&file, "code,name,sale_unit\n8E12,Pen?,pcs\n").unwrap();
+    assert_eq!(ops::import(&state, "products", None, &file).await, Ok(1));
+}
+
+#[tokio::test]
+async fn the_name_that_was_typed_comes_first() {
+    let t = Shops::open().await;
+    for number in 0..40 {
+        let one =
+            json!({ "name": format!("Customer {number}"), "phone": format!("09{number:07}") });
+        t.ok("POST", "/parties/customers", &t.owner, one).await;
+    }
+    let tome = json!({ "name": "Tome", "phone": "0911111111" });
+    t.ok("POST", "/parties/customers", &t.owner, tome).await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    for who in [&t.owner, &staff] {
+        for (typed, first) in [
+            ("tome", "Tome"),
+            ("customer%203", "Customer 3"),
+            ("Customer3", "Customer 3"),
+        ] {
+            let path = format!("/parties/customers?q={typed}");
+            let found = t.ok("GET", &path, who, Value::Null).await;
+            assert_eq!(found[0]["name"], first);
+        }
+        let found = t.ok("GET", "/parties/customers?q=customer%203", who, Value::Null);
+        assert_eq!(found.await[1]["name"], "Customer 30");
+        let all = t.ok("GET", "/parties/customers?q=", who, Value::Null).await;
+        assert_eq!(all[1]["name"], "Customer 1");
+    }
+}
+
+#[tokio::test]
 async fn packing_codes_can_be_imported_before_their_pieces() {
     let t = Shops::open().await;
     let file = t.dir.path().join("products.csv");
@@ -4355,6 +4562,44 @@ async fn the_owner_sees_what_each_voucher_earned() {
 }
 
 #[tokio::test]
+async fn long_pages_of_what_vouchers_earned_hold_the_same_as_short_ones() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 200, "2": 200 })).await;
+    for shop in [t.retail, t.wholesale] {
+        t.opening(shop, pen, 100, 100).await;
+        let seller = t.login("owner", "owner-password", Some(shop)).await;
+        for qty in 1..=55 {
+            let sale = json!({ "lines": [{ "product_id": pen, "qty": 1 + qty % 2 }],
+                "paid_cents": 200 * (1 + qty % 2) });
+            t.ok("POST", "/sales", &seller, sale).await;
+        }
+    }
+    let ask = async |more: String| {
+        let path = format!("/reports/sales-profit?limit={more}");
+        t.ok("GET", &path, &t.owner, Value::Null).await
+    };
+    let list = |page: &Value| page["vouchers"].as_array().unwrap().clone();
+
+    let short = t
+        .ok("GET", "/reports/sales-profit", &t.owner, Value::Null)
+        .await;
+    let mut all = list(&short);
+    assert_eq!(all.len(), 100);
+    let rest = ask(format!("100&before_id={}", all[99]["id"])).await;
+    all.extend(list(&rest));
+    assert_eq!(all.len(), 110);
+
+    let long = ask("1000".into()).await;
+    assert_eq!(list(&long), all);
+    assert_eq!(long["totals"], short["totals"]);
+    let after = ask(format!("7&before_id={}", all[102]["id"])).await;
+    assert_eq!(list(&after), all[103..]);
+    // Nobody gets more than the server can hold, and nothing breaks over an odd number.
+    assert_eq!(list(&ask("999999".into()).await), all);
+    assert_eq!(list(&ask("-5".into()).await), all[..1]);
+}
+
+#[tokio::test]
 async fn goods_are_browsed_and_old_vouchers_are_searched() {
     let t = Shops::open().await;
     for (code, group, subgroup, brand) in [
@@ -6321,6 +6566,81 @@ async fn a_linked_box_still_shows_what_it_sold_for_before() {
     }
 }
 
+/// A sale made offline has the day it was made, but is saved after sales of later days. So has an
+/// old debt.
+#[tokio::test]
+async fn sales_that_arrive_late_are_among_the_recent_ones() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100 })).await;
+    let dozen = t.product("DOZEN", json!({ "1": 1_100 })).await;
+    let cup = t.product("CUP", json!({ "1": 100 })).await;
+    for product in [pen, dozen, cup] {
+        t.opening(t.retail, product, 5_000, 7).await;
+    }
+    let staff = [
+        t.staff("a", &[t.retail], false).await,
+        t.staff("b", &[t.retail], false).await,
+    ];
+    let customer = t.party("customers", "09111111").await;
+    t.sql(&format!(
+        "INSERT INTO sales (number, shop_id, customer_id, user_id, business_date, created_at,
+             total_cents, old_debt)
+         SELECT 'OLD', {}, {customer}, 1, (now() AT TIME ZONE 'Asia/Yangon')::DATE, 0, 100, true",
+        t.retail
+    ));
+    // The same on every run.
+    let mut number: i64 = 7;
+    let mut roll = |sides: i64| {
+        number = number * 48_271 % 2_147_483_647;
+        number % sides
+    };
+    // The newest last: who sold how many of what, and how long ago.
+    let mut sold = Vec::new();
+    for place in 0..90 {
+        if place == 45 {
+            let link = json!({ "base_product_id": pen, "units": 12 });
+            let path = format!("/products/{dozen}/link");
+            t.ok("PUT", &path, &t.owner, link).await;
+        }
+        let (who, product) = (roll(2) as usize, [pen, pen, dozen, cup][roll(4) as usize]);
+        let days = if roll(3) == 0 {
+            roll(5)
+        } else {
+            2 - place / 31
+        };
+        let price = if product == dozen { 1_100 } else { 100 };
+        let sale = json!({ "lines": [{ "product_id": product, "qty": place + 1 }],
+                           "paid_cents": price * (place + 1) });
+        let sale = t.ok("POST", "/sales", &staff[who], sale).await["id"].clone();
+        for (table, field) in [("sales", "id"), ("stock_moves", "kind = 'sale' AND ref_id")] {
+            t.sql(&format!(
+                "UPDATE {table} SET business_date = business_date - {days} WHERE {field} = {sale}"
+            ));
+        }
+        sold.push((who, product, days, place + 1));
+    }
+    for history in 1..=5 {
+        t.sql(&format!("UPDATE shops SET history_days = {history}"));
+        for product in [pen, dozen, cup] {
+            for (who, token) in staff.iter().enumerate() {
+                let path = format!("/products/{product}/recent-sales");
+                let rows = t.ok("GET", &path, token, Value::Null).await;
+                let rows = rows.as_array().unwrap().iter();
+                let told: Vec<_> = rows.map(|row| row["qty"].as_i64().unwrap()).collect();
+                let wanted: Vec<_> = (sold.iter().rev())
+                    .filter(|sale| (sale.0, sale.1) == (who, product) && sale.2 < history)
+                    .map(|sale| sale.3)
+                    .take(30)
+                    .collect();
+                assert_eq!(
+                    told, wanted,
+                    "{history} days, person {who}, product {product}"
+                );
+            }
+        }
+    }
+}
+
 /// `kind`, `qty` and `balance` of every line, the newest first.
 fn balances(moves: &Value) -> Vec<(String, i64, i64)> {
     (moves["moves"].as_array().unwrap().iter())
@@ -6668,6 +6988,82 @@ async fn the_owner_chooses_who_sees_the_stock_ledger_of_their_shop() {
         assert_eq!(person["can_see_ledger"], given);
         assert_eq!(person["can_sell"], !given);
     }
+}
+
+#[tokio::test]
+async fn the_stock_ledger_does_not_tell_staff_who_settled_a_difference_or_why() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100 })).await;
+    t.opening(t.wholesale, pen, 9, 40).await;
+    let sender = t.staff("b", &[t.wholesale], false).await;
+    let receiver = t.staff("a", &[t.retail], false).await;
+    t.trust("b", t.wholesale, &["transfer", "see_ledger"]).await;
+    t.trust(
+        "a",
+        t.retail,
+        &[
+            "transfer",
+            "see_ledger",
+            "check_broken",
+            "sell",
+            "take_returns",
+        ],
+    )
+    .await;
+    let line = |qty: i64| json!([{ "product_id": pen, "qty": qty }]);
+    let send = json!({ "to_shop_id": t.retail, "lines": line(9) });
+    let sent = t.ok("POST", "/transfers", &sender, send).await["id"].clone();
+    let count = format!("/transfers/{sent}/count");
+    t.ok("POST", &count, &receiver, json!({ "lines": line(5) }))
+        .await;
+    let settle = format!("/transfers/{sent}/settle");
+    let path = format!("/products/{pen}/ledger");
+    let settled = [
+        ("lost_by_sender", t.wholesale, &sender, 2),
+        ("lost_by_receiver", t.retail, &receiver, 1),
+        ("found", t.retail, &receiver, 1),
+    ];
+    for (outcome, shop, staff, qty) in settled {
+        if outcome == "found" {
+            t.ok("POST", &count, &receiver, json!({ "lines": line(7) }))
+                .await;
+        }
+        let decided = json!({ "product_id": pen, "qty": qty, "outcome": outcome });
+        let body = json!({ "reason": "I think B took them", "lines": [decided] });
+        t.ok("POST", &settle, &t.owner, body).await;
+        // They see what was decided, as on the transfer itself, and the owner sees everything.
+        let whole = format!("{path}?shop_id={shop}");
+        let told = t.ok("GET", &whole, &t.owner, Value::Null).await;
+        let seen = t.ok("GET", &path, staff, Value::Null).await;
+        let of = |ledger: &Value| {
+            let mut moves = ledger["moves"].as_array().unwrap().iter();
+            moves.find(|line| line["cause"] == outcome).unwrap().clone()
+        };
+        let (told, seen) = (of(&told), of(&seen));
+        assert_eq!(told["note"], "I think B took them");
+        assert_eq!(told["username"], "owner");
+        assert_eq!(seen["note"], Value::Null, "{outcome}");
+        assert_eq!(seen["username"], Value::Null, "{outcome}");
+        assert_eq!(
+            (&seen["qty"], &seen["number"]),
+            (&told["qty"], &told["number"])
+        );
+    }
+
+    // Who decided about broken goods is for the owner too.
+    let sale = json!({ "lines": line(2), "paid_cents": 200 });
+    let sold = t.ok("POST", "/sales", &receiver, sale).await["id"].clone();
+    let back = json!({ "sale_id": sold,
+        "lines": [{ "sale_line_id": 1, "qty": 1, "broken": true }] });
+    t.ok("POST", "/returns", &receiver, back).await;
+    let waiting = t.ok("GET", "/broken", &t.owner, Value::Null).await[0]["id"].clone();
+    let good = json!({ "qty": 1, "outcome": "good", "note": "Not even opened" });
+    t.ok("POST", &format!("/broken/{waiting}/check"), &receiver, good)
+        .await;
+    let seen = t.ok("GET", &path, &receiver, Value::Null).await;
+    assert_eq!(seen["moves"][0]["cause"], "not_broken");
+    assert_eq!(seen["moves"][0]["username"], Value::Null);
+    assert_eq!(seen["moves"][0]["note"], Value::Null);
 }
 
 #[tokio::test]
