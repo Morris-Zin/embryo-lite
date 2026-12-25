@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest'
+import { beforeAll, describe, expect, it, vi } from 'vitest'
+import program from '../search/target/wasm32-unknown-unknown/release/search.wasm?url&inline'
 import { Goods, type Page } from '../src/lib/copy.svelte.ts'
 import { allShops, profitLines, type ShopProfit } from '../src/lib/reports.ts'
 import { clock, count, day, kyat, money, period } from '../src/lib/show.ts'
@@ -44,26 +45,38 @@ describe('searching', () => {
     id, name, code: `P${id}`, sale_unit: 'ခု', active: true, prices: {}, search_text: `${name.toLowerCase().replaceAll(' ', '')}\np${id}`, ...more,
   })
   const goods = new Goods()
-  goods.take(
-    [
+  const all = {
+    products: [
       product(1, 'စာအုပ်'),
       product(2, 'Pen B', { barcode: 'P1' }),
       product(3, 'Pen A'),
       product(4, 'Pen old', { active: false }),
       product(5, 'Pen A dozen', { base: { id: 3, units: 12 } }),
     ] as unknown as Page['products'],
-    [[3, 1, 30, 11], [3, 2, -1, 0]],
-  )
+    stock: [[3, 1, 30, 11], [3, 2, -1, 0]] as Page['stock'],
+  }
+  beforeAll(async () => {
+    const real = fetch
+    vi.stubGlobal('fetch', () => real(program))
+    goods.take(all)
+    // The second one must not end with a search that knows no goods.
+    await Promise.all([goods.prepare(), goods.prepare()])
+  })
   const ids = (query: string, all = false) => goods.find(query, all, 30).map(({ id }) => id)
 
   it('finds by name, and an exact code alone', () => {
-    expect(ids('pen')).toEqual([3, 5, 2])
-    expect(ids('pen', true)).toEqual([3, 5, 2, 4])
+    expect(ids('pen')).toEqual([3, 2, 5])
+    expect(ids('pen', true)).toEqual([3, 2, 4, 5])
     expect(ids('dozen PEN')).toEqual([5])
     expect(ids('စာ')).toEqual([1])
     expect(ids('p၃')).toEqual([3])
     expect(ids('p1')).toEqual([2, 1])
     expect(ids('nothing')).toEqual([])
+  })
+
+  it('forgives mistakes like the server', () => {
+    expect(ids('dozne')).toEqual([5])
+    expect(ids('စာအုတ်')).toEqual([1])
   })
 
   it('counts full packs, and a shop without goods as none', () => {
@@ -72,9 +85,11 @@ describe('searching', () => {
     expect(goods.inShops(pack, [1, 2, 3]).map(({ qty, coming }) => [qty, coming])).toEqual([[2, 0], [-1, 0], [0, 0]])
   })
 
-  it('follows changes', () => {
-    goods.take([product(1, 'Pen C')] as unknown as Page['products'], [[1, 1, 4, 0]])
-    expect(ids('pen')).toEqual([3, 5, 2, 1])
+  it('follows changes', async () => {
+    goods.take({ products: [product(1, 'Pen C')] as unknown as Page['products'], stock: [[1, 1, 4, 0]], short_names: [['biro', 'pen']] })
+    await goods.prepare()
+    expect(ids('pen')).toEqual([3, 2, 1, 5])
+    expect(ids('biro')).toEqual(ids('pen'))
     expect(goods.inShops(goods.find('pen c', false, 1)[0]!, [1])[0]!.qty).toBe(4)
   })
 })
