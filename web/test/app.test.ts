@@ -59,7 +59,8 @@ describe('searching', () => {
     const real = fetch
     vi.stubGlobal('fetch', () => real(program))
     goods.take(all)
-    await goods.prepare()
+    // The second one must not end with a search that knows no goods.
+    await Promise.all([goods.prepare(), goods.prepare()])
   })
   const ids = (query: string, all = false) => goods.find(query, all, 30).map(({ id }) => id)
 

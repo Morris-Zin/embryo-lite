@@ -2,7 +2,7 @@
  * Every product with its prices and stock, kept on the phone, so that a search answers while
  * the finger is still on the key. The server says what changed since the last time.
  */
-import { loadSearch, Search, type ShortName } from './search.ts'
+import { loadSearch, newSearch, type Search, type ShortName } from './search.ts'
 import { code } from './text.ts'
 
 type Units = { id: number; code: string; name: string; sale_unit: string; units: number }
@@ -68,7 +68,11 @@ export class Goods {
 
   /** Has to be done before `find`, and again after `take`. */
   async prepare(): Promise<void> {
-    this.#search ??= new Search(await loadSearch())
+    if (!this.#search) {
+      const search = await newSearch()
+      // Somebody else may have waited for one too, and has given it the goods.
+      this.#search ??= search
+    }
     if (!this.#told.goods) {
       const sorted = [...this.#products.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : a.id - b.id))
       this.#search.takeGoods(sorted)
@@ -149,7 +153,7 @@ class Copy {
 
   /** Whether only the changes are missing, which is little. */
   get started(): boolean {
-    return this.goods !== null
+    return this.#mark?.complete ?? false
   }
 
   /**
@@ -160,16 +164,17 @@ class Copy {
     if (this.busy || Date.now() < this.#next) return
     this.busy = true
     const turn = this.#turn
-    // It is needed at the end. If that fails, it is tried again there.
-    loadSearch().catch(() => {})
     /** A new list is built beside the old one, which stays in use until the new one is complete. */
     let anew: Page[] | null = null
     try {
+      // Without it the goods are of no use, and they are much larger.
+      await loadSearch()
+      if (turn !== this.#turn) return
       for (;;) {
         const after = anew?.at(-1)?.after ?? this.#mark?.after ?? ''
         const page = await get<Page>(`/copy?after=${encodeURIComponent(after)}`)
         if (turn !== this.#turn) return
-        if (page.anew && this.goods && !whole) {
+        if (page.anew && this.started && !whole) {
           // The server searches from now on, until somebody asks for the list.
           this.goods = null
           this.#held = null

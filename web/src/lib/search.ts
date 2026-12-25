@@ -21,8 +21,8 @@ type Program = {
 export class Search {
   #program: Program
 
-  constructor(module: WebAssembly.Module) {
-    this.#program = new WebAssembly.Instance(module).exports as Program
+  constructor(program: WebAssembly.Instance) {
+    this.#program = program.exports as Program
   }
 
   /** All goods, in the order of their names. */
@@ -52,8 +52,12 @@ export class Search {
 
 const ended = (texts: string[]) => texts.map((text) => `${text}\0`).join('')
 
+/** Longer than the slowest line needs for it. */
+const PATIENCE = 25_000
+
 let loading: Promise<WebAssembly.Module> | null = null
 
+/** Fetches the program, or finds it on the phone. Afterwards it is there at once. */
 export function loadSearch(): Promise<WebAssembly.Module> {
   loading ??= load().catch((error) => {
     loading = null
@@ -62,20 +66,41 @@ export function loadSearch(): Promise<WebAssembly.Module> {
   return loading
 }
 
-/** Its name changes with its content, so what is kept is never too old. */
+/** A search without goods. Old browsers only start such a large program in the background. */
+export async function newSearch(): Promise<Search> {
+  return new Search(await WebAssembly.instantiate(await loadSearch()))
+}
+
+/** Its name changes with its content, so what is kept is never too old. sw.js deletes old ones. */
 async function load(): Promise<WebAssembly.Module> {
   const kept = await globalThis.caches?.open('search').catch(() => undefined)
-  const own = await kept?.match(address)
-  if (own) return WebAssembly.compile(await own.arrayBuffer())
-  const reply = await fetch(address).catch(() => null)
-  if (!reply?.ok) throw new Failure('no_answer')
-  const bytes = await reply.arrayBuffer()
-  const module = await WebAssembly.compile(bytes)
-  try {
-    for (const old of (await kept?.keys()) ?? []) await kept?.delete(old)
-    await kept?.put(address, new Response(bytes))
-  } catch {
-    // The phone is full. It is fetched again next time.
-  }
+  const own = await kept?.match(address).catch(() => undefined)
+  if (own) return compile(await own.arrayBuffer())
+  const bytes = await download()
+  const module = await compile(bytes)
+  // The phone can be full. It is fetched again next time.
+  await kept?.put(address, new Response(bytes)).catch(() => {})
   return module
+}
+
+async function download(): Promise<ArrayBuffer> {
+  const stop = new AbortController()
+  const timer = setTimeout(() => stop.abort(), PATIENCE)
+  try {
+    const reply = await fetch(address, { signal: stop.signal })
+    if (reply.ok) return await reply.arrayBuffer()
+  } catch {
+    // Told below.
+  } finally {
+    clearTimeout(timer)
+  }
+  throw new Failure('no_answer')
+}
+
+async function compile(bytes: ArrayBuffer): Promise<WebAssembly.Module> {
+  try {
+    return await WebAssembly.compile(bytes)
+  } catch {
+    throw new Failure('old_browser')
+  }
 }
