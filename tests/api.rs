@@ -6321,6 +6321,81 @@ async fn a_linked_box_still_shows_what_it_sold_for_before() {
     }
 }
 
+/// A sale made offline has the day it was made, but is saved after sales of later days. So has an
+/// old debt.
+#[tokio::test]
+async fn sales_that_arrive_late_are_among_the_recent_ones() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100 })).await;
+    let dozen = t.product("DOZEN", json!({ "1": 1_100 })).await;
+    let cup = t.product("CUP", json!({ "1": 100 })).await;
+    for product in [pen, dozen, cup] {
+        t.opening(t.retail, product, 5_000, 7).await;
+    }
+    let staff = [
+        t.staff("a", &[t.retail], false).await,
+        t.staff("b", &[t.retail], false).await,
+    ];
+    let customer = t.party("customers", "09111111").await;
+    t.sql(&format!(
+        "INSERT INTO sales (number, shop_id, customer_id, user_id, business_date, created_at,
+             total_cents, old_debt)
+         SELECT 'OLD', {}, {customer}, 1, (now() AT TIME ZONE 'Asia/Yangon')::DATE, 0, 100, true",
+        t.retail
+    ));
+    // The same on every run.
+    let mut number: i64 = 7;
+    let mut roll = |sides: i64| {
+        number = number * 48_271 % 2_147_483_647;
+        number % sides
+    };
+    // The newest last: who sold how many of what, and how long ago.
+    let mut sold = Vec::new();
+    for place in 0..90 {
+        if place == 45 {
+            let link = json!({ "base_product_id": pen, "units": 12 });
+            let path = format!("/products/{dozen}/link");
+            t.ok("PUT", &path, &t.owner, link).await;
+        }
+        let (who, product) = (roll(2) as usize, [pen, pen, dozen, cup][roll(4) as usize]);
+        let days = if roll(3) == 0 {
+            roll(5)
+        } else {
+            2 - place / 31
+        };
+        let price = if product == dozen { 1_100 } else { 100 };
+        let sale = json!({ "lines": [{ "product_id": product, "qty": place + 1 }],
+                           "paid_cents": price * (place + 1) });
+        let sale = t.ok("POST", "/sales", &staff[who], sale).await["id"].clone();
+        for (table, field) in [("sales", "id"), ("stock_moves", "kind = 'sale' AND ref_id")] {
+            t.sql(&format!(
+                "UPDATE {table} SET business_date = business_date - {days} WHERE {field} = {sale}"
+            ));
+        }
+        sold.push((who, product, days, place + 1));
+    }
+    for history in 1..=5 {
+        t.sql(&format!("UPDATE shops SET history_days = {history}"));
+        for product in [pen, dozen, cup] {
+            for (who, token) in staff.iter().enumerate() {
+                let path = format!("/products/{product}/recent-sales");
+                let rows = t.ok("GET", &path, token, Value::Null).await;
+                let rows = rows.as_array().unwrap().iter();
+                let told: Vec<_> = rows.map(|row| row["qty"].as_i64().unwrap()).collect();
+                let wanted: Vec<_> = (sold.iter().rev())
+                    .filter(|sale| (sale.0, sale.1) == (who, product) && sale.2 < history)
+                    .map(|sale| sale.3)
+                    .take(30)
+                    .collect();
+                assert_eq!(
+                    told, wanted,
+                    "{history} days, person {who}, product {product}"
+                );
+            }
+        }
+    }
+}
+
 /// `kind`, `qty` and `balance` of every line, the newest first.
 fn balances(moves: &Value) -> Vec<(String, i64, i64)> {
     (moves["moves"].as_array().unwrap().iter())

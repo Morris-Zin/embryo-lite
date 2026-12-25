@@ -808,7 +808,7 @@ pub async fn days(
     session.require(Right::CheckBank)?;
     let (from, to) = when.range()?;
     app.db
-        .read(move |db| {
+        .list(move |db| {
             let method = electronic(db, when.method_id)?;
             let coverage = Coverage::load(db, method, from, to)?;
             let mut rows: Vec<Value> = db.query(

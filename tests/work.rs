@@ -3,7 +3,7 @@
 mod common;
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -2086,6 +2086,52 @@ async fn what_an_order_left_out_is_shown_until_it_is_ordered_again() {
         t.ok("POST", &format!("{path}/settled"), &t.till_a, body)
             .await;
         assert_eq!(seen().await.is_empty(), settled);
+    }
+}
+
+#[tokio::test]
+async fn no_till_waits_for_people_who_ask_for_long_lists() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN").await;
+    let method = id(&t
+        .post("/payment-methods", &t.owner, json!({ "name": "Pay A" }))
+        .await);
+    let bank_days = format!("/bank-days?method_id={method}");
+    let one_buyer = format!("/products/{pen}/recent-sales?customer_id=1");
+    let lists = [
+        "/assorted?q=pen",
+        "/products/lately",
+        "/cash-days",
+        &bank_days,
+        "/stock-checks",
+        "/sales?from=2020-01-01&q=someone",
+        "/receipts?from=2020-01-01&q=someone",
+        &one_buyer,
+    ];
+    let owner = t.login("owner", "owner-password", Some(t.a)).await;
+    for path in lists.into_iter().chain(["/copy"]) {
+        t.get(path, &owner).await;
+    }
+    // From here on they take as long as this test likes.
+    t.db.run("BEGIN; LOCK TABLE sales, orders, cash_counts, bank_lines, stock_checks");
+    let mut asked = tokio::task::JoinSet::new();
+    for path in lists {
+        let request = Request::builder()
+            .uri(path)
+            .header("authorization", format!("Bearer {owner}"))
+            .body(Body::empty())
+            .unwrap();
+        asked.spawn(t.app.clone().oneshot(request));
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for path in [&format!("/products/{pen}"), "/products?q=pen", "/copy"] {
+        let answer = tokio::time::timeout(Duration::from_secs(3), t.get(path, &t.till_a));
+        assert!(answer.await.is_ok(), "{path} waited");
+    }
+    assert!(asked.try_join_next().is_none(), "a list did not take long");
+    t.db.run("COMMIT");
+    while let Some(answer) = asked.join_next().await {
+        assert_eq!(answer.unwrap().unwrap().status(), StatusCode::OK);
     }
 }
 

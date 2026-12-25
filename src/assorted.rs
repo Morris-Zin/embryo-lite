@@ -39,7 +39,7 @@ pub async fn suggest(
     }
     let lookups = app.lookups.clone();
     app.db
-        .read(move |db| {
+        .list(move |db| {
             // It can tell of vouchers that this person may not open, so they cannot go through
             // all customers with it.
             if wanted.customer_id.is_some() && !session.may(Right::SeeAllVouchers) {
@@ -105,7 +105,7 @@ const HALF: i64 = 7;
 pub async fn lately(State(app): State<App>, session: Session) -> ApiResult<Json<Value>> {
     session.require(Right::HandleOrders)?;
     app.db
-        .read(move |db| {
+        .list(move |db| {
             let found: Vec<Value> = db.query(
                 "SELECT p.code, p.name
                  FROM (SELECT l.product_id,

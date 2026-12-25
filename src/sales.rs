@@ -766,7 +766,7 @@ pub async fn list(
     Query(filter): Query<Filter>,
 ) -> ApiResult<Json<Value>> {
     app.db
-        .read(move |db| {
+        .read_or_list(filter.takes_long(), move |db| {
             let session = caller.ask(db)?.done()?;
             let shops = history::shops(db, &session, filter.shop_id)?;
             let today = clock::text(clock::today());
@@ -800,6 +800,32 @@ pub struct Buyer {
     customer_id: Option<i64>,
 }
 
+/// Where in the history of the stock this shop's sales from this day on begin: none of them has
+/// an earlier movement. `None` if there are no such sales.
+///
+/// A shop's sales wait for each other from before a sale gets its id until it is saved
+/// (`ask_numbers` in `post_sale`), so the one with the lowest id also has the earliest
+/// movements. Its date tells less, because a sale made offline can arrive days later. So this
+/// takes the lowest id of each day, which is one step in the index, and the lowest of those.
+fn first_sold(db: &Connection, shop: i64, from: &str) -> ApiResult<Option<i64>> {
+    // Without OFFSET, PostgreSQL may look for the lowest number by reading all movements.
+    Ok(db.query_one(
+        "WITH RECURSIVE days AS (
+             (SELECT business_date, id FROM sales
+              WHERE shop_id = $1 AND business_date >= $2 AND NOT old_debt
+              ORDER BY business_date, id LIMIT 1)
+             UNION ALL
+             SELECT next.business_date, next.id FROM days d CROSS JOIN LATERAL (
+                 SELECT business_date, id FROM sales
+                 WHERE shop_id = $1 AND business_date > d.business_date AND NOT old_debt
+                 ORDER BY business_date, id LIMIT 1) next)
+         SELECT MIN(id) FROM (SELECT id FROM stock_moves WHERE kind = 'sale'
+                              AND ref_id = (SELECT MIN(id) FROM days) OFFSET 0) moved",
+        params![shop, from],
+        |row| row.get(0),
+    )?)
+}
+
 /// The latest sales of one product in the caller's shop, or in every shop, to see what it went
 /// for before.
 pub async fn recent_of_product(
@@ -809,8 +835,10 @@ pub async fn recent_of_product(
     Query(buyer): Query<Buyer>,
     Query(shops): Query<Shops>,
 ) -> ApiResult<Json<Value>> {
+    // The owner sees all days, so a customer who never bought it means reading its whole history.
+    let long = session.is_owner() && buyer.customer_id.is_some();
     app.db
-        .read(move |db| {
+        .read_or_list(long, move |db| {
             let scope = shops.scope(db, &session)?;
             let shop_name = scope.shop_name;
             let holder = Holder::of(db, product)?;
@@ -818,6 +846,14 @@ pub async fn recent_of_product(
                 true => "m.product_id = $1 AND $5 = $1",
                 // Older sales may be from before the codes were linked.
                 false => "m.product_id IN ($1, $5)",
+            };
+            // Often there are no 30 in the days or among the vouchers that this person may see.
+            let first = match scope.shop {
+                Some(shop) if !session.is_owner() => first_sold(db, shop, &scope.earliest)?,
+                _ => Some(0),
+            };
+            let Some(first) = first else {
+                return Ok(Json(json!([])));
             };
             // Read from the newest back, so a busy product's old sales are not touched.
             // PostgreSQL takes l.product_id = $1 for a rare match, although only linked codes can
@@ -832,7 +868,7 @@ pub async fn recent_of_product(
                      WHERE {codes} AND m.kind = 'sale' AND ($2::BIGINT IS NULL OR m.shop_id = $2)
                        AND CASE WHEN l.product_id = $1 THEN TRUE ELSE FALSE END
                        AND m.business_date >= $3 AND ($4::BIGINT IS NULL OR v.customer_id = $4)
-                       AND ($6::BIGINT IS NULL OR v.user_id = $6)
+                       AND ($6::BIGINT IS NULL OR v.user_id = $6) AND m.id >= $7
                      ORDER BY m.id DESC LIMIT 30"
                 ),
                 params![
@@ -841,7 +877,8 @@ pub async fn recent_of_product(
                     scope.earliest,
                     buyer.customer_id,
                     holder.id,
-                    only_own(&session)
+                    only_own(&session),
+                    first
                 ],
                 object,
             )?;
