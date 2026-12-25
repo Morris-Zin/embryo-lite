@@ -15,6 +15,9 @@ A back office server for shops, in Rust with PostgreSQL. Start with [README.md](
 - Branch from the latest `main`. One topic per pull request, and only the files the task names.
 - If you find a bug outside the task, describe it in the pull request instead of fixing it. A bug report needs a test that fails because of it. Say plainly in the pull request which test fails and why.
 - Say what you ran and what it printed. If you did not run something, say so.
+- Green tests are not "done". Before you say that a feature or a fix is done, ready or can be merged, do the [last check](.claude/skills/last-check/SKILL.md). It has found faults every single time. Only somebody who did not do the work can clear it for merging.
+- If a rule comes from the program the shops use now, look for it in `docs/` and the project's notes before you write it. What somebody remembers is a hint, not the rule. If the two differ, build what the source says and tell them.
+- The same fault in other places of the same feature belongs to the task: fix it there too. Describe any other fault in the pull request, as above.
 
 ## Check before you finish
 
@@ -34,6 +37,10 @@ export EMBRYO_TEST_DB=postgresql://embryo@localhost/postgres
 ```
 
 With `-p 127.0.0.1:5432:5432` instead of `--network host`, every question to the database passes a relay, and the tests take about half as long again. Use it only where Docker is not on Linux itself, and leave out `listen_addresses` there.
+
+Join the checks, the commit and the push with `&&`. In Claude Code's Bash tool `set -e` stops nothing, and `cargo test | tail` hides a failure, so a push after either goes out with failing tests. Write `Verified-by:` only from a run that you saw pass on exactly this commit.
+
+If many tests fail at once with `Connection refused`, the database stopped or `EMBRYO_TEST_DB` is not set in this command (it does not carry over to the next one). Start it again and repeat. Nothing was tested until then.
 
 ## What else goes with a change
 
