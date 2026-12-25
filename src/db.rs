@@ -35,8 +35,10 @@ use crate::unflushed::Unflushed;
 
 pub const SCHEMA_VERSION: i64 = 16;
 
-/// Vouchers saved at the same time. More would only wait for the same disk.
-const WRITERS: usize = 8;
+/// Vouchers saved at the same time. Fewer keep two processor cores and the disk busy, but on a
+/// busy day several wait for goods that another voucher is just taking, and they must not keep a
+/// badge scan or an expense waiting too.
+const WRITERS: usize = 14;
 /// Kept apart from the writers, so that a scan never waits behind vouchers.
 const READERS: usize = 4;
 /// Apart again, because every request, also a sale, looks up who sent it.
@@ -1190,6 +1192,8 @@ pub mod lock {
 
     /// The stock of these products in every shop. A product's movements are numbered in the
     /// order in which they really happened, because each one is saved under this lock.
+    /// Undoing a purchase rests on that: it reads the history first and later only what is
+    /// newer. So shops that sell the same product have to wait for each other.
     pub fn stock(db: &Connection, products: impl IntoIterator<Item = i64>) -> Result<()> {
         all(db, products)
     }
