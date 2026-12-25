@@ -338,6 +338,7 @@ fn post(db: &Connection, session: &Session, input: &NewReturn) -> ApiResult<Valu
             kind: "purchase_return",
             ref_id: Some(id),
             line: Some(line_id),
+            adjustment: None,
         };
         let pieces = line.holder.pieces(line.stock_qty)?;
         let taken = stock.take(source, line.holder.id, pieces)?;
@@ -679,6 +680,7 @@ impl Undo {
                 kind: "purchase_return",
                 ref_id: Some(self.id),
                 line: Some(line),
+                adjustment: None,
             };
             stock.put_layers(source, product, &Layers::one(pieces, cost), false)?;
         }

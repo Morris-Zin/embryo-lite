@@ -49,7 +49,7 @@
         {product.name}
         <small class={{ bad: product.left_qty < Number(chosen(product.id)) }}>လက်ကျန် {count(product.left_qty)} {product.unit}</small>
         <small>{product.sold_qty ? `ရက် ၆၀ အတွင်း ${count(product.sold_qty)} ရောင်းရသည်` : product.sells ? '' : 'ရက် ၆၀ အတွင်း မရောင်းရသေးပါ'}</small>
-        {#if product.last_bought}<small>ဤဝယ်သူ {day(product.last_bought)} တွင် {count(product.last_bought_qty ?? 0)} ယူခဲ့သည်</small>{/if}
+        {#if product.last_bought}<small>ဤဖောက်သည် {day(product.last_bought)} တွင် {count(product.last_bought_qty ?? 0)} ယူခဲ့သည်</small>{/if}
       </span>
       <input inputmode="numeric" aria-label="{product.name} အရေအတွက်" value={chosen(product.id)} oninput={(event) => typed(product, event.currentTarget.value)} />
     </label>

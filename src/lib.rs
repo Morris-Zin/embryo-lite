@@ -145,7 +145,7 @@ impl App {
 
 /// What an app can rely on. Goes up by one with every change of a request or an answer that a newer
 /// app needs. An app only updates itself once the server in use offers what it needs.
-pub const API: u32 = 5;
+pub const API: u32 = 6;
 /// Apps that were written for less than this are refused. While shops use the app, they must go on
 /// working, so raise this only when none of them runs such an app any more.
 pub const OLDEST: u32 = 3;
@@ -299,6 +299,7 @@ fn masters() -> Router<App> {
         .route("/products/{id}/cost", get(price_list::cost))
         .route("/products/{id}/link", put(links::update))
         .route("/products/{id}/moves", get(moves::list))
+        .route("/products/{id}/ledger", get(moves::ledger))
         .route("/products/{id}/recent-sales", get(sales::recent_of_product))
         .route("/products/{id}/stock", get(products::stock_everywhere))
         .route("/stock-below-zero", get(products::below_zero))

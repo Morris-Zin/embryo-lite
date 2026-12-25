@@ -252,7 +252,10 @@ impl<'a> Goods<'a> {
         )?;
         parked::finish(db, session, parked::Kind::Sale, input.parked_id)?;
         let holders: BTreeSet<i64> = codes.values().map(|code| code.holder.id).collect();
-        let stock = Stock::lock(db, session.user_id, &when.date, &[shop], holders)?;
+        let mut stock = Stock::lock(db, session.user_id, &when.date, &[shop], holders)?;
+        if when.over {
+            stock.moved_at(when.at);
+        }
         let mut settings = settings.one()?;
         settings.below_zero |= when.over;
         Ok(Ready {
@@ -356,6 +359,7 @@ fn post(
             kind: "sale",
             ref_id: Some(sale),
             line: Some(*id),
+            adjustment: None,
         };
         let pieces = line.holder.pieces(line.qty)?;
         let taken = match settings.below_zero {
@@ -1303,6 +1307,7 @@ fn save_return(
                 kind: "return",
                 ref_id: Some(id),
                 line: Some(line_id),
+                adjustment: None,
             };
             let goods = Layers::one(pieces, cost);
             stock.put_layers(source, line.holder.id, &goods, false)?;

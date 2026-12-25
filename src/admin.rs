@@ -484,6 +484,7 @@ impl Reason {
             },
             ref_id: None,
             line: None,
+            adjustment: None,
         }
     }
 }
@@ -575,19 +576,13 @@ pub fn post_adjustment(db: &Connection, session: &Session, input: &Adjustment) -
     if input.qty_change > 0 && input.unit_cost_cents.is_none() {
         return Err(ApiError::invalid("unit_cost_required"));
     }
-    let source = input.reason.source(input.shop_id);
+    let mut source = input.reason.source(input.shop_id);
     let line = (input.product_id, input.qty_change, input.unit_cost_cents);
+    let written = write_adjustments(db, session, &date, source, &input.note, &[line])?;
+    source.adjustment = written.first().copied();
     correct(&mut stock, source, holder, line)?;
     stock.save()?;
-    save_adjustments(
-        db,
-        session,
-        &date,
-        source,
-        &input.note,
-        &[holder.id],
-        &[line],
-    )?;
+    stock_checks::overtake(db, Some(source.shop), &[holder.id])?;
     let held = stock.on_hand(source.shop, holder.id);
     Ok(json!({ "on_hand": held.div_euclid(holder.units) }))
 }
@@ -635,7 +630,12 @@ fn post_adjustments(db: &Connection, session: &Session, input: &Adjustments) -> 
     let lines: Vec<Correction> = (input.lines.iter())
         .map(|line| (line.product_id, line.qty_change, line.unit_cost_cents))
         .collect();
-    for (&line, &holder) in lines.iter().zip(&holders) {
+    let written = write_adjustments(db, session, &date, source, &input.note, &lines)?;
+    for ((&line, &holder), adjustment) in lines.iter().zip(&holders).zip(written) {
+        let source = Source {
+            adjustment: Some(adjustment),
+            ..source
+        };
         // Says which line, because there can be many.
         correct(&mut stock, source, holder, line).map_err(|error| {
             let mut detail = match error.detail.is_object() {
@@ -650,7 +650,7 @@ fn post_adjustments(db: &Connection, session: &Session, input: &Adjustments) -> 
         })?;
     }
     stock.save()?;
-    save_adjustments(db, session, &date, source, &input.note, &held, &lines)?;
+    stock_checks::overtake(db, Some(source.shop), &held)?;
     let lines = products.iter().zip(&holders).map(|(product, holder)| {
         let held = stock.on_hand(source.shop, holder.id);
         json!({ "product_id": product, "on_hand": held.div_euclid(holder.units) })
@@ -679,26 +679,25 @@ fn correct(
     }
 }
 
-fn save_adjustments(
+/// Gives the number of each, in the order of the lines.
+fn write_adjustments(
     db: &Connection,
     session: &Session,
     date: &str,
     source: Source,
     note: &str,
-    held: &[i64],
     lines: &[Correction],
-) -> ApiResult<()> {
-    stock_checks::overtake(db, Some(source.shop), held)?;
+) -> ApiResult<Vec<i64>> {
+    let ids = db.new_ids("stock_adjustments", lines.len())?;
     let products: Vec<i64> = lines.iter().map(|line| line.0).collect();
     let changes: Vec<i64> = lines.iter().map(|line| line.1).collect();
     let costs: Vec<Option<i64>> = lines.iter().map(|line| line.2).collect();
     db.execute(
-        "INSERT INTO stock_adjustments (shop_id, product_id, user_id, business_date, created_at,
+        "INSERT INTO stock_adjustments (id, shop_id, product_id, user_id, business_date, created_at,
                                         reason, qty_change, unit_cost_cents, note)
-         SELECT $1, l.product, $2, $3, $4, $5, l.change, l.cost, $6
-         FROM UNNEST($7::BIGINT[], $8::BIGINT[], $9::BIGINT[]) WITH ORDINALITY
-             AS l(product, change, cost, place)
-         ORDER BY l.place",
+         SELECT l.id, $1, l.product, $2, $3, $4, $5, l.change, l.cost, $6
+         FROM UNNEST($7::BIGINT[], $8::BIGINT[], $9::BIGINT[], $10::BIGINT[])
+             AS l(product, change, cost, id)",
         params![
             source.shop,
             session.user_id,
@@ -708,7 +707,8 @@ fn save_adjustments(
             optional(Some(note), 500)?.unwrap_or_default(),
             products,
             changes,
-            costs
+            costs,
+            &ids
         ],
     )?;
     let names: Vec<String> = db.query(
@@ -731,7 +731,8 @@ fn save_adjustments(
             Unusual::StockReduced,
             changes.iter().any(|change| *change < 0),
         )
-        .save(db, session)
+        .save(db, session)?;
+    Ok(ids)
 }
 
 /// Stock that was corrected by hand, the newest first.

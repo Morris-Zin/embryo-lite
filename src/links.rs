@@ -191,6 +191,7 @@ fn turn_into_pieces(
             kind: "opening",
             ref_id: None,
             line: None,
+            adjustment: None,
         };
         let holder = Holder { id: base, units };
         let pieces = holder.pieces(qty.abs())?;
