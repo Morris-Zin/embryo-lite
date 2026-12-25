@@ -104,6 +104,38 @@ describe('the photo of the page', () => {
     expect(sent(post)).toEqual([['/photos', undefined], ['/orders', [40]], ['/photos', undefined], ['/orders', [41]]])
   })
 
+  it('that could not be sent keeps its order for whoever comes back to it', async () => {
+    pages.open('three')
+    const [unsaved, untouched] = [from(new Page(new Blob())), order()]
+    pages.orders = [unsaved, untouched]
+    answers(new Failure('no_answer'))
+    await expect(unsaved.save()).rejects.toThrow('photo_not_sent')
+    pages.open('four')
+    pages.open('three')
+    expect(pages.orders).toEqual([unsaved])
+  })
+
+  it('goes only once more when two orders hear that it is gone', async () => {
+    const gone = new Failure('unknown_photo', 422)
+    const page = new Page(new Blob())
+    const [one, two] = [from(page), from(page)]
+    const refusals: ((error: Failure) => void)[] = []
+    const post = answers({ id: 40 })
+    for (let times = 0; times < 2; times++) post.mockImplementationOnce(() => new Promise((_, refuse) => refusals.push(refuse)))
+    const saving = [one.save(), two.save()].map((save) => save.catch(({ code }) => code))
+    await vi.waitFor(() => expect(refusals.length).toBe(2))
+    refusals[0]!(gone)
+    expect(await saving[0]).toBe('unknown_photo')
+    answers({ id: 41 }, { id: 5 })
+    await one.save()
+    refusals[1]!(gone)
+    expect(await saving[1]).toBe('unknown_photo')
+    expect(page.failed).toBe(false)
+    answers({ id: 6 })
+    await two.save()
+    expect(sent(post).at(-1)).toEqual(['/orders', [41]])
+  })
+
   it('saves nothing for somebody who has left meanwhile', async () => {
     const post = answers(new Failure('left'))
     const saving = from(new Page(new Blob()))
