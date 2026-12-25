@@ -37,7 +37,7 @@ pub struct Debt {
 }
 
 /// What a customer owes that `shop` takes money for, in the order in which it is cleared.
-fn of_customer(db: &Connection, customer: i64, shop: i64) -> ApiResult<Vec<Debt>> {
+pub fn of_customer(db: &Connection, customer: i64, shop: i64) -> ApiResult<Vec<Debt>> {
     Ok(db.query(
         &format!(
             "SELECT s.id, s.number, s.shop_id, s.business_date,
@@ -98,34 +98,27 @@ pub struct Credit {
 }
 
 impl Credit {
-    /// The customer must be locked. Without one, nothing can be owed.
-    pub fn split(db: &Connection, customer: Option<i64>, shop: i64, total: i64) -> ApiResult<Self> {
-        let debts = match customer {
-            Some(customer) => of_customer(db, customer, shop)?,
-            None => Vec::new(),
-        };
+    /// Whoever owes these debts must be locked.
+    pub fn split(debts: Vec<Debt>, total: i64) -> Self {
         let cleared = clear(debts, total);
         let refund = total - cleared.iter().map(|(_, part)| part).sum::<i64>();
-        Ok(Self { cleared, refund })
+        Self { cleared, refund }
     }
 
     /// Refuses when another amount goes back in money than the person at the counter said.
+    /// `others` tells whether the debts are of vouchers that this person may not see.
     pub fn expect(
         &self,
-        db: &Connection,
         session: &Session,
         lookups: &Lookups,
-        customer: Option<i64>,
         seen: Option<i64>,
+        others: impl FnOnce() -> ApiResult<bool>,
     ) -> ApiResult<()> {
         let Some(seen) = seen else {
             return Ok(());
         };
         // Trying amounts would find out what a customer owes, also when the guess is right.
-        let others = match customer {
-            Some(customer) => has_others(db, session, customer, session.shop()?)?,
-            None => false,
-        };
+        let others = others()?;
         if others {
             lookups.check(session.user_id)?;
         }
@@ -174,7 +167,7 @@ impl Credit {
 
 /// Going through all customers would show everyone's credit sales, so whoever may not see the
 /// vouchers of others can look up only so many of them.
-fn has_others(db: &Connection, session: &Session, customer: i64, shop: i64) -> ApiResult<bool> {
+pub fn has_others(db: &Connection, session: &Session, customer: i64, shop: i64) -> ApiResult<bool> {
     Ok(db.exists(
         &format!(
             "SELECT 1 FROM sales s WHERE s.customer_id = $1 AND {IN_REACH}

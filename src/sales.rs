@@ -13,7 +13,7 @@ use crate::activity::{self, Did, Name, Unusual, is_big_discount};
 use crate::auth::{Caller, Session};
 use crate::cash;
 use crate::clock;
-use crate::debts::Credit;
+use crate::debts::{self, Credit, Debt};
 use crate::error::{ApiError, ApiResult};
 use crate::guesses::Lookups;
 use crate::history::{self, Filter, Shops, object, start};
@@ -629,6 +629,16 @@ impl Sale {
         self.total - self.paid - self.credited
     }
 
+    fn debt(&self) -> Debt {
+        Debt {
+            sale: self.id,
+            number: self.number.clone(),
+            shop: self.shop_id,
+            date: self.date.clone(),
+            due: self.due(),
+        }
+    }
+
     /// Whether someone else made it, and the caller may not see such vouchers.
     fn is_closed_to(&self, session: &Session) -> bool {
         only_own(session).is_some_and(|user| user != self.user_id)
@@ -1026,6 +1036,9 @@ enum NewReturn {
         refund_method_id: Option<i64>,
         /// What the screen said would be left to hand out.
         seen_refund_cents: Option<i64>,
+        /// Mends a sale that was typed wrong today, and leaves the customer's other debts alone.
+        #[serde(default)]
+        only_this_sale: bool,
     },
     /// Goods without a voucher. The price must be given, and the customer if there is one.
     Unlinked {
@@ -1033,6 +1046,9 @@ enum NewReturn {
         lines: Vec<UnlinkedLine>,
         refund_method_id: Option<i64>,
         seen_refund_cents: Option<i64>,
+        /// There is no sale, so it can only be false.
+        #[serde(default)]
+        only_this_sale: bool,
     },
 }
 
@@ -1063,6 +1079,8 @@ struct Refund {
     method: Option<i64>,
     /// How much the person at the counter was told it would be.
     seen: Option<i64>,
+    /// Comes off what is owed for the sale of the goods, and off no other.
+    only_this_sale: bool,
 }
 
 struct ReturnLine {
@@ -1084,6 +1102,15 @@ pub async fn give_back(
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let input: NewReturn = parse(&body)?;
+    if let NewReturn::Unlinked {
+        only_this_sale: true,
+        ..
+    } = input
+    {
+        return Err(
+            ApiError::invalid("invalid_request").with("only_this_sale needs sale_id".into())
+        );
+    }
     let lookups = app.lookups.clone();
     let sees_debts = session.may(Right::CollectDebts);
     let Json(mut answer) = post_once(
@@ -1098,10 +1125,12 @@ pub async fn give_back(
                 lines,
                 refund_method_id,
                 seen_refund_cents,
+                only_this_sale,
             } => {
                 let refund = Refund {
                     method: *refund_method_id,
                     seen: *seen_refund_cents,
+                    only_this_sale: *only_this_sale,
                 };
                 post_linked_return(db, session, &lookups, *sale_id, lines, refund)
             }
@@ -1110,10 +1139,12 @@ pub async fn give_back(
                 lines,
                 refund_method_id,
                 seen_refund_cents,
+                ..
             } => {
                 let refund = Refund {
                     method: *refund_method_id,
                     seen: *seen_refund_cents,
+                    only_this_sale: false,
                 };
                 post_unlinked_return(db, session, &lookups, *customer_id, lines, refund)
             }
@@ -1143,6 +1174,9 @@ fn post_linked_return(
     let sale = Sale::returnable(db, session, sale_id)?;
     if sale.is_closed_to(session) {
         lookups.check(session.user_id)?;
+    }
+    if refund.only_this_sale && sale.date != clock::text(clock::today()) {
+        return Err(ApiError::conflict("too_late"));
     }
     // A purchase being voided changes what these goods cost, so their stock is locked first.
     let holders: Vec<i64> = db.query(
@@ -1238,7 +1272,7 @@ fn post_linked_return(
         "UPDATE sales SET returned_cents = returned_cents + $2 WHERE id = $1",
         [sale_id, total],
     )?;
-    let from = (Some(sale_id), sale.customer_id);
+    let from = (Some(&sale), sale.customer_id);
     save_return(db, session, from, lookups, &returned, total, refund)
 }
 
@@ -1305,7 +1339,7 @@ static RETURN: LazyLock<String> = LazyLock::new(|| {
 fn save_return(
     db: &Connection,
     session: &Session,
-    (sale, customer): (Option<i64>, Option<i64>),
+    (sale, customer): (Option<&Sale>, Option<i64>),
     lookups: &Lookups,
     lines: &[ReturnLine],
     total: i64,
@@ -1318,15 +1352,25 @@ fn save_return(
     let ids = db.new_ids("sale_return_lines", lines.len())?;
     let number = next_number(db, shop, "RT")?;
     // The value first clears what the customer still owes. Only the rest is money back.
-    let credit = Credit::split(db, customer, shop, total)?;
-    credit.expect(db, session, lookups, customer, refund.seen)?;
+    let only = sale.filter(|_| refund.only_this_sale);
+    let debts = match (only, customer) {
+        (Some(sale), _) => vec![sale.debt()],
+        (None, Some(customer)) => debts::of_customer(db, customer, shop)?,
+        (None, None) => Vec::new(),
+    };
+    let credit = Credit::split(debts, total);
+    credit.expect(session, lookups, refund.seen, || match (only, customer) {
+        (Some(sale), _) => Ok(sale.is_closed_to(session)),
+        (None, Some(customer)) => debts::has_others(db, session, customer, shop),
+        (None, None) => Ok(false),
+    })?;
     credit.lock_days(db, (shop, &date))?;
     let id = db.insert(
         &RETURN,
         params![
             number,
             shop,
-            sale,
+            sale.map(|sale| sale.id),
             customer,
             session.user_id,
             date,
