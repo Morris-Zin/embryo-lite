@@ -4,9 +4,18 @@
 //! The server holds the newest state in memory and gives every change a number. A computer
 //! names the last number it has and gets what changed since. Changes are found by reading the
 //! database again and comparing, never by being told, so none can be missed.
+//!
+//! A server that stops leaves what it holds in a file, and the next one goes on from there. So
+//! a restart does not make every computer fetch everything again over a slow line. The next one
+//! compares that with the database too, so the file may be old, or from before a backup was
+//! restored. It must only be true to the numbers in it: see `Held::earlier`.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Write};
+use std::mem;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,8 +23,10 @@ use axum::Json;
 use axum::extract::{Query, State};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
-use tokio::time::Instant;
+use tokio::task::spawn_blocking;
+use tokio::time::{Instant, timeout};
 
 use crate::App;
 use crate::auth::Session;
@@ -34,27 +45,46 @@ const LISTED: Duration = Duration::from_secs(600);
 /// as many of them as take the same room. Smaller answers would cost too many trips.
 const PAGE: usize = 8000;
 const PRODUCT: usize = 10;
+/// How many starts before this one are remembered, for phones that are seldom used.
+const EARLIER: usize = 100;
+/// Another one here makes every computer fetch everything again after an update. A product that
+/// is shown differently is noticed without that.
+const FORM: &str = "1";
+/// How long a server that stops waits for somebody who is still reading the database.
+const LAST_READ: Duration = Duration::from_secs(2);
 
 pub struct Copies(Mutex<Held>);
 
+/// What is not skipped is left for the next start.
+#[derive(Default, Serialize, Deserialize)]
 struct Held {
-    /// Another one after every start of the server, because the numbers begin again.
+    /// Another one after every start of the server, so that no two servers give the same number
+    /// to different changes, even if both go on from the same file.
     start: String,
+    /// The starts that led to this one, each with the last number in the file it left. Their
+    /// numbers mean the same here up to there. Whatever one of them gave out after it wrote its
+    /// file is unknown here.
+    earlier: Vec<(String, u64)>,
     last: u64,
     products: Vec<Product>,
     stock: Vec<Stock>,
+    #[serde(skip)]
     shops: Arc<[Shop]>,
     short_names: Vec<ShortName>,
     /// The change that brought the newest of them.
     named: u64,
+    #[serde(skip)]
     marks: Marks,
     /// When it was read, for the reader and for this server.
+    #[serde(skip)]
     as_of: i64,
+    #[serde(skip)]
     read: Option<Instant>,
+    #[serde(skip)]
     listed: Option<Instant>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Product {
     id: i64,
     change: u64,
@@ -62,7 +92,7 @@ struct Product {
 }
 
 /// What one shop has of a product, in the units its stock is held in.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 struct Stock {
     product: i64,
     shop: i64,
@@ -128,18 +158,53 @@ impl Copies {
         getrandom::fill(&mut start)?;
         Ok(Self(Mutex::new(Held {
             start: hex::encode(start),
-            last: 0,
-            products: Vec::new(),
-            stock: Vec::new(),
-            shops: Arc::new([]),
-            short_names: Vec::new(),
-            named: 0,
-            marks: Marks::default(),
-            as_of: 0,
-            read: None,
-            listed: None,
+            ..Held::default()
         })))
     }
+
+    /// Leaves what is held for the next start.
+    pub async fn put_down(&self, file: &Path) -> io::Result<()> {
+        let held = timeout(LAST_READ, self.0.lock()).await?;
+        // If nobody asked, the file from before is still as good as it was.
+        if held.read.is_none() {
+            return Ok(());
+        }
+        let bytes = held.pack()?;
+        let part = file.with_extension("part");
+        let written = write(&part, &bytes).and_then(|()| fs::rename(&part, file));
+        if written.is_err() {
+            let _ = fs::remove_file(&part);
+        }
+        written
+    }
+}
+
+/// Only this server's own user may read it, because it holds the price list.
+fn write(part: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut part: File = options.open(part)?;
+    part.write_all(bytes)?;
+    part.sync_all()
+}
+
+/// What an earlier server left, or `None` to begin with nothing. It stays there, because it is
+/// as good after a crash of this server as it is now.
+async fn pick_up(file: PathBuf) -> Option<Held> {
+    let read = spawn_blocking(move || match fs::read(&file) {
+        Ok(bytes) => Held::unpack(&bytes).ok_or_else(|| "it is damaged or too old".to_owned()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Err(String::new()),
+        Err(error) => Err(error.to_string()),
+    });
+    let read = read.await.unwrap_or_else(|error| Err(error.to_string()));
+    read.inspect_err(|error| {
+        if !error.is_empty() {
+            eprintln!("cannot use what the server before held for the shops' copies: {error}");
+        }
+    })
+    .ok()
 }
 
 pub async fn changes(
@@ -155,6 +220,13 @@ pub async fn changes(
     // Whoever comes while it is being read waits for that, and does not read it again.
     let mut held = app.copies.0.lock().await;
     if held.read.is_none_or(|read| read.elapsed() >= FRESH) {
+        // Nobody waits for this at the start of the server, only whoever asks first.
+        if held.read.is_none()
+            && let Some(file) = app.copies_file.as_deref()
+            && let Some(before) = pick_up(file.to_owned()).await
+        {
+            held.go_on_from(before);
+        }
         let began = Instant::now();
         let listed = held.listed.filter(|listed| listed.elapsed() < LISTED);
         let marks = listed.map(|_| held.marks.clone());
@@ -282,6 +354,32 @@ impl Stock {
 }
 
 impl Held {
+    /// The sum makes sure that a file that is cut off, or that two servers wrote at the same
+    /// time, is not used.
+    fn pack(&self) -> io::Result<Vec<u8>> {
+        let held = serde_json::to_vec(self)?;
+        Ok([sum(&held).as_bytes(), &held].concat())
+    }
+
+    fn unpack(bytes: &[u8]) -> Option<Self> {
+        let (sum_then, held) = bytes.split_at_checked(64)?;
+        if sum(held).as_bytes() != sum_then {
+            return None;
+        }
+        serde_json::from_slice(held).ok()
+    }
+
+    /// Before the first answer. The database is still to be read and compared with it.
+    fn go_on_from(&mut self, mut before: Self) {
+        before.earlier.push((before.start, before.last));
+        let old = before.earlier.len().saturating_sub(EARLIER);
+        before.earlier.drain(..old);
+        *self = Self {
+            start: mem::take(&mut self.start),
+            ..before
+        };
+    }
+
     fn take(&mut self, news: News) {
         let last = &mut self.last;
         let mut next = || {
@@ -291,12 +389,19 @@ impl Held {
         if let Some(mut products) = news.products {
             // Products are never deleted, so both lists only differ in what was added.
             let mut old = self.products.iter().peekable();
+            let mut gone = false;
             for product in &mut products {
-                while old.next_if(|old| old.id < product.id).is_some() {}
+                while old.next_if(|old| old.id < product.id).is_some() {
+                    gone = true;
+                }
                 let same = old
                     .next_if(|old| old.id == product.id)
                     .filter(|old| old.shown.get() == product.shown.get());
                 product.change = same.map_or_else(&mut next, |old| old.change);
+            }
+            // An older backup was restored. No answer can take a product away again.
+            if gone || old.next().is_some() {
+                self.earlier.clear();
             }
             self.products = products;
         }
@@ -309,15 +414,22 @@ impl Held {
         self.marks = news.marks;
     }
 
+    /// The number in `after`, if it means the same here and was given to somebody with this sight.
+    fn known(&self, after: &str, sight: &str) -> Option<u64> {
+        let (start, rest) = after.split_once('-')?;
+        let number = rest.strip_prefix(sight)?.strip_prefix('-')?.parse().ok()?;
+        let last = match start == self.start {
+            true => self.last,
+            false => self.earlier.iter().find(|(earlier, _)| earlier == start)?.1,
+        };
+        (1..=last).contains(&number).then_some(number)
+    }
+
     /// What changed after the number in `after`, for all shops or `only` one.
     fn answer(&self, after: &str, only: Option<i64>) -> Answer {
         // Somebody who may see less than before, or other shops, starts again.
         let sight = only.map_or_else(|| "all".to_owned(), |shop| shop.to_string());
-        let own = format!("{}-{sight}-", self.start);
-        let known = after
-            .strip_prefix(&own)
-            .and_then(|number| number.parse().ok())
-            .filter(|number| (1..=self.last).contains(number));
+        let known = self.known(after, &sight);
         let from = known.unwrap_or(0);
         let products = self.products.iter().enumerate();
         let stock = self.stock.iter().enumerate();
@@ -349,7 +461,7 @@ impl Held {
             false => self.last,
         };
         let mut answer = Answer {
-            after: format!("{own}{reached}"),
+            after: format!("{}-{sight}-{reached}", self.start),
             more,
             anew: known.is_none(),
             as_of: self.as_of,
@@ -373,6 +485,15 @@ impl Held {
         }
         answer
     }
+}
+
+fn sum(held: &[u8]) -> String {
+    hex::encode(
+        Sha256::new()
+            .chain_update(FORM)
+            .chain_update(held)
+            .finalize(),
+    )
 }
 
 /// `new` with the change numbers of `old` where nothing changed. A place that is gone now holds
@@ -499,5 +620,166 @@ mod tests {
         for wrong in ["", "x", "0-all-1", &format!("{}-all-99", held.start)] {
             assert!(held.answer(wrong, None).anew, "{wrong}");
         }
+    }
+
+    /// What a computer has, and what it sends with its next question.
+    #[derive(Clone, Default)]
+    struct Computer {
+        only: Option<i64>,
+        after: String,
+        products: BTreeMap<i64, String>,
+        stock: BTreeMap<(i64, i64), i64>,
+    }
+
+    impl Computer {
+        fn ask(&mut self, held: &Held) -> bool {
+            let answer = held.answer(&self.after, self.only);
+            if answer.anew {
+                (self.products, self.stock) = Default::default();
+            }
+            for product in answer.products {
+                let shown: serde_json::Value = serde_json::from_str(product.get()).unwrap();
+                let id = shown["id"].as_i64().unwrap();
+                self.products.insert(id, product.get().to_owned());
+            }
+            let rows = answer.stock.iter();
+            self.stock
+                .extend(rows.map(|row| ((row[0], row[1]), row[2])));
+            self.after = answer.after;
+            answer.more
+        }
+
+        fn holds(&mut self, held: &Held) -> (BTreeMap<i64, String>, BTreeMap<(i64, i64), i64>) {
+            while self.ask(held) {}
+            let mut stock = self.stock.clone();
+            stock.retain(|_, qty| *qty != 0);
+            (self.products.clone(), stock)
+        }
+    }
+
+    fn began(file: Option<&Vec<u8>>) -> Held {
+        let mut held = held();
+        if let Some(before) = file.and_then(|bytes| Held::unpack(bytes)) {
+            held.go_on_from(before);
+        }
+        held
+    }
+
+    /// Servers stop, crash, go on after they wrote their file, share a file or find one from long
+    /// ago or from another database. Computers ask now and then, and stop between two pages.
+    /// Each must end with exactly what the database holds.
+    #[test]
+    fn a_copy_stays_right_whatever_happens_to_the_servers() {
+        let mut seed: u64 = 11;
+        let mut random = |below: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            usize::try_from(seed >> 33).unwrap() % below
+        };
+        let mut prices = BTreeMap::from([(1, 1)]);
+        let mut truth = BTreeMap::from([((1, 1), 1)]);
+        let mut backup = (prices.clone(), truth.clone());
+        let mut files: Vec<Vec<u8>> = Vec::new();
+        let mut servers = [held(), held()];
+        let mut computers = vec![Computer::default(); 6];
+        for computer in &mut computers[..2] {
+            computer.only = Some(2);
+        }
+        let (mut spared, mut paged) = (0, 0);
+        for round in 0..300 {
+            for _ in 0..if round % 100 == 0 { 9_000 } else { 3 } {
+                let product = i64::try_from(random(900 + 2 * round)).unwrap();
+                let last = prices.last_key_value().map_or(0, |(id, _)| *id);
+                prices.insert(product.min(last + 1), random(3));
+                let place = (product.min(last + 1), i64::try_from(random(6)).unwrap());
+                truth.insert(place, i64::try_from(random(3)).unwrap());
+            }
+            let at = random(2);
+            match random(12) {
+                // A clean stop. The old one may still answer for a moment.
+                0..=2 => files.push(servers[at].pack().unwrap()),
+                3..=5 => servers[at] = began(files.last()),
+                // A file from long ago, a crash without one, and one that is cut off.
+                6 if !files.is_empty() => servers[at] = began(files.get(random(files.len()))),
+                7 => servers[at] = began(None),
+                8 if !files.is_empty() => {
+                    let file = files.last().unwrap();
+                    let cut = file[..random(file.len())].to_vec();
+                    assert!(Held::unpack(&cut).is_none());
+                }
+                9 if random(3) == 0 => (prices, truth) = backup.clone(),
+                10 if random(3) == 0 => backup = (prices.clone(), truth.clone()),
+                _ => {}
+            }
+            let at = random(2);
+            let server = &mut servers[at];
+            let products = prices.iter().map(|(id, price)| Product {
+                id: *id,
+                change: 0,
+                shown: RawValue::from_string(format!(r#"{{"id":{id},"price":{price}}}"#)).unwrap(),
+            });
+            // Restoring a backup starts the server anew.
+            if server.products.last().map(|old| old.id) > prices.keys().last().copied() {
+                *server = began(files.last());
+            }
+            server.take(News {
+                short_names: Vec::new(),
+                marks: Marks::default(),
+                products: Some(products.collect()),
+                stock: stock(&truth),
+                shops: Vec::new(),
+            });
+            let server = &servers[at];
+            let computer = &mut computers[random(6)];
+            let start = computer.after.split('-').next().unwrap().to_owned();
+            let goes_on = !server.answer(&computer.after, computer.only).anew;
+            spared += usize::from(goes_on && start != server.start);
+            if random(2) == 0 {
+                paged += usize::from(computer.ask(server));
+                continue;
+            }
+            let mut expected: BTreeMap<_, _> = truth.clone();
+            expected.retain(|(_, shop), qty| {
+                *qty != 0 && computer.only.is_none_or(|only| only == *shop)
+            });
+            let (products, stock) = computer.holds(server);
+            assert_eq!(stock, expected, "round {round}");
+            assert_eq!(products.len(), prices.len(), "round {round}");
+            for (id, shown) in products {
+                let now = format!(r#"{{"id":{id},"price":{}}}"#, prices[&id]);
+                assert_eq!(shown, now, "round {round}");
+            }
+        }
+        assert!(spared > 10 && paged > 20, "{spared} {paged}");
+    }
+
+    /// The numbers that a server gives out after it wrote its file mean something else later.
+    #[test]
+    fn a_number_from_after_the_file_was_written_begins_again() {
+        let with = |held: &mut Held, qty| {
+            held.take(News {
+                short_names: Vec::new(),
+                marks: Marks::default(),
+                products: None,
+                stock: stock(&BTreeMap::from([((1, 1), qty)])),
+                shops: vec![],
+            });
+        };
+        let mut old = held();
+        with(&mut old, 5);
+        let (before, file) = (old.answer("", None).after, old.pack().unwrap());
+        with(&mut old, 6);
+        let too_late = old.answer(&before, None).after;
+        let (mut new, mut other) = (began(Some(&file)), began(Some(&file)));
+        with(&mut new, 7);
+        with(&mut other, 8);
+        assert!(new.answer(&too_late, None).anew);
+        let news = new.answer(&before, None);
+        assert!(!news.anew);
+        assert_eq!(news.stock, [[1, 1, 7, 0]]);
+        // Nor do two servers that went on from the same file take each other's.
+        assert!(other.answer(&news.after, None).anew);
+        // The part about the shops somebody sees counts for older numbers too.
+        assert!(new.answer(&before, Some(1)).anew);
+        assert!(new.answer(&before.replace("all", "1"), None).anew);
     }
 }

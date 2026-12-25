@@ -410,7 +410,7 @@ The preview has `seen`, the first 500 products as `lines` with their `prices` (`
 
 `GET /copy` gives every product with its prices, and the stock, in pages of at most a few hundred kilobytes. Send `after` from the last reply to get only what changed since. While `more` is true, ask again at once. After that, every 15 seconds is plenty: the server looks for changes at most every 5 seconds.
 
-- `anew` true means: throw the old copy away, this is the start of a new one. That happens after a restart of the server, or when the person may see other shops than before.
+- `anew` true means: throw the old copy away, this is the start of a new one. That happens when the person may see other shops than before, after another server took over or this one crashed, and after a restart that could not keep what the server held.
 - `products` have the fields of `GET /products` without the stock and without empty fields, and `search_text`, which holds the name, code and brand in the spelling that searches use.
 - `short_names` has pairs of a word and what it stands for. It comes with a new copy and whenever one has changed, and then holds all of them.
 - `stock` has rows of product, shop, quantity and quantity on its way, in the units the stock is held in. A product or shop that is missing has none.

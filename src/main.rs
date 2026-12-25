@@ -122,6 +122,12 @@ async fn start(database: &str) -> Result<(), String> {
     if let Ok(url) = env::var("EMBRYO_URL") {
         app = app.found_at(&url);
     }
+    // systemd names the folder of the service.
+    if let Some(folders) = env::var_os("STATE_DIRECTORY")
+        && let Some(folder) = env::split_paths(&folders).next()
+    {
+        app = app.kept_in(&folder);
+    }
     let address = env::var("EMBRYO_BIND").unwrap_or_else(|_| "127.0.0.1:8088".to_owned());
     let listener = tokio::net::TcpListener::bind(&address)
         .await
@@ -136,7 +142,8 @@ async fn start(database: &str) -> Result<(), String> {
             }
         }
     };
-    serve::serve(listener, router(app), stop).await;
+    serve::serve(listener, router(app.clone()), stop).await;
+    app.put_down().await;
     Ok(())
 }
 
