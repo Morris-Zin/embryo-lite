@@ -677,7 +677,7 @@ pub async fn days(
 ) -> ApiResult<Json<Value>> {
     session.require_owner()?;
     app.db
-        .read(move |db| {
+        .list(move |db| {
             let today = clock::text(clock::today());
             let from = checked_date(filter.from.as_deref(), today.clone())?;
             let to = checked_date(filter.to.as_deref(), today)?;

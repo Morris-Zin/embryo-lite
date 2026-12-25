@@ -73,6 +73,10 @@ pub use error::ApiError;
 /// A server that needs longer than this to say that it is there cannot serve anyone.
 const HEALTH: Duration = Duration::from_secs(2);
 
+/// Each connection to the database needs one while it works, so that nobody waits for a thread
+/// instead. The others check passwords, shrink photos and look after the copy of the database.
+pub const THREADS: usize = db::CONNECTIONS + 4;
+
 #[derive(Clone)]
 pub struct App {
     db: db::Db,

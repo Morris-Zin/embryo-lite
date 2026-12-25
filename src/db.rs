@@ -45,8 +45,16 @@ const READERS: usize = 4;
 const LOOKUPS: usize = 2;
 /// And again, because a report can take long.
 const REPORTS: usize = 2;
+/// And again, because someone who writes an order asks for a list with every word, and four of
+/// those at once would hold up every scan. Not together with the reports, because that is where
+/// the copies on the shops' computers come from.
+const LISTS: usize = 2;
 /// And again, because a page of photos asks for dozens at once.
 const PHOTOS: usize = 2;
+/// All together. PostgreSQL allows 40 (deploy/embryo.conf) and keeps 3 of them for itself. The
+/// backup, `check` and whoever looks at the database need some too.
+pub const CONNECTIONS: usize = WRITERS + READERS + LOOKUPS + REPORTS + LISTS + PHOTOS;
+const _: () = assert!(CONNECTIONS <= 30);
 /// How long a request waits for a database that is not there.
 const RESTART: Duration = Duration::from_secs(5);
 /// How long a request waits for its turn.
@@ -966,6 +974,7 @@ pub struct Db {
     readers: Arc<Pool>,
     lookups: Arc<Pool>,
     reports: Arc<Pool>,
+    lists: Arc<Pool>,
     photos: Arc<Pool>,
     /// One program at a time serves a database, so it knows of every voucher.
     unflushed: Arc<Unflushed>,
@@ -993,6 +1002,7 @@ impl Db {
             readers: Pool::new(&address, READERS, "-c statement_timeout=10s"),
             lookups: Pool::new(&address, LOOKUPS, "-c statement_timeout=10s"),
             reports: Pool::new(&address, REPORTS, "-c statement_timeout=60s"),
+            lists: Pool::new(&address, LISTS, "-c statement_timeout=10s"),
             photos: Pool::new(&address, PHOTOS, "-c statement_timeout=10s"),
             unflushed: Arc::default(),
         }
@@ -1048,6 +1058,29 @@ impl Db {
     {
         let look = move |connection: &Connection| connection.look(&work);
         self.run(&self.reports, look, |_| true).await
+    }
+
+    /// The same for a list that has to look through a long history or many goods. When several
+    /// people ask for one, they wait for each other instead of making a till wait.
+    pub async fn list<T, F>(&self, work: F) -> ApiResult<T>
+    where
+        T: Send + 'static,
+        F: Fn(&Connection) -> ApiResult<T> + Send + 'static,
+    {
+        let look = move |connection: &Connection| connection.look(&work);
+        self.run(&self.lists, look, |_| true).await
+    }
+
+    /// For lists that only take long when somebody searches far back.
+    pub async fn read_or_list<T, F>(&self, long: bool, work: F) -> ApiResult<T>
+    where
+        T: Send + 'static,
+        F: Fn(&Connection) -> ApiResult<T> + Send + 'static,
+    {
+        match long {
+            true => self.list(work).await,
+            false => self.read(work).await,
+        }
     }
 
     /// The same for a photo.
