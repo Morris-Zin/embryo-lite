@@ -30,6 +30,7 @@ use crate::parties::required;
 use crate::products;
 use crate::purchases::unit_cost;
 use crate::rights::Right;
+use crate::sellers::{self, SoldBy};
 use crate::text;
 use crate::vouchers::{parse, post_once};
 
@@ -121,15 +122,23 @@ pub async fn list(
     State(app): State<App>,
     session: Session,
     Query(query): Query<products::Search>,
+    Query(from): Query<sellers::From>,
 ) -> ApiResult<Json<Value>> {
     session.require(Right::ChangePrices)?;
+    if from.chooses() {
+        sellers::may_see(&session)?;
+    }
     app.db
         .report(move |db| {
             // One more tells whether another page follows.
-            let mut found = products::browse(db, &session, &query, PAGE + 1)?;
+            let among = from.products(db)?;
+            let mut found = products::browse(db, &session, &query, among.as_deref(), PAGE + 1)?;
             let more = found.len() > PAGE;
             found.truncate(PAGE);
             add_prices(db, &session, &mut found)?;
+            if from.chooses() {
+                sellers::add(db, &mut found)?;
+            }
             Ok(Json(json!({ "products": found, "more": more })))
         })
         .await
@@ -354,6 +363,11 @@ pub struct Change {
     subgroups: Vec<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     all: bool,
+    /// Only those of them that this supplier sells.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    supplier_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sold_by: Option<SoldBy>,
     levels: Vec<i64>,
     /// Exactly one of the next four. 550 is 5.5%, and below 0 makes goods cheaper.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -392,6 +406,8 @@ impl Change {
             }
             filtered |= !names.is_empty();
         }
+        // Who sells them can be the only filter, or leave out some of what the others chose.
+        filtered |= self.from().chooses() && self.products.is_none() && !self.all;
         let ways = [self.products.is_some(), filtered, self.all];
         if ways.iter().filter(|way| **way).count() != 1 {
             return Err(ApiError::invalid("which_products"));
@@ -432,7 +448,23 @@ impl Change {
         Ok((self, how))
     }
 
+    fn from(&self) -> sellers::From {
+        sellers::From {
+            supplier_id: self.supplier_id,
+            sold_by: self.sold_by,
+        }
+    }
+
+    fn allowed(&self, session: &Session) -> ApiResult<()> {
+        may_change_many(session)?;
+        match self.from().chooses() {
+            true => sellers::may_see(session),
+            false => Ok(()),
+        }
+    }
+
     fn targets(&self, db: &Connection) -> ApiResult<Vec<i64>> {
+        let among = self.from().products(db)?;
         let any = |names: &[String]| match names {
             [] => None,
             names => Some(names.to_vec()),
@@ -442,12 +474,14 @@ impl Change {
              WHERE ($1::BIGINT[] IS NULL OR id = ANY($1)) AND ($2::TEXT[] IS NULL OR brand = ANY($2))
                AND ($3::TEXT[] IS NULL OR product_group = ANY($3))
                AND ($4::TEXT[] IS NULL OR subgroup = ANY($4))
+               AND ($5::BIGINT[] IS NULL OR id = ANY($5))
              ORDER BY id",
             params![
                 self.products,
                 any(&self.brands),
                 any(&self.groups),
-                any(&self.subgroups)
+                any(&self.subgroups),
+                among
             ],
             |row| row.get(0),
         )?)
@@ -688,7 +722,7 @@ pub async fn preview(
     session: Session,
     Json(change): Json<Change>,
 ) -> ApiResult<Json<Value>> {
-    may_change_many(&session)?;
+    change.allowed(&session)?;
     let (change, how) = change.check()?;
     app.db
         .report(move |db| {
@@ -707,6 +741,7 @@ pub async fn change(
 ) -> ApiResult<Json<Value>> {
     may_change_many(&session)?;
     let (change, how) = parse::<Change>(&body)?.check()?;
+    change.allowed(&session)?;
     let seen = change.seen.clone().ok_or_else(|| {
         ApiError::invalid("all_fields_required").with(json!({ "missing": ["seen"] }))
     })?;
@@ -717,7 +752,7 @@ pub async fn change(
         "/price-list/changes",
         body,
         move |db, session| {
-            may_change_many(session)?;
+            change.allowed(session)?;
             // No product changes its brand, group or link from here on.
             lock::product_list(db)?;
             let targets = change.targets(db)?;
@@ -734,6 +769,9 @@ pub async fn change(
             if let Some(about) = about.as_object_mut() {
                 about.remove("seen");
                 about.remove("products");
+                if let Some(supplier) = change.supplier_id {
+                    about.insert("supplier".into(), json!(sellers::name(db, supplier)?));
+                }
                 about.insert(
                     "changed_products".into(),
                     answer["changed_products"].clone(),
@@ -872,7 +910,7 @@ pub async fn keep_copy(
 pub async fn copies(State(app): State<App>, session: Session) -> ApiResult<Json<Value>> {
     may_change_many(&session)?;
     app.db
-        .read(|db| {
+        .read(move |db| {
             let mut rows: Vec<Value> = db.query(
                 "SELECT c.id, c.name, u.username, c.created_at, c.change
                  FROM price_copies c JOIN users u ON u.id = c.user_id
@@ -884,7 +922,15 @@ pub async fn copies(State(app): State<App>, session: Session) -> ApiResult<Json<
             )?;
             for row in &mut rows {
                 if let Some(change) = row["change"].as_str() {
-                    row["change"] = serde_json::from_str(change).map_err(ApiError::internal)?;
+                    let mut change: Value =
+                        serde_json::from_str(change).map_err(ApiError::internal)?;
+                    if let Some(about) = change.as_object_mut()
+                        && sellers::may_see(&session).is_err()
+                    {
+                        about.remove("supplier");
+                        about.remove("supplier_id");
+                    }
+                    row["change"] = change;
                 }
             }
             Ok(Json(json!(rows)))
