@@ -48,7 +48,7 @@ impl Database {
     }
 
     /// Lets go of the database, so that it can be copied. `query` works again afterwards.
-    fn disconnect(&self) {
+    pub fn disconnect(&self) {
         let client = self.client.lock().unwrap().take();
         apart(|| drop(client));
     }

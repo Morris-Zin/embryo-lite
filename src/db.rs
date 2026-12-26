@@ -782,7 +782,7 @@ impl Connection {
     }
 
     /// Runs `work` in one transaction. Any error undoes everything.
-    fn transaction<T>(
+    pub fn transaction<T>(
         &self,
         unflushed: &Arc<Unflushed>,
         work: impl FnOnce(&Self) -> ApiResult<T>,
@@ -935,9 +935,17 @@ impl Pool {
             match free {
                 Some(connection) if connection.is_closed() => {}
                 Some(connection) => return Ok(connection),
-                None => return Ok(Connection::open_with(&self.address, self.settings, true)?),
+                None => return self.open(),
             }
         }
+    }
+
+    /// A server can run for hours without a connection. If somebody upgraded the tables since it
+    /// started, it must not write to them. While that is going on, this waits.
+    fn open(&self) -> ApiResult<Connection> {
+        let db = Connection::open_with(&self.address, self.settings, true)?;
+        db.batch(&lock::same_tables(SCHEMA_VERSION))?;
+        Ok(db)
     }
 
     /// Runs `work`, and starts again if the database was not there. Also returns what `start`
@@ -1204,6 +1212,18 @@ pub mod lock {
         exclusive(db, TABLES)
     }
 
+    /// Fails unless the tables have this version. Waits for whoever is changing them.
+    pub fn same_tables(version: i64) -> String {
+        format!(
+            "DO $$ BEGIN
+                 PERFORM pg_advisory_xact_lock_shared({TABLES});
+                 IF NOT EXISTS (SELECT 1 FROM schema_version WHERE version = {version}) THEN
+                     RAISE 'the tables no longer have version {version}. This program must stop';
+                 END IF;
+             END $$"
+        )
+    }
+
     /// One voucher, so that nobody else can change it or pay for it meanwhile.
     pub fn row(db: &Connection, table: &str, id: i64) -> Result<()> {
         let sql = format!("SELECT 1 FROM {table} WHERE id = $1 FOR NO KEY UPDATE");
@@ -1329,7 +1349,8 @@ fn fits(found: Option<i64>) -> std::result::Result<(), String> {
     match found {
         Some(SCHEMA_VERSION) => Ok(()),
         Some(other) => Err(format!(
-            "this program cannot open database version {other}, only {SCHEMA_VERSION}"
+            "this program cannot open database version {other}, only {SCHEMA_VERSION}. The command \
+             upgrade can bring an older one there"
         )),
         None => Err("there are no shops in this database. create-owner sets it up.".to_owned()),
     }
@@ -1341,7 +1362,7 @@ pub fn check_copy(address: &str) -> std::result::Result<(), String> {
     fits(found.map_err(|error| format!("cannot open the database: {error}"))?)
 }
 
-fn version(db: &Connection) -> Result<Option<i64>> {
+pub fn version(db: &Connection) -> Result<Option<i64>> {
     if !db.exists(
         "SELECT 1 FROM pg_tables WHERE tablename = 'schema_version'",
         (),

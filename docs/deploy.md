@@ -78,17 +78,25 @@ The last line should say `copied to offsite:backups`. For Cloudflare R2, `deploy
 
 ### Restoring
 
-As root, with a backup from the server or fetched with `rclone copy`:
+Keep an independent record of the highest `reign` header from `GET /health`. Update it at each takeover. Keep the last issued number **per shop and voucher kind** with the underlying receipts or journal outside this database. A backup cannot tell you what happened after it.
+
+Before restoring, block access from shops and integrations to **both** servers, stop retries and fence any lost primary. Keep access blocked through service restarts. Save the current data if possible. Compare the highest trusted reign from the old service, monitoring and tills. If the records are incomplete, keep the replacement isolated until you can establish that bound.
+
+Set `LAST_REIGN` to the highest reign observed before recovery from those trusted external records. Never take this number from the replacement or the dump. On a replacement cluster, as root, run
 
 ```bash
-embryo-restore /var/lib/embryo/backups/NAME.dump
+embryo-restore /var/lib/embryo/backups/NAME.dump --after-reign "$LAST_REIGN" --reconcile-offline
 ```
+
+The replacement must have a strictly higher reign. A cluster initialized too early can fail this check even when its database is empty. Use a freshly initialized cluster with a correct clock. Never lower the recorded value to force a restore. Only when restoring in place on the **same** cluster and timeline, use `--same-reign` instead. That requires an exact match. The number alone cannot prove cluster identity. Verify the destination independently.
+
+`--reconcile-offline` confirms you have already blocked access. The script restarts the service for local checks. It does not close the network or change the numbering rules.
 
 Photos come back from the folder `photos` beside the backup. If some are missing, it says which and goes on. Put the files there later and run `embryo-lite restore-photos <folder>`.
 
-It loads the backup beside the live database and checks it before it stops the server. The database it replaces is renamed, not deleted, and the last line says to what. If anything fails, the live one stays as it was. **Try this once before you need it.**
+The script first loads the backup into a separate database. If the first check fails, it runs `upgrade` there and checks again. An unsupported schema or a failed check leaves the original database in place without stopping the service. Only after a successful check does it stop the server. It renames the old database and prints its new name. **Try this once before you need it.**
 
-Vouchers entered after the backup are gone, and their numbers will be used again. Enter those vouchers again from the printed receipts before anyone takes returns.
+Before reopening, check the actual `/health` reign against the recorded bound. Vouchers and retry keys entered after the backup are gone. Their numbers can be used again, even for different sales. Reconcile against the independent records, including payment receipts, in the original order for each shop and voucher kind. Re-enter only verified missing transactions, preserving retry keys where available. Compare the resulting numbers and linked records, money and stock. Run `embryo-lite check`. Reconcile cached voucher IDs, queued returns and pending retries against the actual restored transactions before reconnecting tills. An old ID can now point to a different sale. If anything is missing or cannot be matched, keep shops offline and recover a later durable copy or investigate the discrepancy. A number alone cannot reconstruct a sale. Never take returns against an unreconciled number.
 
 Once you are sure, remove the replaced database with `dropdb`, because it takes as much room as the live one.
 
@@ -100,4 +108,27 @@ Once you are sure, remove the replaced database with `dropdb`, because it takes 
 
 Do this with `systemctl restart` or `stop`, not with `kill -9`. A server that stops in peace leaves the file `/var/lib/embryo/copies`, so that the computers and phones in the shops then fetch only what changed, and not every product again. The file holds the products, their prices and the stock, but no costs, and only the account `embryo` can read it. The first restart after a week makes them fetch everything all the same, so that no fault in one of their copies lasts longer. It may be deleted at any time. Nothing else depends on it.
 
-A program refuses to start on tables of another version. To go back, install the old program and restore the backup from step 1. Vouchers entered since then are lost, so decide early.
+### Moving to a newer version
+
+When the tables changed, a program for the old ones cannot use them, and the other way round. So the order matters. As root, with the new program in this folder, while no shop is selling:
+
+```bash
+systemctl stop embryo-lite &&
+systemctl start embryo-backup.service &&
+install -m 755 embryo-lite /usr/local/bin/embryo-lite.new &&
+sudo -u embryo env EMBRYO_DB='postgresql:///embryo?host=/var/run/postgresql' embryo-lite.new upgrade &&
+cp /usr/local/bin/embryo-lite /root/embryo-lite.old &&
+mv /usr/local/bin/embryo-lite.new /usr/local/bin/embryo-lite &&
+rm -f /var/lib/embryo/copies
+systemctl start embryo-lite
+```
+
+`deploy/test-server/setup.sh` does the same by itself.
+
+`upgrade` changes the tables and keeps what is in them. It recalculates every total before it saves. If a step fails or something does not add up, it says so, the database stays as it was, and the old program goes on. To try it on a copy, follow the [restore checks](#restoring) on an isolated machine with the new program and a supported backup. A successful restore replaces the target database.
+
+No server may run meanwhile. `upgrade` changes nothing when one is connected, and a server without connections finds out and stops writing. Programs from before `upgrade` existed do not find out and could still save a sale. So each of them must be stopped and unable to start again, on every machine that reaches the database: `systemctl disable --now embryo-lite` elsewhere, then `pgrep embryo-lite` finds none.
+
+With [a second server](standby.md), stop the program on both, put the new one on both, and run `upgrade` on the main one. The other database follows by itself.
+
+To go back, install the old program and restore the backup from before. Vouchers entered since then are lost, so decide early.

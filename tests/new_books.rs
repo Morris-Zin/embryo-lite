@@ -588,3 +588,76 @@ async fn a_book_that_comes_in_packs_is_counted_in_packs() {
     );
     assert_eq!(row["sent_qty"], Value::Null);
 }
+
+/// Orders made while the book had the code of its pieces need as many pieces when it has the code
+/// of the pack, and the other way round.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_free_counts_in_pieces_when_the_code_changes() {
+    let shop = Shop::open().await;
+    let pack = json!({ "code": "B10", "name": "Grade 5, pack", "sale_unit": "pack", "prices": { "1": 900 } });
+    let pack = id(&shop.ok(&shop.owner, "POST", "/products", pack).await);
+    let other =
+        json!({ "code": "C1", "name": "Grade 6", "sale_unit": "pcs", "prices": { "1": 100 } });
+    let other = id(&shop.ok(&shop.owner, "POST", "/products", other).await);
+    let link = json!({ "base_product_id": 1, "units": 10 });
+    shop.ok(&shop.owner, "PUT", &format!("/products/{pack}/link"), link)
+        .await;
+    let book = shop.book(None).await;
+    assert_eq!(shop.look(&book).await["free_qty"], Value::Null);
+    let code = async |product: i64| {
+        let version = shop.count(&book, "version").await;
+        let body = json!({ "name": "Grade 5, new", "about": "", "message": "", "price_cents": null,
+                           "expected_on": null, "product_id": product, "version": version });
+        shop.ok(&shop.owner, "PUT", &book, body).await;
+        shop.count(&book, "free_qty").await
+    };
+    assert_eq!(code(1).await, 0);
+    let bought = json!({ "shop_id": 1, "product_id": 1, "reason": "opening", "qty_change": 100,
+                         "unit_cost_cents": 50, "seen_qty": 0 });
+    shop.ok(&shop.owner, "POST", "/stock-adjustments", bought)
+        .await;
+    let order = async |product: i64, customer: i64, qty: i64| {
+        shop.says(&book, customer, json!(qty), 0).await;
+        let wishes = json!({ "product_id": product,
+                             "customers": [{ "customer_id": customer, "qty": qty }] });
+        let make = format!("{book}/orders");
+        let made = shop.ok(&shop.clerk, "POST", &make, wishes).await;
+        made["orders"][0]["order_id"].as_i64().unwrap()
+    };
+
+    let first = order(1, 1, 10).await;
+    assert_eq!(shop.count(&book, "free_qty").await, 90);
+    assert_eq!(code(pack).await, 9);
+    let second = order(pack, 2, 3).await;
+    assert_eq!(shop.count(&book, "free_qty").await, 6);
+    assert_eq!(code(1).await, 60);
+    // What was sent has left the stock and is not needed any more.
+    let sale = json!({ "customer_id": 1, "order_id": first, "paid_cents": 400,
+                       "lines": [{ "product_id": 1, "qty": 4 }] });
+    shop.ok(&shop.clerk, "POST", "/sales", sale).await;
+    assert_eq!(shop.count(&book, "free_qty").await, 60);
+    assert_eq!(code(pack).await, 6);
+    // Another book takes nothing from these.
+    assert_eq!(code(other).await, 0);
+    assert_eq!(code(1).await, 60);
+    // The customer does not want the rest, or does after all.
+    let settle = format!("/orders/{first}/settled");
+    for (settled, free) in [(true, 66), (false, 60)] {
+        shop.ok(&shop.clerk, "POST", &settle, json!({ "settled": settled }))
+            .await;
+        assert_eq!(shop.count(&book, "free_qty").await, free);
+    }
+    let cancel = format!("/orders/{second}/cancel");
+    shop.ok(&shop.clerk, "POST", &cancel, json!({ "reason": "enough" }))
+        .await;
+    assert_eq!(shop.count(&book, "free_qty").await, 90);
+    // The rest goes with a later order: until it is sold it is still to be taken, and then it is
+    // not taken twice.
+    let again = json!({ "customer_id": 1, "lines": [{ "product_id": 1, "qty": 6 }] });
+    let again = shop.ok(&shop.clerk, "POST", "/orders", again).await;
+    assert_eq!(shop.count(&book, "free_qty").await, 90);
+    let sale = json!({ "customer_id": 1, "order_id": again["id"], "paid_cents": 600,
+                       "lines": [{ "product_id": 1, "qty": 6 }] });
+    shop.ok(&shop.clerk, "POST", "/sales", sale).await;
+    assert_eq!(shop.count(&book, "free_qty").await, 90);
+}
