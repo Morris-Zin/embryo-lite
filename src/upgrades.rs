@@ -19,6 +19,7 @@ const FIRST: i64 = 26;
 /// The first one leads from `FIRST` to the version after it, and so on.
 const STEPS: &[&str] = &[
     include_str!("upgrade_27.sql"),
+    include_str!("upgrade_28.sql"),
     include_str!("upgrades/old_records.sql"),
 ];
 

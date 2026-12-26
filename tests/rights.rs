@@ -12,7 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::Request;
-use common::lab::{Answer, Ask, CLERK_OFFLINE, PEN, Setup, World, id, old_records, rights, send};
+use common::lab::{
+    Answer, Ask, CLERK_OFFLINE, PEN, Setup, World, id, old_records, old_sale, rights, send,
+};
 use common::{Database, seen};
 use embryo_lite::{App, admin, router};
 use serde_json::{Value, json};
@@ -1123,6 +1125,13 @@ fn routes(world: &World) -> Vec<Line> {
         ),
         (
             "GET",
+            "/old-sales",
+            Staff(&["can_see_all_vouchers"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "GET",
             "/old-records/{id}",
             Staff(&["can_see_all_vouchers"]),
             path(format!("/old-records/{}", ids.old_record)),
@@ -1130,9 +1139,23 @@ fn routes(world: &World) -> Vec<Line> {
         ),
         (
             "GET",
+            "/old-sales/{id}",
+            Staff(&["can_see_all_vouchers"]),
+            path(format!("/old-sales/{}", ids.old_sale)),
+            null.clone(),
+        ),
+        (
+            "GET",
             "/old-records/totals",
             Staff(&["can_see_profit", "can_see_all_vouchers"]),
             "",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/old-sales/totals",
+            Staff(&["can_see_profit"]),
+            "/old-sales/totals?by=shop",
             null.clone(),
         ),
         (
@@ -2044,6 +2067,7 @@ impl Twin {
         }
         for (shop, secret) in [(1, other), (2, 0)] {
             old_records(&db, shop, 5_000 + secret, 3_000 + cost);
+            old_sale(&db, shop, 5_000 + secret, 3_000 + secret + cost);
         }
         let tea = json!({ "category": "Tea", "amount_cents": 40 + drawer });
         let there = setup.login("owner", Some(2)).await;
@@ -2181,8 +2205,11 @@ fn questions() -> Vec<(&'static str, String, Value)> {
         "?before_id=3",
         "?ids=1,2",
         "?q=thing&stock=all",
+        "?by=shop",
+        "?by=customer",
         "?by=month&shop_id=1",
         "?by=month&kind=purchase",
+        "?by=day&from=2026-01-05&to=2026-12-31",
         "?kind=sale",
         "?kind=purchase",
         "?customer_id=1",

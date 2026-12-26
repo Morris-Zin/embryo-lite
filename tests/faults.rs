@@ -109,6 +109,53 @@ async fn a_broken_connection_never_loses_doubles_or_halves_a_voucher() {
     println!("{} cuts in all", cuts.into_inner());
 }
 
+/// Somebody runs the command again after it failed. Until then the old vouchers are there, all of
+/// them, or the new ones, if only the answer was lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broken_connection_never_halves_a_file_of_old_sales() {
+    let world = World::open().await;
+    world.close();
+    let calm = world.copy();
+    let before = calm.content();
+    assert_eq!(calm.import_old_sales("X").await, Ok(6));
+    let right = calm.content();
+    assert_ne!(before, right);
+    let mut cuts = 0;
+    for plan in [Plan::CutBefore, Plan::CutAfter] {
+        for step in 0.. {
+            let shops = world.copy();
+            shops.gate.set(plan(step));
+            let first = shops.import_old_sales("X").await;
+            if !shops.gate.was_reached() {
+                assert_eq!(first, Ok(6));
+                break;
+            }
+            let left = shops.content();
+            let place = format!("{:?}: {first:?}", plan(step));
+            assert!(
+                left == right || (first.is_err() && left == before),
+                "{place}:\n{}",
+                difference(&before, &left)
+            );
+            assert_eq!(shops.import_old_sales("X").await, Ok(6), "{place}");
+            let content = shops.content();
+            assert!(
+                content == right,
+                "{place}:\n{}",
+                difference(&right, &content)
+            );
+            assert_eq!(
+                ops::check(&shops.address).unwrap(),
+                Vec::<String>::new(),
+                "{place}"
+            );
+            cuts += 1;
+        }
+    }
+    println!("{cuts} cuts");
+    assert!(cuts > 12, "only {cuts} cuts");
+}
+
 /// When the line is silent, the counter app sends the same request over a new connection while the
 /// first may still be under way. It does so for these paths, and for all that end in `/receipts`.
 /// Whoever takes the key away from one of them has to take it out of the app first.

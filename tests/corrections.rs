@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const PEN: i64 = 1;
 const CUP: i64 = 2;
 const PEN_BOX: i64 = 3;
+/// The day in the shops. The database's own day begins six and a half hours later.
+const TODAY: &str = "(now() AT TIME ZONE 'Asia/Yangon')::DATE";
 
 /// Shop A and shop B. Ann and Ben sell in A, Cho in B. Dan answers for both but is signed in to B.
 /// Eve may answer too, but does not work in A.
@@ -1482,7 +1484,7 @@ async fn an_answer_is_shown_for_three_days() {
     shops.approve(&shops.dan, wish).await;
     for (days, there) in [(2, true), (3, false)] {
         shops.db.run(&format!(
-            "UPDATE corrections SET answered_on = CURRENT_DATE - {days}"
+            "UPDATE corrections SET answered_on = {TODAY} - {days}"
         ));
         for who in [&shops.ann, &shops.dan] {
             let n = shops
@@ -1565,7 +1567,7 @@ async fn goods_nobody_found_are_listed_for_thirty_days() {
     shops.approve(&shops.dan, wish).await;
     for (days, there) in [(29, 1), (30, 0)] {
         shops.db.run(&format!(
-            "UPDATE not_found_goods SET business_date = CURRENT_DATE - {days}"
+            "UPDATE not_found_goods SET business_date = {TODAY} - {days}"
         ));
         let list = shops.get(&shops.ann, "/not-found-goods").await;
         assert_eq!(list.as_array().unwrap().len(), there, "{days} days");
