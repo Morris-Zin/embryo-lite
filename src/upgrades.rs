@@ -17,7 +17,7 @@ use crate::ops;
 const FIRST: i64 = 26;
 
 /// The first one leads from `FIRST` to the version after it, and so on.
-const STEPS: &[&str] = &[];
+const STEPS: &[&str] = &[include_str!("upgrades/old_sales.sql")];
 
 const _: () = assert!(
     FIRST + STEPS.len() as i64 == SCHEMA_VERSION,

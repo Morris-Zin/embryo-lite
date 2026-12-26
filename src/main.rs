@@ -14,6 +14,8 @@ const USAGE: &str = "usage:
   embryo-lite import products|customers|suppliers|sellers <file.csv>
   embryo-lite import stock <shop code> <file.csv>
   embryo-lite import debts <shop code> <file.csv>
+  embryo-lite import old-sales <shop code> <file.csv>
+  embryo-lite remove-old-sales <shop code> <from> <to>
   embryo-lite check
   embryo-lite upgrade
   embryo-lite save-photos <folder>
@@ -68,6 +70,12 @@ async fn run() -> Result<(), String> {
         .map_err(|error| error.code.to_owned()),
         ["import", kind, file] => import(&address, kind, None, file).await,
         ["import", kind, shop, file] => import(&address, kind, Some(shop), file).await,
+        ["remove-old-sales", shop, from, to] => {
+            let app = App::open_existing(&address)?.for_job(&address);
+            let count = ops::remove_old_sales(&app, shop, from, to).await?;
+            println!("removed {count} vouchers");
+            Ok(())
+        }
         ["check"] => {
             let problems = ops::check(&address)?;
             if problems.is_empty() {

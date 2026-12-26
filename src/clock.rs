@@ -1,5 +1,5 @@
 use time::macros::{format_description, offset, time};
-use time::{Date, Duration, OffsetDateTime};
+use time::{Date, Duration, OffsetDateTime, Time};
 
 /// Before any voucher. For whoever sees them all.
 pub const FIRST_DAY: &str = "0000-01-01";
@@ -29,6 +29,13 @@ pub fn parse(value: &str) -> Option<Date> {
     let date = Date::parse(value, format_description!("[year]-[month]-[day]")).ok()?;
     // Years before that are written with a sign, and no shop needs them.
     (date.year() >= 0).then_some(date)
+}
+
+/// The moment of a shops' business day when the clock said `time`, such as 16:05.
+pub fn moment(date: Date, time: &str) -> Option<i64> {
+    let time = Time::parse(time, format_description!("[hour]:[minute]")).ok()?;
+    let moment = date.with_time(time).assume_offset(offset!(+6:30));
+    Some(moment.unix_timestamp())
 }
 
 /// First visible day when `days` business days, today included, are allowed.

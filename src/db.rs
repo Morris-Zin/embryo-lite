@@ -33,7 +33,7 @@ use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::unflushed::Unflushed;
 
-pub const SCHEMA_VERSION: i64 = 26;
+pub const SCHEMA_VERSION: i64 = 27;
 
 /// Vouchers saved at the same time. Fewer keep two processor cores and the disk busy, but on a
 /// busy day several wait for goods that another voucher is just taking, and they must not keep a
@@ -1167,6 +1167,7 @@ pub mod lock {
     const TABLES: i64 = -3;
     const PARTIES: i64 = -4;
     const BANK: i64 = -5;
+    const OLD_SALES: i64 = -6;
     /// Undoing a purchase of product 7 is this plus 7.
     const UNDOING: i64 = i64::MIN;
 
@@ -1196,6 +1197,11 @@ pub mod lock {
     /// receipt is locked.
     pub fn bank(db: &Connection) -> Result<()> {
         exclusive(db, BANK)
+    }
+
+    /// One file with sales from before at a time, so that two for the same days are not both kept.
+    pub fn old_sales(db: &Connection) -> Result<()> {
+        exclusive(db, OLD_SALES)
     }
 
     /// One change to the photos of a voucher at a time, so that they are counted right.

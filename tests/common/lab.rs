@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::Request;
-use embryo_lite::{App, admin, router};
+use embryo_lite::{App, admin, ops, router};
 use postgres::Client;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -89,6 +89,7 @@ pub struct Ids {
     /// It cleared a sale and a part of the next one.
     pub shared_receipt: i64,
     pub old_debt: i64,
+    pub old_sale: i64,
     pub old_supplier_debt: i64,
     pub purchase: i64,
     pub debt_purchase: i64,
@@ -202,6 +203,22 @@ impl<'a> Setup<'a> {
     }
 }
 
+/// A voucher of the program that the shop used before, from today. Returns its id.
+pub fn old_sale(db: &Database, shop: i64, amount: i64, cost: i64) -> i64 {
+    db.run(&format!(
+        "INSERT INTO old_sales (shop_id, number, is_return, business_date, customer_id, customer,
+                                phone, search_text, discount_cents, other_cents, total_cents,
+                                paid_cents, cost_cents)
+         VALUES ({shop}, 'BEFORE', false, (now() AT TIME ZONE 'Asia/Yangon')::DATE, 1, 'Someone',
+                 '0912345678', 'someone', 0, 0, {amount}, {amount} - 100, {cost});
+         INSERT INTO old_sale_lines
+         SELECT id, 1, {PEN}, 'PEN', 'Pen', 1, {amount}, {amount}, {cost} FROM old_sales
+         WHERE shop_id = {shop}"
+    ));
+    let id = format!("SELECT id FROM old_sales WHERE shop_id = {shop}");
+    db.query(&id, |row| row.get(0))[0]
+}
+
 impl World {
     pub async fn open() -> Self {
         let db = Database::new();
@@ -279,6 +296,7 @@ impl World {
             { "customer_id": 1, "number": "A-1", "date": "2020-01-02", "due_cents": 1_000 }] });
         let old = setup.ok(first, "POST", "/old-debts", old).await;
         ids.old_debt = old["ids"][0].as_i64().unwrap();
+        ids.old_sale = old_sale(&db, 2, 5_000, 3_000);
         let old = json!({ "shop_id": 2, "debts": [
             { "supplier_id": 1, "number": "A-1", "date": "2020-01-02", "due_cents": 1_000 }] });
         let old = setup.ok(first, "POST", "/old-supplier-debts", old).await;
@@ -1332,11 +1350,12 @@ impl World {
         apart(|| server.batch_execute(&made)).unwrap();
         let direct = super::address_of(&name);
         let gate = Gate::before(&direct);
-        let app = router(App::open(&gate.address(&direct)).unwrap());
+        let state = App::open(&gate.address(&direct)).unwrap();
         Copy {
             name,
             address: direct,
-            app: Some(app),
+            app: Some(router(state.clone())),
+            state: Some(state),
             gate,
             tokens: self.tokens.clone(),
             server: Some(server),
@@ -1368,6 +1387,7 @@ pub struct Copy {
     name: String,
     pub address: String,
     app: Option<Router>,
+    state: Option<App>,
     pub gate: Arc<Gate>,
     tokens: Vec<String>,
     server: Option<Client>,
@@ -1379,6 +1399,35 @@ impl Copy {
         let app = self.app.clone().unwrap();
         let (token, key, ask) = (self.tokens[ask.who].clone(), key.to_owned(), ask.clone());
         async move { send(&app, &token, &key, &ask).await }
+    }
+
+    /// A file of old sales for shop B, as the command brings it in: today's vouchers of the shop
+    /// are replaced by three with this name. It is no request, so `World::changes` has none.
+    pub fn import_old_sales(
+        &self,
+        name: &str,
+    ) -> impl Future<Output = Result<usize, String>> + Send + use<> {
+        let state = self.state.clone().unwrap();
+        let day = &self.query(
+            "SELECT (now() AT TIME ZONE 'Asia/Yangon')::DATE::TEXT",
+            |row| row.get::<_, String>(0),
+        )[0];
+        let mut text = "number,kind,date,time,customer,phone,discount,other,total,paid,\
+                        code,name,qty,price,amount,cost\n"
+            .to_owned();
+        for number in 1..=3 {
+            for code in ["PEN", "GONE"] {
+                let row = "Someone,0912345678,,,200,100";
+                writeln!(
+                    text,
+                    "{name}{number},sale,{day},,{row},{code},Thing,1,100,100,60"
+                )
+                .unwrap();
+            }
+        }
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+        async move { ops::import(&state, "old-sales", Some("B"), file.path()).await }
     }
 
     /// True once some voucher here waits for another one.
@@ -1418,6 +1467,7 @@ impl Drop for World {
 impl Drop for Copy {
     fn drop(&mut self) {
         self.app = None;
+        self.state = None;
         self.gate.close();
         let sql = format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.name);
         let server = self.server.take();
