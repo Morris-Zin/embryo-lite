@@ -119,7 +119,7 @@ systemctl start embryo-lite
 
 `upgrade` changes the tables and keeps what is in them. It recalculates every total before it saves. If a step fails or something does not add up, it says so, the database stays as it was, and the old program goes on. Try it first on a copy: `embryo-restore` upgrades a backup of an older version too, and does so beside the live database.
 
-No server may run meanwhile. `upgrade` changes nothing when one is connected, and a server without connections finds out and stops writing. Programs from before `upgrade` existed do not find out, so check with `pgrep embryo-lite` that none is left.
+No server may run meanwhile. `upgrade` changes nothing when one is connected, and a server without connections finds out and stops writing. Programs from before `upgrade` existed do not find out and could still save a sale. So each of them must be stopped and unable to start again, on every machine that reaches the database: `systemctl disable --now embryo-lite` elsewhere, then `pgrep embryo-lite` finds none.
 
 With [a second server](standby.md), stop the program on both, put the new one on both, and run `upgrade` on the main one. The other database follows by itself.
 

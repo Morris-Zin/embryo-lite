@@ -9,6 +9,7 @@ mod common;
 use common::Database;
 use common::lab::difference;
 use embryo_lite::{App, ops, upgrades};
+use serde_json::Value;
 
 /// Everything that a database is made of, except the order of a table's columns: a step can
 /// only add one at the end.
@@ -47,15 +48,33 @@ const MADE_OF: &str = "
     UNION ALL SELECT CONCAT_WS(' ', 'extension', extname) FROM pg_extension
     ORDER BY 1";
 
-/// The rows that come with the tables, such as the way of paying in cash.
-fn comes_with_it(db: &Database) -> Vec<String> {
+/// Every row, with the name of its table.
+fn rows(db: &Database) -> Vec<(String, Value)> {
     let tables = "SELECT tablename::TEXT FROM pg_tables WHERE schemaname = 'public' ORDER BY 1";
     let tables = db.query(tables, |row| row.get::<_, String>(0));
     let rows = |table: &String| {
-        let sql = format!("SELECT '{table} ' || TO_JSONB(t)::TEXT FROM {table} t");
-        db.query(&sql, |row| row.get::<_, String>(0))
+        let sql = format!("SELECT TO_JSONB(t)::TEXT FROM {table} t");
+        db.query(&sql, |row| {
+            let row = serde_json::from_str(row.get(0)).unwrap();
+            (table.clone(), row)
+        })
     };
     tables.iter().flat_map(rows).collect()
+}
+
+/// The last number that each sequence gave out. A lower one would be given out twice.
+fn numbers(db: &Database) -> Vec<(String, i64)> {
+    let sql = "SELECT sequencename::TEXT, COALESCE(last_value, 0) FROM pg_sequences ORDER BY 1";
+    db.query(sql, |row| (row.get(0), row.get(1)))
+}
+
+/// Whether the row is still there. Columns may have been added to it.
+fn kept((table, row): &(String, Value), after: &[(String, Value)]) -> bool {
+    let same = |now: &Value| {
+        let mut columns = row.as_object().unwrap().iter();
+        columns.all(|(name, value)| now.get(name) == Some(value))
+    };
+    after.iter().any(|(name, now)| name == table && same(now))
 }
 
 fn made_of(db: &Database) -> String {
@@ -70,9 +89,8 @@ async fn an_upgraded_database_is_like_a_new_one() {
     App::open(&new.address).unwrap();
     let old = Database::new();
     old.run(include_str!("old.sql"));
-    let sales = || old.query("SELECT COUNT(*) FROM sales", |row| row.get::<_, i64>(0));
-    let before = sales();
-    assert!(before[0] > 0);
+    let (before, numbers_before) = (rows(&old), numbers(&old));
+    assert!(before.iter().any(|(table, _)| table == "sales"));
     old.disconnect();
 
     upgrades::upgrade(&old.address).unwrap();
@@ -81,14 +99,25 @@ async fn an_upgraded_database_is_like_a_new_one() {
         differences.is_empty(),
         "only in schema.sql and work.sql (-), only after the steps in upgrades.rs (+):\n{differences}"
     );
-    let there = comes_with_it(&old);
-    for row in comes_with_it(&new) {
+    let after = rows(&old);
+    for row in rows(&new) {
         assert!(
-            there.contains(&row),
-            "comes with new tables, not with the steps: {row}"
+            after.contains(&row),
+            "comes with new tables, not with the steps: {row:?}"
         );
     }
-    assert_eq!(sales(), before);
+    // A step that changes or removes rows on purpose needs an exception here, for just those.
+    for row in before.iter().filter(|(table, _)| table != "schema_version") {
+        assert!(kept(row, &after), "lost or changed by the steps: {row:?}");
+    }
+    let numbers_after = numbers(&old);
+    for (name, last) in numbers_before {
+        let now = numbers_after.iter().find(|(other, _)| *other == name);
+        assert!(
+            now.is_none_or(|(_, now)| *now >= last),
+            "{name} went back from {last}: {now:?}"
+        );
+    }
     assert_eq!(ops::check(&old.address), Ok(vec![]));
     App::open_existing(&old.address).unwrap();
 }

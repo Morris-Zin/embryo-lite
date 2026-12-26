@@ -1596,25 +1596,33 @@ impl<'a> Person<'a> {
 
     fn enter_old_debts(&mut self) {
         let shop = &self.world.shops[self.dice.pick(self.world.shops.len())];
+        let (path, party, id) = match self.dice.chance(50) {
+            true => ("/old-debts", "customer_id", self.a_customer()),
+            false => {
+                let suppliers = &self.world.suppliers;
+                let supplier = suppliers[self.dice.pick(suppliers.len())];
+                ("/old-supplier-debts", "supplier_id", supplier)
+            }
+        };
         if self.dice.chance(50) {
             let number = format!("{}-{}", self.world.prefix, self.dice.below(1 << 40));
             let due = 100 * (1 + self.dice.small(9_000));
-            let body = json!({ "shop_id": shop.id, "debts": [{ "customer_id": self.a_customer(),
+            let body = json!({ "shop_id": shop.id, "debts": [{ party: id,
                 "number": number, "date": "2020-01-02", "due_cents": due }] });
-            let answer = self.save("/old-debts", &body, Value::Null);
+            let answer = self.save(path, &body, Value::Null);
             if !answer.worked() {
-                self.unexpected("/old-debts", &body, &answer);
+                self.unexpected(path, &body, &answer);
             }
             return;
         }
-        let shown = self.get(&format!("/old-debts?shop_id={}", shop.id));
+        let shown = self.get(&format!("{path}?shop_id={}", shop.id));
         if let Some(debt) = shown.get(self.dice.pick(4)) {
             let due = number(debt, "due_cents");
             let body = json!({ "seen_due_cents": due, "due_cents": due / 2 + 100 });
-            let path = format!("/old-debts/{}/correct", debt["id"]);
-            let answer = self.save(&path, &body, Value::Null);
+            let correct = format!("{path}/{}/correct", debt["id"]);
+            let answer = self.save(&correct, &body, Value::Null);
             if !answer.worked() {
-                self.unexpected("/old-debts/#/correct", &body, &answer);
+                self.unexpected(&format!("{path}/#/correct"), &body, &answer);
             }
         }
     }

@@ -14,7 +14,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::ops;
 
 /// The oldest version whose data can be kept.
-const FIRST: i64 = 25;
+const FIRST: i64 = 26;
 
 /// The first one leads from `FIRST` to the version after it, and so on.
 const STEPS: &[&str] = &[];
