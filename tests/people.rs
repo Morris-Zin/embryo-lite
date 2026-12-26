@@ -490,6 +490,16 @@ async fn a_window_that_was_open_too_long_undoes_nobodys_change() {
     );
     changed_twice(&mut shops, "/shops/2", shop, one, other).await;
 
+    let shown = shops.look("/shops").await;
+    let shown = shown.as_array().unwrap().iter().find(|it| it["id"] == 2);
+    let mut slip = shown.unwrap()["slip"].clone();
+    slip["version"] = shown.unwrap()["version"].clone();
+    let (one, other) = (
+        ("phones", json!("09 000 000 001")),
+        ("footer", json!("Thank you")),
+    );
+    changed_twice(&mut shops, "/shops/2/slip", slip, one, other).await;
+
     // A right that was taken away does not come back.
     let mut clerk = shops.look("/staff").await[0].clone();
     clerk["user_id"] = clerk["id"].clone();

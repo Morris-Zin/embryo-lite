@@ -1098,6 +1098,13 @@ impl World {
                         "uses_customer_prices": false, "version": self.version("shops", 2) }),
             ),
             put(
+                "change what the vouchers of a shop say",
+                "/shops/2/slip".into(),
+                json!({ "name": "Shop B", "address": "1 Example Road\nExample Town",
+                        "phones": "09 000 000 000", "footer": "Thank you",
+                        "version": self.version("shops", 2) }),
+            ),
+            put(
                 "change an order",
                 format!("/orders/{}", ids.order),
                 json!({ "destination": null, "note": "", "photo": null, "urgent": true,

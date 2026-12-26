@@ -7181,6 +7181,111 @@ async fn the_owner_chooses_who_sees_the_stock_ledger_of_their_shop() {
 }
 
 #[tokio::test]
+async fn each_shop_has_its_own_heading_on_its_vouchers() {
+    let t = Shops::open().await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    let (own, other) = (
+        format!("/shops/{}/slip", t.retail),
+        format!("/shops/{}/slip", t.wholesale),
+    );
+    let shop = async |id: i64| {
+        let shops = t.ok("GET", "/shops", &staff, Value::Null).await;
+        let mut shops = shops.as_array().unwrap().clone();
+        shops.retain(|shop| shop["id"] == id);
+        shops.remove(0)
+    };
+    let empty = json!({ "name": "", "address": "", "phones": "", "footer": "" });
+    let (before, far) = (shop(t.retail).await, shop(t.wholesale).await);
+    assert_eq!(before["slip"], empty);
+
+    let slip = json!({ "name": "Shop A", "address": "1 Example Road\nExample Town",
+        "phones": "09 000 000 000, 09 000 000 001", "footer": "ကျေးဇူးတင်ပါသည်" });
+    let at = |slip: &Value, version: &Value| {
+        let mut body = slip.clone();
+        body["version"] = version.clone();
+        body
+    };
+    // Whoever changes a phone number can lead customers elsewhere, so the owner decides who may.
+    let body = at(&slip, &before["version"]);
+    let refused = t
+        .refused("PUT", &own, &staff, body.clone(), "forbidden")
+        .await;
+    assert_eq!(refused["right"], "can_change_slip");
+    t.trust("a", t.retail, &["change_slip"]).await;
+    t.ok("PUT", &own, &staff, body.clone()).await;
+    t.refused(
+        "PUT",
+        &other,
+        &staff,
+        at(&slip, &far["version"]),
+        "forbidden",
+    )
+    .await;
+    let saved = shop(t.retail).await;
+    assert_eq!(saved["slip"], slip);
+    assert_eq!(shop(t.wholesale).await, far);
+
+    // The same again is no change, and an older one does not undo it.
+    t.ok("PUT", &own, &staff, body).await;
+    assert_eq!(shop(t.retail).await["version"], saved["version"]);
+    t.refused(
+        "PUT",
+        &own,
+        &t.owner,
+        at(&empty, &before["version"]),
+        "changed_since",
+    )
+    .await;
+
+    // The owner finds the old and the new number in the history.
+    let told = t
+        .ok("GET", "/activity?kind=shop_change", &t.owner, Value::Null)
+        .await;
+    let lines = told.as_array().unwrap();
+    assert_eq!(lines.len(), 1, "{told}");
+    assert_eq!(lines[0]["username"], "a");
+    assert!(
+        lines[0]["detail"]["changes"]
+            .to_string()
+            .contains("09 000 000 001"),
+        "{told}"
+    );
+
+    // Changing the shop leaves it alone, unless it says something about it.
+    let mut whole = t.ok("GET", "/shops", &t.owner, Value::Null).await;
+    let whole = whole.as_array_mut().unwrap();
+    let mut whole = whole.remove(whole.iter().position(|it| it["id"] == t.retail).unwrap());
+    let path = format!("/shops/{}", t.retail);
+    whole.as_object_mut().unwrap().remove("id");
+    let kept = whole.as_object_mut().unwrap().remove("slip").unwrap();
+    whole["name"] = json!("Another name");
+    t.ok("PUT", &path, &t.owner, whole.clone()).await;
+    let now = shop(t.retail).await;
+    assert_eq!(now["slip"], kept);
+    whole["slip"] = empty.clone();
+    whole["version"] = now["version"].clone();
+    t.ok("PUT", &path, &t.owner, whole).await;
+    let now = shop(t.retail).await;
+    assert_eq!(now["slip"], empty);
+
+    // What a printer could take for a command, and what no paper has room for.
+    for (field, text, code) in [
+        ("name", "Shop\u{1b}A".to_owned(), "invalid_text"),
+        ("name", "Shop\nA".to_owned(), "invalid_text"),
+        ("address", "Here\tthere".to_owned(), "invalid_text"),
+        ("address", "x".repeat(301), "text_too_long"),
+        ("phones", "0".repeat(201), "text_too_long"),
+    ] {
+        let mut body = at(&empty, &now["version"]);
+        body[field] = json!(text);
+        t.refused("PUT", &own, &t.owner, body, code).await;
+    }
+    let nowhere = at(&slip, &json!(1));
+    t.refused("PUT", "/shops/999/slip", &t.owner, nowhere, "not_found")
+        .await;
+}
+
+#[tokio::test]
 async fn the_stock_ledger_does_not_tell_staff_who_settled_a_difference_or_why() {
     let t = Shops::open().await;
     let pen = t.product("PEN", json!({ "1": 100 })).await;

@@ -22,7 +22,7 @@ use crate::history::{Filter, object};
 use crate::links::{self, Holder};
 use crate::money;
 use crate::parties::{optional, required};
-use crate::rights::{self, Rights};
+use crate::rights::{self, Right, Rights};
 use crate::sales::{check_lines, checked_date};
 use crate::stock::{Source, Stock};
 use crate::stock_checks;
@@ -45,6 +45,49 @@ pub struct NewShop {
     opening_cash_cents: Option<i64>,
     /// Left out: stays as it is, or false for a new shop.
     sells_offline: Option<bool>,
+    /// Left out: stays as it is, or empty for a new shop.
+    slip: Option<Slip>,
+}
+
+/// What customers read above and below each voucher of a shop. Any of it can be empty.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Slip {
+    name: String,
+    address: String,
+    phones: String,
+    footer: String,
+}
+
+impl Slip {
+    fn checked(self) -> ApiResult<Self> {
+        // It goes to printers as it is. Only the longer texts can have more than one line.
+        let clean = |text: &str, max, lines: bool| {
+            let text = optional(Some(text), max)?.unwrap_or_default();
+            match text
+                .chars()
+                .any(|c| c.is_control() && !(lines && c == '\n'))
+            {
+                true => Err(ApiError::invalid("invalid_text")),
+                false => Ok(text),
+            }
+        };
+        Ok(Self {
+            name: clean(&self.name, 100, false)?,
+            address: clean(&self.address, 300, true)?,
+            phones: clean(&self.phones, 200, true)?,
+            footer: clean(&self.footer, 300, true)?,
+        })
+    }
+
+    fn save(&self, db: &Connection, shop: i64) -> ApiResult<()> {
+        db.execute(
+            "UPDATE shops SET slip_name = $2, slip_address = $3, slip_phones = $4, slip_footer = $5
+             WHERE id = $1",
+            params![shop, self.name, self.address, self.phones, self.footer],
+        )?;
+        Ok(())
+    }
 }
 
 /// A shop's settings, checked and with nothing left open.
@@ -60,6 +103,7 @@ struct ShopSettings {
     cash_difference: Option<i64>,
     opening_cash: Option<i64>,
     sells_offline: Option<bool>,
+    slip: Option<Slip>,
 }
 
 impl NewShop {
@@ -86,6 +130,7 @@ impl NewShop {
                 .map(money::check_cents)
                 .transpose()?,
             sells_offline: self.sells_offline,
+            slip: self.slip.map(Slip::checked).transpose()?,
             opening_cash: self
                 .opening_cash_cents
                 .map(money::check_cents)
@@ -148,7 +193,37 @@ pub async fn update_shop(
                 new.sells_offline
             ],
         )?;
+        if let Some(slip) = &new.slip {
+            slip.save(db, id)?;
+        }
         let did = Did::new("shop_change").at(id).numbered(&new.name);
+        replaced.finish(db, session, did)?;
+        Ok(Json(json!({ "id": id })))
+    })
+    .await
+}
+
+/// Changes only what the vouchers of a shop say about it.
+pub async fn update_slip(
+    State(app): State<App>,
+    session: Session,
+    Path(id): Path<i64>,
+    Edit { seen, new }: Edit<Slip>,
+) -> ApiResult<Json<Value>> {
+    session.require(Right::ChangeSlip)?;
+    let slip = new.checked()?;
+    app.write_as(session, move |db, session| {
+        // Again, because the owner may have taken the right away meanwhile.
+        session.require(Right::ChangeSlip)?;
+        if !session.is_owner() && session.shop()? != id {
+            return Err(ApiError::forbidden());
+        }
+        let replaced = Replaced::lock(db, "shops", id, seen)?;
+        slip.save(db, id)?;
+        let name: String = db.query_one("SELECT name FROM shops WHERE id = $1", [id], |row| {
+            row.get(0)
+        })?;
+        let did = Did::new("shop_change").at(id).numbered(&name);
         replaced.finish(db, session, did)?;
         Ok(Json(json!({ "id": id })))
     })
@@ -183,6 +258,9 @@ pub async fn create_shop(
                 new.sells_offline
             ],
         )?;
+        if let Some(slip) = &new.slip {
+            slip.save(db, id)?;
+        }
         Did::new("shop")
             .of(id)
             .at(id)
@@ -200,7 +278,8 @@ pub async fn list_shops(State(app): State<App>, session: Session) -> ApiResult<J
                 .query(
                     "SELECT id, code, name, history_days, default_price_level, scan_asks_qty, sell_without_stock,
                             takes_all_payments, uses_customer_prices, cash_difference_cents,
-                            opening_cash_cents, sells_offline, version
+                            opening_cash_cents, sells_offline, version,
+                            slip_name, slip_address, slip_phones, slip_footer
                      FROM shops ORDER BY id", (), |row| {
                     Ok(json!({
                         "id": row.get::<i64>(0)?,
@@ -216,6 +295,12 @@ pub async fn list_shops(State(app): State<App>, session: Session) -> ApiResult<J
                         "opening_cash_cents": row.get::<i64>(10)?,
                         "sells_offline": row.get::<bool>(11)?,
                         "version": row.get::<i64>(12)?,
+                        "slip": {
+                            "name": row.get::<String>(13)?,
+                            "address": row.get::<String>(14)?,
+                            "phones": row.get::<String>(15)?,
+                            "footer": row.get::<String>(16)?,
+                        },
                     }))
                 })?;
             // Whoever knows what the drawer may be off by knows how much can go missing unseen.

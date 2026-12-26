@@ -33,7 +33,12 @@ CREATE TABLE shops (
     -- Change that is always left in the drawer, and is there when a day begins.
     opening_cash_cents BIGINT NOT NULL DEFAULT 0 CHECK (opening_cash_cents >= 0),
     -- Lets staff go on selling for cash while the server cannot be reached.
-    sells_offline BOOLEAN NOT NULL DEFAULT false
+    sells_offline BOOLEAN NOT NULL DEFAULT false,
+    -- What customers read above and below each voucher of this shop.
+    slip_name TEXT NOT NULL DEFAULT '',
+    slip_address TEXT NOT NULL DEFAULT '',
+    slip_phones TEXT NOT NULL DEFAULT '',
+    slip_footer TEXT NOT NULL DEFAULT ''
 );
 CREATE TRIGGER shops_changed BEFORE UPDATE ON shops
     FOR EACH ROW EXECUTE FUNCTION record_changed();
@@ -67,6 +72,7 @@ CREATE TABLE users (
     can_see_costs BOOLEAN NOT NULL DEFAULT false,
     can_see_other_shops_stock BOOLEAN NOT NULL DEFAULT false,
     can_see_ledger BOOLEAN NOT NULL DEFAULT false,
+    can_change_slip BOOLEAN NOT NULL DEFAULT false,
     can_see_totals BOOLEAN NOT NULL DEFAULT false,
     can_see_profit BOOLEAN NOT NULL DEFAULT false,
     can_check_broken BOOLEAN NOT NULL DEFAULT false,
