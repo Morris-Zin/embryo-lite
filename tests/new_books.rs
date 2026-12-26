@@ -656,10 +656,14 @@ async fn what_is_free_counts_in_pieces_when_the_code_changes() {
     let again = json!({ "customer_id": 1, "lines": [{ "product_id": 1, "qty": 6 }] });
     let again = shop.ok(&shop.clerk, "POST", "/orders", again).await;
     assert_eq!(shop.count(&book, "free_qty").await, 90);
-    let sale = json!({ "customer_id": 1, "order_id": again["id"], "paid_cents": 600,
-                       "lines": [{ "product_id": 1, "qty": 6 }] });
-    shop.ok(&shop.clerk, "POST", "/sales", sale).await;
-    assert_eq!(shop.count(&book, "free_qty").await, 90);
+    // In parts: what is sent comes off, and the others go on waiting.
+    for qty in [1, 5] {
+        let sale = json!({ "customer_id": 1, "order_id": again["id"], "paid_cents": qty * 100,
+                           "seen_sales": i32::from(qty == 5),
+                           "lines": [{ "product_id": 1, "qty": qty }] });
+        shop.ok(&shop.clerk, "POST", "/sales", sale).await;
+        assert_eq!(shop.count(&book, "free_qty").await, 90, "{qty} sent");
+    }
 }
 
 /// The numbers customers want count in the unit of the book's code. Whoever changes it has seen all
