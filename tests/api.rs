@@ -1652,6 +1652,7 @@ async fn one_payment_clears_the_oldest_sales_first() {
     assert_eq!(dues(&t), [3_000, 2_000, 4_000, 5_000]);
     t.refused("POST", &void, &t.owner, reason, "already_voided")
         .await;
+    assert_adds_up(&t);
 
     // Paying the exact balance clears every sale once, even if the reply is lost.
     let settle = || t.send("POST", &pay, &staff, "settle-all", money(9_000, 9_000));
