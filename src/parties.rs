@@ -61,7 +61,7 @@ impl Kind {
     fn fields(self) -> &'static str {
         match self {
             Self::Customers => {
-                "id, name, phone, address, version, price_level, gate, gate_address, gate_opens,
+                "id, name, phone, address, version, viber, price_level, gate, gate_address, gate_opens,
                  gate_closes, credit_limit_cents"
             }
             Self::Suppliers => {
@@ -99,6 +99,8 @@ pub struct NewParty {
 #[derive(Deserialize)]
 struct Details {
     #[serde(default, deserialize_with = "given")]
+    viber: Option<Option<String>>,
+    #[serde(default, deserialize_with = "given")]
     gate: Option<Option<String>>,
     #[serde(default, deserialize_with = "given")]
     gate_address: Option<Option<String>>,
@@ -130,6 +132,19 @@ impl Details {
                 kind,
                 id,
                 (column, &value, value.is_none(), right),
+            )?;
+        }
+        if let Some(asked) = &self.viber {
+            let value = match optional(asked.as_deref(), 200)? {
+                Some(typed) => Some(checked_phone(&typed)?),
+                None => None,
+            };
+            set(
+                db,
+                session,
+                kind,
+                id,
+                ("viber", &value, value.is_none(), anyone),
             )?;
         }
         for (column, asked) in [
@@ -263,6 +278,14 @@ pub fn normal_phone(value: &str) -> String {
     }
 }
 
+fn checked_phone(typed: &str) -> ApiResult<String> {
+    let phone = normal_phone(typed);
+    match (1..=20).contains(&phone.len()) {
+        true => Ok(phone),
+        false => Err(ApiError::invalid("phone_required")),
+    }
+}
+
 pub fn required(value: &str, code: &'static str) -> ApiResult<String> {
     optional(Some(value), 200)?.ok_or_else(|| ApiError::invalid(code))
 }
@@ -285,10 +308,7 @@ pub struct Party {
 
 impl Party {
     pub fn check(name: &str, phone: &str, address: &str) -> ApiResult<Self> {
-        let phone = normal_phone(phone);
-        if phone.is_empty() || phone.len() > 20 {
-            return Err(ApiError::invalid("phone_required"));
-        }
+        let phone = checked_phone(phone)?;
         Ok(Self {
             name: required(name, "name_required")?,
             phone,

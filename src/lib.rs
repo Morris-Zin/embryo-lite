@@ -12,6 +12,7 @@ mod clock;
 mod connect;
 mod copies;
 mod costs;
+mod customer_groups;
 mod db;
 mod debts;
 mod error;
@@ -25,6 +26,7 @@ mod likely;
 mod links;
 mod money;
 mod moves;
+mod new_books;
 mod offline;
 mod old_debts;
 pub mod ops;
@@ -173,7 +175,7 @@ impl App {
 
 /// What an app can rely on. Goes up by one with every change of a request or an answer that a newer
 /// app needs. An app only updates itself once the server in use offers what it needs.
-pub const API: u32 = 11;
+pub const API: u32 = 12;
 /// Apps that were written for less than this are refused. While shops use the app, they must go on
 /// working, so raise this only when none of them runs such an app any more.
 pub const OLDEST: u32 = 3;
@@ -516,6 +518,38 @@ fn orders_and_deliveries() -> Router<App> {
         .route("/orders/{id}/cancel", post(orders::cancel))
         .route("/orders/{id}/settled", post(sent::settle))
         .route("/customers/{id}/missed", get(sent::missed))
+        .route(
+            "/customer-groups",
+            get(customer_groups::list).post(customer_groups::create),
+        )
+        .route(
+            "/customer-groups/{id}",
+            get(customer_groups::show).put(customer_groups::update),
+        )
+        .route(
+            "/customer-groups/{id}/members",
+            post(customer_groups::change_members),
+        )
+        .route("/new-books", get(new_books::list).post(new_books::create))
+        .route(
+            "/new-books/{id}",
+            get(new_books::show).put(new_books::update),
+        )
+        .route("/new-books/{id}/close", post(new_books::close))
+        .route(
+            "/new-books/{id}/customers",
+            post(new_books::choose_customers),
+        )
+        .route(
+            "/new-books/{id}/customers/remove",
+            post(new_books::remove_customers),
+        )
+        .route("/new-books/{id}/told", post(new_books::told))
+        .route(
+            "/new-books/{id}/customers/{customer_id}/answer",
+            post(new_books::answer),
+        )
+        .route("/new-books/{id}/orders", post(new_books::make_orders))
         .route("/order-work", get(orders::work))
         .route("/assorted", get(assorted::suggest))
         .route("/products/lately", get(assorted::lately))

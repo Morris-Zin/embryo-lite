@@ -1,6 +1,8 @@
 //! What was sent of what a customer ordered. One order can become several sales, and what they
 //! leave out is shown when the customer orders again.
 
+use std::collections::HashMap;
+
 use axum::Json;
 use axum::extract::{Path, State};
 use serde::Deserialize;
@@ -59,6 +61,25 @@ pub fn lines(db: &Connection, order: i64) -> ApiResult<Vec<Value>> {
         params![vec![order]],
         object,
     )?)
+}
+
+/// How much of each of these orders was sent, all their lines together. What is not a whole
+/// number of packs is only given in pieces.
+pub fn totals(db: &Connection, orders: &[i64]) -> ApiResult<HashMap<i64, Value>> {
+    let rows: Vec<(i64, Value)> = db.query(
+        &format!(
+            "{LINES} SELECT order_id, SUM(sent)::BIGINT AS sent_pieces,
+                    SUM(pieces - sent)::BIGINT AS missing_pieces,
+                    CASE WHEN BOOL_AND(sent % units = 0)
+                         THEN SUM(sent / units)::BIGINT END AS sent_qty,
+                    CASE WHEN BOOL_AND(sent % units = 0)
+                         THEN SUM(qty - sent / units)::BIGINT END AS missing_qty
+             FROM filled GROUP BY order_id"
+        ),
+        params![orders],
+        |row| Ok((row.get(0)?, object(row)?)),
+    )?;
+    Ok(rows.into_iter().collect())
 }
 
 /// Joins an order and a sale. The order must be locked.
