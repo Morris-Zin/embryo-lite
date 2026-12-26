@@ -119,6 +119,24 @@ struct Priced {
     foc: bool,
 }
 
+impl Priced {
+    /// What one costs without any discount.
+    fn full(&self, when: &When) -> i64 {
+        let agreed = when.agreed(self.product, self.unit_price);
+        let list = || self.list_price.unwrap_or(0).max(self.unit_price);
+        agreed.map_or_else(list, |agreed| agreed.full)
+    }
+}
+
+/// What was settled about the price of a line when somebody asked for a sale.
+#[derive(Deserialize, Serialize)]
+pub struct Settled {
+    /// The list has it, or it was agreed before. Any other needs `can_type_prices` from whoever
+    /// allows it.
+    pub listed: bool,
+    pub full: i64,
+}
+
 pub fn check_lines<T>(lines: &[T]) -> ApiResult<()> {
     if lines.is_empty() || lines.len() > MAX_LINES {
         return Err(ApiError::invalid("invalid_line_count"));
@@ -190,13 +208,26 @@ pub struct When {
     pub over: bool,
     /// Products and prices of a voucher that this one mends. They may be asked again, although
     /// the list has others by now.
-    pub agreed: Vec<(i64, i64)>,
+    pub agreed: Vec<Agreed>,
     /// Products that the customer of that voucher has already. They are sold again with other
     /// terms, also when they went off sale since.
     pub had: Vec<i64>,
 }
 
+/// A price that nobody has to allow any more.
+pub struct Agreed {
+    pub product: i64,
+    pub price: i64,
+    /// What the owner compares it with, to see a discount: the list when it was agreed.
+    pub full: i64,
+}
+
 impl When {
+    fn agreed(&self, product: i64, price: i64) -> Option<&Agreed> {
+        let mut agreed = self.agreed.iter();
+        agreed.find(|it| (it.product, it.price) == (product, price))
+    }
+
     pub fn now() -> Self {
         Self {
             date: clock::text(clock::today()),
@@ -392,12 +423,7 @@ fn post(
     stock.save()?;
     // Free goods and prices typed below the list are a discount too.
     let full: i64 = (priced.iter())
-        .map(
-            |line| match when.agreed.contains(&(line.product, line.unit_price)) {
-                true => line.unit_price,
-                false => line.list_price.unwrap_or(0).max(line.unit_price),
-            },
-        )
+        .map(|line| line.full(when))
         .zip(&priced)
         .map(|(price, line)| price.saturating_mul(line.qty))
         .fold(0, i64::saturating_add);
@@ -488,14 +514,13 @@ fn add_up(input: &NewSale, lines: &[Priced]) -> ApiResult<Sum> {
 }
 
 /// Looks whether a sale that somebody asks for could be made, and writes the price of each line
-/// into it. Says which of these prices the list has, or were agreed before: the others need
-/// `can_type_prices` from whoever allows it. The stock is only looked at when it is made.
+/// into it. The stock is only looked at when it is made.
 pub fn settle_prices(
     db: &Connection,
     session: &Session,
     input: &mut NewSale,
     when: &When,
-) -> ApiResult<Vec<bool>> {
+) -> ApiResult<Vec<Settled>> {
     check_lines(&input.lines)?;
     let goods = Goods::ask(db, input)?;
     let settings = Settings::ask(db, session.shop()?, input.customer_id)?;
@@ -504,7 +529,7 @@ pub fn settle_prices(
     let settings = settings.one()?;
     let anyone = session.with(&[Right::TypePrices]);
     let mut priced = Vec::with_capacity(input.lines.len());
-    let mut listed = Vec::with_capacity(input.lines.len());
+    let mut settled = Vec::with_capacity(input.lines.len());
     for line in &input.lines {
         let code = codes
             .get(&line.product_id)
@@ -512,11 +537,12 @@ pub fn settle_prices(
         let prices = price_lists.get(&line.product_id);
         let found = price(&anyone, input, &settings, line, code, prices, when)?;
         code.holder.pieces(line.qty)?;
-        listed.push(
-            line.foc
-                || when.agreed.contains(&(line.product_id, found.unit_price))
+        settled.push(Settled {
+            listed: line.foc
+                || when.agreed(line.product_id, found.unit_price).is_some()
                 || prices.is_some_and(|all| all.values().any(|it| *it == found.unit_price)),
-        );
+            full: found.full(when),
+        });
         priced.push(found);
     }
     add_up(input, &priced)?;
@@ -524,7 +550,7 @@ pub fn settle_prices(
         line.unit_price_cents = Some(found.unit_price);
         line.price_level = found.level.or(line.price_level);
     }
-    Ok(listed)
+    Ok(settled)
 }
 
 /// Finds the price of a line and checks that this person may ask it.
@@ -564,7 +590,7 @@ fn price(
                 .with(json!({ "product_id": product, "price_level": level }))
         })?;
     let listed = prices.is_some_and(|prices| prices.values().any(|price| *price == unit_price))
-        || when.agreed.contains(&(product, unit_price));
+        || when.agreed(product, unit_price).is_some();
     if !line.foc && !listed && !when.over && !session.may(Right::TypePrices) {
         return Err(ApiError::new(StatusCode::FORBIDDEN, "price_not_allowed")
             .with(json!({ "product_id": product })));

@@ -26,7 +26,7 @@ use crate::history::object;
 use crate::links;
 use crate::parties::optional;
 use crate::rights::Right;
-use crate::sales::{self, LinkedLine, MAX_LINES, Mended, NewSale, Refund, When};
+use crate::sales::{self, Agreed, LinkedLine, MAX_LINES, Mended, NewSale, Refund, Settled, When};
 use crate::sent;
 use crate::voids::check_recent;
 use crate::vouchers::{hold_numbers, parse, post_once};
@@ -88,31 +88,41 @@ struct Less {
 #[derive(Deserialize, Serialize)]
 struct Added {
     sale: NewSale,
-    /// Whether the price of each line was on the list, or on the first sale, when they asked.
-    listed: Vec<bool>,
+    /// About the price of each line when they asked. The first sale counts as a list.
+    settled: Vec<Settled>,
     /// How many pieces the code of each line held.
     units: Vec<i64>,
 }
 
+/// Goods that come off a sale at one price.
+struct Off {
+    product: i64,
+    price: i64,
+    foc: bool,
+    /// Pieces in one when it was sold.
+    units: i64,
+    qty: i64,
+}
+
 /// What the new sale may repeat of the first one, although it is not on the list. That is only for
 /// goods that come off it and for the same customer, or one special price would open the list for
-/// everybody.
+/// everybody. A code that holds more pieces by now is not the same goods.
 fn repeated(db: &Connection, sale: i64, less: &[(i64, i64)], more: &NewSale) -> ApiResult<When> {
     let (lines, taken): (Vec<i64>, Vec<i64>) = less.iter().copied().unzip();
-    let off: Vec<(i64, i64, bool, i64, Option<i64>)> = db.query(
-        "SELECT l.product_id, l.unit_price_cents, l.foc, SUM(b.qty)::BIGINT, s.customer_id
+    let off: Vec<Off> = db.query(
+        "SELECT l.product_id, l.unit_price_cents, l.foc, l.units, SUM(b.qty)::BIGINT
          FROM UNNEST($2::BIGINT[], $3::BIGINT[]) AS b(line, qty)
-             JOIN sale_lines l ON l.id = b.line JOIN sales s ON s.id = l.sale_id
-         WHERE l.sale_id = $1 GROUP BY 1, 2, 3, 5",
+             JOIN sale_lines l ON l.id = b.line
+         WHERE l.sale_id = $1 GROUP BY 1, 2, 3, 4",
         params![sale, lines, taken],
         |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-            ))
+            Ok(Off {
+                product: row.get(0)?,
+                price: row.get(1)?,
+                foc: row.get(2)?,
+                units: row.get(3)?,
+                qty: row.get(4)?,
+            })
         },
     )?;
     let asked = |product: i64, price: Option<i64>| {
@@ -122,15 +132,32 @@ fn repeated(db: &Connection, sale: i64, less: &[(i64, i64)], more: &NewSale) -> 
         });
         lines.map(|line| line.qty).fold(0, i64::saturating_add)
     };
-    let agreed = off
-        .iter()
-        .filter(|(product, price, foc, qty, customer)| {
-            !foc && *customer == more.customer_id && asked(*product, Some(*price)) <= *qty
-        })
-        .map(|(product, price, ..)| (*product, *price));
-    let had = off.iter().map(|(product, ..)| *product).filter(|product| {
-        let same = off.iter().filter(|(it, ..)| it == product);
-        asked(*product, None) <= same.map(|(_, _, _, qty, _)| qty).sum()
+    let customer: Option<i64> = db.query_one(
+        "SELECT customer_id FROM sales WHERE id = $1",
+        [sale],
+        |row| row.get(0),
+    )?;
+    let products: Vec<i64> = off.iter().map(|line| line.product).collect();
+    let codes = links::codes(db, &products)?;
+    let same_pack = |line: &Off| {
+        let code = codes.get(&line.product);
+        code.is_some_and(|code| code.holder.units == line.units)
+    };
+    let agreed = off.iter().filter(|line| {
+        !line.foc
+            && customer == more.customer_id
+            && same_pack(line)
+            && asked(line.product, Some(line.price)) <= line.qty
+    });
+    // The owner heard of this price with the first sale.
+    let agreed = agreed.map(|line| Agreed {
+        product: line.product,
+        price: line.price,
+        full: line.price,
+    });
+    let had = products.iter().copied().filter(|product| {
+        let same = off.iter().filter(|line| line.product == *product);
+        asked(*product, None) <= same.map(|line| line.qty).sum()
     });
     Ok(When {
         agreed: agreed.collect(),
@@ -309,11 +336,11 @@ fn check_more(
         .collect();
     let when = repeated(db, wish.sale_id, &less, &more)?;
     let there = session.allowing(session.user_id, sale.shop);
-    let listed = sales::settle_prices(db, &there, &mut more, &when)?;
+    let settled = sales::settle_prices(db, &there, &mut more, &when)?;
     let units = units_of(db, &more)?;
     let added = Added {
         sale: more,
-        listed,
+        settled,
         units,
     };
     serde_json::to_string(&added).map_err(ApiError::internal)
@@ -334,9 +361,15 @@ fn terms(db: &Connection, asked: &Asked, less: &[LinkedLine], added: &Added) -> 
         .collect();
     let mut when = repeated(db, asked.sale_id, &less, &added.sale)?;
     // These were settled when they asked. Free goods say nothing about a price.
-    when.agreed = (added.sale.lines.iter().zip(&added.listed))
-        .filter(|(line, listed)| **listed && !line.foc)
-        .filter_map(|(line, _)| Some((line.product_id, line.unit_price_cents?)))
+    when.agreed = (added.sale.lines.iter().zip(&added.settled))
+        .filter(|(line, settled)| settled.listed && !line.foc)
+        .filter_map(|(line, settled)| {
+            Some(Agreed {
+                product: line.product_id,
+                price: line.unit_price_cents?,
+                full: settled.full,
+            })
+        })
         .collect();
     Ok(when)
 }
@@ -874,11 +907,11 @@ pub async fn show(
 }
 
 fn more(db: &Connection, added: Option<&Added>) -> ApiResult<Value> {
-    let Some(Added { sale, listed, .. }) = added else {
+    let Some(Added { sale, settled, .. }) = added else {
         return Ok(Value::Null);
     };
     let mut lines = Vec::with_capacity(sale.lines.len());
-    for (line, listed) in sale.lines.iter().zip(listed) {
+    for (line, settled) in sale.lines.iter().zip(settled) {
         let mut shown = db.query_one(
             "SELECT id AS product_id, code, name, sale_unit AS unit FROM products WHERE id = $1",
             [line.product_id],
@@ -897,7 +930,7 @@ fn more(db: &Connection, added: Option<&Added>) -> ApiResult<Value> {
         shown["discount_cents"] = json!(line.discount_cents);
         shown["foc"] = json!(line.foc);
         shown["amount_cents"] = json!(amount);
-        shown["listed"] = json!(listed);
+        shown["listed"] = json!(settled.listed);
         lines.push(shown);
     }
     let customer: Option<String> = match sale.customer_id {
@@ -924,7 +957,7 @@ fn now(db: &Connection, session: &Session, id: i64, asked: &Asked) -> ApiResult<
         false => sales::would_refund(db, asked.sale_id, &less)?,
     };
     let added = asked.added.as_ref();
-    let typed = added.is_some_and(|added| added.listed.contains(&false));
+    let typed = added.is_some_and(|added| added.settled.iter().any(|it| !it.listed));
     let discounted = added.is_some_and(|Added { sale, .. }| {
         sale.discount_cents != 0
             || (sale.lines.iter()).any(|line| line.foc || line.discount_cents != 0)
@@ -972,7 +1005,7 @@ pub async fn not_found(
             let shop = session.shop_or_all(filter.shop_id)?;
             let rows: Vec<Value> = db.query(
                 "SELECT n.shop_id, h.name AS shop, p.id AS product_id, p.code, p.name,
-                        p.sale_unit AS unit, SUM(n.qty)::BIGINT AS qty, COUNT(*) AS times,
+                        p.sale_unit AS unit, SUM(n.qty)::BIGINT AS qty, COUNT(DISTINCT n.correction_id) AS times,
                         MAX(n.created_at) AS last_at
                  FROM not_found_goods n JOIN products p ON p.id = n.product_id
                      JOIN shops h ON h.id = n.shop_id

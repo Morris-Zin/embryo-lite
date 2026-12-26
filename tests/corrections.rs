@@ -1166,3 +1166,408 @@ async fn the_approver_sees_what_comes_off() {
     assert_eq!(shown["sale_discount_cents"], 450_000);
     shops.close();
 }
+
+impl Shops {
+    async fn prices(&self, product: i64, prices: Value) {
+        self.ok(
+            &self.owner,
+            "PUT",
+            &format!("/products/{product}/prices"),
+            prices,
+        )
+        .await;
+    }
+
+    fn grant(&self, who: &str, right: &str, on: bool) {
+        self.db.run(&format!(
+            "UPDATE users SET {right} = {on} WHERE username = '{who}'"
+        ));
+    }
+
+    async fn shown(&self, who: &str, wish: i64) -> Value {
+        self.get(who, &format!("/corrections/{wish}")).await
+    }
+
+    async fn unusual(&self) -> Value {
+        self.get(&self.owner, "/activity?kind=correction_done,sale")
+            .await
+    }
+}
+
+#[tokio::test]
+async fn a_cheap_price_of_the_list_is_told_to_the_owner_as_by_hand() {
+    let shops = Shops::open().await;
+    shops
+        .prices(CUP, json!({ "1": 500_000, "2": 100_000 }))
+        .await;
+    let more = json!({ "customer_id": 1, "paid_cents": 1_000_000,
+        "lines": [{ "product_id": CUP, "qty": 10, "unit_price_cents": 100_000 }] });
+    let by_hand = id(&shops.ok(&shops.ann, "POST", "/sales", more.clone()).await);
+    let all = shops.unusual().await;
+    let line = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["ref_id"] == by_hand)
+        .unwrap()
+        .clone();
+    assert_eq!(line["unusual"], json!(["big_discount"]), "by hand");
+    let (sale, _, _) = shops.sale(Some(1), 5, 1, 0).await;
+    let wish = shops
+        .wish(json!({ "sale_id": sale, "reason": "changed_mind", "more": more }))
+        .await;
+    shops.approve(&shops.dan, wish).await;
+    let all = shops.unusual().await;
+    assert_eq!(all[0]["kind"], "correction_done");
+    assert_eq!(
+        all[0]["unusual"],
+        json!(["undone", "big_discount"]),
+        "by correction"
+    );
+}
+
+/// The box held 10 when it was sold, and 50 when somebody asked.
+#[tokio::test]
+async fn a_special_price_is_not_for_a_bigger_pack() {
+    let shops = Shops::open().await;
+    let owner = shops.owner_in(1).await;
+    // A box of 10 for 5,000 as a favour.
+    let sale = id(&shops
+        .ok(
+            &owner,
+            "POST",
+            "/sales",
+            json!({ "customer_id": 1, "paid_cents": 500_000,
+        "lines": [{ "product_id": PEN_BOX, "qty": 1, "unit_price_cents": 500_000 }] }),
+        )
+        .await);
+    let line = shops.lines(sale).await[0];
+    shops
+        .ok(
+            &shops.owner,
+            "PUT",
+            &format!("/products/{PEN_BOX}/link"),
+            json!({ "base_product_id": PEN, "units": 50 }),
+        )
+        .await;
+    shops.prices(PEN_BOX, json!({ "1": 4_500_000 })).await;
+    shops.grant("ann", "can_see_all_vouchers", true);
+    let mut wish = less(sale, line, 1, "typed_wrong");
+    wish["more"] = json!({ "customer_id": 1, "paid_cents": 500_000,
+        "lines": [{ "product_id": PEN_BOX, "qty": 1, "unit_price_cents": 500_000 }] });
+    let wish = shops.wish(wish).await;
+    let shown = shops.shown(&shops.dan, wish).await;
+    assert_eq!(shown["now"]["right"], "can_type_prices");
+    let answer = shops.try_approve(&shops.dan, wish).await;
+    assert!(
+        !answer.worked(),
+        "40 pens more left for nothing, and nobody was told"
+    );
+}
+
+#[tokio::test]
+async fn the_old_price_of_a_smaller_pack_needs_the_right_too() {
+    let shops = Shops::open().await;
+    let sale = id(&shops.ok(&shops.ann, "POST", "/sales", json!({ "customer_id": 1, "due_cents": 2_700_000, "lines": [{ "product_id": PEN_BOX, "qty": 3 }] })).await);
+    let line = shops.lines(sale).await[0];
+    shops
+        .ok(
+            &shops.owner,
+            "PUT",
+            &format!("/products/{PEN_BOX}/link"),
+            json!({ "base_product_id": PEN, "units": 20 }),
+        )
+        .await;
+    shops.prices(PEN_BOX, json!({ "1": 1_800_000 })).await;
+    // By hand Ann cannot do it.
+    let more = json!({ "customer_id": 1, "due_cents": 1_800_000, "lines": [{ "product_id": PEN_BOX, "qty": 2, "unit_price_cents": 900_000 }] });
+    let by_hand = shops.ask(&shops.ann, "POST", "/sales", more.clone()).await;
+    assert_eq!(by_hand.body["error"], "price_not_allowed");
+    let mut wish = less(sale, line, 3, "typed_wrong");
+    wish["more"] = more;
+    let wish = shops.wish(wish).await;
+    let shown = shops.shown(&shops.dan, wish).await;
+    assert_eq!(shown["now"]["right"], "can_type_prices");
+    let answer = shops.try_approve(&shops.dan, wish).await;
+    assert!(
+        !answer.worked(),
+        "2 boxes of 20 for the price of 2 boxes of 10"
+    );
+}
+
+/// A count from before the approval is used to correct the stock after it.
+#[tokio::test]
+async fn an_older_count_does_not_settle_what_was_not_found() {
+    let shops = Shops::open().await;
+    // The computer has 100 cups, the shelf 94. Five are sold, one of them is not there.
+    let (sale, _, cups) = shops.sale(Some(1), 1, 95, 0).await;
+    // Computer 5, shelf 0.
+    let mut count = json!({ "lines": [{ "product_id": CUP, "qty": 0 }] });
+    seen::look_at_shelf(&shops.db, 1, &mut count);
+    shops.ok(&shops.ann, "POST", "/stock-checks", count).await;
+    let wish = shops.wish(less(sale, cups, 1, "not_found")).await;
+    shops.approve(&shops.dan, wish).await;
+    assert_eq!(
+        shops
+            .get(&shops.ann, "/not-found-goods")
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let open = shops.get(&shops.owner, "/stock-checks?open=true").await;
+    let line = id(&open[0]["lines"][0]);
+    let a = shops
+        .ask(
+            &shops.owner,
+            "POST",
+            &format!("/stock-check-lines/{line}/correct"),
+            json!({ "came_since_qty": 1, "went_since_qty": 0 }),
+        )
+        .await;
+    assert!(a.worked(), "{a:?}");
+    let list = shops.get(&shops.ann, "/not-found-goods").await;
+    assert!(
+        shops.stock(CUP).await == 0 || list.as_array().unwrap().len() == 1,
+        "the computer still has {} that is nowhere, and nobody is told to count: {list}",
+        shops.stock(CUP).await
+    );
+}
+
+#[tokio::test]
+async fn goods_nobody_found_can_be_settled_by_the_owner() {
+    for many in [false, true] {
+        let shops = Shops::open().await;
+        let (sale, pens, cups) = shops.sale(Some(1), 5, 2, 0).await;
+        let mut b = less(sale, pens, 1, "not_found");
+        b["less"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "sale_line_id": cups, "qty": 2, "seen_returned_qty": 0 }));
+        let wish = shops.wish(b).await;
+        shops.approve(&shops.dan, wish).await;
+        assert_eq!(
+            shops
+                .get(&shops.ann, "/not-found-goods")
+                .await
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let line = |p: i64, why: &str| match many {
+            false => json!({ "shop_id": 1, "product_id": p, "reason": why, "qty_change": -1 }),
+            true => {
+                json!({ "shop_id": 1, "reason": why, "note": "n", "lines": [{ "product_id": p, "qty_change": -1 }] })
+            }
+        };
+        let a = shops
+            .ask(
+                &shops.owner,
+                "POST",
+                "/stock-adjustments",
+                line(CUP, "count"),
+            )
+            .await;
+        assert!(a.worked(), "{a:?}");
+        let list = shops.get(&shops.ann, "/not-found-goods").await;
+        assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
+        assert_eq!(list[0]["product_id"], PEN);
+        // The other shop's count says nothing about this one.
+        let mut count = json!({ "lines": [{ "product_id": PEN, "qty": 90 }] });
+        seen::look_at_shelf(&shops.db, 2, &mut count);
+        shops.ok(&shops.cho, "POST", "/stock-checks", count).await;
+        assert_eq!(
+            shops
+                .get(&shops.ann, "/not-found-goods")
+                .await
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        shops.close();
+    }
+}
+
+#[tokio::test]
+async fn the_same_goods_on_two_lines_are_one_correction() {
+    let shops = Shops::open().await;
+    let sale = id(&shops.ok(&shops.ann, "POST", "/sales", json!({ "paid_cents": 300_000, "lines": [{ "product_id": PEN, "qty": 1 }, { "product_id": PEN, "qty": 2 }] })).await);
+    let l = shops.lines(sale).await;
+    let mut b = less(sale, l[0], 1, "not_found");
+    b["less"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "sale_line_id": l[1], "qty": 2, "seen_returned_qty": 0 }));
+    let wish = shops.wish(b).await;
+    shops.approve(&shops.dan, wish).await;
+    let list = shops.get(&shops.ann, "/not-found-goods").await;
+    assert_eq!(list[0]["qty"], 3);
+    assert_eq!(list[0]["times"], 1, "{list}");
+}
+
+#[tokio::test]
+async fn goods_off_sale_are_not_sold_in_a_larger_number() {
+    let shops = Shops::open().await;
+    let (sale, _, cups) = shops.sale(Some(1), 5, 3, 0).await;
+    let mut b = less(sale, cups, 3, "typed_wrong");
+    b["more"] = json!({ "customer_id": 1, "due_cents": 2_000_000, "lines": [{ "product_id": CUP, "qty": 4 }] });
+    let wish = shops.wish(b.clone()).await;
+    shops
+        .db
+        .run("UPDATE products SET active = false WHERE id = 2");
+    let shown = shops.shown(&shops.dan, wish).await;
+    assert_eq!(
+        (&shown["now"]["problem"], &shown["now"]["product_id"]),
+        (&json!("product_off_sale"), &json!(CUP))
+    );
+    let a = shops.try_approve(&shops.dan, wish).await;
+    assert_eq!(a.body["error"], "product_off_sale");
+    shops
+        .ok(
+            &shops.ann,
+            "POST",
+            &format!("/corrections/{wish}/withdraw"),
+            Value::Null,
+        )
+        .await;
+    let a = shops
+        .ask(&shops.ann, "POST", "/corrections", b.clone())
+        .await;
+    assert_eq!(a.body["error"], "product_off_sale");
+    b["more"] = json!({ "customer_id": 2, "due_cents": 1_500_000, "lines": [{ "product_id": CUP, "qty": 2 }, { "product_id": CUP, "qty": 1 }] });
+    let wish = shops.wish(b).await;
+    shops.approve(&shops.dan, wish).await;
+    shops.close();
+}
+
+#[tokio::test]
+async fn a_discount_needs_the_right_of_whoever_allows_it() {
+    let shops = Shops::open().await;
+    let (sale, _, cups) = shops.sale(Some(1), 5, 3, 0).await;
+    shops.grant("dan", "can_discount", false);
+    for more in [
+        json!({ "customer_id": 1, "due_cents": 400_000, "discount_cents": 100_000, "lines": [{ "product_id": CUP, "qty": 1 }] }),
+        json!({ "customer_id": 1, "due_cents": 400_000, "lines": [{ "product_id": CUP, "qty": 1, "discount_cents": 100_000 }] }),
+        json!({ "customer_id": 1, "lines": [{ "product_id": CUP, "qty": 1, "foc": true }] }),
+        json!({ "customer_id": 1, "due_cents": 1, "lines": [{ "product_id": CUP, "qty": 1, "unit_price_cents": 1 }] }),
+    ] {
+        let mut b = less(sale, cups, 1, "typed_wrong");
+        b["more"] = more;
+        let wish = shops.wish(b).await;
+        let shown = shops.shown(&shops.dan, wish).await;
+        assert_eq!(shown["now"]["problem"], "forbidden", "{shown}");
+        let a = shops.try_approve(&shops.dan, wish).await;
+        assert_eq!(a.status, 403, "{a:?}");
+        shops
+            .ok(
+                &shops.dan,
+                "POST",
+                &format!("/corrections/{wish}/refuse"),
+                json!({ "reason": "x" }),
+            )
+            .await;
+    }
+    shops.close();
+}
+
+#[tokio::test]
+async fn an_answer_is_shown_for_three_days() {
+    let shops = Shops::open().await;
+    shops.db.run("UPDATE shops SET history_days = 1");
+    let (sale, pens, _) = shops.sale(Some(1), 5, 1, 0).await;
+    let wish = shops.wish(less(sale, pens, 1, "changed_mind")).await;
+    shops.approve(&shops.dan, wish).await;
+    for (days, there) in [(2, true), (3, false)] {
+        shops.db.run(&format!(
+            "UPDATE corrections SET answered_on = CURRENT_DATE - {days}"
+        ));
+        for who in [&shops.ann, &shops.dan] {
+            let n = shops
+                .get(who, "/corrections")
+                .await
+                .as_array()
+                .unwrap()
+                .len();
+            assert_eq!(n == 1, there, "{days}");
+        }
+        assert_eq!(
+            shops
+                .get(&shops.owner, "/corrections")
+                .await
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_special_price_does_not_grow() {
+    let shops = Shops::open().await;
+    shops.grant("ann", "can_see_all_vouchers", true);
+    let owner = shops.owner_in(1).await;
+    let sale = id(&shops.ok(&owner, "POST", "/sales", json!({ "customer_id": 1, "paid_cents": 2_000, "lines": [{ "product_id": CUP, "qty": 2, "unit_price_cents": 1_000 }] })).await);
+    let l = shops.lines(sale).await[0];
+    for (off, on, same, listed) in [(1, 2, 1, false), (1, 1, 2, false), (2, 2, 1, true)] {
+        let mut b = less(sale, l, off, "typed_wrong");
+        b["more"] = json!({ "customer_id": same, "paid_cents": on * 1_000, "lines": [{ "product_id": CUP, "qty": on, "unit_price_cents": 1_000 }] });
+        let wish = shops.wish(b).await;
+        let shown = shops.shown(&shops.dan, wish).await;
+        assert_eq!(shown["more"]["lines"][0]["listed"], listed);
+        let a = shops.try_approve(&shops.dan, wish).await;
+        assert_eq!(a.worked(), listed, "{a:?}");
+        if !listed {
+            shops
+                .ok(
+                    &shops.dan,
+                    "POST",
+                    &format!("/corrections/{wish}/refuse"),
+                    json!({ "reason": "x" }),
+                )
+                .await;
+        }
+    }
+    // Split over two lines it is still counted together.
+    let new = shops.one("SELECT MAX(id) FROM sales");
+    let l = shops.lines(new).await[0];
+    let mut b = less(new, l, 1, "typed_wrong");
+    b["more"] = json!({ "customer_id": 1, "paid_cents": 2_000, "lines": [{ "product_id": CUP, "qty": 1, "unit_price_cents": 1_000 }, { "product_id": CUP, "qty": 1, "unit_price_cents": 1_000 }] });
+    let wish = shops.wish(b).await;
+    assert!(!shops.try_approve(&shops.dan, wish).await.worked());
+    shops.close();
+}
+
+/// The new sale is of somebody else than the order.
+#[tokio::test]
+async fn another_customer_does_not_get_into_an_order() {
+    let shops = Shops::open().await;
+    let body = json!({ "customer_id": 1, "lines": [{ "product_id": PEN, "qty": 5 }] });
+    let (order, sale, line) = shops.order(body, Some(1), 5).await;
+    let mut wish = less(sale, line, 5, "typed_wrong");
+    wish["more"] = json!({ "customer_id": 2, "paid_cents": 500_000, "lines": [{ "product_id": PEN, "qty": 5 }] });
+    let wish = shops.wish(wish).await;
+    shops.approve(&shops.dan, wish).await;
+    let shown = shops.get(&shops.ann, &format!("/orders/{order}")).await;
+    assert_eq!(shown["sales"].as_array().unwrap().len(), 1, "{shown}");
+    assert_eq!(shown["lines"][0]["missing_qty"], 5, "{shown}");
+    shops.close();
+}
+
+#[tokio::test]
+async fn goods_nobody_found_are_listed_for_thirty_days() {
+    let shops = Shops::open().await;
+    let (sale, pens, _) = shops.sale(Some(1), 5, 1, 0).await;
+    let wish = shops.wish(less(sale, pens, 1, "not_found")).await;
+    shops.approve(&shops.dan, wish).await;
+    for (days, there) in [(29, 1), (30, 0)] {
+        shops.db.run(&format!(
+            "UPDATE not_found_goods SET business_date = CURRENT_DATE - {days}"
+        ));
+        let list = shops.get(&shops.ann, "/not-found-goods").await;
+        assert_eq!(list.as_array().unwrap().len(), there, "{days} days");
+    }
+}

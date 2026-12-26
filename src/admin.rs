@@ -656,7 +656,14 @@ pub async fn adjust_stock(
         &headers,
         "adjustment",
         body,
-        move |db, session| post_adjustment(db, session, &input),
+        move |db, session| {
+            let saved = post_adjustment(db, session, &input)?;
+            if matches!(input.reason, Reason::Count) {
+                let holder = Holder::of(db, input.product_id)?;
+                corrections::counted(db, input.shop_id, &[holder.id])?;
+            }
+            Ok(saved)
+        },
     )
     .await
 }
@@ -683,9 +690,6 @@ pub fn post_adjustment(db: &Connection, session: &Session, input: &Adjustment) -
     correct(&mut stock, source, holder, line)?;
     stock.save()?;
     stock_checks::overtake(db, Some(source.shop), &[holder.id])?;
-    if matches!(input.reason, Reason::Count) {
-        corrections::counted(db, source.shop, &[holder.id])?;
-    }
     let held = stock.on_hand(source.shop, holder.id);
     Ok(json!({ "on_hand": held.div_euclid(holder.units) }))
 }
