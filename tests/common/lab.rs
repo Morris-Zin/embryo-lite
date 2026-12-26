@@ -89,6 +89,8 @@ pub struct Ids {
     /// It cleared a sale and a part of the next one.
     pub shared_receipt: i64,
     pub old_debt: i64,
+    /// Asked for on the credit sale: fewer pens, and a cup more.
+    pub correction: i64,
     pub purchase: i64,
     pub debt_purchase: i64,
     pub supplier_payment: i64,
@@ -357,6 +359,11 @@ impl World {
                 .await;
             *line = id(&shown["lines"][0]);
         }
+        let wish = json!({ "sale_id": ids.credit_sale, "reason": "not_found",
+            "less": [{ "sale_line_id": ids.credit_line, "qty": 2 }],
+            "more": { "customer_id": 1, "paid_cents": 400, "due_cents": 600,
+                      "lines": [{ "product_id": CUP, "qty": 1 }] } });
+        ids.correction = id(&setup.ok(b, "POST", "/corrections", wish).await);
         let arrived = json!({ "step": "arrived" });
         let path = format!("/sales/{}/steps", ids.credit_sale);
         ids.step = id(&setup.ok(b, "POST", &path, arrived).await);
@@ -627,6 +634,31 @@ impl World {
                 "/returns".into(),
                 json!({ "sale_id": ids.credit_sale, "only_this_sale": true,
                         "lines": [{ "sale_line_id": ids.credit_line, "qty": 4 }] }),
+            ),
+            post(
+                "ask for a correction",
+                b,
+                "/corrections".into(),
+                json!({ "sale_id": ids.paid_sale, "reason": "typed_wrong",
+                        "less": [{ "sale_line_id": ids.paid_line, "qty": 1 }] }),
+            ),
+            post(
+                "allow a correction",
+                CLERK,
+                format!("/corrections/{}/approve", ids.correction),
+                json!({ "seen_refund_cents": 0 }),
+            ),
+            post(
+                "refuse a correction",
+                b,
+                format!("/corrections/{}/refuse", ids.correction),
+                reason.clone(),
+            ),
+            post(
+                "do without a correction",
+                b,
+                format!("/corrections/{}/withdraw", ids.correction),
+                Value::Null,
             ),
             post(
                 "take back some",

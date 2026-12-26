@@ -11,6 +11,7 @@ mod catalog;
 mod clock;
 mod connect;
 mod copies;
+mod corrections;
 mod costs;
 mod db;
 mod debts;
@@ -172,7 +173,7 @@ impl App {
 
 /// What an app can rely on. Goes up by one with every change of a request or an answer that a newer
 /// app needs. An app only updates itself once the server in use offers what it needs.
-pub const API: u32 = 10;
+pub const API: u32 = 12;
 /// Apps that were written for less than this are refused. While shops use the app, they must go on
 /// working, so raise this only when none of them runs such an app any more.
 pub const OLDEST: u32 = 3;
@@ -243,6 +244,7 @@ fn work() -> Router<App> {
         .merge(selling())
         .merge(buying())
         .merge(set_aside())
+        .merge(mending())
         .merge(money_out_and_reports())
         .merge(drawer())
         .merge(everyday_work())
@@ -392,6 +394,20 @@ fn selling() -> Router<App> {
         .route("/broken", get(broken::waiting))
         .route("/broken/checked", get(broken::checked))
         .route("/broken/{id}/check", post(broken::check))
+}
+
+/// Staff ask for a change of a sale, and somebody trusted answers.
+fn mending() -> Router<App> {
+    Router::new()
+        .route(
+            "/corrections",
+            get(corrections::list).post(corrections::ask),
+        )
+        .route("/corrections/{id}", get(corrections::show))
+        .route("/corrections/{id}/approve", post(corrections::approve))
+        .route("/corrections/{id}/refuse", post(corrections::refuse))
+        .route("/corrections/{id}/withdraw", post(corrections::withdraw))
+        .route("/not-found-goods", get(corrections::not_found))
 }
 
 fn set_aside() -> Router<App> {

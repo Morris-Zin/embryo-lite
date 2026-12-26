@@ -7,7 +7,7 @@
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::App;
@@ -50,7 +50,7 @@ fn usable(placeholder: &str, allowed: &str) -> String {
 }
 
 /// One part of what a customer pays.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Part {
     /// Left out: cash.

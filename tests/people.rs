@@ -581,3 +581,47 @@ async fn changed_twice(
         "{path} without a version: {answer}"
     );
 }
+
+#[tokio::test]
+async fn one_wish_is_not_answered_by_two_people() {
+    let world = world().await;
+    let ids = &world.ids;
+    let mut shops = Shops::of(&world);
+    let sale = shops.look(&format!("/sales/{}", ids.paid_sale)).await;
+    let line = |seen: &Value| json!({ "sale_line_id": ids.paid_line, "qty": 1, "seen_returned_qty": seen });
+    let first = line(&sale["lines"][0]["returned_qty"]);
+    let back = |line: &Value| json!({ "sale_id": ids.paid_sale, "lines": [line] });
+    let wish = |line: &Value| json!({ "sale_id": ids.paid_sale, "reason": "changed_mind", "less": [line] });
+    // Goods came back while somebody wrote down what to change.
+    shops.ok(HERE, "POST", "/returns", &back(&first)).await;
+    let now = shops
+        .refused(
+            HERE,
+            ("POST", "/corrections", &wish(&first)),
+            "returned_changed",
+        )
+        .await;
+    let second = line(&now["seen_returned_qty"]);
+    let asked = shops.ok(HERE, "POST", "/corrections", &wish(&second)).await;
+    let path = format!("/corrections/{}", id(&asked));
+    let approve = format!("{path}/approve");
+    let refund = shops.look(&path).await["now"]["refund_cents"].clone();
+
+    let body = json!({ "seen_refund_cents": refund.as_i64().unwrap() + 1 });
+    let told = shops
+        .refused(HERE, ("POST", &approve, &body), "refund_changed")
+        .await;
+    assert_eq!(told["seen_refund_cents"], refund);
+
+    let body = json!({ "seen_refund_cents": refund });
+    shops.ok(HERE, "POST", &approve, &body).await;
+    let no = json!({ "reason": "Too late" });
+    let refuse = format!("{path}/refuse");
+    for (path, body) in [(&approve, &body), (&refuse, &no)] {
+        let told = shops
+            .refused(THERE, ("POST", path, body), "already_answered")
+            .await;
+        assert_eq!(told["status"], "approved");
+    }
+    shops.close();
+}

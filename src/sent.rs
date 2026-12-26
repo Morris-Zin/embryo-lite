@@ -36,8 +36,14 @@ const LINES: &str = "WITH wanted AS (
         FROM wanted GROUP BY 1, 2
     ), sold AS (
         SELECT o.order_id, COALESCE(c.holder, l.stock_product_id, l.product_id) AS holder,
-               SUM(l.qty * COALESCE(c.units, l.units)) AS pieces
+               SUM((l.qty - u.qty) * COALESCE(c.units, l.units)) AS pieces
         FROM order_sales o JOIN sale_lines l ON l.sale_id = o.sale_id
+        -- A correction said that these never left the shop.
+        CROSS JOIN LATERAL (
+            SELECT COALESCE(SUM(b.qty), 0) AS qty
+            FROM correction_lines b JOIN corrections k ON k.id = b.correction_id
+            WHERE b.sale_line_id = l.id AND k.status = 'approved'
+              AND k.reason IN ('not_found', 'typed_wrong')) u
         LEFT JOIN codes c ON c.order_id = o.order_id AND c.product_id = l.product_id
         WHERE o.order_id = ANY($1) GROUP BY 1, 2
     ), filled AS (

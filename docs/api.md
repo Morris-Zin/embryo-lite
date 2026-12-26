@@ -47,6 +47,7 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `product_off_sale` | | `product_id` |
 | `credit_needs_customer` | Money is due but no customer is named | |
 | `paid_more_than_due` | Also for payments to suppliers | `due_cents`, unless it is someone else's sale |
+| `already_asked` | Another correction of this sale waits for an answer | |
 | `returned_more_than_sold` | | `sale_line_id`, `returnable`, unless it is someone else's sale |
 | `cost_unknown` | A return without its sale, or a corrected product, of goods that never had a cost | `product_id` |
 | `possible_duplicate` | The phone number is on file | The matching records |
@@ -64,12 +65,13 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `code_linked_since` | A voided return to a supplier, or the purchase it names, is of a code that was linked since | `product_id` |
 | `goods_already_used` | A voided purchase's goods are gone, or their code was linked since | `product_id`, `on_hand`, `needed` |
 | `already_voided` | | |
+| `already_answered` | Somebody approved, refused or withdrew the correction meanwhile | `status` |
 | `waiting_for_owner` | Staff counted the drawer wrong too often | |
 | `already_closed` | The day's cash is right or accepted | |
 | `day_changed` | The owner accepts a count that is no longer the newest, or the cash changed meanwhile | |
 | `too_late` | The voucher is too old for this person to replace or void, or a return with `only_this_sale` is of a sale from another day | |
 | `more_than_waiting` | Deciding about more broken goods than are left | `left_qty` |
-| `reason_required` | A void or a replacement without a reason | |
+| `reason_required` | A void or a replacement without a reason, a correction for another reason without a note, or refusing one without saying why | |
 | `offline_sales_off` | The shop does not sell while the server cannot be reached | |
 | `offline_number_used` | Another sale has this number on its slip | |
 | `parked_gone` | The parked voucher was already saved or deleted | |
@@ -134,6 +136,8 @@ Two people can work on the same thing without knowing of each other. So whoever 
 | `POST /sales/{id}/receipts`, `POST /purchases/{id}/payments` | `seen_due_cents` | `due_cents` | `due_changed`, with `seen_due_cents` |
 | `POST /sales` with an `order_id` | `seen_sales`, 0 if left out | The number of the order's `sales` | `already_sold`, with `seen_sales` |
 | `POST /returns`, which may leave it out | `seen_refund_cents` | The value of the goods minus `due_cents` in `GET /customers/{id}/due`, not below 0. With `only_this_sale`, minus the sale's own `due_cents` | `refund_changed`, with `seen_refund_cents` |
+| `POST /corrections`, on every line of `less` | `seen_returned_qty` | The line's `returned_qty` | `returned_changed`, with `sale_line_id` and `seen_returned_qty` |
+| `POST /corrections/{id}/approve` | `seen_refund_cents` | `now.refund_cents` of the correction | `refund_changed`, with `seen_refund_cents`, or `returned_changed` when goods came back since somebody asked |
 | `POST /old-debts/{id}/correct` | `seen_due_cents` | its `due_cents` | `due_changed`, with `seen_due_cents` |
 | `POST /customers/{id}/receipts` | `seen_due_cents` | the sum of `due_cents` in `GET /customers/{id}/unpaid` | `due_changed`, with `seen_due_cents` |
 | `POST /purchase-returns/{id}/receive` | `seen_open_cents` | `open_cents` | `due_changed`, with `seen_open_cents` |
@@ -182,7 +186,7 @@ An arrival and its purchase must be of the same supplier, and an order and its s
 - A sale with money due needs a customer.
 - Stock comes from the shop the person signed in to. See [Selling below zero](#selling-below-zero).
 - `remark` is free text of up to 500 characters, shown on the sale and in the list.
-- A sale cannot be voided. Correct it with a return. One with `old_debt` is a [debt from before](#debts-from-before).
+- A sale cannot be voided. Correct it with a return, or [ask for a correction](#corrections-of-a-sale). One with `old_debt` is a [debt from before](#debts-from-before).
 - In `GET /sales/{id}`, `due_cents` is what is owed now: `total_cents` minus `paid_cents` minus `credited_cents`, which is what the customer's returns took off this sale. `returned_cents` is the value of its own goods that came back. Each line has an `id`, which returns need, a `returned_qty`, and the product's `group` and `subgroup`. `payments` lists the money taken for it, with `date`, `method_id`, `method` and `amount_cents`. People with `can_collect_debts` also get `receipt_cents`, the whole payment, which may have cleared other sales too, and `credits`, the returns that took something off this one, with `return_id`, `number`, `date` and `amount_cents`. Money that was given back is only on the return.
 - A line's `price_level` is `null` when the price was typed and is not the price of the chosen number, and for sales made before this was recorded.
 - Sales have `sold_by`, the username, or `null` when a return finds someone else's sale, and `customer_phone`, in the list too. Purchases have `supplier_phone`, and `group` and `subgroup` on each line.
@@ -255,6 +259,39 @@ A pass records the sales of one person on one day in one shop. It opens nothing 
 | `DELETE /parked/{id}` | |
 
 A parked voucher holds no stock and has no number. Send its id as `parked_id` when the real sale or purchase is posted. Both happen together, so two tills cannot save it twice. If the sale is refused, it stays parked.
+
+## Corrections of a sale
+
+Whoever made a sale can say what it should have been and why, and somebody with `can_fix_recent_vouchers` allows it with one click. Nothing changes before that.
+
+| Route | Notes |
+|---|---|
+| `POST /corrections` **key** | Needs `can_sell`, and the sale must be one that the caller can see. `sale_id`, `reason`, `note`, `less`, `refund_method_id` and `more`. Returns `id`. A sale has one open correction at a time (`already_asked`) |
+| `GET /corrections?open=true&shop_id=&sale_id=&before_id=` | Up to 100, newest first. Who can answer sees those of every shop where they work, wherever they signed in. Others see their own |
+| `GET /corrections/{id}` | One, with the sale before and after |
+| `POST /corrections/{id}/approve` **key** | Needs `can_fix_recent_vouchers`. `seen_refund_cents`. Makes the change |
+| `POST /corrections/{id}/refuse` **key** | Needs `can_fix_recent_vouchers`. `reason` |
+| `POST /corrections/{id}/withdraw` **key** | Only for the person who asked. No body |
+| `GET /not-found-goods?shop_id=` | Needs `can_check_stock`. See below |
+
+```json
+{ "sale_id": 90, "reason": "not_found", "note": "Looked on both floors",
+  "less": [{ "sale_line_id": 301, "qty": 2, "seen_returned_qty": 0 }],
+  "more": { "customer_id": 12, "paid_cents": 0, "due_cents": 40000,
+            "lines": [{ "product_id": 8, "qty": 1 }] } }
+```
+
+- `reason` is `changed_mind`, `not_found`, `typed_wrong` or `other`, which needs a `note`.
+- `less` is what comes off the lines of the sale. `more` is what is sold instead or on top: a sale as `POST /sales` takes it, without `parked_id`, `order_id` and `photos`. At least one of the two is needed (`nothing_to_change`). For another price, take the goods off and add them with the new one. For another customer, take everything off and add it for the right one.
+- The sale itself stays as it was printed. Approving posts a return for `less` and a new sale for `more`, both or none, with today's date and in the name of the person who asked. So the drawer and the day of the sale stay as they were, and today's change.
+- What comes back is taken off this sale's own debt, on any day. What was paid already goes back in money, as `refund_cents`. The customer's other debts stay as they are.
+- Staff can approve corrections of sales from today and the three days before. Older ones are for the owner (`too_late`). Whoever may approve can also approve what they asked for themselves. The history names both people.
+- A price that the list had when they asked stays good until it is answered, and so do the prices of the sale for the same goods. Another price can be asked for, but only somebody with `can_type_prices` can approve it, and a discount or free goods need `can_discount`.
+- A correction has `sale_number`, `sale_date`, `shop`, `customer`, `asked_by`, `asked_at`, `mine`, `reason`, `note`, `status` (`open`, `approved`, `refused` or `withdrawn`), `answered_by`, `answered_at` and `answer`. Once approved it has the `return_number` and `new_sale_number` with their ids, `returned_cents`, `refund_cents` to hand back, `sold_cents`, and `paid_cents` to take from the customer.
+- `GET /corrections/{id}` adds `lines`, every line of the sale with its `qty` when they asked and its `new_qty`, and `more` with its lines, prices and amounts. While it is open, people who can answer also get `now`: the `refund_cents` that would go back, and the `problem` if it cannot be approved by them: `too_late`, `returned_changed`, or `forbidden` with the missing `right`. The stock is only looked at when it is approved.
+- If the sale belongs to an order, the new sale joins it when it is for the same customer. Goods that were not found or typed wrong then count as not sent, so they are on the customer's [list of what is missing](#what-was-not-sent).
+
+Goods that were not found go back into the stock of the computer, where they were not. `GET /not-found-goods` lists them for 30 days, until somebody counts them or corrects their stock: `shop_id`, `shop`, `product_id`, `code`, `name`, `unit`, `qty`, `times` and `last_at`.
 
 ## Returns
 
@@ -643,7 +680,7 @@ A line has
 
 | `unusual` | |
 |---|---|
-| `undone` | A voucher was voided, or a purchase replaced by a corrected one |
+| `undone` | A voucher was voided, a purchase replaced by a corrected one, or a correction of a sale approved |
 | `big_discount` | The customer pays at least 10% less than the goods cost at the price number of the sale. Discounts on a line or the voucher, free goods and a lower typed price all count |
 | `stock_reduced` | Stock was made smaller by hand, or goods lost in a transfer were written off |
 | `price_changed` | The price list changed |
@@ -859,7 +896,7 @@ Both need `can_handle_orders`. `POST /deliveries/{id}/deliver` marks the sales o
 
 An order can become several sales, for example when some goods come days later. Send each with the `order_id`, and from the second on with `seen_sales`, the number of `sales` that the order had on the screen. If it has more by now, the answer is `already_sold`, so that two people do not send the same goods.
 
-A line of an order has its `qty`, `sent_qty` and `missing_qty`, and the same in pieces: `units` in one, `sent_pieces` and `missing_pieces`. A dozen can be sent in single pieces and the other way round. `sent_qty` and `missing_qty` are `null` when a part of a pack was sent. Free goods count as sent, and goods that came back later still do.
+A line of an order has its `qty`, `sent_qty` and `missing_qty`, and the same in pieces: `units` in one, `sent_pieces` and `missing_pieces`. A dozen can be sent in single pieces and the other way round. `sent_qty` and `missing_qty` are `null` when a part of a pack was sent. Free goods count as sent, and goods that came back later still do, except by a [correction](#corrections-of-a-sale) because they were not found or typed wrong.
 
 `GET /customers/{id}/missed` lists what is missing, to put it into the customer's next order: `order_id`, `date`, `product_id`, `code`, `name`, `unit`, `ordered_qty`, `sent_qty` and `missing_qty`. If only a part of a pack is missing, it names the code of the single pieces. It covers orders of the last 180 days that were sold in part. Something leaves the list when the customer orders or buys it again in this shop, or with `settled`. Everyone with `can_handle_orders` sees this list and can send or settle what is on it, although the order itself may be too old for them to open. That is on purpose: the rest is often sent much later.
 
