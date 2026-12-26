@@ -211,11 +211,36 @@ pub async fn show(
                 .map_err(|_| ApiError::not_found())?;
             still_shown(db, &session, shop, book["closed_on"].as_str())?;
             if session.may(Right::HandleOrders) {
-                book["asked"] = json!(asked(db, id)?);
+                let asked = asked(db, id)?;
+                book["free_qty"] = json!(free(db, id, shop, &asked)?);
+                book["asked"] = json!(asked);
             }
             Ok(Json(book))
         })
         .await
+}
+
+/// How many of the shop's books no order of this list needs any more, in the unit of the book's
+/// code. The orders can be from when the book had another code.
+fn free(db: &Connection, book: i64, shop: i64, asked: &[Value]) -> ApiResult<Option<i64>> {
+    let code: Option<(i64, i64, i64)> = db.query_opt(
+        "SELECT COALESCE(p.base_product_id, p.id), p.base_units, COALESCE(s.qty, 0)
+         FROM new_books b JOIN products p ON p.id = b.product_id
+         LEFT JOIN stock s ON s.shop_id = $2
+             AND s.product_id = COALESCE(p.base_product_id, p.id)
+         WHERE b.id = $1",
+        [book, shop],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let Some((holder, units, here)) = code else {
+        return Ok(None);
+    };
+    let orders: Vec<i64> = (asked.iter())
+        .filter(|row| row["order_status"] != "cancelled")
+        .filter_map(|row| row["order_id"].as_i64())
+        .collect();
+    let left = here - sent::still_to_take(db, &orders, holder)?;
+    Ok(Some(left.max(0) / units))
 }
 
 fn asked(db: &Connection, book: i64) -> ApiResult<Vec<Value>> {

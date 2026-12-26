@@ -82,6 +82,21 @@ pub fn totals(db: &Connection, orders: &[i64]) -> ApiResult<HashMap<i64, Value>>
     Ok(rows.into_iter().collect())
 }
 
+/// What these orders still take out of the stock of `holder`, in the units it is held in. A pack
+/// counts with the pieces it holds today, because the stock goes down by those.
+pub fn still_to_take(db: &Connection, orders: &[i64], holder: i64) -> ApiResult<i64> {
+    Ok(db.query_one(
+        &format!(
+            "{LINES} SELECT COALESCE(SUM(((f.pieces - f.sent) * p.base_units + f.units - 1)
+                                         / f.units), 0)::BIGINT
+             FROM filled f JOIN products p ON p.id = f.product_id
+             WHERE COALESCE(p.base_product_id, p.id) = $2"
+        ),
+        params![orders, holder],
+        |row| row.get(0),
+    )?)
+}
+
 /// Joins an order and a sale. The order must be locked.
 pub fn join(db: &Connection, order: i64, sale: i64) -> ApiResult<()> {
     db.execute(
