@@ -116,6 +116,12 @@ pub struct Ids {
     pub found: i64,
     pub order: i64,
     pub packed: i64,
+    /// Customer 1 wants two of it, and customer 2 was not asked yet.
+    pub new_book: i64,
+    /// Nobody was asked about it yet.
+    pub other_book: i64,
+    /// Customer 1 is in it.
+    pub group: i64,
     /// Someone is gathering it.
     pub begun: i64,
     /// It is on its way with a packed order.
@@ -499,6 +505,7 @@ impl World {
         setup.ok(b, "POST", &path, begin).await;
         let bring = json!({ "order_ids": [on_the_way], "person_id": 1 });
         ids.delivery = id(&setup.ok(b, "POST", "/deliveries", bring).await);
+        Self::new_books(setup, b, ids).await;
         let mut counted = json!({ "lines": [{ "product_id": PEN, "qty": 1 }] });
         seen::look_at_shelf(setup.db, 2, &mut counted);
         setup.ok(b, "POST", "/stock-checks", counted).await;
@@ -506,6 +513,22 @@ impl World {
             .ok(b, "GET", "/stock-checks?open=true", Value::Null)
             .await;
         ids.counted_line = id(&open[0]["lines"][0]);
+    }
+
+    async fn new_books(setup: &Setup<'_>, b: &str, ids: &mut Ids) {
+        let group = json!({ "name": "Schools" });
+        ids.group = id(&setup.ok(b, "POST", "/customer-groups", group).await);
+        let path = format!("/customer-groups/{}/members", ids.group);
+        setup.ok(b, "POST", &path, json!({ "add": [1] })).await;
+        let book = json!({ "name": "Grade 5", "product_id": PEN });
+        ids.new_book = id(&setup.ok(b, "POST", "/new-books", book).await);
+        let other = json!({ "name": "Grade 8" });
+        ids.other_book = id(&setup.ok(b, "POST", "/new-books", other).await);
+        let path = format!("/new-books/{}/customers", ids.new_book);
+        let both = json!({ "customer_ids": [1, 2] });
+        setup.ok(b, "POST", &path, both).await;
+        let two = json!({ "answer": "order", "qty": 2, "note": "", "seen_answers": 0 });
+        setup.ok(b, "POST", &format!("{path}/1/answer"), two).await;
     }
 
     /// One of every kind of change, chosen so that they want the same goods, debts and days.
@@ -1128,6 +1151,79 @@ impl World {
                 format!("/orders/{}/settled", ids.begun),
                 json!({ "settled": true }),
             ),
+            post(
+                "enter a new book",
+                a,
+                "/new-books".into(),
+                json!({ "shop_id": 2, "name": "Grade 6", "price_cents": 500, "photos": [WAITING_PHOTO] }),
+            ),
+            put(
+                "change a new book",
+                format!("/new-books/{}", ids.new_book),
+                json!({ "name": "Grade 5", "about": "Maths", "message": "Dear {name}", "price_cents": 700,
+                        "expected_on": "2030-01-01", "product_id": CUP,
+                        "version": self.version("new_books", ids.new_book) }),
+            ),
+            post(
+                "ask a group about a new book",
+                b,
+                format!("/new-books/{}/customers", ids.other_book),
+                json!({ "group_ids": [ids.group] }),
+            ),
+            post(
+                "ask somebody less about a new book",
+                b,
+                format!("/new-books/{}/customers/remove", ids.new_book),
+                json!({ "customer_ids": [2] }),
+            ),
+            post(
+                "tell of a new book",
+                b,
+                format!("/new-books/{}/told", ids.new_book),
+                json!({ "customer_ids": [1], "told": true }),
+            ),
+            post(
+                "want a new book",
+                b,
+                format!("/new-books/{}/customers/2/answer", ids.new_book),
+                json!({ "answer": "order", "qty": 3, "note": "blue", "seen_answers": 0 }),
+            ),
+            post(
+                "want more of a new book",
+                b,
+                format!("/new-books/{}/customers/1/answer", ids.new_book),
+                json!({ "answer": "order", "qty": 5, "note": "", "seen_answers": 1 }),
+            ),
+            post(
+                "make orders of a new book",
+                b,
+                format!("/new-books/{}/orders", ids.new_book),
+                json!({ "product_id": 1, "customers": [{ "customer_id": 1, "qty": 2 }] }),
+            ),
+            post(
+                "end a new book",
+                b,
+                format!("/new-books/{}/close", ids.new_book),
+                json!({ "closed": true, "seen_waiting": 1 }),
+            ),
+            post(
+                "add a customer group",
+                b,
+                "/customer-groups".into(),
+                json!({ "name": "Novels" }),
+            ),
+            put(
+                "change a customer group",
+                format!("/customer-groups/{}", ids.group),
+                json!({ "name": "Novels", "active": true,
+                        "version": self.version("customer_groups", ids.group) }),
+            ),
+            post(
+                "change who is in a customer group",
+                b,
+                format!("/customer-groups/{}/members", ids.group),
+                json!({ "add": [2], "remove": [1] }),
+            ),
             put(
                 "change owed goods",
                 format!("/owed-goods/{}", ids.owed),
@@ -1348,6 +1444,7 @@ const TIMES: &[&str] = &[
     "asked_at",
     "delivered_at",
     "marked_at",
+    "told_at",
     "taken_back_at",
     "undone_at",
     "recorded_at",
