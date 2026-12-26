@@ -317,6 +317,26 @@ impl Party {
             lock::parties(db)?;
             self.check_new(db, kind, 0)?;
         }
+        self.save(db, kind)
+    }
+
+    /// Lets others have this phone number too, if they have another name.
+    pub fn insert_named(&self, db: &Connection, kind: Kind) -> ApiResult<i64> {
+        lock::parties(db)?;
+        let known = db.exists(
+            &format!(
+                "SELECT 1 FROM {} WHERE phone = $1 AND search_text = $2",
+                kind.table()
+            ),
+            [&self.phone, &text::search_text([&*self.name])],
+        )?;
+        if known {
+            return Err(ApiError::conflict("already_exists"));
+        }
+        self.save(db, kind)
+    }
+
+    fn save(&self, db: &Connection, kind: Kind) -> ApiResult<i64> {
         Ok(db.insert(
             &format!(
                 "INSERT INTO {} (name, phone, address, search_text)
@@ -460,7 +480,17 @@ pub async fn update(
         session.require(kind.right())?;
         if !input.allow_duplicate {
             lock::parties(db)?;
-            party.check_new(db, kind, id)?;
+            // People who share a phone stay as they are when something else about one changes.
+            let kept = db.exists(
+                &format!(
+                    "SELECT 1 FROM {} WHERE id = $1 AND phone = $2 AND search_text = $3",
+                    kind.table()
+                ),
+                params![id, party.phone, text::search_text([&*party.name])],
+            )?;
+            if !kept {
+                party.check_new(db, kind, id)?;
+            }
         }
         let replaced = Replaced::lock(db, kind.table(), id, seen)?;
         db.execute(

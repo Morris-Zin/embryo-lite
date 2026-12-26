@@ -2807,6 +2807,67 @@ async fn a_big_shop_is_imported_at_once_or_not_at_all() {
 }
 
 #[tokio::test]
+async fn people_who_share_a_phone_are_told_apart_by_name() {
+    let t = Shops::open().await;
+    let state = App::open(&t.db.address).unwrap();
+    let file = t.dir.path().join("rows.csv");
+    let import = async |kind: &str, shop: Option<&str>, text: &str| {
+        std::fs::write(&file, text).unwrap();
+        ops::import(&state, kind, shop, &file).await
+    };
+    for kind in ["customers", "suppliers"] {
+        // The same person twice stops the whole file.
+        let twice = "name,phone\nAye Aye,0911111111\nMya,0911111111\nAYE  aye,+95911111111\n";
+        let error = import(kind, None, twice).await.unwrap_err();
+        assert!(error.contains("already_exists"), "{error}");
+        assert_eq!(t.number(&format!("SELECT COUNT(*) FROM {kind}")), 0);
+
+        let family = "name,phone\nAye Aye,0911111111\nMya,0911111111\n";
+        assert_eq!(import(kind, None, family).await, Ok(2));
+        let error = import(kind, None, family).await.unwrap_err();
+        assert!(error.contains("already_exists"), "{error}");
+        let path = format!("/parties/{kind}?q=0911111111");
+        let found = t.ok("GET", &path, &t.owner, Value::Null).await;
+        let names: Vec<_> = found
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|it| &it["name"])
+            .collect();
+        assert_eq!(names, ["Aye Aye", "Mya"]);
+
+        // A new address is no reason to ask again. A new name is.
+        let path = format!("/parties/{kind}/{}", found[1]["id"]);
+        let mut edit = json!({ "name": "Mya", "phone": "0911111111", "address": "Market",
+                               "version": found[1]["version"] });
+        t.ok("PUT", &path, &t.owner, edit.clone()).await;
+        edit["version"] = json!(found[1]["version"].as_i64().unwrap() + 1);
+        edit["name"] = json!("Aye Aye");
+        t.refused("PUT", &path, &t.owner, edit, "possible_duplicate")
+            .await;
+    }
+
+    // Each one's debts go to the right person.
+    let debts = "phone,name,number,date,due\n0911111111,Mya,7,2025-02-01,500\n\
+                 0911111111,Aye Aye,8,2025-02-01,900\n";
+    assert_eq!(import("debts", Some("A"), debts).await, Ok(2));
+    let debts = t.ok("GET", "/reports/debts", &t.owner, Value::Null).await;
+    let mut owed: Vec<_> = debts
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|it| {
+            (
+                it["customer"].as_str().unwrap(),
+                it["due_cents"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    owed.sort();
+    assert_eq!(owed, [("Aye Aye", 90_000), ("Mya", 50_000)]);
+}
+
+#[tokio::test]
 async fn old_debts_can_be_imported() {
     let t = Shops::open().await;
     let state = App::open(&t.db.address).unwrap();

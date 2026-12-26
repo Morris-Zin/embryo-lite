@@ -64,7 +64,7 @@ struct StockRow {
 #[serde(deny_unknown_fields)]
 struct DebtRow {
     phone: String,
-    /// Must fit too. The list of customers may have left out one of two who share a phone.
+    /// Must fit too, because two customers can share a phone.
     name: String,
     number: String,
     date: String,
@@ -329,8 +329,9 @@ fn add_product(
 fn add_party(db: &Connection, kind: Kind, row: &PartyRow) -> Result<(), String> {
     let address = row.address.as_deref().unwrap_or_default();
     unspoiled([&*row.name, &row.phone, address])?;
+    // Two people can share a phone, such as a family. The same name and phone is one person twice.
     Party::check(&row.name, &row.phone, address)
-        .and_then(|party| party.insert(db, kind, false))
+        .and_then(|party| party.insert_named(db, kind))
         .map(drop)
         .map_err(|error| format!("{} {}: {}", row.name, row.phone, error.code))
 }
