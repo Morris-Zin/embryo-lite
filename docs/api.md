@@ -92,6 +92,12 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `nothing_to_change` | Every chosen price is already so | |
 | `already_entered` | The arrival belongs to another purchase | `purchase_id` |
 | `already_sold` | The order became another sale meanwhile | `sale_id`, the newest one, and `seen_sales` |
+| `answer_changed` | Somebody else wrote down another answer about a new book | `seen_answers` |
+| `already_an_order` | The answer became an order. Cancel that one and answer again | `order_id` |
+| `wishes_changed` | Answers changed, or became orders, before orders were made of them | `customers`, with what each one wants now |
+| `book_without_code` | Orders need the `product_id` of the new book | |
+| `code_changed` | The new book has another code by now, and its unit can be another one. Show it and ask again | `product_id` |
+| `waiting_changed` | More or fewer customers wait for a new book that is to be closed | `seen_waiting` |
 | `sale_of_another_order` | A sale is only for one order | `order_id` |
 | `already_matched` | A payment or a line of the bank is in another match already. Undo that one first | |
 | `shop_code_in_use` | Vouchers of the shop carry its code, so it cannot change any more | |
@@ -128,13 +134,17 @@ Two people can work on the same thing without knowing of each other. So whoever 
 
 | Request | Field | Where it comes from | Refused with |
 |---|---|---|---|
-| `PUT` of a product, customer, supplier, shop, staff account, person, payment method, bank account, order, parked voucher or owed goods | `version` | The record's `version`. It changes with every change | `changed_since`. If the record already is as it was sent, that counts as saved |
+| `PUT` of a product, customer, supplier, shop, staff account, person, payment method, bank account, order, customer group, new book, parked voucher or owed goods | `version` | The record's `version`. It changes with every change | `changed_since`. If the record already is as it was sent, that counts as saved |
 | `POST /stock-checks`, on every line | `last_move` | `GET /products?counting=true` with `q` or `ids`. Ask when the product is first scanned, before it is counted | `moved_since`, with the `product_ids` to count again |
 | `POST /stock-adjustments` | `seen_qty` | `base_qty` of that shop where there is one, otherwise `qty` | `stock_changed`, with `seen_qty` |
 | `POST /stock-adjustments` with `lines`, on every line | `seen_qty` | The same | `stock_changed`, with `lines`: the `product_id` and `seen_qty` of each one that changed |
 | `POST /sale-steps/{id}/take-back` | The mark's `id`, in the path | The sale's `steps` | Nothing. A mark that a colleague took back stays taken back, and a newer one stays |
 | `POST /sales/{id}/receipts`, `POST /purchases/{id}/payments` | `seen_due_cents` | `due_cents` | `due_changed`, with `seen_due_cents` |
 | `POST /sales` with an `order_id` | `seen_sales`, 0 if left out | The number of the order's `sales` | `already_sold`, with `seen_sales` |
+| `POST /new-books/{id}/customers/{customer_id}/answer` | `seen_answers` | The customer's `answers`, or 0 | `answer_changed`, with `seen_answers` |
+| `POST /new-books/{id}/orders`, on every customer | `qty` | The customer's `qty` | `wishes_changed`, with `customers` |
+| `POST /new-books/{id}/orders` | `product_id` | The book's `product_id` | `code_changed`, with `product_id` |
+| `POST /new-books/{id}/close` | `seen_waiting` | The book's `waiting` | `waiting_changed`, with `seen_waiting` |
 | `POST /returns`, which may leave it out | `seen_refund_cents` | The value of the goods minus `due_cents` in `GET /customers/{id}/due`, not below 0. With `only_this_sale`, minus the sale's own `due_cents` | `refund_changed`, with `seen_refund_cents` |
 | `POST /corrections`, on every line of `less` | `seen_returned_qty` | The line's `returned_qty` | `returned_changed`, with `sale_line_id` and `seen_returned_qty` |
 | `POST /corrections/{id}/approve` | `seen_refund_cents` | `now.refund_cents` of the correction | `refund_changed`, with `seen_refund_cents`, or `returned_changed` when goods came back since somebody asked |
@@ -359,7 +369,7 @@ An app makes a photo smaller before it sends it, for example to 1600 pixels on t
 | `DELETE /photos/{id}?for=expense&of=12` | Takes it off. Staff can do that on the day they added it, the owner always. The owner still sees it in the list of that voucher, with `removed_at` and `removed_by`. Sent again it is back, and says who brought it |
 | `PUT /products/{id}/photos/{photo}/first` | Needs `can_change_prices`. The photo that stands for the product |
 
-These take `photos`, a list of up to 20 numbers, and save it together with everything else: `POST /sales`, `/sales/{id}/receipts`, `/purchases`, `/purchases/{id}/payments`, `/expenses`, `/arrivals`, `/owed-goods`, `/orders` and `/stock-checks`. A purchase that replaces another keeps its photos. One photo can be named on several vouchers by the person who sent it. Until a photo is used, a colleague in the same shop who has its number can name it too. `unknown_photo` means that it is gone or somebody else's.
+These take `photos`, a list of up to 20 numbers, and save it together with everything else: `POST /sales`, `/sales/{id}/receipts`, `/purchases`, `/purchases/{id}/payments`, `/expenses`, `/arrivals`, `/owed-goods`, `/orders`, `/new-books` and `/stock-checks`. A purchase that replaces another keeps its photos. One photo can be named on several vouchers by the person who sent it. Until a photo is used, a colleague in the same shop who has its number can name it too. `unknown_photo` means that it is gone or somebody else's.
 
 Every request needs the usual sign-in, also for the picture itself: a number alone opens nothing. A person sees a photo if they may see one of the things it belongs to.
 
@@ -369,6 +379,7 @@ Every request needs the usual sign-in, also for the picture itself: a number alo
 | `sale`, `receipt`, `return`, `purchase`, `purchase_return`, `supplier_payment`, `expense`, `cash_move` | Whoever sees the voucher |
 | `transfer`, `cash_move` | The receiving shop sees them too |
 | `transfer`, `arrival`, `owed`, `order`, `delivery`, `stock_check` | Whoever has the right for that work, in that shop |
+| `new_book` | Whoever sees the book. Adding needs `can_change_prices` |
 | `attendance` | An event of a day's record, by the `event_id` of the scan. `can_manage_people` sees it. Whoever scanned the badge can add it, until the next day |
 | `late_scan` | The same for a badge that was scanned while the server was away. Once a manager agrees, its photos belong to that day |
 | `person` | A face. `can_record_attendance` or `can_manage_people` sees it in every shop. Adding needs `can_manage_people` |
@@ -458,7 +469,7 @@ Do not sell a result with `"active": false`: it is off sale. Do not pick a resul
 
 ### Many prices at once
 
-The list for people who set prices, and changes of many of them. All of it needs `can_change_prices`. The last four rows also need `can_change_many_prices`.
+The list for people who set prices, and changes of many of them. All of it needs `can_change_prices`. The last six rows also need `can_change_many_prices`, and those about suppliers `can_purchase`.
 
 | Route | Body |
 |---|---|
@@ -466,6 +477,8 @@ The list for people who set prices, and changes of many of them. All of it needs
 | `POST /price-list/typed` | `prices`, up to 500, each with `product_id`, `level`, `seen_cents` and `price_cents`. `null` takes a price away. Each `seen_cents` is what the list showed before any of them. Answers with the `products` as the list shows them |
 | `POST /price-list/preview` | A change as below. Shows what it would do and saves nothing |
 | `POST /price-list/changes` **key** | The same change with `seen` from the preview |
+| `GET /price-list/suppliers` | See [Prices by supplier](#prices-by-supplier) |
+| `POST /price-list/sellers` | `supplier_id`, `products` and `sells`. See the same place |
 | `GET /price-list/copies` | The kept copies, the newest first: `id`, `name`, `username`, `created_at` and `change`. The newest 200 that changes made, and all that people made |
 | `POST /price-list/copies` **key** | `name`. Keeps all prices as they are now |
 
@@ -492,6 +505,27 @@ The preview has `seen`, the first 500 products as `lines` with their `prices` (`
 | `packs_left` | Packing codes with a price of their own that were not chosen, although their piece changes |
 
 `POST /price-list/changes` answers with the counts and `copy_id`: it first keeps a copy of all prices as they were.
+
+### Prices by supplier
+
+A supplier raises their prices by 5%, so everything that comes from them should cost more. `GET /price-list`, the preview and the change take two more fields for that:
+
+- `supplier_id`: only what this supplier sells.
+- `sold_by`: `one` for goods that only one supplier sells, `several` for those that more than one sells, `nobody` for those of which no supplier is known.
+
+Together, `{"supplier_id": 4, "sold_by": "one"}` are the goods that only come from this supplier. In a change they can stand alone. Beside `products`, `all`, `brands`, `groups` or `subgroups` they leave out some of those. With either of them, each product in the list also has `suppliers`, each with `id` and `name`. If somebody buys the same goods from another supplier between the preview and the change, and that alters which products are chosen, the answer is `prices_changed`.
+
+`GET /price-list/suppliers` answers with all `suppliers`, each with `id`, `name` and the number of products that are `one` and `several`, and with `nobody`, the number of products without a supplier. Products that are off sale count too.
+
+All of this needs `can_purchase` beside the two rights for prices, because it shows who sells what.
+
+Who sells a product:
+
+- The purchases of all shops tell it, except undone ones. Codes that are linked always have the same suppliers.
+- For goods that were never bought here, `POST /price-list/sellers` with `"sells": true` says it, or [a file](#csv-files).
+- `"sells": false` takes the products away from the supplier, for example when they no longer have them. It counts until the next purchase from them. The correction of an older purchase that had these goods already is not a new one. Whoever says it last is right, so it asks for nothing that the person saw.
+- What is said counts for all linked codes, also after they are taken apart. A "yes" stays when the purchase that said the same is undone.
+- The answer has `changed`, the number of products for which this was not said yet.
 
 ### A copy in the shop
 
@@ -527,6 +561,7 @@ The preview has `seen`, the first 500 products as `lines` with their `prices` (`
 | Field | Of | Notes |
 |---|---|---|
 | `price_level` | Customers | The price number they usually pay. Changing it needs `can_change_prices` |
+| `viber` | Customers | The number they use Viber with, if it is not their `phone`. Written like a phone, otherwise `phone_required` |
 | `gate`, `gate_address` | Customers | The bus or cargo station that takes their goods |
 | `gate_opens`, `gate_closes` | Customers | Such as `08:00` and `17:30`. One can be known without the other, and it can close after midnight. Otherwise `invalid_time` |
 | `credit_limit_cents` | Both | How much a customer may owe, or how much a supplier lets the shops owe. Only for a warning: no sale or purchase is refused over it. 0 means nothing at all, `null` no limit. Changing it needs `can_change_prices` for a customer and `can_pay_suppliers` for a supplier |
@@ -892,6 +927,37 @@ Someone who starts and never finishes holds the order up. A manager can finish f
 
 Both need `can_handle_orders`. `POST /deliveries/{id}/deliver` marks the sales of the orders that did not come back: `at_gate` if the customer has a `gate`, otherwise `arrived`. `POST /orders/{id}/collected` marks `arrived`. A sale that joins its order later is not marked by itself.
 
+### Pre-orders for new books
+
+A shop tells its customers of a book before it is there, and writes down who wants how many. Nothing is gathered for such a wish yet. Once the book has arrived, wishes become orders like any other, and what was sent with which voucher is seen there. **The server sends no messages.** Staff send them, and say here whom they told.
+
+| Route | Notes |
+|---|---|
+| `GET /customer-groups?shop_id=&customer_id=` | The shop's lists of customers with the same interest: `id`, `name`, `version` and how many `customers`. With `customer_id`, `member` says whether that one is in it. These routes need `can_handle_orders`, and changes also `can_add_customers` |
+| `POST /customer-groups` **key** | `name` |
+| `GET /customer-groups/{id}` | With its `customers`: `id`, `name`, `phone`, `viber` |
+| `PUT /customer-groups/{id}` | `name`, `active`, `version`. One that is not active is in no list any more, and its name is free |
+| `POST /customer-groups/{id}/members` | `add` and `remove`, the numbers of customers. The others stay |
+| `GET /new-books`, `POST /new-books` **key** | `name`, and if known `about`, `message`, `price_cents`, `expected_on`, `product_id`, `photos`. The owner can name the `shop_id` that takes the orders. Seeing needs `can_handle_orders` or `can_change_prices`, entering and changing `can_change_prices`. The list works as for orders, except that the newest is on top |
+| `GET /new-books/{id}` | With `can_handle_orders` also `asked`, every customer on its list |
+| `PUT /new-books/{id}` | `name`, `about`, `message`, `price_cents`, `expected_on`, `product_id`, `version` |
+| `POST /new-books/{id}/customers` | `group_ids` and `customer_ids` to put on the list. Who is on it stays as they are. Someone who joins a group later is not added by itself |
+| `POST /new-books/{id}/customers/remove` | `customer_ids`. Who was told or has answered stays, and is counted in `kept` |
+| `POST /new-books/{id}/told` | `customer_ids`, and `told`: `true` after the message was sent, `false` to take that back |
+| `POST /new-books/{id}/customers/{customer_id}/answer` | `answer` (`order`, `later`, `no` or `null`), `qty` for an `order` and otherwise `null`, `note`, and `seen_answers`. Also for customers who are not on the list and called, with 0 |
+| `POST /new-books/{id}/orders` **key** | The `product_id` on the screen, and `customers`, up to 500 with `customer_id` and the `qty` on the screen. Makes one order for each and gives `orders` with `customer_id` and `order_id`. If too few books came, name only some: the others go on waiting |
+| `POST /new-books/{id}/close` | `closed`: `true` when the book is over, with `seen_waiting`, the `waiting` on the screen. `false` opens it again. A closed one cannot be changed (`not_open`), and is shown as long as the vouchers of that day |
+
+`{name}` in `message` stands for the customer's name. The app puts it in, and sends to `viber`, or to `phone` if that is empty.
+
+A book has these counts: `customers` on its list, `to_tell` who were neither told nor have answered, `later`, `refused`, `wanted` and `wanted_qty` for all pre-orders, and `waiting` and `waiting_qty` for those that are no order yet. `here_qty` is what the shop has of its code now, or `null`. So `here_qty` above 0 with `waiting` above 0 means: the book is here, send it.
+
+A customer in `asked` has `told_at`, `told_by`, `answer`, `qty`, `note`, `answers`, `answered_at`, `answered_by`, and once there is an order its `order_id`, `order_status`, `sales`, and `sent_qty` and `missing_qty` as in the next part. An answer that became an order cannot be changed (`already_an_order`), and neither can the lines of that order. If the order is cancelled, `order_status` is `cancelled`, the wish does not count any more, and a new answer can be given.
+
+A `qty` is counted in the `unit` of the book's code. So another code changes what the numbers mean: 4 of a single book become 4 packs. That also goes for answers from before the book had a code. An app says so before it saves another `product_id` while `waiting` is above 0.
+
+`sales` has only the number and the date of a voucher. In a book that is shown they stay for everybody who may see `asked`, also when the voucher is older than the days that person may open: whether a customer got the book is what the list is for. Opening such a voucher or order still gives 404.
+
 ### What was not sent
 
 An order can become several sales, for example when some goods come days later. Send each with the `order_id`, and from the second on with `seen_sales`, the number of `sales` that the order had on the screen. If it has more by now, the answer is `already_sold`, so that two people do not send the same goods.
@@ -1072,7 +1138,10 @@ The first row must hold these exact column names. Columns can be in any order. A
 | products | `code`, `name`, `sale_unit` | `barcode`, `brand`, `group`, `subgroup`, `purchase_unit`, `units_per_purchase_unit`, `photo_url`, `price1` to `price5`, `pack_of` with `pack_units` |
 | customers, suppliers | `name`, `phone` | `address` |
 | stock | `code`, `qty`, `unit_cost` | |
+| sellers | `code`, `supplier`, which is the supplier's name | `phone`, needed only where two suppliers have the same name |
 | debts | `phone`, `name`, `number`, `date`, `due`. Phone and name must both fit the customer | |
+
+`sellers` says who sells goods that were never bought here, see [Prices by supplier](#prices-by-supplier). A row for each product and supplier. The same file can come twice, but it also gives back what somebody took away from a supplier in between.
 
 `stock` is refused with `already_has_stock` for a product that ever got opening stock in that shop, even if it is sold out. Linking a code that has stock, or was sold below zero, counts too. Such goods can be added by hand with `POST /stock-adjustments`.
 
