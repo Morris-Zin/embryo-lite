@@ -34,6 +34,8 @@ CREATE TABLE shops (
     opening_cash_cents BIGINT NOT NULL DEFAULT 0 CHECK (opening_cash_cents >= 0),
     -- Lets staff go on selling for cash while the server cannot be reached.
     sells_offline BOOLEAN NOT NULL DEFAULT false,
+    -- Lets everybody who takes returns also take goods back without a voucher.
+    returns_without_voucher BOOLEAN NOT NULL DEFAULT false,
     -- What customers read above and below each voucher of this shop.
     slip_name TEXT NOT NULL DEFAULT '',
     slip_address TEXT NOT NULL DEFAULT '',
