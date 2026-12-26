@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""Run as postgres. This policy supports one repository and 16 MiB WAL segments."""
+import datetime
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import uuid
+
+HOME = Path(os.environ.get("EMBRYO_PITR_STATE", "/var/lib/embryo-pitr"))
+STATE = HOME / "continuity.json"
+POLICY = Path(os.environ.get("EMBRYO_PITR_POLICY", "/etc/pgbackrest/embryo-wal-policy"))
+PB = ["pgbackrest", "--stanza=embryo"]
+WAL = re.compile(r"[0-9A-F]{24}")
+
+
+class Gap(Exception):
+    pass
+
+
+def read():
+    try:
+        return json.loads(STATE.read_text())
+    except FileNotFoundError:
+        return {}
+
+
+def save(new, expected=None):
+    # Never hold this lock while waiting for the archiver. A concurrent drop
+    # invalidates even a repair or confirmation already in progress.
+    fd = os.open(HOME, os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if expected is not None and read() != expected:
+            raise RuntimeError("archive state changed, check again")
+        with tempfile.NamedTemporaryFile(dir=HOME, mode="w", delete=False) as out:
+            json.dump(new, out)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(out.name, STATE)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def mark(reason):
+    save({"gap": uuid.uuid4().hex, "reason": reason})
+    raise Gap(reason)
+
+
+def queue_option():
+    # Never inherit a queue limit accidentally from the global configuration.
+    try:
+        policy = POLICY.read_text().strip()
+    except FileNotFoundError:
+        policy = "keep"
+    if policy == "keep":
+        return "--reset-archive-push-queue-max"
+    cap = re.fullmatch(r"discard-above ([1-9][0-9]*)MiB ACCEPT-RECOVERY-GAPS", policy)
+    if not cap or int(cap[1]) < 16 or int(cap[1]) % 16:
+        raise ValueError("invalid WAL policy, retaining WAL and refusing this push")
+    return f"--archive-push-queue-max={cap[1]}MiB"
+
+
+def push(path):
+    # Synchronous archive-push can return success for a deliberately discarded
+    # segment. Persist the warning before allowing PostgreSQL to recycle it.
+    result = subprocess.run(
+        PB + ["--no-archive-async", queue_option(), "--log-level-console=warn", "archive-push", path],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    )
+    sys.stderr.buffer.write(result.stdout)
+    if b"dropped WAL file" in result.stdout:
+        save({"gap": uuid.uuid4().hex, "reason": "dropped " + Path(path).name})
+    return 0 if result.returncode == 0 else 1
+
+
+def back(*args):
+    return subprocess.check_output(PB + list(args), text=True)
+
+
+def repository():
+    info, = json.loads(back("--output=json", "info"))
+    if info["status"]["code"] != 0:
+        raise RuntimeError("archive repository unavailable or invalid")
+    db = info["db"][-1]
+    archive, = [a for a in info["archive"] if a["database"]["id"] == db["id"]]
+    return info, archive
+
+
+def backup(info, label):
+    for item in info["backup"]:
+        if item["label"] == label and item["database"]["id"] == info["db"][-1]["id"]:
+            return item
+    raise RuntimeError("backup not found for this cluster")
+
+
+def number(wal):
+    if not WAL.fullmatch(wal) or int(wal[16:], 16) >= 256:
+        raise ValueError("expected a 16 MiB WAL segment name")
+    return int(wal[8:16], 16) * 256 + int(wal[16:], 16)
+
+
+def scan(archive, first, through):
+    # A repository maximum or a successful verify alone does not prove continuity.
+    last = archive["max"]
+    if not last or first[:8] != through[:8] or first[:8] != last[:8]:
+        raise Gap("unknown archive boundary or changed timeline")
+    start, end = number(first), number(last)
+    if not start <= number(through) <= end:
+        raise Gap("archive does not cover the independently recorded boundary")
+    for log in range(start // 256, end // 256 + 1):
+        prefix = f"{first[:8]}{log:08X}"
+        files = back("repo-ls", f"archive/embryo/{archive['id']}/{prefix}")
+        found = {name[:24] for name in files.splitlines()
+                 if re.fullmatch(r"[A-F0-9]{24}-[a-f0-9]{40}(?:[.][a-z0-9]+)?", name)}
+        for index in range(max(start, log * 256), min(end + 1, (log + 1) * 256)):
+            name = f"{prefix}{index % 256:08X}"
+            if name not in found:
+                raise Gap("missing archived WAL " + name)
+    return last
+
+
+def leader():
+    # The next WAL byte is a conservative floor for the probe. On a segment
+    # boundary pg_walfile_name itself returns the preceding file.
+    result = subprocess.check_output([
+        "psql", "-XAt", "-d", "postgres", "-v", "ON_ERROR_STOP=1", "-c",
+        """SELECT CASE WHEN pg_is_in_recovery() THEN 'standby'
+                   WHEN current_setting('wal_segment_size') <> '16MB' THEN 'unsupported'
+                   WHEN last_failed_time > COALESCE(last_archived_time, '-infinity') THEN 'failed'
+                   ELSE pg_walfile_name(pg_current_wal_insert_lsn() + 1)
+             END, (pg_control_system()).system_identifier FROM pg_stat_archiver""",
+    ], text=True).strip()
+    wal, system = result.split("|")
+    if wal == "standby":
+        sys.exit(75)
+    if wal == "failed":
+        raise RuntimeError("last WAL push failed, waiting for PostgreSQL retry")
+    number(wal)
+    return system, wal
+
+
+def history(info, archive, state):
+    # Recheck retained history once per scheduled backup. Ignore earlier
+    # timelines and any pre-repair interval which was explicitly retired.
+    first = next((b["archive"]["start"] for b in info["backup"]
+                  if b["type"] == "full" and b["database"]["id"] == info["db"][-1]["id"]
+                  and b["archive"]["start"] >= state["floor"]), None)
+    if first is None:
+        mark("no retained full backup")
+    try:
+        scan(archive, first, state["through"])
+    except Gap as exc:
+        mark(str(exc))
+
+
+def main(args):
+    if args[:-1] == PB + ["archive-push"]:
+        return push(args[-1])
+    if len(args) == 3 and args[0] == "audit":
+        local = read()
+        if local.get("gap") and args[1] != local.get("candidate"):
+            raise Gap("only the new repair backup is eligible")
+        info, archive = repository()
+        item = backup(info, args[1])
+        system, through = args[2].split("/")
+        if system != str(info["db"][-1]["system-id"]) or system != local.get("system", system):
+            raise Gap("wrong cluster")
+        if through < max(item["archive"]["stop"], local.get("through", "")):
+            raise Gap("boundary predates the selected backup or local proof")
+        scan(archive, item["archive"]["start"], through)
+        return 0
+    confirm = len(args) == 3 and args[0] == "confirm" and args[2] == "--restored-and-reconciled"
+    replace = len(args) == 3 and args[:2] == ["repair", "--replace"]
+    if not confirm and not replace and args not in (["check"], ["backup"], ["repair"]):
+        return 2
+    command = args[0]
+    state = read()
+    if replace and ("gap" not in state or state.get("candidate") != args[2]):
+        raise Gap("wrong repair candidate")
+    if command == "repair" and not replace and ("gap" not in state or "candidate" in state):
+        return 0
+    if "gap" in state and command in ("check", "backup"):
+        raise Gap(state["reason"])
+    system, current = leader()
+    role = current[:8]
+    if state.get("through") and (
+        system != state["system"] or state["through"][:8] != role
+    ):
+        mark("cluster or timeline changed, verify a new full backup")
+    if command == "backup":
+        if state.get("through"):
+            info, archive = repository()
+            history(info, archive, state)
+        kind = "full" if datetime.datetime.now(datetime.timezone.utc).weekday() == 6 else "diff"
+        subprocess.run(PB + ["--type=" + kind, "backup"], check=True)
+        return 0
+    if command == "repair":
+        before, _ = repository()
+        existing = {item["label"] for item in before["backup"]}
+        subprocess.run(PB + ["--type=full", "--no-expire-auto", "backup"], check=True)
+        info, archive = repository()
+        item = info["backup"][-1]
+        if (item["label"] in existing or item["type"] != "full"
+                or item["archive"]["start"][:8] != role):
+            raise Gap("expected a new full backup on this timeline")
+        save(dict(state, candidate=item["label"]), state)
+        print("Restore and reconcile", item["label"], "through", system + "/" + archive["max"])
+        return 0
+    if confirm:
+        if state and state.get("candidate") != args[1]:
+            raise Gap("restore and reconcile the new repair backup first")
+        info, _ = repository()
+        item = backup(info, args[1])
+        if item["type"] != "full":
+            raise ValueError("expected a full backup")
+        back("--set=" + args[1], "verify")
+        first = item["archive"]["start"]
+        required = item["archive"]["stop"]
+    else:
+        if not state.get("through"):
+            mark("no independently verified starting backup")
+        first = required = state["through"]
+        # An unavailable repository on a quiet server need not cause a switch.
+        repository()
+    if first[:8] != role:
+        mark("timeline changed, verify a new full backup")
+    back("--archive-timeout=60", "check")
+    info, archive = repository()
+    identity = str(info["db"][-1]["system-id"])
+    after, latest = leader()
+    if system != identity or system != after or latest[:8] != role:
+        mark("cluster identity or timeline changed during probe")
+    if not archive["max"] or archive["max"] < state.get("through", ""):
+        mark("previously proven archive boundary has disappeared")
+    if archive["max"] < current or archive["max"] == state.get("through"):
+        raise RuntimeError("no new archive proof for this probe")
+    try:
+        last = scan(archive, first, required)
+    except Gap as exc:
+        mark(str(exc))
+    save({
+        "system": identity,
+        "through": last,
+        "floor": first if confirm else state["floor"],
+        "generation": uuid.uuid4().hex if confirm else state["generation"],
+    }, state)
+    print("Verified archive through", identity + "/" + last)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except Gap as exc:
+        print("Archive gap or unverified history:", exc, file=sys.stderr)
+        sys.exit(76)
+    except (subprocess.CalledProcessError, OSError, ValueError, RuntimeError, KeyError) as exc:
+        print("Archive operation failed:", exc, file=sys.stderr)
+        sys.exit(1)

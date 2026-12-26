@@ -11,6 +11,7 @@ mod catalog;
 mod clock;
 mod connect;
 mod copies;
+mod corrections;
 mod costs;
 mod customer_groups;
 mod db;
@@ -250,6 +251,7 @@ fn work() -> Router<App> {
         .merge(selling())
         .merge(buying())
         .merge(set_aside())
+        .merge(mending())
         .merge(money_out_and_reports())
         .merge(drawer())
         .merge(everyday_work())
@@ -409,6 +411,20 @@ fn selling() -> Router<App> {
         .route("/broken", get(broken::waiting))
         .route("/broken/checked", get(broken::checked))
         .route("/broken/{id}/check", post(broken::check))
+}
+
+/// Staff ask for a change of a sale, and somebody trusted answers.
+fn mending() -> Router<App> {
+    Router::new()
+        .route(
+            "/corrections",
+            get(corrections::list).post(corrections::ask),
+        )
+        .route("/corrections/{id}", get(corrections::show))
+        .route("/corrections/{id}/approve", post(corrections::approve))
+        .route("/corrections/{id}/refuse", post(corrections::refuse))
+        .route("/corrections/{id}/withdraw", post(corrections::withdraw))
+        .route("/not-found-goods", get(corrections::not_found))
 }
 
 fn set_aside() -> Router<App> {

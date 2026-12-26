@@ -58,7 +58,8 @@ rights! {
     CheckBroken "can_check_broken" false,
     /// See what their shop owes suppliers, and pay it.
     PaySuppliers "can_pay_suppliers" false,
-    /// Replace or void anyone's vouchers in their shop from today and the three days before.
+    /// Replace or void anyone's vouchers in their shop from today and the three days before, and
+    /// answer who asks for a correction of a sale in any shop where they work.
     FixRecentVouchers "can_fix_recent_vouchers" false,
     /// Count the drawer at the end of the day.
     CloseDay "can_close_day" true,
@@ -145,6 +146,12 @@ impl Rights {
 
     pub fn has(&self, right: Right) -> bool {
         self.0[right as usize]
+    }
+
+    pub fn give(&mut self, rights: &[Right]) {
+        for right in rights {
+            self.0[*right as usize] = true;
+        }
     }
 
     pub fn take_away(&mut self, rights: &[Right]) {

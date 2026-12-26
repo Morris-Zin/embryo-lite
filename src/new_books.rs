@@ -123,10 +123,31 @@ pub async fn create(
                 .at(shop)
                 .numbered(&book.name)
                 .save(db, session)?;
-            Ok(json!({ "id": id }))
+            Ok(json!({ "id": id, "version": version(db, id)? }))
         },
     )
     .await
+}
+
+/// After a save, so that no app has to guess it: a save can also change nothing.
+fn version(db: &Connection, book: i64) -> ApiResult<i64> {
+    let sql = "SELECT version FROM new_books WHERE id = $1";
+    Ok(db.query_one(sql, [book], |row| row.get(0))?)
+}
+
+/// What the person saw, beside the body. In the address, because older servers refuse a body with
+/// a field they do not know, and leave this alone.
+#[derive(Deserialize)]
+pub struct Seen {
+    seen_waiting_qty: Option<i64>,
+    /// 0 for a book without a code.
+    seen_product_id: Option<i64>,
+}
+
+/// The code of a book, or 0.
+fn code(db: &Connection, book: i64) -> ApiResult<i64> {
+    let sql = "SELECT COALESCE(product_id, 0) FROM new_books WHERE id = $1";
+    Ok(db.query_one(sql, [book], |row| row.get(0))?)
 }
 
 /// A wish `n` whose order `o` was cancelled does not count any more.
@@ -305,6 +326,7 @@ pub async fn update(
     State(app): State<App>,
     session: Session,
     Path(id): Path<i64>,
+    Query(on_screen): Query<Seen>,
     Edit { seen, new: body }: Edit<Value>,
 ) -> ApiResult<Json<Value>> {
     let fields = [
@@ -325,6 +347,7 @@ pub async fn update(
         session.require(Right::ChangePrices)?;
         let shop = lock_open(db, session, id)?;
         let replaced = Replaced::lock(db, "new_books", id, seen)?;
+        let was = code(db, id)?;
         db.execute(
             "UPDATE new_books SET name = $2, about = $3, message = $4, price_cents = $5,
                                   expected_on = $6, product_id = $7 WHERE id = $1",
@@ -340,7 +363,19 @@ pub async fn update(
         )?;
         let did = Did::new("new_book_change").at(shop).numbered(&book.name);
         replaced.finish(db, session, did)?;
-        Ok(Json(json!({ "id": id })))
+        // Another code counts what the customers want in another unit, so the person has to know
+        // of all of them. Wishes do not change the version.
+        let other_code = was != book.product_id.unwrap_or(0);
+        if let Some(seen) = on_screen.seen_waiting_qty.filter(|_| other_code) {
+            let now: i64 = db.query_one(
+                "SELECT COALESCE(SUM(qty), 0)::BIGINT FROM new_book_customers
+                 WHERE book_id = $1 AND answer = 'order' AND order_id IS NULL",
+                [id],
+                |row| row.get(0),
+            )?;
+            still("waiting_changed", "seen_waiting_qty", seen, now)?;
+        }
+        Ok(Json(json!({ "id": id, "version": version(db, id)? })))
     })
     .await
 }
@@ -566,6 +601,7 @@ pub async fn answer(
     State(app): State<App>,
     session: Session,
     Path((id, customer)): Path<(i64, i64)>,
+    Query(on_screen): Query<Seen>,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     require_all(&body, &["answer", "qty", "note", "seen_answers"])?;
@@ -610,6 +646,10 @@ pub async fn answer(
             input.seen_answers,
             answers,
         )?;
+        // The number was written down in the unit of the code on the screen.
+        if let Some(seen) = on_screen.seen_product_id.filter(|_| input.qty.is_some()) {
+            still("code_changed", "seen_product_id", seen, code(db, id)?)?;
+        }
         if let Some(order) = order.filter(|_| !cancelled) {
             return Err(ApiError::conflict("already_an_order").with(json!({ "order_id": order })));
         }

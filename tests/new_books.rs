@@ -656,8 +656,232 @@ async fn what_is_free_counts_in_pieces_when_the_code_changes() {
     let again = json!({ "customer_id": 1, "lines": [{ "product_id": 1, "qty": 6 }] });
     let again = shop.ok(&shop.clerk, "POST", "/orders", again).await;
     assert_eq!(shop.count(&book, "free_qty").await, 90);
-    let sale = json!({ "customer_id": 1, "order_id": again["id"], "paid_cents": 600,
-                       "lines": [{ "product_id": 1, "qty": 6 }] });
+    // In parts: what is sent comes off, and the others go on waiting.
+    for qty in [1, 5] {
+        let sale = json!({ "customer_id": 1, "order_id": again["id"], "paid_cents": qty * 100,
+                           "seen_sales": i32::from(qty == 5),
+                           "lines": [{ "product_id": 1, "qty": qty }] });
+        shop.ok(&shop.clerk, "POST", "/sales", sale).await;
+        assert_eq!(shop.count(&book, "free_qty").await, 90, "{qty} sent");
+    }
+}
+
+/// What went stays what it was when a pack holds another number later. The same code stays the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pack_that_went_keeps_its_pieces_when_it_holds_others_later() {
+    let shop = Shop::open().await;
+    let pack = json!({ "code": "B6", "name": "Grade 5, pack", "sale_unit": "pack", "prices": { "1": 900 } });
+    let pack = id(&shop.ok(&shop.owner, "POST", "/products", pack).await);
+    let holds = async |units: i64| {
+        let link = json!({ "base_product_id": 1, "units": units });
+        let path = format!("/products/{pack}/link");
+        shop.ok(&shop.owner, "PUT", &path, link).await;
+    };
+    holds(6).await;
+    let bought = json!({ "shop_id": 1, "product_id": 1, "reason": "opening", "qty_change": 100,
+                         "unit_cost_cents": 50, "seen_qty": 0 });
+    shop.ok(&shop.owner, "POST", "/stock-adjustments", bought)
+        .await;
+    let sell = async |customer: i64, order: Value, product: i64, qty: i64| {
+        let price = if product == pack { 900 } else { 100 };
+        let mut sale = json!({ "customer_id": customer, "paid_cents": qty * price,
+                               "lines": [{ "product_id": product, "qty": qty }] });
+        if order.is_number() {
+            sale["order_id"] = order;
+        }
+        shop.ok(&shop.clerk, "POST", "/sales", sale).await;
+    };
+    // Ten single books: four go, and the other six as a pack in another sale.
+    let singles = shop.book(Some(1)).await;
+    // Two packs: one goes, and the other in another sale.
+    let packs = shop.book(Some(pack)).await;
+    for (book, product, customer, qty, first) in [(&singles, 1, 1, 10, 4), (&packs, pack, 2, 2, 1)]
+    {
+        shop.says(book, customer, json!(qty), 0).await;
+        let wishes = json!({ "product_id": product,
+                             "customers": [{ "customer_id": customer, "qty": qty }] });
+        let make = format!("{book}/orders");
+        let made = shop.ok(&shop.clerk, "POST", &make, wishes).await;
+        let order = made["orders"][0]["order_id"].clone();
+        sell(customer, order, product, first).await;
+        sell(customer, Value::Null, pack, 1).await;
+    }
+    // 100 - 10 - 12 are here, and nobody waits for any.
+    for units in [6, 2, 13] {
+        holds(units).await;
+        assert_eq!(shop.count(&singles, "free_qty").await, 78, "{units}");
+        assert_eq!(shop.count(&packs, "free_qty").await, 78 / units, "{units}");
+    }
+}
+
+/// The numbers customers want count in the unit of the book's code. Whoever changes it has seen all
+/// of them, and whoever writes one down has seen the code.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_wish_changes_its_unit_unseen() {
+    let shop = Shop::open().await;
+    let pack = json!({ "code": "B10", "name": "Grade 5, pack", "sale_unit": "pack", "prices": { "1": 900 } });
+    let pack = id(&shop.ok(&shop.owner, "POST", "/products", pack).await);
+    let body = json!({ "name": "Caf\u{e9}", "product_id": 1 });
+    let made = shop.ok(&shop.owner, "POST", "/new-books", body).await;
+    assert_eq!(made["version"], 1);
+    let book = format!("/new-books/{}", made["id"]);
+    let change = |name: &str, product: Value, version: i64| {
+        json!({ "name": name, "about": "", "message": "", "price_cents": null,
+                "expected_on": null, "product_id": product, "version": version })
+    };
+    // The same letters in another spelling change nothing, and the answer says so.
+    let same = change("Cafe\u{301}", json!(1), 1);
+    let saved = shop.ok(&shop.owner, "PUT", &book, same).await;
+    assert_eq!(saved["version"], 1);
+
+    // A colleague writes down four while the owner has the book open.
+    shop.says(&book, 1, json!(4), 0).await;
+    let path = |seen: i64| format!("{book}?seen_waiting_qty={seen}");
+    let packs = change("Caf\u{e9}", json!(pack), 1);
+    let (status, answer) = shop.ask(&shop.owner, "PUT", &path(0), packs).await;
+    assert_eq!((status, &answer["error"]), (409, &json!("waiting_changed")));
+    assert_eq!(answer["detail"]["seen_waiting_qty"], 4);
+    assert_eq!(shop.count(&book, "product_id").await, 1);
+    // Other changes do not depend on it.
+    let named = change("Grade 5", json!(1), 1);
+    let saved = shop.ok(&shop.owner, "PUT", &path(0), named).await;
+    assert_eq!(saved["version"], 2);
+    let packs = change("Grade 5", json!(pack), 2);
+    let saved = shop.ok(&shop.owner, "PUT", &path(4), packs.clone()).await;
+    assert_eq!(saved["version"], 3);
+    // Sent again after a lost answer, also when somebody ordered meanwhile.
+    shop.says(&book, 2, json!(1), 0).await;
+    let again = shop.ok(&shop.owner, "PUT", &path(4), packs).await;
+    assert_eq!(again["version"], 3);
+
+    // The other way round: the clerk still sees single books.
+    let wants = json!({ "answer": "order", "qty": 6, "note": "", "seen_answers": 1 });
+    let answer = |seen: i64| format!("{book}/customers/1/answer?seen_product_id={seen}");
+    let detail = shop
+        .refused("POST", &answer(1), wants, "code_changed")
+        .await;
+    assert_eq!(detail["seen_product_id"], pack);
+    let later = json!({ "answer": "later", "qty": null, "note": "", "seen_answers": 1 });
+    shop.ok(&shop.clerk, "POST", &answer(1), later).await;
+    let wants = json!({ "answer": "order", "qty": 6, "note": "", "seen_answers": 2 });
+    shop.ok(&shop.clerk, "POST", &answer(pack), wants.clone())
+        .await;
+    // Sent again, it is the answer that is there.
+    shop.ok(&shop.clerk, "POST", &answer(1), wants).await;
+}
+
+/// What nobody found never left the shop, so the customer still waits for it.
+#[tokio::test]
+async fn goods_nobody_found_are_still_kept_for_the_customer() {
+    let shop = Shop::open().await;
+    let book = shop.book(Some(1)).await;
+    let bought = json!({ "shop_id": 1, "product_id": 1, "reason": "opening", "qty_change": 100,
+                         "unit_cost_cents": 50, "seen_qty": 0 });
+    shop.ok(&shop.owner, "POST", "/stock-adjustments", bought)
+        .await;
+    shop.says(&book, 1, json!(10), 0).await;
+    let wishes = json!({ "product_id": 1, "customers": [{ "customer_id": 1, "qty": 10 }] });
+    let made = shop
+        .ok(&shop.clerk, "POST", &format!("{book}/orders"), wishes)
+        .await;
+    let order = &made["orders"][0]["order_id"];
+    let sale = json!({ "customer_id": 1, "order_id": order, "paid_cents": 400,
+                       "lines": [{ "product_id": 1, "qty": 4 }] });
     shop.ok(&shop.clerk, "POST", "/sales", sale).await;
     assert_eq!(shop.count(&book, "free_qty").await, 90);
+    // The rest is bought without the order.
+    let sale = json!({ "customer_id": 1, "paid_cents": 600,
+                       "lines": [{ "product_id": 1, "qty": 6 }] });
+    let sale = id(&shop.ok(&shop.clerk, "POST", "/sales", sale).await);
+    assert_eq!(shop.count(&book, "free_qty").await, 90);
+    let line = &shop.look(&format!("/sales/{sale}")).await["lines"][0]["id"];
+    let wish = json!({ "sale_id": sale, "reason": "not_found",
+                       "less": [{ "sale_line_id": line, "qty": 6, "seen_returned_qty": 0 }] });
+    let wish = id(&shop.ok(&shop.clerk, "POST", "/corrections", wish).await);
+    let approve = format!("/corrections/{wish}/approve");
+    shop.ok(
+        &shop.owner,
+        "POST",
+        &approve,
+        json!({ "seen_refund_cents": 600 }),
+    )
+    .await;
+    assert_eq!(shop.count(&book, "free_qty").await, 90);
+}
+
+/// What was bought beside the order comes off its rest, but only as far as it left the shop.
+#[tokio::test]
+async fn only_the_part_that_was_found_comes_off_what_is_kept() {
+    let shop = Shop::open().await;
+    let book = shop.book(Some(1)).await;
+    let bought = json!({ "shop_id": 1, "product_id": 1, "reason": "opening", "qty_change": 100,
+                         "unit_cost_cents": 50, "seen_qty": 0 });
+    shop.ok(&shop.owner, "POST", "/stock-adjustments", bought)
+        .await;
+    shop.says(&book, 1, json!(10), 0).await;
+    let wishes = json!({ "product_id": 1, "customers": [{ "customer_id": 1, "qty": 10 }] });
+    let made = shop
+        .ok(&shop.clerk, "POST", &format!("{book}/orders"), wishes)
+        .await;
+    let order = &made["orders"][0]["order_id"];
+    // One of the four on the order is not found, and two of the five that are bought beside it.
+    for (order, qty, gone) in [(order, 4, 1), (&Value::Null, 5, 2)] {
+        let sale = json!({ "customer_id": 1, "order_id": order, "paid_cents": qty * 100,
+                           "lines": [{ "product_id": 1, "qty": qty }] });
+        let sale = id(&shop.ok(&shop.clerk, "POST", "/sales", sale).await);
+        assert_eq!(shop.count(&book, "free_qty").await, 90);
+        let line = &shop.look(&format!("/sales/{sale}")).await["lines"][0]["id"];
+        let wish = json!({ "sale_id": sale, "reason": "not_found",
+                           "less": [{ "sale_line_id": line, "qty": gone, "seen_returned_qty": 0 }] });
+        let wish = id(&shop.ok(&shop.clerk, "POST", "/corrections", wish).await);
+        let approve = format!("/corrections/{wish}/approve");
+        let seen = json!({ "seen_refund_cents": gone * 100 });
+        shop.ok(&shop.owner, "POST", &approve, seen).await;
+        assert_eq!(shop.count(&book, "free_qty").await, 90);
+    }
+}
+
+/// A pack that went counts for the goods that were in it, and not also for those it is linked to
+/// later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pack_that_went_counts_for_its_goods_of_that_day_only() {
+    let shop = Shop::open().await;
+    let product = async |code: &str, price: i64| {
+        let body =
+            json!({ "code": code, "name": code, "sale_unit": "pcs", "prices": { "1": price } });
+        id(&shop.ok(&shop.owner, "POST", "/products", body).await)
+    };
+    let (other, pack) = (product("B2", 100).await, product("B6", 900).await);
+    let link = async |base: i64| {
+        let link = json!({ "base_product_id": base, "units": 6 });
+        let path = format!("/products/{pack}/link");
+        shop.ok(&shop.owner, "PUT", &path, link).await;
+    };
+    link(1).await;
+    let mut books = Vec::new();
+    for product in [1, other] {
+        let bought = json!({ "shop_id": 1, "product_id": product, "reason": "opening",
+                             "qty_change": 50, "unit_cost_cents": 50, "seen_qty": 0 });
+        shop.ok(&shop.owner, "POST", "/stock-adjustments", bought)
+            .await;
+        let book = shop.book(Some(product)).await;
+        shop.says(&book, 1, json!(10), 0).await;
+        let wishes = json!({ "product_id": product,
+                             "customers": [{ "customer_id": 1, "qty": 10 }] });
+        let make = format!("{book}/orders");
+        let made = shop.ok(&shop.clerk, "POST", &make, wishes).await;
+        let sale = json!({ "customer_id": 1, "order_id": made["orders"][0]["order_id"],
+                           "paid_cents": 400, "lines": [{ "product_id": product, "qty": 4 }] });
+        shop.ok(&shop.clerk, "POST", "/sales", sale).await;
+        books.push(book);
+    }
+    let sale = json!({ "customer_id": 1, "paid_cents": 900,
+                       "lines": [{ "product_id": pack, "qty": 1 }] });
+    shop.ok(&shop.clerk, "POST", "/sales", sale).await;
+    // Of the first all ten went. Of the other six are still to go.
+    for base in [1, other] {
+        link(base).await;
+        assert_eq!(shop.count(&books[0], "free_qty").await, 40);
+        assert_eq!(shop.count(&books[1], "free_qty").await, 40);
+    }
 }

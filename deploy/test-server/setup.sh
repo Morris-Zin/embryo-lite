@@ -87,18 +87,40 @@ needed=$(sed -n 's/^pub const SCHEMA_VERSION: i64 = \([0-9]*\);$/\1/p' src/db.rs
 has=$(sql -c "SELECT 1 FROM pg_database WHERE datname = 'embryo'")
 if [ -n "$has" ]; then has=$(sql embryo -c "SELECT to_regclass('schema_version')"); fi
 if [ -n "$has" ]; then has=$(sql embryo -c 'SELECT version FROM schema_version'); fi
-if [ -n "$has" ] && [ "$has" != "$needed" ]; then
-  trap 'systemctl start embryo-lite; echo "not upgraded: the old program goes on" >&2' EXIT
+db="postgresql:///embryo?host=/var/run/postgresql"
+resume_setup() {
+  echo "Keep the shops paused and keep the database. Fix the error and rerun this checkout of setup.sh with the same arguments. Check /health and its api before reconnecting. See docs/deploy.md." >&2
+}
+upgrade_stopped() {
+  # Even a failed command may have committed. check waits for the upgrade lock.
+  if as embryo env EMBRYO_DB="$db" /usr/local/bin/embryo-lite check && systemctl start embryo-lite; then
+    echo "Upgrade stopped. The old program passed check. Confirm /health before reconnecting." >&2
+  else
+    resume_setup
+  fi
+}
+changing_tables() { [ -n "$has" ] && [ "$has" != "$needed" ]; }
+if changing_tables; then
+  trap upgrade_stopped EXIT
   systemctl stop embryo-lite
   systemctl start embryo-backup.service
-  install -m 755 target/release/embryo-lite /usr/local/bin/embryo-lite.new
-  as embryo env EMBRYO_DB="postgresql:///embryo?host=/var/run/postgresql" embryo-lite.new upgrade
-  cp /usr/local/bin/embryo-lite /root/embryo-lite.old
-  mv /usr/local/bin/embryo-lite.new /usr/local/bin/embryo-lite
-  trap - EXIT
+  cp /usr/local/bin/embryo-lite /root/embryo-lite.old.new
+  cmp /usr/local/bin/embryo-lite /root/embryo-lite.old.new
+  sync /root/embryo-lite.old.new
+  mv -T /root/embryo-lite.old.new /root/embryo-lite.old
+  # A retry after commit sees matching tables and skips this block.
   rm -f /var/lib/embryo/copies
 fi
-install -m 755 target/release/embryo-lite deploy/embryo-backup deploy/embryo-restore /usr/local/bin/
+install -m 755 target/release/embryo-lite /usr/local/bin/embryo-lite.new
+cmp target/release/embryo-lite /usr/local/bin/embryo-lite.new
+sync /usr/local/bin/embryo-lite.new
+if changing_tables; then
+  as embryo env EMBRYO_DB="$db" /usr/local/bin/embryo-lite.new upgrade
+  trap resume_setup EXIT
+fi
+# Replace once, by rename on the same filesystem. Never truncate the installed program.
+mv -T /usr/local/bin/embryo-lite.new /usr/local/bin/embryo-lite
+install -m 755 deploy/embryo-backup deploy/embryo-restore /usr/local/bin/
 install -m 644 deploy/*.service deploy/*.timer /etc/systemd/system/
 install -d -o embryo -g embryo -m 700 /var/lib/embryo
 install -m 644 deploy/embryo.conf /etc/postgresql/18/main/conf.d/embryo.conf
@@ -109,34 +131,44 @@ sockets='host=/var/run/postgresql'
 new_database() { as postgres createdb --owner embryo --template template0 --encoding UTF8 --locale-provider builtin --locale C.UTF-8 "$1"; }
 if [ -z "$(sql -c "SELECT 1 FROM pg_roles WHERE rolname = 'embryo'")" ]; then as postgres createuser embryo; fi
 missing=$(sql -c "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'embryo')")
+stop_seed() {
+  systemctl stop embryo-seed 2>/dev/null || true
+  PGOPTIONS='-c client_min_messages=warning' sql -c 'DROP DATABASE IF EXISTS embryo_seeding WITH (FORCE)' -c 'DROP ROLE IF EXISTS embryo_seeder'
+}
+# What an earlier try left half done, wherever it stopped.
+if [ "$kind" = test ]; then stop_seed; fi
 if [ -n "$missing" ] && [ "$kind" = real ]; then
   new_database embryo
 elif [ -n "$missing" ]; then
   systemctl stop caddy embryo-lite
-  # The seed's passwords are public. So this is called embryo only once nobody can sign in with
-  # them, and what an earlier try left half done never is.
-  stop_seed() {
-    systemctl stop embryo-seed 2>/dev/null || true
-    PGOPTIONS='-c client_min_messages=warning' sql -c 'DROP DATABASE IF EXISTS embryo_seeding WITH (FORCE)' -c 'DROP ROLE IF EXISTS embryo_seeder'
-  }
-  stop_seed
+  # The seed's people get a password for this one run. This is called embryo only once nothing
+  # given out meanwhile opens it.
   trap stop_seed EXIT
   new_database embryo_seeding
   # The seed moves vouchers into the past, which only a superuser may, and signs in over TCP.
   seed=$(openssl rand -hex 24)
+  people=$(openssl rand -hex 24)
   sql <<<"CREATE ROLE embryo_seeder SUPERUSER LOGIN PASSWORD '$seed'"
-  echo owner-password | as embryo env EMBRYO_DB="postgresql:///embryo_seeding?$sockets" embryo-lite create-owner owner
+  echo "owner-$people" | as embryo env EMBRYO_DB="postgresql:///embryo_seeding?$sockets" embryo-lite create-owner owner
   systemd-run --quiet --collect --unit embryo-seed --uid embryo --setenv "EMBRYO_DB=postgresql:///embryo_seeding?$sockets" /usr/local/bin/embryo-lite serve
   curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:8088/health
-  EMBRYO_DB="postgresql://embryo_seeder:$seed@127.0.0.1/embryo_seeding" node web/dev/seed.mjs http://127.0.0.1:8088
+  EMBRYO_DB="postgresql://embryo_seeder:$seed@127.0.0.1/embryo_seeding" SEED_PASSWORD="$people" node web/dev/seed.mjs http://127.0.0.1:8088
   systemctl stop embryo-seed
-  # The seed also leaves its sign-ins open.
-  sql embryo_seeding -c 'UPDATE users SET active = false' -c 'DELETE FROM sessions'
+  # Sign-ins, keys of assistants and offline passes would outlive a new password.
+  sql embryo_seeding <<'SQL'
+BEGIN;
+UPDATE users SET active = false;
+DELETE FROM sessions;
+UPDATE agents SET ended_at = extract(epoch FROM now())::bigint WHERE ended_at IS NULL;
+DELETE FROM agent_codes;
+DELETE FROM agent_tokens;
+UPDATE offline_passes SET token_hash = 'withdrawn ' || id;
+COMMIT;
+SQL
   # What the shops' computers hold belongs to the database before this one.
   rm -f /var/lib/embryo/copies
-  sql -c 'ALTER DATABASE embryo_seeding RENAME TO embryo'
+  sql -c 'DROP ROLE embryo_seeder' -c 'ALTER DATABASE embryo_seeding RENAME TO embryo'
   trap - EXIT
-  stop_seed
 fi
 # Without an owner there is nothing in it, and the server does not start.
 owner=$(sql embryo -c "SELECT to_regclass('users')")
@@ -146,6 +178,7 @@ if [ -n "$owner" ]; then
   systemctl start embryo-backup.timer
   systemctl restart embryo-lite
 fi
+trap - EXIT
 
 rm -rf /var/www/embryo
 install -d /var/www/embryo

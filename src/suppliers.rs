@@ -20,7 +20,7 @@ use crate::money;
 use crate::photos::{self, Kind};
 use crate::reports::report_shop;
 use crate::rights::Right;
-use crate::vouchers::{next_number, parse, post_once, still};
+use crate::vouchers::{Sent, next_number, parse, still};
 
 /// Records what was paid when the purchase was entered, and returns it.
 ///
@@ -221,7 +221,8 @@ pub async fn pay(
 ) -> ApiResult<Json<Value>> {
     let input: NewPayment = parse(&body)?;
     let route = format!("supplier-payment/{id}");
-    post_once(&app, session, &headers, &route, body, move |db, session| {
+    let sent = Sent::new(&headers, &route, session.shop().ok(), &body)?;
+    let work = move |db: &Connection, session: &Session| {
         session.require(Right::PaySuppliers)?;
         let supplier = supplier_of(db, "purchases", id)?;
         lock::suppliers(db, &[supplier])?;
@@ -260,6 +261,9 @@ pub async fn pay(
             .with("purchase", purchase)
             .save(db, session)?;
         Ok(json!({ "number": number, "due_cents": due - amount }))
+    };
+    sent.post_with_reply(&app, session, work, |_, session, _| {
+        session.require(Right::PaySuppliers)
     })
     .await
 }

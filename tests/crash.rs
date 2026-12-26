@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -234,6 +234,19 @@ fn a_restart_does_not_send_every_product_again() {
     server.stop();
 }
 
+// Keep the first four cuts at their original times. On a slow machine let the last
+// rush run longer if we still need sales. Always make the cut, even if a till stalls.
+fn wait_for_cut(round: usize, millis: u64, answers: &AtomicUsize, minimum: usize) {
+    thread::sleep(Duration::from_millis(millis + 37 * round as u64));
+    if round + 1 == ROUNDS {
+        let start = Instant::now();
+        while answers.load(Ordering::Relaxed) < minimum && start.elapsed() < Duration::from_secs(10)
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 #[test]
 fn confirmed_sales_survive_a_killed_server() {
     let db = Database::new();
@@ -246,6 +259,7 @@ fn confirmed_sales_survive_a_killed_server() {
     let sale = json!({ "lines": [{ "product_id": 1, "qty": 3 }], "paid_cents": 300 });
     let next = AtomicU64::new(0);
     let mut confirmed = BTreeSet::new();
+    let answers_seen = AtomicUsize::new(0);
     let mut unanswered: Vec<String> = Vec::new();
     let mut first_time = 0;
     for round in 0..ROUNDS {
@@ -266,6 +280,7 @@ fn confirmed_sales_survive_a_killed_server() {
                             match post(&address, "/sales", &token, &key, &sale) {
                                 Some(answer) => {
                                     numbers.push(answer["number"].as_str().unwrap().to_owned());
+                                    answers_seen.fetch_add(1, Ordering::Relaxed);
                                 }
                                 None => return (numbers, key),
                             }
@@ -273,7 +288,7 @@ fn confirmed_sales_survive_a_killed_server() {
                     })
                 })
                 .collect();
-            thread::sleep(Duration::from_millis(150 + 37 * round as u64));
+            wait_for_cut(round, 150, &answers_seen, ROUNDS * TILLS + 1);
             server.kill();
             tills.into_iter().map(|till| till.join().unwrap()).unzip()
         });
@@ -298,11 +313,15 @@ fn confirmed_sales_survive_a_killed_server() {
         .query("SELECT number FROM sales", |row| row.get(0))
         .into_iter()
         .collect();
+    assert_eq!(stored, confirmed);
+    eprintln!(
+        "{first_time} sales confirmed on the first try, {} after retries",
+        confirmed.len()
+    );
     assert!(
         first_time > ROUNDS * TILLS,
         "too few sales to prove anything"
     );
-    assert_eq!(stored, confirmed);
 }
 
 /// A database of its own that can be killed like a computer that loses its power: what it had
@@ -398,6 +417,7 @@ fn confirmed_and_seen_sales_survive_a_killed_database() {
     };
     let next = AtomicU64::new(0);
     let mut confirmed = BTreeSet::new();
+    let answers_seen = AtomicUsize::new(0);
     let (mut first_time, mut seen) = (0, 0);
     let stored = || -> BTreeSet<String> {
         let rows = db.connect().unwrap().query("SELECT number FROM sales", &[]);
@@ -413,7 +433,10 @@ fn confirmed_and_seen_sales_survive_a_killed_database() {
                         while !over.load(Ordering::Relaxed) {
                             let key = format!("sale-key-{}", next.fetch_add(1, Ordering::Relaxed));
                             match sell(&key) {
-                                Some(number) => numbers.push(number),
+                                Some(number) => {
+                                    numbers.push(number);
+                                    answers_seen.fetch_add(1, Ordering::Relaxed);
+                                }
                                 None => lost.push(key),
                             }
                         }
@@ -432,7 +455,7 @@ fn confirmed_and_seen_sales_survive_a_killed_database() {
                 }
                 looked
             });
-            thread::sleep(Duration::from_millis(400 + 37 * round as u64));
+            wait_for_cut(round, 400, &answers_seen, 50 * ROUNDS + 1);
             db.kill();
             thread::sleep(Duration::from_millis(100));
             over.store(true, Ordering::Relaxed);
@@ -475,7 +498,11 @@ fn confirmed_and_seen_sales_survive_a_killed_database() {
         assert_eq!(ops::check(&db.address).unwrap(), Vec::<String>::new());
     }
     server.kill();
+    assert_eq!(stored(), confirmed);
+    eprintln!(
+        "{first_time} sales confirmed on the first try, {} after retries, {seen} seen across rounds",
+        confirmed.len()
+    );
     assert!(first_time > 50 * ROUNDS, "too few sales");
     assert!(seen > 5 * ROUNDS, "too few sales were seen");
-    assert_eq!(stored(), confirmed);
 }

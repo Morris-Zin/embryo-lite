@@ -56,13 +56,25 @@ pub fn look(db: &Database, method: &str, path: &str, body: &mut Value) {
                        WHERE customer_id =";
             add(body, "seen_due_cents", number(format!("{sql} {id}")));
         }
-        ("POST", ["purchases", id, "payments"] | ["old-supplier-debts", id, "correct"]) => {
+        ("POST", ["purchases", id, "payments"]) => {
             let sql = "SELECT goods_cents - paid_cents - credited_cents FROM purchases WHERE id =";
             add(body, "seen_due_cents", number(format!("{sql} {id}")));
+        }
+        ("POST", ["old-supplier-debts", id, "correct"]) => {
+            let sql = "SELECT goods_cents FROM purchases WHERE id =";
+            add(body, "seen_goods_cents", number(format!("{sql} {id}")));
         }
         ("POST", ["purchase-returns", id, "receive"]) => {
             let sql = "SELECT total_cents - received_cents - credited_cents FROM purchase_returns WHERE id =";
             add(body, "seen_open_cents", number(format!("{sql} {id}")));
+        }
+        ("POST", ["corrections"]) => {
+            let less = body.get_mut("less").and_then(Value::as_array_mut);
+            for line in less.into_iter().flatten() {
+                let sql = "SELECT returned_qty FROM sale_lines WHERE id =";
+                let seen = number(format!("{sql} {}", of(line, "sale_line_id")));
+                add(line, "seen_returned_qty", seen);
+            }
         }
         ("POST", ["returns" | "purchase-returns"]) => {
             for line in lines(body) {

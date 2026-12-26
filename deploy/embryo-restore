@@ -2,7 +2,16 @@
 # Puts a backup in place of the live database. The live one is renamed, never deleted.
 # The backup is loaded and checked beside it first, so the server only stops for the swap.
 set -eu
-backup=$(readlink -f -- "${1:?give the backup file}")
+usage() {
+    echo "usage: embryo-restore DUMP (--after-reign N | --same-reign N) --reconcile-offline" >&2
+    echo "Use the highest /health reign recorded outside the old service before recovery." >&2
+    echo "Block shop access first. Lost vouchers can have their numbers reused. See docs/deploy.md." >&2
+    exit 2
+}
+[ "$#" -eq 4 ] && [ "$4" = --reconcile-offline ] || usage
+case "$2" in --after-reign|--same-reign) ;; *) usage ;; esac
+case "$3" in ''|0*|*[!0-9]*) usage ;; esac
+backup=$(readlink -f -- "$1")
 stamp=$(date -u +%Y%m%dt%H%M%S)
 new="embryo_restore_$stamp"
 old="embryo_before_$stamp"
@@ -10,6 +19,20 @@ as() { user="$1"; shift; (cd / && exec runuser -u "$user" -- "$@"); }
 
 exec 9> /run/embryo-restore.lock
 flock -n 9 || { echo "another restore is running" >&2; exit 1; }
+# Match src/db.rs::reign. A dump cannot tell us the highest reign seen since it was made.
+# Check before loading anything. Only the original cluster can be restored in the same reign.
+target=$(as postgres psql -XAt --set ON_ERROR_STOP=1 --dbname postgres <<'SQL'
+SELECT ((system_identifier >> 32) << 20)
+    + ('x' || left(pg_walfile_name(pg_current_wal_lsn()), 8))::BIT(32)::BIGINT
+FROM pg_control_system();
+SQL
+)
+if [ "$2" = --after-reign ]; then
+    [ "$target" -gt "$3" ] || { echo "target must be newer than the highest reign observed before recovery. Check the external record." >&2; exit 1; }
+else
+    [ "$target" = "$3" ] || { echo "target must match the highest reign observed before recovery. Check the external record." >&2; exit 1; }
+fi
+
 as postgres createdb --owner embryo --template template0 --encoding UTF8 \
     --locale-provider builtin --locale C.UTF-8 "$new"
 trap 'as postgres dropdb "$new"; echo "nothing was changed" >&2' EXIT
@@ -42,3 +65,4 @@ COMMIT;
 SQL
 echo "restored $backup; the database it replaced is now called $old"
 [ -z "${photos:-}" ] || echo "$photos" >&2
+echo "Keep shop access blocked until receipts and voucher numbers are reconciled. Check /health reign $target."

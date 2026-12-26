@@ -197,3 +197,13 @@ it('passes the photo of an order page on as it is', async () => {
   expect([...new Uint8Array(got.body as ArrayBuffer)]).toEqual([0xff, 0xd8, 1])
   expect(new Headers(got.headers).get('content-type')).toBe('image/jpeg')
 })
+
+it('passes grouped reads to the server and still refuses an expense write', async () => {
+  const body = JSON.stringify({ paths: ['/expenses?shop_id=1', '/cash-day?shop_id=1'] })
+  servers = { [A]: ({ init }) => new Response(init.body), [B]: down }
+  const reply = await get('/api/together', { method: 'POST', body })
+  expect(await reply.text()).toBe(body)
+  expect(reply.headers.get('cache-control')).toBe('no-store')
+  expect((await get('/api/expenses', { method: 'POST', body: '{}' })).status).toBe(405)
+  expect(asked).toEqual([`POST ${A}/together`])
+})
