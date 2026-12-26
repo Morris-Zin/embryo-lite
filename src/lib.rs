@@ -58,6 +58,7 @@ mod text;
 mod together;
 mod transfers;
 mod unflushed;
+pub mod upgrades;
 mod voids;
 mod vouchers;
 
@@ -83,6 +84,8 @@ const HEALTH: Duration = Duration::from_secs(2);
 /// Each connection to the database needs one while it works, so that nobody waits for a thread
 /// instead. The others check passwords, shrink photos and look after the copy of the database.
 pub const THREADS: usize = db::CONNECTIONS + 4;
+
+pub use db::SCHEMA_VERSION;
 
 #[derive(Clone)]
 pub struct App {

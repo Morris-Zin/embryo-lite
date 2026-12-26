@@ -74,7 +74,7 @@ Install `jq` and `curl`, copy `embryo-alive` to `/usr/local/bin` and its two uni
 - **Switch on purpose**, for example before an update that needs a restart: `patronictl -c /etc/patroni/patroni.yml switchover`. Tills wait a few seconds.
 - **After a server was lost** and started again, it becomes the standby by itself. If `list` does not show it as `streaming` after ten minutes, copy it afresh: `patronictl -c /etc/patroni/patroni.yml reinit embryo NAME`.
 - **Update PostgreSQL or the machine**: first the standby, then switch, then the other one.
-- **Update embryo-lite**: put the new program on both servers, then restart it on the standby and on the main one.
+- **Update embryo-lite**: put the new program on both servers, then restart it on the standby and on the main one. When its tables are newer, follow [Moving to a newer version](deploy.md#moving-to-a-newer-version) instead.
 - **Never** end a database connection that waits for `SyncRep` with `pg_cancel_backend`, because a sale could then be confirmed that only one server has.
 
 ## When two of the three machines are gone
