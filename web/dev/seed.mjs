@@ -112,7 +112,7 @@ for (const [n, name] of ['ကုန်ပေးသူ ၂', 'ကုန်ပေ�
 for (const [at, shop] of shops.entries()) {
   const till = await login('owner', shop)
   for (const [n, id] of others.entries()) {
-    const from = at * 40 + n * 20
+    const from = (at * 40 + n * 20) % products.length
     await ask('POST', '/purchases', till, { supplier_id: id, lines: products.slice(from, from + 40).map((p) => ({ product_id: p.id, qty: whole(5, 40), unit_price_cents: p.cost })) })
   }
   const group = (await ask('POST', '/customer-groups', till, { name: 'ကျောင်းများ' })).id
