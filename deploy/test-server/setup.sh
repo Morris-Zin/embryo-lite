@@ -3,8 +3,14 @@
 # memory. Builds from this checkout. Run as root: bash deploy/test-server/setup.sh HOST
 # Nobody can sign in until set-passwords.sh has run. It switches off SSH for root and with a
 # password, so have another way in first. If it stops halfway, run it again.
+#
+# With "real" after HOST it sets up the shops' own server instead, on a machine with 4 GB: no
+# made-up shops, nobody who can sign in, the usual settings and build, and a firewall. Then make
+# the owner with `create-owner`, as in docs/deploy.md.
 set -euo pipefail
 host="${1:?give the host name}"
+kind="${2:-test}"
+case "$kind" in test | real) ;; *) echo "the second word is real or nothing" >&2; exit 1;; esac
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 root=$(cd "$here/../.." && pwd)
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a HOME=/root
@@ -44,13 +50,20 @@ APT::Periodic::Unattended-Upgrade "1";
 C
 printf 'PasswordAuthentication no\nPermitRootLogin no\n' > /etc/ssh/sshd_config.d/10-embryo.conf
 systemctl reload ssh || true
+# The test server's firewall belongs to the company that rents it out.
+if [ "$kind" = real ]; then
+  apt install ufw
+  for port in 22/tcp 80/tcp 443/tcp; do ufw allow "$port"; done
+  ufw --force enable
+fi
 
-# The programs, with settings that need less memory to build than the usual ones.
+# The programs. The test server builds them with settings that need less memory.
 if [ ! -x /root/.cargo/bin/cargo ]; then
   curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
 fi
 cd "$root"
-CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=64 /root/.cargo/bin/cargo build --release --locked
+if [ "$kind" = test ]; then export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=64; fi
+nice /root/.cargo/bin/cargo build --release --locked
 node=v24.12.0
 if [ ! -x "/opt/node-$node-linux-x64/bin/node" ]; then
   work=$(mktemp -d)
@@ -66,17 +79,40 @@ rustup target add wasm32-unknown-unknown
 
 # As in docs/deploy.md.
 id embryo >/dev/null 2>&1 || useradd --system --home-dir /var/lib/embryo --shell /usr/sbin/nologin embryo
+# When the tables changed, what the shops entered moves with them. The backup is made by the
+# program that fits it, and the new one takes its place only once the tables fit that. So whatever
+# stops this halfway, running it again goes on from there.
+needed=$(sed -n 's/^pub const SCHEMA_VERSION: i64 = \([0-9]*\);$/\1/p' src/db.rs)
+# Each question by itself, so that this stops when there is no answer.
+has=$(sql -c "SELECT 1 FROM pg_database WHERE datname = 'embryo'")
+if [ -n "$has" ]; then has=$(sql embryo -c "SELECT to_regclass('schema_version')"); fi
+if [ -n "$has" ]; then has=$(sql embryo -c 'SELECT version FROM schema_version'); fi
+if [ -n "$has" ] && [ "$has" != "$needed" ]; then
+  trap 'systemctl start embryo-lite; echo "not upgraded: the old program goes on" >&2' EXIT
+  systemctl stop embryo-lite
+  systemctl start embryo-backup.service
+  install -m 755 target/release/embryo-lite /usr/local/bin/embryo-lite.new
+  as embryo env EMBRYO_DB="postgresql:///embryo?host=/var/run/postgresql" embryo-lite.new upgrade
+  cp /usr/local/bin/embryo-lite /root/embryo-lite.old
+  mv /usr/local/bin/embryo-lite.new /usr/local/bin/embryo-lite
+  trap - EXIT
+  rm -f /var/lib/embryo/copies
+fi
 install -m 755 target/release/embryo-lite deploy/embryo-backup deploy/embryo-restore /usr/local/bin/
 install -m 644 deploy/*.service deploy/*.timer /etc/systemd/system/
 install -d -o embryo -g embryo -m 700 /var/lib/embryo
 install -m 644 deploy/embryo.conf /etc/postgresql/18/main/conf.d/embryo.conf
-install -m 644 "$here/postgresql.conf" /etc/postgresql/18/main/conf.d/embryo-small.conf
+if [ "$kind" = test ]; then install -m 644 "$here/postgresql.conf" /etc/postgresql/18/main/conf.d/embryo-small.conf; fi
 systemctl restart postgresql@18-main
 systemctl daemon-reload
 sockets='host=/var/run/postgresql'
-if [ -z "$(sql -c "SELECT 1 FROM pg_database WHERE datname = 'embryo'")" ]; then
+new_database() { as postgres createdb --owner embryo --template template0 --encoding UTF8 --locale-provider builtin --locale C.UTF-8 "$1"; }
+if [ -z "$(sql -c "SELECT 1 FROM pg_roles WHERE rolname = 'embryo'")" ]; then as postgres createuser embryo; fi
+missing=$(sql -c "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'embryo')")
+if [ -n "$missing" ] && [ "$kind" = real ]; then
+  new_database embryo
+elif [ -n "$missing" ]; then
   systemctl stop caddy embryo-lite
-  if [ -z "$(sql -c "SELECT 1 FROM pg_roles WHERE rolname = 'embryo'")" ]; then as postgres createuser embryo; fi
   # The seed's passwords are public. So this is called embryo only once nobody can sign in with
   # them, and what an earlier try left half done never is.
   stop_seed() {
@@ -85,7 +121,7 @@ if [ -z "$(sql -c "SELECT 1 FROM pg_database WHERE datname = 'embryo'")" ]; then
   }
   stop_seed
   trap stop_seed EXIT
-  as postgres createdb --owner embryo --template template0 --encoding UTF8 --locale-provider builtin --locale C.UTF-8 embryo_seeding
+  new_database embryo_seeding
   # The seed moves vouchers into the past, which only a superuser may, and signs in over TCP.
   seed=$(openssl rand -hex 24)
   sql <<<"CREATE ROLE embryo_seeder SUPERUSER LOGIN PASSWORD '$seed'"
@@ -102,10 +138,14 @@ if [ -z "$(sql -c "SELECT 1 FROM pg_database WHERE datname = 'embryo'")" ]; then
   trap - EXIT
   stop_seed
 fi
-as embryo env EMBRYO_DB="postgresql:///embryo?$sockets" embryo-lite check
+# Without an owner there is nothing in it, and the server does not start.
+owner=$(sql embryo -c "SELECT to_regclass('users')")
+if [ -n "$owner" ]; then as embryo env EMBRYO_DB="postgresql:///embryo?$sockets" embryo-lite check; fi
 systemctl enable embryo-lite.service embryo-backup.timer
-systemctl start embryo-backup.timer
-systemctl restart embryo-lite
+if [ -n "$owner" ]; then
+  systemctl start embryo-backup.timer
+  systemctl restart embryo-lite
+fi
 
 rm -rf /var/www/embryo
 install -d /var/www/embryo
@@ -115,6 +155,10 @@ rm -f /var/www/embryo/_headers
 policy=$(sed -n 's/^ *Content-Security-Policy: //p' web/dist/_headers)
 awk -v host="$host" -v policy="$policy" '{ gsub(/HOST/, host); gsub(/POLICY/, policy); print }' "$here/Caddyfile" > /etc/caddy/Caddyfile
 systemctl restart caddy
+if [ -z "$owner" ]; then
+  echo "setup done. Now create-owner, then: systemctl start embryo-lite embryo-backup.timer"
+  exit
+fi
 curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:8088/health
 echo
 echo "setup done"

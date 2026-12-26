@@ -211,11 +211,35 @@ pub async fn show(
                 .map_err(|_| ApiError::not_found())?;
             still_shown(db, &session, shop, book["closed_on"].as_str())?;
             if session.may(Right::HandleOrders) {
-                book["asked"] = json!(asked(db, id)?);
+                let asked = asked(db, id)?;
+                book["free_qty"] = json!(free(db, id, shop, &asked)?);
+                book["asked"] = json!(asked);
             }
             Ok(Json(book))
         })
         .await
+}
+
+/// How many of the shop's books no order of this list needs any more, in the unit of the book's
+/// code. The orders can be from when the book had another code.
+fn free(db: &Connection, book: i64, shop: i64, asked: &[Value]) -> ApiResult<Option<i64>> {
+    let code: Option<(i64, i64, i64)> = db.query_opt(
+        "SELECT COALESCE(p.base_product_id, p.id), p.base_units, COALESCE(s.qty, 0)
+         FROM new_books b JOIN products p ON p.id = b.product_id
+         LEFT JOIN stock s ON s.shop_id = $2
+             AND s.product_id = COALESCE(p.base_product_id, p.id)
+         WHERE b.id = $1",
+        [book, shop],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let Some((holder, units, here)) = code else {
+        return Ok(None);
+    };
+    let orders: Vec<i64> = (asked.iter())
+        .filter_map(|row| row["order_id"].as_i64())
+        .collect();
+    let left = here - sent::still_to_take(db, &orders, holder)?;
+    Ok(Some(left.max(0) / units))
 }
 
 fn asked(db: &Connection, book: i64) -> ApiResult<Vec<Value>> {
@@ -589,6 +613,10 @@ pub async fn answer(
         if let Some(order) = order.filter(|_| !cancelled) {
             return Err(ApiError::conflict("already_an_order").with(json!({ "order_id": order })));
         }
+        // A note, or fewer books, does not cost the customer the place in the line. More books do:
+        // they are asked for only now.
+        let keeps = order.is_none()
+            && matches!((qty, input.qty), (Some(before), Some(wanted)) if wanted <= before);
         let now = clock::now();
         let answers: i64 = db.query_one(
             "INSERT INTO new_book_customers AS n (book_id, customer_id, added_at, answer, qty,
@@ -596,7 +624,9 @@ pub async fn answer(
              VALUES ($1, $2, $3, $4, $5, $6, 1, $3, $7)
              ON CONFLICT (book_id, customer_id) DO UPDATE
                  SET answer = $4, qty = $5, note = $6, answers = n.answers + 1,
-                     answered_at = $3, answered_by = $7, order_id = NULL
+                     answered_at = CASE WHEN $8 THEN n.answered_at ELSE $3 END,
+                     answered_by = CASE WHEN $8 THEN n.answered_by ELSE $7 END,
+                     order_id = NULL
              RETURNING n.answers",
             params![
                 id,
@@ -605,7 +635,8 @@ pub async fn answer(
                 input.answer,
                 input.qty,
                 note,
-                session.user_id
+                session.user_id,
+                keeps
             ],
             |row| row.get(0),
         )?;

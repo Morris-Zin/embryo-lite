@@ -62,6 +62,7 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `purchase_or_product` | A return to a supplier needs `purchase_line_id` on every line with a `purchase_id`, and `product_id` without one | |
 | `supplier_required`, `another_supplier` | A return to a supplier names none, or not the one of its purchase | |
 | `code_linked_since` | A voided return to a supplier, or the purchase it names, is of a code that was linked since | `product_id` |
+| `old_debt` | A purchase that is a [debt from before](#debts-from-before) cannot be voided or replaced | |
 | `goods_already_used` | A voided purchase's goods are gone, or their code was linked since | `product_id`, `on_hand`, `needed` |
 | `already_voided` | | |
 | `waiting_for_owner` | Staff counted the drawer wrong too often | |
@@ -144,7 +145,7 @@ Two people can work on the same thing without knowing of each other. So whoever 
 | `POST /new-books/{id}/orders` | `product_id` | The book's `product_id` | `code_changed`, with `product_id` |
 | `POST /new-books/{id}/close` | `seen_waiting` | The book's `waiting` | `waiting_changed`, with `seen_waiting` |
 | `POST /returns`, which may leave it out | `seen_refund_cents` | The value of the goods minus `due_cents` in `GET /customers/{id}/due`, not below 0. With `only_this_sale`, minus the sale's own `due_cents` | `refund_changed`, with `seen_refund_cents` |
-| `POST /old-debts/{id}/correct` | `seen_due_cents` | its `due_cents` | `due_changed`, with `seen_due_cents` |
+| `POST /old-debts/{id}/correct`, `POST /old-supplier-debts/{id}/correct` | `seen_due_cents` | its `due_cents` | `due_changed`, with `seen_due_cents` |
 | `POST /customers/{id}/receipts` | `seen_due_cents` | the sum of `due_cents` in `GET /customers/{id}/unpaid` | `due_changed`, with `seen_due_cents` |
 | `POST /purchase-returns/{id}/receive` | `seen_open_cents` | `open_cents` | `due_changed`, with `seen_open_cents` |
 | `POST /returns`, on every line with a `sale_line_id` | `seen_returned_qty` | The line's `returned_qty` | `returned_changed`, with `sale_line_id` and `seen_returned_qty` |
@@ -195,7 +196,7 @@ An arrival and its purchase must be of the same supplier, and an order and its s
 - A sale cannot be voided. Correct it with a return. One with `old_debt` is a [debt from before](#debts-from-before).
 - In `GET /sales/{id}`, `due_cents` is what is owed now: `total_cents` minus `paid_cents` minus `credited_cents`, which is what the customer's returns took off this sale. `returned_cents` is the value of its own goods that came back. Each line has an `id`, which returns need, a `returned_qty`, and the product's `group` and `subgroup`. `payments` lists the money taken for it, with `date`, `method_id`, `method` and `amount_cents`. People with `can_collect_debts` also get `receipt_cents`, the whole payment, which may have cleared other sales too, and `credits`, the returns that took something off this one, with `return_id`, `number`, `date` and `amount_cents`. Money that was given back is only on the return.
 - A line's `price_level` is `null` when the price was typed and is not the price of the chosen number, and for sales made before this was recorded.
-- Sales have `sold_by`, the username, or `null` when a return finds someone else's sale, and `customer_phone`, in the list too. Purchases have `supplier_phone`, and `group` and `subgroup` on each line.
+- Sales have `sold_by`, the username, or `null` when a return finds someone else's sale, and `customer_phone`, in the list too. Purchases have `supplier_phone`, `old_debt`, and `group` and `subgroup` on each line.
 - A shop with `takes_all_payments` can take money for any shop's sales, and its `unpaid` lists them all with `shop_id` and `shop`. The money counts in the shop that took it.
 - `POST /sales/{id}/receipts` returns the receipt's `number` and what is still due.
 - `POST /customers/{id}/receipts` takes one payment for several sales. It clears the sale of the oldest day first, then the next, and the last one maybe only in part. It returns the receipt's `id` and `number`, `due_cents`, which is what is still due on all, and `sales` with `sale_id`, `number`, `date`, `amount_cents` and the sale's own `due_cents`. It is one receipt, so it is voided as a whole, and a bank statement shows it as one amount.
@@ -208,6 +209,10 @@ When a shop begins to use this system, its customers may already owe it somethin
 An old debt is then a sale with `"old_debt": true`, no lines, and the number `OLD` and a space before the old one. Payments and returns clear it like any other, the oldest first. It is not in the sales, vouchers or profit of any day. `GET /sales` does list it on its own date, so leave it out when adding up that list, and `sold_by` is who entered it. Money that comes in for it counts on the day it comes.
 
 `GET /old-debts?shop_id=&before_id=` lists them, 100 at a time, the newest first: `id`, `number`, `shop_id`, `shop`, `customer_id`, `customer`, `phone`, `date`, `total_cents`, `paid_cents`, `credited_cents`, `due_cents`, `created_at`, `entered_by`, and `changes` with `created_at`, `changed_by`, `due_before_cents` and `due_cents`. The first change is the entry itself. If an amount was copied wrong, `POST /old-debts/{id}/correct` **key** sets `due_cents`, what is really owed now, with `seen_due_cents`. 0 takes the debt away. Voiding a payment that was made for it before still makes that amount due again. All three are only for the owner.
+
+The shop may also owe its suppliers for goods that came before. `POST /old-supplier-debts` **key**, `GET /old-supplier-debts` and `POST /old-supplier-debts/{id}/correct` **key** do the same for them, by the same rules, with `supplier_id` and `supplier` instead of the customer, and `goods_cents` instead of `total_cents`. The numbers are counted apart from those of the customers.
+
+Such a debt is then a purchase with `"old_debt": true`, no lines and no transport. No stock, cost or cash of any day has it, and nobody becomes a seller of anything by it. It is paid like any other purchase, by its own shop, and counts in what the shop owes. `GET /purchases` lists it on its own date, so leave it out when adding up that list. What the supplier still had to give for goods that went back is taken off it at once, and also when a correction makes it larger, so `due_cents` in the reply can be less than what was sent. It cannot be voided or replaced, that gives `old_debt`. Correct it instead. Goods cannot go back with its `purchase_id`, only without one. An arrival cannot be entered as it.
 
 ### Selling below zero
 
@@ -548,7 +553,7 @@ Use `/parties/suppliers` for suppliers. Suppliers need `can_purchase`, and addin
 | `GET /purchases`, `GET /purchases/{id}` | One purchase has its `lines`, `payments` with `date`, `method` and `amount_cents`, and `returns`. Both have `freight_method` |
 | `POST /purchases/{id}/void` **key** | `{"reason"}`. See [Undoing](#undoing-a-voucher) |
 | `POST /purchases/{id}/payments` **key** | `amount_cents`, `method_id` and `seen_due_cents`, for money paid later. Needs `can_pay_suppliers` |
-| `GET /suppliers/{id}/unpaid` | The purchases this shop still owes for. Needs `can_pay_suppliers` |
+| `GET /suppliers/{id}/unpaid` | The purchases this shop still owes for, the oldest day first. Needs `can_pay_suppliers` |
 | `GET /supplier-payments` | List |
 | `POST /supplier-payments/{id}/void` **key** | `{"reason"}` |
 
@@ -609,7 +614,7 @@ The new purchase takes over the payments, on the days they were made. Left out, 
 
 ### Undoing a voucher
 
-Purchases, returns to suppliers, money from suppliers, expenses, receipts, payments to suppliers and cash moves can be voided. The owner can void any. Someone with `can_fix_recent_vouchers` can void those of their shop from today and the three days before. A purchase counts as old as the oldest payment for it or its transport, and a return to a supplier as old as the oldest money that came for it. A sale is undone with a return.
+Purchases, returns to suppliers, money from suppliers, expenses, receipts, payments to suppliers and cash moves can be voided, but not a purchase that is an [old debt](#debts-from-before). The owner can void any. Someone with `can_fix_recent_vouchers` can void those of their shop from today and the three days before. A purchase counts as old as the oldest payment for it or its transport, and a return to a supplier as old as the oldest money that came for it. A sale is undone with a return.
 
 A return to a supplier that is voided takes its money and credit with it, and the goods come back into stock at what they cost when they left.
 
@@ -913,9 +918,11 @@ A shop tells its customers of a book before it is there, and writes down who wan
 
 `{name}` in `message` stands for the customer's name. The app puts it in, and sends to `viber`, or to `phone` if that is empty.
 
-A book has these counts: `customers` on its list, `to_tell` who were neither told nor have answered, `later`, `refused`, `wanted` and `wanted_qty` for all pre-orders, and `waiting` and `waiting_qty` for those that are no order yet. `here_qty` is what the shop has of its code now, or `null`. So `here_qty` above 0 with `waiting` above 0 means: the book is here, send it.
+A book has these counts: `customers` on its list, `to_tell` who were neither told nor have answered, `later`, `refused`, `wanted` and `wanted_qty` for all pre-orders, and `waiting` and `waiting_qty` for those that are no order yet. `here_qty` is what the shop has of its code now, or `null`. So `here_qty` above 0 with `waiting` above 0 means: the book is here, send it. With `asked` comes `free_qty`: what is left of `here_qty` when the orders made of this list have taken what they still need. A rest that is `settled`, or that the customer bought in another sale since, is not needed any more. It is `null` for a book without a code, and 0 when the shop never had it. It counts in pieces, so it is right too when the book had another code when they were made.
 
 A customer in `asked` has `told_at`, `told_by`, `answer`, `qty`, `note`, `answers`, `answered_at`, `answered_by`, and once there is an order its `order_id`, `order_status`, `sales`, and `sent_qty` and `missing_qty` as in the next part. An answer that became an order cannot be changed (`already_an_order`), and neither can the lines of that order. If the order is cancelled, `order_status` is `cancelled`, the wish does not count any more, and a new answer can be given.
+
+`answered_at` is also the place in the line: orders are made in that order, and an app that has too few books offers them the same way. It stays, with `answered_by`, when only the `note` of an `order` changes or its `qty` goes down. A higher `qty`, or `order` after another answer or a cancelled order, goes to the end.
 
 A `qty` is counted in the `unit` of the book's code. So another code changes what the numbers mean: 4 of a single book become 4 packs. That also goes for answers from before the book had a code. An app says so before it saves another `product_id` while `waiting` is above 0.
 
@@ -1102,7 +1109,7 @@ The first row must hold these exact column names. Columns can be in any order. A
 | customers, suppliers | `name`, `phone` | `address` |
 | stock | `code`, `qty`, `unit_cost` | |
 | sellers | `code`, `supplier`, which is the supplier's name | `phone`, needed only where two suppliers have the same name |
-| debts | `phone`, `name`, `number`, `date`, `due`. Phone and name must both fit the customer | |
+| debts, supplier-debts | `phone`, `name`, `number`, `date`, `due`. Phone and name must both fit the customer or supplier | |
 
 `sellers` says who sells goods that were never bought here, see [Prices by supplier](#prices-by-supplier). A row for each product and supplier. The same file can come twice, but it also gives back what somebody took away from a supplier in between.
 
@@ -1110,6 +1117,6 @@ The first row must hold these exact column names. Columns can be in any order. A
 
 Two customers or two suppliers in a file may have the same phone number if their names differ. The same name and phone a second time, in the file or on the server, is refused with `already_exists`. Spaces and letter case do not make another name.
 
-[Debts from before](#debts-from-before) says what becomes of the rows of `debts`. The dates are like `2026-12-01`.
+[Debts from before](#debts-from-before) says what becomes of the rows of `debts` and `supplier-debts`. The dates are like `2026-12-01`.
 
 A spreadsheet can spoil a file when it saves it. A code, barcode or phone such as `8.85E+12` and a text with `??` are refused. A lost 0 at the start of a code cannot be noticed.

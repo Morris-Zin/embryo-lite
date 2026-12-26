@@ -230,7 +230,7 @@ pub async fn entered(
             let supplier: i64 = db
                 .query_opt(
                     "SELECT supplier_id FROM purchases
-                     WHERE id = $1 AND NOT voided AND shop_id = $2",
+                     WHERE id = $1 AND NOT voided AND NOT old_debt AND shop_id = $2",
                     [purchase, shop],
                     |row| row.get(0),
                 )?

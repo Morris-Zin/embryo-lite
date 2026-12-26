@@ -276,10 +276,11 @@ pub async fn unpaid(
         .read(move |db| {
             let rows: Vec<Value> = db.query(
                 "SELECT id, number, business_date AS date, goods_cents, paid_cents,
-                            credited_cents,
+                            credited_cents, old_debt,
                             goods_cents - paid_cents - credited_cents AS due_cents
                      FROM purchases WHERE supplier_id = $1 AND shop_id = $2
-                       AND NOT voided AND paid_cents + credited_cents < goods_cents ORDER BY id",
+                       AND NOT voided AND paid_cents + credited_cents < goods_cents
+                     ORDER BY business_date, id",
                 [supplier, shop],
                 object,
             )?;
@@ -372,7 +373,7 @@ pub fn settle(db: &Connection, supplier: i64, shop: i64, first: Option<i64>) -> 
         "SELECT id, goods_cents - paid_cents - credited_cents FROM purchases
          WHERE supplier_id = $1 AND shop_id = $2 AND NOT voided
            AND paid_cents + credited_cents < goods_cents
-         ORDER BY id IS DISTINCT FROM $3::BIGINT, id",
+         ORDER BY id IS DISTINCT FROM $3::BIGINT, business_date, id",
         params![supplier, shop, first],
         left,
     )?;

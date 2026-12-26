@@ -3,6 +3,7 @@
 //! The database stays the only truth. Each search first asks it for the newest product
 //! revision, inside its own snapshot, and reads the names again when that has moved on.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::db::Connection;
@@ -24,6 +25,22 @@ struct Names {
     shelf: Shelf,
     /// Their numbers, and whether they are still sold.
     products: Vec<(i64, bool)>,
+    recent: Mutex<Recent>,
+}
+
+// Only the ranking belongs to a catalogue revision. Always read current prices,
+// links and stock in the caller's snapshot, even on a hit.
+#[derive(Default)]
+struct Recent {
+    short_names: Vec<(String, String)>,
+    rankings: VecDeque<Ranking>,
+}
+
+struct Ranking {
+    typed: String,
+    with_inactive: bool,
+    limit: usize,
+    matches: Vec<(i64, i32)>,
 }
 
 /// The names as one request finds them, read only once and only if it has to look inside them.
@@ -119,11 +136,57 @@ impl Names {
         Ok(Self {
             revision,
             shelf: Shelf::new(goods),
+            recent: Mutex::default(),
             products: all.iter().map(|(id, active, _)| (*id, *active)).collect(),
         })
     }
 
     fn find(
+        &self,
+        typed: &str,
+        short_names: &[(String, String)],
+        with_inactive: bool,
+        limit: usize,
+    ) -> Vec<(i64, i32)> {
+        const KEEP: usize = 128;
+        // Bound both the key and its answer. Long queries are still ranked as usual.
+        if typed.len() > 256 || limit > 30 {
+            return self.rank(typed, short_names, with_inactive, limit);
+        }
+        let same =
+            |r: &Ranking| r.with_inactive == with_inactive && r.limit == limit && r.typed == typed;
+        {
+            let recent = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
+            if recent.short_names == short_names
+                && let Some(hit) = recent.rankings.iter().rev().find(|r| same(r))
+            {
+                return hit.matches.clone();
+            }
+        }
+        // Never hold the lock while scoring. Two snapshots may have different
+        // abbreviations even when the product revision is the same.
+        let matches = self.rank(typed, short_names, with_inactive, limit);
+        let mut recent = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
+        if recent.short_names != short_names {
+            recent.rankings.clear();
+            recent.short_names = short_names.to_vec();
+        } else if recent.rankings.iter().rev().any(same) {
+            // Another till finished the same search while we were ranking.
+            return matches;
+        }
+        if recent.rankings.len() == KEEP {
+            recent.rankings.pop_front();
+        }
+        recent.rankings.push_back(Ranking {
+            typed: typed.to_owned(),
+            with_inactive,
+            limit,
+            matches: matches.clone(),
+        });
+        matches
+    }
+
+    fn rank(
         &self,
         typed: &str,
         short_names: &[(String, String)],

@@ -4,6 +4,7 @@
 set -eu
 usage() {
     echo "usage: embryo-restore DUMP (--after-reign N | --same-reign N) --reconcile-offline" >&2
+    echo "Use the highest /health reign recorded outside the old service before recovery." >&2
     echo "Block shop access first. Lost vouchers can have their numbers reused. See docs/deploy.md." >&2
     exit 2
 }
@@ -27,9 +28,9 @@ FROM pg_control_system();
 SQL
 )
 if [ "$2" = --after-reign ]; then
-    [ "$target" -gt "$3" ] || { echo "target reign $target must be newer than $3" >&2; exit 1; }
+    [ "$target" -gt "$3" ] || { echo "target must be newer than the highest reign observed before recovery. Check the external record." >&2; exit 1; }
 else
-    [ "$target" = "$3" ] || { echo "target reign $target does not match $3" >&2; exit 1; }
+    [ "$target" = "$3" ] || { echo "target must match the highest reign observed before recovery. Check the external record." >&2; exit 1; }
 fi
 
 as postgres createdb --owner embryo --template template0 --encoding UTF8 \
@@ -39,11 +40,16 @@ as embryo pg_restore --exit-on-error --no-owner --dbname "$new" < "$backup"
 # A backup does not say how much there is of what. Until the database has counted that by itself,
 # the first lists after the restore could take a minute each.
 as postgres psql --quiet --set ON_ERROR_STOP=1 --dbname "$new" --command ANALYZE
-as embryo env EMBRYO_DB="postgresql:///$new?host=/var/run/postgresql" /usr/local/bin/embryo-lite check
+program() { as embryo env EMBRYO_DB="postgresql:///$new?host=/var/run/postgresql" /usr/local/bin/embryo-lite "$@"; }
+# A backup from before the tables changed is upgraded first. Only then, because an old program
+# that was put back does not know how, and does not have to.
+if ! program check; then
+    program upgrade
+    program check
+fi
 # The backup only names the photos. They lie beside it as files. A missing one is no reason to
 # keep the shops waiting.
-as embryo env EMBRYO_DB="postgresql:///$new?host=/var/run/postgresql" \
-    /usr/local/bin/embryo-lite restore-photos "$(dirname "$backup")/photos" ||
+program restore-photos "$(dirname "$backup")/photos" ||
     photos="Not all photos are back, see above. The server works without them."
 
 # Whatever happens to the swap, the server starts again.

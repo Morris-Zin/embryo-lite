@@ -219,16 +219,22 @@ fn log_prices(db: &Connection, session: &Session, history: &[PriceChange]) -> Ap
 /// The price of a product at one level.
 pub type PriceRow = (i64, i64, i64);
 
-/// Every price of some products. Where a packing code has none of its own, it costs as much
-/// as the pieces in it.
+/// For a product p, each level comes from its own price first, then its piece code.
+/// A LEFT JOIN also keeps goods without a price (for example, a free line).
+pub const LEVELS: &str = "LATERAL (
+    SELECT level, price_cents, true AS own FROM prices WHERE product_id = p.id
+    UNION ALL
+    SELECT r.level, r.price_cents * p.base_units, false
+    FROM prices r WHERE r.product_id = p.base_product_id
+      AND NOT EXISTS (SELECT 1 FROM prices own WHERE own.product_id = p.id AND own.level = r.level)
+) price";
+
 pub fn ask_prices<'a>(db: &'a Connection, products: &[i64]) -> ApiResult<Asked<'a, PriceRow>> {
     Ok(db.ask(
-        "SELECT product_id, level, price_cents FROM prices WHERE product_id = ANY($1)
-         UNION ALL
-         SELECT p.id, r.level, r.price_cents * p.base_units
-         FROM products p JOIN prices r ON r.product_id = p.base_product_id
-         WHERE p.id = ANY($1) AND NOT EXISTS
-             (SELECT 1 FROM prices own WHERE own.product_id = p.id AND own.level = r.level)",
+        &format!(
+            "SELECT p.id, price.level, price.price_cents FROM products p
+                  CROSS JOIN {LEVELS} WHERE p.id = ANY($1)"
+        ),
         params![products],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?)
@@ -528,7 +534,7 @@ pub async fn search(
                     product["stock"] = json!(stock.remove(&id_of(product)));
                 }
             }
-            Ok(Json(json!(found)))
+            Ok(Json(Value::Array(found)))
         })
         .await;
     match found {
@@ -590,7 +596,9 @@ pub async fn likely(
                 .iter()
                 .map(|likely| likely.iter().map(shown).collect()))
             .collect();
-            Ok(Json(json!(lists)))
+            Ok(Json(Value::Array(
+                lists.into_iter().map(Value::Array).collect(),
+            )))
         })
         .await
 }
@@ -723,6 +731,9 @@ fn numbers(ids: &str) -> ApiResult<Vec<i64>> {
 
 /// The products with these numbers, as far as they exist.
 fn in_order(db: &Connection, ids: &[i64]) -> ApiResult<Vec<Value>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut found: HashMap<i64, Value> = list(db, "id = ANY($1)", params![ids], ids.len())?
         .into_iter()
         .map(|product| (id_of(&product), product))
@@ -759,14 +770,7 @@ fn complete(
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let prices = ask_prices(db, &ids)?;
-    let linked = links::ask(db, session.shop().ok(), &ids)?;
-    let holders = links::show(db, linked, products)?;
-    let mut prices = price_lists(prices)?;
-    for product in products {
-        product["prices"] = json!(prices.remove(&id_of(product)).unwrap_or_default());
-    }
-    Ok(holders)
+    links::show(db, session.shop().ok(), &ids, products)
 }
 
 fn list(db: &Connection, clause: &str, args: impl Params, limit: usize) -> ApiResult<Vec<Value>> {

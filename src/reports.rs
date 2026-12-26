@@ -4,7 +4,7 @@ use crate::db::{Connection, lock, params};
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 
@@ -285,7 +285,7 @@ pub async fn sales_profit(
     State(app): State<App>,
     session: Session,
     Query(filter): Query<Filter>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<SalesProfit>> {
     // It shows everything about every voucher.
     for right in [Right::SeeProfit, Right::SeeAllVouchers, Right::SeeCosts] {
         session.require(right)?;
@@ -303,10 +303,7 @@ pub async fn sales_profit(
             let t = Totals::between(db, shop, &from, &to)?;
             let most = filter.limit.unwrap_or(PAGE).clamp(1, LONG_PAGE);
             let vouchers = earnings(db, shop, &from, &to, filter.before_id, most)?;
-            let mut report = json!({
-                "from": from,
-                "to": to,
-                "totals": {
+            let totals = json!({
                     "vouchers": t.vouchers,
                     "pieces": t.sold_qty,
                     "subtotal_cents": t.sales + t.discounts,
@@ -320,10 +317,13 @@ pub async fn sales_profit(
                     "returned_cost_cents": t.returned_cost,
                     "gross_profit_after_returns_cents":
                         t.sales - t.sold_cost - t.returns + t.returned_cost,
-                },
             });
-            report["vouchers"] = Value::Array(vouchers);
-            Ok(Json(report))
+            Ok(Json(SalesProfit {
+                from,
+                to,
+                totals,
+                vouchers,
+            }))
         })
         .await
 }
@@ -333,6 +333,59 @@ const PAGE: i64 = 100;
 /// the memory of a small server, for too long at once.
 const LONG_PAGE: i64 = 1000;
 
+// A printed page can have thousands of lines. Serialize them directly, without
+// allocating a JSON map and copies of the field names for each one.
+// Keep the same field order as the JSON maps.
+#[derive(Serialize)]
+pub struct SalesProfit {
+    from: String,
+    to: String,
+    totals: Value,
+    vouchers: Vec<EarnedVoucher>,
+}
+
+#[derive(Serialize)]
+struct EarnedVoucher {
+    cost_cents: i64,
+    created_at: i64,
+    credited_cents: i64,
+    customer: Option<String>,
+    date: String,
+    discount_cents: i64,
+    due_cents: i64,
+    entered_by: String,
+    gross_profit_cents: i64,
+    id: i64,
+    lines: Vec<EarnedLine>,
+    number: String,
+    paid_cents: i64,
+    remark: Option<String>,
+    returned_cents: i64,
+    shop: String,
+    shop_id: i64,
+    subtotal_cents: i64,
+    total_cents: i64,
+}
+
+#[derive(Serialize)]
+struct EarnedLine {
+    amount_cents: i64,
+    code: String,
+    cost_cents: i64,
+    discount_cents: i64,
+    foc: bool,
+    gross_profit_cents: i64,
+    id: i64,
+    name: String,
+    price_level: Option<i64>,
+    product_id: i64,
+    qty: i64,
+    sale_id: i64,
+    unit: String,
+    unit_price_cents: i64,
+    voucher_discount_cents: i64,
+}
+
 /// The newest `most` vouchers before the one with the id `before`.
 fn earnings(
     db: &Connection,
@@ -341,10 +394,10 @@ fn earnings(
     to: &str,
     before: Option<i64>,
     most: i64,
-) -> ApiResult<Vec<Value>> {
+) -> ApiResult<Vec<EarnedVoucher>> {
     let (day, before) = start(db, "sales", to.to_owned(), before)?;
     // The newest of each shop first, because that needs no sorting.
-    let mut vouchers: Vec<Value> = db.query(
+    let mut vouchers = db.query(
         "SELECT v.id, v.number, v.business_date AS date, v.created_at, v.shop_id, v.shop,
                 c.name AS customer, u.username AS entered_by, v.remark,
                 v.total_cents + v.discount_cents AS subtotal_cents, v.discount_cents, v.total_cents,
@@ -360,10 +413,37 @@ fn earnings(
          JOIN users u ON u.id = v.user_id LEFT JOIN customers c ON c.id = v.customer_id
          ORDER BY v.business_date DESC, v.id DESC",
         params![shop, from, day, before, most],
-        object,
+        |row| {
+            Ok(EarnedVoucher {
+                id: row.get(0)?,
+                number: row.get(1)?,
+                date: row.get(2)?,
+                created_at: row.get(3)?,
+                shop_id: row.get(4)?,
+                shop: row.get(5)?,
+                customer: row.get(6)?,
+                entered_by: row.get(7)?,
+                remark: row.get(8)?,
+                subtotal_cents: row.get(9)?,
+                discount_cents: row.get(10)?,
+                total_cents: row.get(11)?,
+                returned_cents: row.get(12)?,
+                paid_cents: row.get(13)?,
+                credited_cents: row.get(14)?,
+                due_cents: row.get(15)?,
+                cost_cents: 0,
+                gross_profit_cents: 0,
+                lines: Vec::new(),
+            })
+        },
     )?;
-    let ids: Vec<i64> = vouchers.iter().map(|v| number(v, "id")).collect();
-    let lines: Vec<Value> = db.query(
+    if vouchers.is_empty() {
+        return Ok(vouchers);
+    }
+    let ids: Vec<_> = vouchers.iter().map(|v| v.id).collect();
+    let mut by_sale: HashMap<_, _> = vouchers.iter_mut().map(|v| (v.id, v)).collect();
+    // Append in line order even when lines from concurrent sales interleave.
+    db.query(
         "SELECT l.sale_id, l.id, l.product_id, p.code, p.name, p.sale_unit AS unit, l.qty, l.foc,
                 l.price_level, l.unit_price_cents, l.discount_cents, l.voucher_discount_cents,
                 l.amount_cents + l.voucher_discount_cents AS amount_cents, l.cost_cents,
@@ -371,27 +451,34 @@ fn earnings(
          FROM sale_lines l JOIN products p ON p.id = l.product_id
          WHERE l.sale_id = ANY($1) ORDER BY l.id",
         [ids],
-        object,
+        |row| {
+            let line = EarnedLine {
+                sale_id: row.get(0)?,
+                id: row.get(1)?,
+                product_id: row.get(2)?,
+                code: row.get(3)?,
+                name: row.get(4)?,
+                unit: row.get(5)?,
+                qty: row.get(6)?,
+                foc: row.get(7)?,
+                price_level: row.get(8)?,
+                unit_price_cents: row.get(9)?,
+                discount_cents: row.get(10)?,
+                voucher_discount_cents: row.get(11)?,
+                amount_cents: row.get(12)?,
+                cost_cents: row.get(13)?,
+                gross_profit_cents: row.get(14)?,
+            };
+            let voucher = by_sale
+                .get_mut(&line.sale_id)
+                .ok_or(crate::db::Error::NoRow)?;
+            voucher.cost_cents += line.cost_cents;
+            voucher.gross_profit_cents += line.gross_profit_cents;
+            voucher.lines.push(line);
+            Ok(())
+        },
     )?;
-    let mut by_sale: HashMap<i64, Vec<Value>> = HashMap::new();
-    for line in lines {
-        by_sale
-            .entry(number(&line, "sale_id"))
-            .or_default()
-            .push(line);
-    }
-    for voucher in &mut vouchers {
-        let lines = by_sale.remove(&number(voucher, "id")).unwrap_or_default();
-        let sum = |field| lines.iter().map(|line| number(line, field)).sum::<i64>();
-        voucher["cost_cents"] = json!(sum("cost_cents"));
-        voucher["gross_profit_cents"] = json!(sum("gross_profit_cents"));
-        voucher["lines"] = Value::Array(lines);
-    }
     Ok(vouchers)
-}
-
-fn number(row: &Value, field: &str) -> i64 {
-    row[field].as_i64().unwrap_or_default()
 }
 
 /// Who owes how much, to which shop, and since when.

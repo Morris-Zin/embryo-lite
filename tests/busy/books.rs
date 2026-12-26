@@ -162,6 +162,7 @@ impl Books {
         let mut undone: HashSet<String> = HashSet::new();
         let mut numbers: HashSet<String> = HashSet::new();
         let mut sales: HashMap<i64, (i64, i64)> = HashMap::new();
+        let mut owed: HashMap<i64, (i64, i64)> = HashMap::new();
         for deed in &deeds {
             if deed.path.ends_with("/void") {
                 undone.insert(text(&deed.known, "number"));
@@ -178,6 +179,13 @@ impl Books {
                 for (id, debt) in ids.zip(list(&deed.body, "debts")) {
                     let whose = (number(&deed.body, "shop_id"), number(debt, "customer_id"));
                     sales.insert(id.as_i64().unwrap(), whose);
+                }
+            }
+            if deed.path == "/old-supplier-debts" {
+                let ids = list(&deed.answer, "ids").iter();
+                for (id, debt) in ids.zip(list(&deed.body, "debts")) {
+                    let whose = (number(&deed.body, "shop_id"), number(debt, "supplier_id"));
+                    owed.insert(id.as_i64().unwrap(), whose);
                 }
             }
             if deed.path == "/sales" || deed.path == "/offline-sales" {
@@ -538,6 +546,18 @@ impl Books {
                     let (home, customer) = sales[&id];
                     let more = number(body, "due_cents") - number(body, "seen_due_cents");
                     add(Figure::Customer(home, customer), more);
+                }
+                ("old-supplier-debts", None, _) => {
+                    let home = number(body, "shop_id");
+                    for debt in list(body, "debts") {
+                        let at = Figure::Supplier(home, number(debt, "supplier_id"));
+                        add(at, number(debt, "due_cents"));
+                    }
+                }
+                ("old-supplier-debts", Some(id), Some("correct")) => {
+                    let (home, supplier) = owed[&id];
+                    let more = number(body, "due_cents") - number(body, "seen_due_cents");
+                    add(Figure::Supplier(home, supplier), more);
                 }
                 ("transfers", None, _) => {
                     let id = number(answer, "id");
