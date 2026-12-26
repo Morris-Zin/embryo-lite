@@ -58,6 +58,7 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `more_than_the_difference` | Settling more than is open | `product_id`, `open_qty` |
 | `product_repeated` | One product on two transfer lines, or one stock on two lines of a correction | `product_id` |
 | `more_than_bought` | More goods go back to the supplier than are left of that purchase line | `purchase_line_id`, `left_stock_qty` |
+| `less_than_paid` | An old debt to a supplier below what was already paid for it | `paid_cents` |
 | `more_than_paid` | A price above what was paid for goods that go back to the supplier | `purchase_line_id`, `left_cents` |
 | `received_more_than_due` | More money from a supplier than it owes for returned goods | `due_cents` |
 | `purchase_has_returns` | Goods of a purchase that is voided or replaced went back to the supplier. Void those returns first | `returns`, their numbers |
@@ -98,8 +99,8 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `already_an_order` | The answer became an order. Cancel that one and answer again | `order_id` |
 | `wishes_changed` | Answers changed, or became orders, before orders were made of them | `customers`, with what each one wants now |
 | `book_without_code` | Orders need the `product_id` of the new book | |
-| `code_changed` | The new book has another code by now, and its unit can be another one. Show it and ask again | `product_id` |
-| `waiting_changed` | More or fewer customers wait for a new book that is to be closed | `seen_waiting` |
+| `code_changed` | The new book has another code by now, and its unit can be another one. Show it and ask again | `product_id`, or `seen_product_id` for an answer |
+| `waiting_changed` | More or fewer customers wait for a new book that is to be closed, or want another number of one that gets another code | `seen_waiting`, `seen_waiting_qty` |
 | `sale_of_another_order` | A sale is only for one order | `order_id` |
 | `already_matched` | A payment or a line of the bank is in another match already. Undo that one first | |
 | `shop_code_in_use` | Vouchers of the shop carry its code, so it cannot change any more | |
@@ -146,11 +147,14 @@ Two people can work on the same thing without knowing of each other. So whoever 
 | `POST /new-books/{id}/customers/{customer_id}/answer` | `seen_answers` | The customer's `answers`, or 0 | `answer_changed`, with `seen_answers` |
 | `POST /new-books/{id}/orders`, on every customer | `qty` | The customer's `qty` | `wishes_changed`, with `customers` |
 | `POST /new-books/{id}/orders` | `product_id` | The book's `product_id` | `code_changed`, with `product_id` |
+| `POST /new-books/{id}/customers/{customer_id}/answer`, in the address (`?seen_product_id=7`), which may leave it out | `seen_product_id`, 0 for none | The book's `product_id`, because the `qty` counts in its unit | `code_changed`, with `seen_product_id` |
+| `PUT /new-books/{id}` with another `product_id`, in the address (`?seen_waiting_qty=4`), which may leave it out | `seen_waiting_qty` | The book's `waiting_qty`, because it counts in the new code's unit from then on | `waiting_changed`, with `seen_waiting_qty` |
 | `POST /new-books/{id}/close` | `seen_waiting` | The book's `waiting` | `waiting_changed`, with `seen_waiting` |
 | `POST /returns`, which may leave it out | `seen_refund_cents` | The value of the goods minus `due_cents` in `GET /customers/{id}/due`, not below 0. With `only_this_sale`, minus the sale's own `due_cents` | `refund_changed`, with `seen_refund_cents` |
 | `POST /corrections`, on every line of `less` | `seen_returned_qty` | The line's `returned_qty` | `returned_changed`, with `sale_line_id` and `seen_returned_qty` |
 | `POST /corrections/{id}/approve` | `seen_refund_cents` | `now.refund_cents` of the correction | `refund_changed`, with `seen_refund_cents`, or `returned_changed` when goods came back since somebody asked |
-| `POST /old-debts/{id}/correct`, `POST /old-supplier-debts/{id}/correct` | `seen_due_cents` | its `due_cents` | `due_changed`, with `seen_due_cents` |
+| `POST /old-debts/{id}/correct` | `seen_due_cents`, and `seen_total_cents`, which may be left out | its `due_cents` and `total_cents` | `due_changed`, with both |
+| `POST /old-supplier-debts/{id}/correct` | `seen_goods_cents` | its `goods_cents` | `due_changed`, with `seen_goods_cents` |
 | `POST /customers/{id}/receipts` | `seen_due_cents` | the sum of `due_cents` in `GET /customers/{id}/unpaid` | `due_changed`, with `seen_due_cents` |
 | `POST /purchase-returns/{id}/receive` | `seen_open_cents` | `open_cents` | `due_changed`, with `seen_open_cents` |
 | `POST /returns`, on every line with a `sale_line_id` | `seen_returned_qty` | The line's `returned_qty` | `returned_changed`, with `sale_line_id` and `seen_returned_qty` |
@@ -213,11 +217,13 @@ When a shop begins to use this system, its customers may already owe it somethin
 
 An old debt is then a sale with `"old_debt": true`, no lines, and the number `OLD` and a space before the old one. Payments and returns clear it like any other, the oldest first. It is not in the sales, vouchers or profit of any day. `GET /sales` does list it on its own date, so leave it out when adding up that list, and `sold_by` is who entered it. Money that comes in for it counts on the day it comes.
 
-`GET /old-debts?shop_id=&before_id=` lists them, 100 at a time, the newest first: `id`, `number`, `shop_id`, `shop`, `customer_id`, `customer`, `phone`, `date`, `total_cents`, `paid_cents`, `credited_cents`, `due_cents`, `created_at`, `entered_by`, and `changes` with `created_at`, `changed_by`, `due_before_cents` and `due_cents`. The first change is the entry itself. If an amount was copied wrong, `POST /old-debts/{id}/correct` **key** sets `due_cents`, what is really owed now, with `seen_due_cents`. 0 takes the debt away. Voiding a payment that was made for it before still makes that amount due again. All three are only for the owner.
+`GET /old-debts?shop_id=&before_id=` lists them, 100 at a time, the newest first: `id`, `number`, `shop_id`, `shop`, `customer_id`, `customer`, `phone`, `date`, `total_cents`, `paid_cents`, `credited_cents`, `due_cents`, `created_at`, `entered_by`, and `changes` with `created_at`, `changed_by`, `due_before_cents` and `due_cents`. The first change is the entry itself. If an amount was copied wrong, `POST /old-debts/{id}/correct` **key** sets `due_cents`, what is really owed now, with `seen_due_cents`. Send `seen_total_cents` too. Without it a debt that was corrected and then paid looks as if nobody had touched it. 0 takes the debt away. Voiding a payment that was made for it before still makes that amount due again. All three are only for the owner.
 
-The shop may also owe its suppliers for goods that came before. `POST /old-supplier-debts` **key**, `GET /old-supplier-debts` and `POST /old-supplier-debts/{id}/correct` **key** do the same for them, by the same rules, with `supplier_id` and `supplier` instead of the customer, and `goods_cents` instead of `total_cents`. The numbers are counted apart from those of the customers.
+The shop may also owe its suppliers for goods that came before. `POST /old-supplier-debts` **key** and `GET /old-supplier-debts` do the same for them, by the same rules, with `supplier_id` and `supplier` instead of the customer, and `goods_cents` instead of `total_cents`. The numbers are counted apart from those of the customers.
 
-Such a debt is then a purchase with `"old_debt": true`, no lines and no transport. No stock, cost or cash of any day has it, and nobody becomes a seller of anything by it. It is paid like any other purchase, by its own shop, and counts in what the shop owes. `GET /purchases` lists it on its own date, so leave it out when adding up that list. What the supplier still had to give for goods that went back is taken off it at once, and also when a correction makes it larger, so `due_cents` in the reply can be less than what was sent. It cannot be voided or replaced, that gives `old_debt`. Correct it instead. Goods cannot go back with its `purchase_id`, only without one. An arrival cannot be entered as it.
+Such a debt is then a purchase with `"old_debt": true`, no lines and no transport. No stock, cost or cash of any day has it, and nobody becomes a seller of anything by it. It is paid like any other purchase, by its own shop, and counts in what the shop owes. `GET /purchases` lists it on its own date, so leave it out when adding up that list. What the supplier still had to give for goods that went back is taken off what is owed at once, the oldest first. It cannot be voided or replaced, that gives `old_debt`. Correct it instead. Goods cannot go back with its `purchase_id`, only without one. An arrival cannot be entered as it.
+
+`POST /old-supplier-debts/{id}/correct` **key** sets `goods_cents`, what the shop owed for it when it was entered, with `seen_goods_cents`. It is not what is left of it now: payments stay, and what returned goods took off it is set off anew, the oldest first. So a wrong debt that is set to 0 gives that back to the others, or the supplier owes it again. Less than was paid for it is refused with `less_than_paid` and `paid_cents`. Undo the payment first. The reply has `goods_cents`, `paid_cents`, `credited_cents` and `due_cents`. In `changes` of the list, both amounts are `goods_cents` before and after.
 
 ### Selling below zero
 
@@ -947,7 +953,7 @@ A shop tells its customers of a book before it is there, and writes down who wan
 | `POST /customer-groups/{id}/members` | `add` and `remove`, the numbers of customers. The others stay |
 | `GET /new-books`, `POST /new-books` **key** | `name`, and if known `about`, `message`, `price_cents`, `expected_on`, `product_id`, `photos`. The owner can name the `shop_id` that takes the orders. Seeing needs `can_handle_orders` or `can_change_prices`, entering and changing `can_change_prices`. The list works as for orders, except that the newest is on top |
 | `GET /new-books/{id}` | With `can_handle_orders` also `asked`, every customer on its list |
-| `PUT /new-books/{id}` | `name`, `about`, `message`, `price_cents`, `expected_on`, `product_id`, `version` |
+| `PUT /new-books/{id}` | `name`, `about`, `message`, `price_cents`, `expected_on`, `product_id`, `version`. Entering and changing a book both answer its `version` after that, which stays the same when nothing changed |
 | `POST /new-books/{id}/customers` | `group_ids` and `customer_ids` to put on the list. Who is on it stays as they are. Someone who joins a group later is not added by itself |
 | `POST /new-books/{id}/customers/remove` | `customer_ids`. Who was told or has answered stays, and is counted in `kept` |
 | `POST /new-books/{id}/told` | `customer_ids`, and `told`: `true` after the message was sent, `false` to take that back |
@@ -957,7 +963,7 @@ A shop tells its customers of a book before it is there, and writes down who wan
 
 `{name}` in `message` stands for the customer's name. The app puts it in, and sends to `viber`, or to `phone` if that is empty.
 
-A book has these counts: `customers` on its list, `to_tell` who were neither told nor have answered, `later`, `refused`, `wanted` and `wanted_qty` for all pre-orders, and `waiting` and `waiting_qty` for those that are no order yet. `here_qty` is what the shop has of its code now, or `null`. So `here_qty` above 0 with `waiting` above 0 means: the book is here, send it. With `asked` comes `free_qty`: what is left of `here_qty` when the orders made of this list have taken what they still need. A rest that is `settled`, or that the customer bought in another sale since, is not needed any more. It is `null` for a book without a code, and 0 when the shop never had it. It counts in pieces, so it is right too when the book had another code when they were made.
+A book has these counts: `customers` on its list, `to_tell` who were neither told nor have answered, `later`, `refused`, `wanted` and `wanted_qty` for all pre-orders, and `waiting` and `waiting_qty` for those that are no order yet. `here_qty` is what the shop has of its code now, or `null`. So `here_qty` above 0 with `waiting` above 0 means: the book is here, send it. With `asked` comes `free_qty`: what is left of `here_qty` when the orders made of this list have taken what they still need. A rest that is `settled` is not needed any more, and what the customer bought in other sales since comes off it. It is `null` for a book without a code, and 0 when the shop never had it. It counts in pieces, so it is right too when the book had another code when they were made.
 
 A customer in `asked` has `told_at`, `told_by`, `answer`, `qty`, `note`, `answers`, `answered_at`, `answered_by`, and once there is an order its `order_id`, `order_status`, `sales`, and `sent_qty` and `missing_qty` as in the next part. An answer that became an order cannot be changed (`already_an_order`), and neither can the lines of that order. If the order is cancelled, `order_status` is `cancelled`, the wish does not count any more, and a new answer can be given.
 

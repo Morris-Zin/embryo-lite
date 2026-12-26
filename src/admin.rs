@@ -635,7 +635,6 @@ pub async fn adjust_stock(
     session.require_owner()?;
     if body.get("lines").is_some() {
         let input: Adjustments = parse(&body)?;
-        check_lines(&input.lines)?;
         return post_once(
             &app,
             session,
@@ -696,6 +695,7 @@ pub fn post_adjustment(db: &Connection, session: &Session, input: &Adjustment) -
 
 /// All of them are saved, or none.
 fn post_adjustments(db: &Connection, session: &Session, input: &Adjustments) -> ApiResult<Value> {
+    check_lines(&input.lines)?;
     let date = clock::text(clock::today());
     lock::keep_links(db)?;
     let products: Vec<i64> = input.lines.iter().map(|line| line.product_id).collect();

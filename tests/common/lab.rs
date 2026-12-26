@@ -751,7 +751,7 @@ impl World {
                 "correct an old debt to a supplier",
                 OWNER_IN[0],
                 format!("/old-supplier-debts/{}/correct", ids.old_supplier_debt),
-                json!({ "due_cents": 1_200 }),
+                json!({ "goods_cents": 1_200 }),
             ),
             post(
                 "take back without a voucher",
