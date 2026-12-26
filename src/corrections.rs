@@ -165,7 +165,7 @@ fn repeated(
         full: line.price,
     });
     let had = products.iter().copied().filter(|product| {
-        let same = off.iter().filter(|line| line.product == *product);
+        let same = (off.iter()).filter(|line| line.product == *product && same_pack(line));
         asked(*product, None) <= same.map(|line| line.qty).sum()
     });
     Ok(When {

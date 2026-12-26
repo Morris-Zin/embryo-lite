@@ -1645,3 +1645,26 @@ async fn a_box_of_other_goods_needs_a_new_price() {
     assert_eq!(answer.body["error"], "pack_changed");
     shops.close();
 }
+
+/// One box of ten comes off, and one of fifty would go out.
+#[tokio::test]
+async fn a_bigger_box_off_sale_is_not_the_same_goods() {
+    let shops = Shops::open().await;
+    let sale = json!({ "customer_id": 1, "paid_cents": 900_000,
+        "lines": [{ "product_id": PEN_BOX, "qty": 1 }] });
+    let sale = id(&shops.ok(&shops.ann, "POST", "/sales", sale).await);
+    let line = shops.lines(sale).await[0];
+    let link = json!({ "base_product_id": PEN, "units": 50 });
+    let path = format!("/products/{PEN_BOX}/link");
+    shops.ok(&shops.owner, "PUT", &path, link).await;
+    shops.db.run(&format!(
+        "UPDATE products SET active = FALSE WHERE id = {PEN_BOX}"
+    ));
+    let mut wish = less(sale, line, 1, "typed_wrong");
+    wish["more"] = json!({ "customer_id": 1, "paid_cents": 900_000, "discount_cents": 0,
+        "lines": [{ "product_id": PEN_BOX, "qty": 1, "unit_price_cents": 900_000 }] });
+    shops
+        .refused(&shops.ann, "/corrections", wish, 422, "product_off_sale")
+        .await;
+    shops.close();
+}
