@@ -746,12 +746,14 @@ impl Connection {
 
     /// Numbers for new rows, for when other rows have to name them in the same statement.
     pub fn new_ids(&self, table: &str, count: usize) -> Result<Vec<i64>> {
-        self.ask_ids(table, count)?.all()
+        self.ask_ids(table, count)?.one()
     }
 
-    pub fn ask_ids(&self, table: &str, count: usize) -> Result<Asked<'_, i64>> {
+    pub fn ask_ids(&self, table: &str, count: usize) -> Result<Asked<'_, Vec<i64>>> {
+        // Resolve the sequence once per batch. NEXTVAL must still run once per row.
         self.ask(
-            "SELECT NEXTVAL(PG_GET_SERIAL_SEQUENCE($1, 'id')) FROM GENERATE_SERIES(1, $2)",
+            "SELECT ARRAY(SELECT NEXTVAL((SELECT PG_GET_SERIAL_SEQUENCE($1, 'id')::regclass))
+                          FROM GENERATE_SERIES(1, $2))",
             params![table, count as i64],
             |row| row.get(0),
         )
