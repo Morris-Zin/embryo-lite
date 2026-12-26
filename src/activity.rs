@@ -21,6 +21,10 @@ pub const KINDS: &[&str] = &[
     // Selling.
     "sale",
     "return",
+    "correction_asked",
+    "correction_done",
+    "correction_refused",
+    "correction_withdrawn",
     "receipt",
     "old_debt",
     "old_debt_change",
@@ -305,6 +309,12 @@ impl Did {
             self.unusual.push(what);
         }
         self
+    }
+
+    /// The same line also tells of `other`, which was a part of it.
+    pub fn also(self, other: &Self) -> Self {
+        let whys = other.unusual.iter();
+        whys.fold(self, |did, why| did.unusual(*why, true))
     }
 
     pub fn save(mut self, db: &Connection, session: &Session) -> ApiResult<()> {

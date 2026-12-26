@@ -128,6 +128,23 @@ impl Session {
         }
     }
 
+    /// The same person with these rights too, for something that another right allows.
+    pub fn with(&self, rights: &[Right]) -> Self {
+        let mut session = self.clone();
+        session.rights.give(rights);
+        session
+    }
+
+    /// Who posts what `asker` asked for in `shop` and this person allows: the voucher is the
+    /// asker's, and what it may do depends on whoever allows it.
+    pub fn allowing(&self, asker: i64, shop: i64) -> Self {
+        Self {
+            user_id: asker,
+            shop_id: Some(shop),
+            ..self.clone()
+        }
+    }
+
     /// Whose vouchers this person may see: everyone's, or only their own.
     pub fn only_own(&self, everyones: bool) -> Option<i64> {
         (!everyones).then_some(self.user_id)

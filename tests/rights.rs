@@ -1282,6 +1282,56 @@ fn routes(world: &World) -> Vec<Line> {
             "/parked/1",
             null.clone(),
         ),
+        (
+            "GET",
+            "/corrections",
+            AnyOf(&["can_sell", "can_fix_recent_vouchers"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/corrections/{id}",
+            AnyOf(&["can_sell", "can_fix_recent_vouchers"]),
+            path(format!("/corrections/{}", ids.correction)),
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/corrections",
+            Staff(&["can_sell"]),
+            "",
+            json!({ "sale_id": ids.paid_sale, "reason": "not_found",
+                    "less": [{ "sale_line_id": ids.paid_line, "qty": 1 }] }),
+        ),
+        (
+            "POST",
+            "/corrections/{id}/approve",
+            Staff(&["can_fix_recent_vouchers"]),
+            path(format!("/corrections/{}/approve", ids.correction)),
+            json!({ "seen_refund_cents": 0 }),
+        ),
+        (
+            "POST",
+            "/corrections/{id}/refuse",
+            Staff(&["can_fix_recent_vouchers"]),
+            path(format!("/corrections/{}/refuse", ids.correction)),
+            reason.clone(),
+        ),
+        (
+            "POST",
+            "/corrections/{id}/withdraw",
+            Staff(&["can_sell"]),
+            path(format!("/corrections/{}/withdraw", ids.correction)),
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/not-found-goods",
+            Staff(&["can_check_stock"]),
+            "",
+            null.clone(),
+        ),
         ("GET", "/purchases", SignedIn, "", null.clone()),
         (
             "POST",
@@ -1832,7 +1882,11 @@ async fn questions_asked_together_are_answered_as_if_asked_alone() {
     let plain = staff_with(&setup, owner, "nothing", 2, &BTreeSet::new(), &all).await;
 
     let mut outcomes = BTreeMap::new();
-    for token in [owner, &trusted, &plain] {
+    // One trip takes up to 100 questions.
+    let trips = [owner, &trusted, &plain]
+        .into_iter()
+        .flat_map(|token| paths.chunks(100).map(move |paths| (token, paths)));
+    for (token, paths) in trips {
         let ask = |method, path: &str, body| Ask {
             name: "question",
             who: 0,
