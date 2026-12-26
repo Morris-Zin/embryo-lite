@@ -58,6 +58,7 @@ mod text;
 mod together;
 mod transfers;
 mod unflushed;
+pub mod upgrades;
 mod voids;
 mod vouchers;
 
@@ -83,6 +84,8 @@ const HEALTH: Duration = Duration::from_secs(2);
 /// Each connection to the database needs one while it works, so that nobody waits for a thread
 /// instead. The others check passwords, shrink photos and look after the copy of the database.
 pub const THREADS: usize = db::CONNECTIONS + 4;
+
+pub use db::SCHEMA_VERSION;
 
 #[derive(Clone)]
 pub struct App {
@@ -175,7 +178,7 @@ impl App {
 
 /// What an app can rely on. Goes up by one with every change of a request or an answer that a newer
 /// app needs. An app only updates itself once the server in use offers what it needs.
-pub const API: u32 = 12;
+pub const API: u32 = 13;
 /// Apps that were written for less than this are refused. While shops use the app, they must go on
 /// working, so raise this only when none of them runs such an app any more.
 pub const OLDEST: u32 = 3;
@@ -382,6 +385,14 @@ fn selling() -> Router<App> {
         .route("/customers/{id}/products/{product}", get(debts::bought))
         .route("/old-debts", get(old_debts::list).post(old_debts::create))
         .route("/old-debts/{id}/correct", post(old_debts::correct))
+        .route(
+            "/old-supplier-debts",
+            get(old_debts::list_supplier).post(old_debts::create_supplier),
+        )
+        .route(
+            "/old-supplier-debts/{id}/correct",
+            post(old_debts::correct_supplier),
+        )
         .route("/offline-pass", post(offline::pass))
         .route("/offline-sales", get(offline::list).post(offline::record))
         .route("/offline-sales/{id}/seen", post(offline::seen))

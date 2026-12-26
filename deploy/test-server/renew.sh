@@ -25,6 +25,6 @@ if ! bash "$here/setup.sh" "$host"; then
   exit 1
 fi
 # Only the scrambled passwords come over, for the names that exist again.
-# format() quotes them, and nothing is printed.
-sql "$old" -c "SELECT format('UPDATE users SET password_hash = %L, active = true WHERE username = %L;', password_hash, username) FROM users WHERE active" | sql embryo
+# format() quotes them, and nothing is printed. All or none, so that this can be run again.
+sql "$old" -c "SELECT format('UPDATE users SET password_hash = %L, active = true WHERE username = %L;', password_hash, username) FROM users WHERE active" | sql -1 embryo
 sql embryo -c "SELECT count(*) || ' people can sign in with their old passwords' FROM users WHERE active"

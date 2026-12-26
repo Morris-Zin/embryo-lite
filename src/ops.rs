@@ -14,7 +14,7 @@ use crate::db::{self, Connection, lock, params};
 use crate::error::{ApiError, ApiResult};
 use crate::links::{self, Holder};
 use crate::money;
-use crate::old_debts::{self, Debt};
+use crate::old_debts::{self, Debt, Side};
 use crate::parties::{Kind, Party, normal_phone};
 use crate::products::{self, NewProduct};
 use crate::sellers;
@@ -60,12 +60,13 @@ struct StockRow {
     unit_cost: String,
 }
 
-/// What a customer owed for one voucher of the program that was used before.
+/// What a customer owed for one voucher of the program that was used before, or what the shop
+/// owed a supplier.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DebtRow {
     phone: String,
-    /// Must fit too, because two customers can share a phone.
+    /// Must fit too, because two of them can share a phone.
     name: String,
     number: String,
     date: String,
@@ -124,7 +125,8 @@ fn kyat(value: &str) -> Result<i64, String> {
 }
 
 /// Imports a CSV file whole or not at all. Returns how many rows were added.
-/// `kind` is `products`, `customers`, `suppliers`, `sellers`, or `stock` or `debts` with a shop code.
+/// `kind` is `products`, `customers`, `suppliers`, `sellers`, or `stock`, `debts` or `supplier-debts` with
+/// a shop code.
 pub async fn import(
     app: &App,
     kind: &str,
@@ -177,15 +179,19 @@ fn import_rows(
             let shop = shop_id(db, kind, shop)?;
             each(db, bytes, |row: StockRow| add_stock(db, &owner, shop, &row))
         }
-        "debts" => {
+        "debts" | "supplier-debts" => {
+            let side = match kind {
+                "debts" => Side::Customers,
+                _ => Side::Suppliers,
+            };
             let shop = shop_id(db, kind, shop)?;
             let mut debts = Vec::new();
             let count = each(db, bytes, |row: DebtRow| {
-                debts.push(old_debt(db, &row)?);
+                debts.push(old_debt(db, side, &row)?);
                 Ok(())
             })?;
             old_debts::check_numbers(&debts)
-                .and_then(|()| old_debts::save(db, &owner, shop, &debts))
+                .and_then(|()| old_debts::save(db, &owner, side, shop, &debts))
                 .map_err(|error| match error.detail {
                     Value::Null => error.code.to_owned(),
                     detail => format!("{}: {detail}", error.code),
@@ -256,21 +262,27 @@ fn seller(db: &Connection, row: &SellerRow) -> Result<(i64, i64), String> {
     }
 }
 
-fn old_debt(db: &Connection, row: &DebtRow) -> Result<Debt, String> {
+fn old_debt(db: &Connection, side: Side, row: &DebtRow) -> Result<Debt, String> {
     let name = &*row.name;
     unspoiled([&*row.phone, name, &row.number])?;
     let due = kyat(&row.due)?;
+    let (table, unknown, several) = match side {
+        Side::Customers => ("customers", "unknown_customer", "more_than_one_customer"),
+        Side::Suppliers => ("suppliers", "unknown_supplier", "more_than_one_supplier"),
+    };
     let result = || -> ApiResult<Debt> {
         let found: Vec<i64> = db.query(
-            "SELECT id FROM customers
-             WHERE phone = $1 AND search_text = $2 ORDER BY id LIMIT 2",
+            &format!(
+                "SELECT id FROM {table}
+                 WHERE phone = $1 AND search_text = $2 ORDER BY id LIMIT 2"
+            ),
             [normal_phone(&row.phone), text::search_text([name])],
             |row| row.get(0),
         )?;
         match found[..] {
-            [customer] => Debt::new(customer, &row.number, &row.date, due),
-            [] => Err(ApiError::invalid("unknown_customer")),
-            _ => Err(ApiError::invalid("more_than_one_customer")),
+            [party] => Debt::new(party, &row.number, &row.date, due),
+            [] => Err(ApiError::invalid(unknown)),
+            _ => Err(ApiError::invalid(several)),
         }
     };
     result().map_err(|error| format!("{} {name} {}: {}", row.number, row.phone, error.code))
@@ -479,6 +491,15 @@ const CHECKS: &[(&str, &str)] = &[
                                               FROM old_debt_changes WHERE sale_id = s.id))",
     ),
     (
+        "an old debt to a supplier has goods or transport, is undone, or its total is not what the \
+         owner entered and corrected",
+        "SELECT COUNT(*) FROM purchases p WHERE old_debt AND (
+             voided OR freight_cents <> 0
+             OR EXISTS (SELECT 1 FROM purchase_lines WHERE purchase_id = p.id)
+             OR goods_cents IS DISTINCT FROM (SELECT SUM(due_cents - due_before_cents)
+                                              FROM old_supplier_debt_changes WHERE purchase_id = p.id))",
+    ),
+    (
         "sale lines are not quantity times price minus discount",
         "SELECT COUNT(*) FROM sale_lines WHERE amount_cents <> CASE WHEN foc THEN 0
              ELSE qty * unit_price_cents - discount_cents - voucher_discount_cents END",
@@ -637,7 +658,7 @@ const CHECKS: &[(&str, &str)] = &[
     ),
     (
         "purchase totals do not match their lines",
-        "SELECT COUNT(*) FROM purchases p WHERE (goods_cents, freight_cents) <>
+        "SELECT COUNT(*) FROM purchases p WHERE NOT old_debt AND (goods_cents, freight_cents) <>
              (SELECT COALESCE(SUM(amount_cents), 0), COALESCE(SUM(freight_cents), 0) FROM purchase_lines WHERE purchase_id = p.id)",
     ),
     (
@@ -771,7 +792,7 @@ const CHECKS: &[(&str, &str)] = &[
     ),
 ];
 
-fn problems(db: &Connection) -> ApiResult<Vec<String>> {
+pub fn problems(db: &Connection) -> ApiResult<Vec<String>> {
     let mut found = Vec::new();
     for (message, sql) in CHECKS {
         let count: i64 = db.query_one(sql, (), |row| row.get(0))?;

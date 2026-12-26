@@ -94,30 +94,60 @@ Once you are sure, remove the replaced database with `dropdb`, because it takes 
 
 ## Updating
 
-Before replacing the running program, [try the update](#trying-an-update) on a separate machine with made-up shops. The database version and the [API numbers](api.md#signing-in) are different things. Even if the old till understands the new API, the new program may refuse the old tables. There is no automatic migration.
+[Try the update](#trying-an-update) on a separate machine with made-up shops. The [API numbers](api.md#signing-in) say which tills can talk to the server. The database version says which program can use the tables. Starting the server does not run `upgrade`.
+
+**If the tables changed or you are unsure**, use [the upgrade procedure](#moving-to-a-newer-version) below. For a replacement with the same tables, use these steps.
 
 1. Run `systemctl start embryo-backup.service`.
-2. Keep the old program: `cp /usr/local/bin/embryo-lite /root/embryo-lite.old`.
-3. Install the new one and run `systemctl restart embryo-lite`. Use the [installation check](#install) to confirm that `/health` answers `ok`. The service keeps trying even when the program refuses to start.
+2. Keep the old program with `cp /usr/local/bin/embryo-lite /root/embryo-lite.old`.
+3. Install the new one and run `systemctl restart embryo-lite`. Confirm that [the installation check](#install) gives `ok`. The service keeps trying even if the program refuses to start.
 
 Do this with `systemctl restart` or `stop`, not with `kill -9`. A server that stops in peace leaves the file `/var/lib/embryo/copies`, so that the computers and phones in the shops then fetch only what changed, and not every product again. The file holds the products, their prices and the stock, but no costs, and only the account `embryo` can read it. The first restart after a week makes them fetch everything all the same, so that no fault in one of their copies lasts longer. It may be deleted at any time. Nothing else depends on it.
 
-If the new program refuses the database version on its first start, it has left the tables alone. Put the old program back and restart it on the same database. There is no need to restore a backup for this refusal.
+### Moving to a newer version
 
-If the new program has accepted vouchers, pause sales, including offline sales, and disconnect the tills before deciding how to go back. The old program may refuse a request that uses a new field, even with the key of an already saved voucher.
+Pause sales, including offline sales, and stop retries. Keep the tills disconnected until the checks pass. Stop every other server that can reach this database and prevent it from starting again. In particular, an older program without the version guard can reconnect and write after a change even if no connections show now.
 
-Installing the old program and [restoring](#restoring) the backup from step 1 loses every change since the backup, including sales made before the restart. It also loses the replies kept for their keys. A retry can make a new sale, and an old number can now mean a different sale. The restore starts the service again by itself. Keep the newer database and reconcile missing vouchers and unanswered requests before reconnecting the tills.
+On the primary, as root with the new program in this folder, stop the service and back up with the old program. Keep the old executable before changing any tables. Run the following chain once. On any failure the chain stops. [Check the database](#going-back) before restarting.
+
+```bash
+systemctl stop embryo-lite &&
+systemctl start embryo-backup.service &&
+cp /usr/local/bin/embryo-lite /root/embryo-lite.old &&
+install -m 755 embryo-lite /usr/local/bin/embryo-lite.new &&
+db='postgresql:///embryo?host=/var/run/postgresql' &&
+sudo -u embryo env EMBRYO_DB="$db" /usr/local/bin/embryo-lite.new upgrade &&
+sudo -u embryo env EMBRYO_DB="$db" /usr/local/bin/embryo-lite.new check &&
+mv /usr/local/bin/embryo-lite.new /usr/local/bin/embryo-lite &&
+rm -f /var/lib/embryo/copies &&
+systemctl start embryo-lite
+```
+
+Confirm `/health` and its `api` header before reconnecting. The check above also runs when the tables already match and `upgrade` has no work to do. For an older database the new program needs a step for each version in between. Never change the version number by hand.
+
+The automated installer `deploy/test-server/setup.sh` handles schema changes during setup. It tries to restart the old program on failure. The manual commands above leave that decision to you.
+
+`upgrade` changes the tables and keeps what is in them. It recalculates every total before it saves. If a step fails or something does not add up, it says so, the database stays as it was, and the old program goes on. Try it first on a copy: `embryo-restore` upgrades a backup of an older version too, and does so beside the live database.
+
+For a schema change the command checks for other connections. Newer servers also check the version when reconnecting. Neither check can stop a program that predates the guard. On other machines running the service, use `systemctl disable --now embryo-lite` and confirm that `pgrep embryo-lite` finds none before you begin.
+
+With [a second server](standby.md), stop both programs before the backup. Run `upgrade` only on the primary. The other database follows by itself. Install the matching program on both and re-enable the stopped services after checking the upgrade.
+
+### Going back
+
+Keep shops and retries paused. Stop the service before replacing a program that keeps restarting. Run each candidate’s `check` command as `embryo` against the same database as above. If the old executable is under `/root`, stage a copy in `/usr/local/bin` first. If the upgrade was interrupted, the last message may have been lost after the change committed.
+
+- **No change to the tables.** If the new program refused the version on first start or `upgrade` refused the database, confirm that the old program still passes `check`. Put it back and restart on the same database. There is no need to restore a backup for this refusal.
+- **Tables upgraded.** If the old program no longer fits, keep the upgraded database. Finish installing the matching program or repair it before resuming. There is no automatic downgrade.
+- **New vouchers accepted.** Preserve the current database and its saved replies. Even with the same tables, test the old program on a copy before switching back. It may refuse a request with a new field even when the key belongs to an existing voucher.
+
+[Restoring](#restoring) an earlier backup loses later changes and their saved replies from the active database. A retry can then create another sale and an old number can refer to a different voucher. Keep the newer database. The restore restarts the service, so block access separately until you have reconciled receipts, unanswered requests, voucher numbers, money and stock.
 
 ### Trying an update
 
-Use a disposable machine with [the installation above](#install), no real data and no other tills. Changing `EMBRYO_DB` alone will not do. The restore script replaces the database named `embryo` and restarts `embryo-lite.service`. Keep both programs and do this on one business day.
+Use a disposable machine with [the installation above](#install), no real data and no other tills. Keep both programs. Do this on one business day.
 
-1. With the old program, [create](api.md#setup) Shop A with zero opening cash, a supplier and a product at 1,000 cents a piece. Buy 10 pieces at 600 cents each on credit (`paid_cents` set to `0`). Sell 2 for cash. Take a backup. Sell one more for cash. Use a fresh [key](api.md#posting-vouchers-safely) for each voucher and keep the sale numbers, bodies and keys.
-2. Leave the old server running. Put the new executable at `/usr/local/bin/embryo-lite.new` and run the following check. If it fails, stop the update and check that the old program still shows both sales. Never change the version number by hand.
-
-   ```bash
-   sudo -u embryo env EMBRYO_DB='postgresql:///embryo?host=/var/run/postgresql' /usr/local/bin/embryo-lite.new check
-   ```
-
-3. If it passes, save the old executable, install `embryo-lite.new` as `/usr/local/bin/embryo-lite` and restart the service. Check `/health` and its `api` header. Send the second sale again from the same shop with the same body and key. Expect the same number, two sales, 3,000 cents in the drawer and 7 pieces worth 4,200 cents. Sell one more for cash with a fresh key. Expect three sales and 6 pieces worth 3,600 cents.
-4. Only in this rehearsal, put the old program back and restore the backup. Expect just the first sale, 2,000 cents and 8 pieces worth 4,800 cents. Both databases can pass `check` even though only one has all three sales.
+1. With the old program, [create](api.md#setup) Shop A with zero opening cash, a customer, a supplier and a product at 1,000 cents a piece. Buy 10 pieces at 600 cents each on credit. Sell 2 for cash and then 1 more for cash. Keep the sale numbers, bodies and [keys](api.md#posting-vouchers-safely). Use a fresh key for each voucher.
+2. Follow [the upgrade procedure](#moving-to-a-newer-version), taking the backup after both sales. On refusal, follow [Going back](#going-back) and verify that both sales remain. Otherwise send the second sale again from the same shop with the same body and key. Expect its original number, two sales, 3,000 cents in the drawer and 7 pieces worth 4,200 cents.
+3. Sell one more for cash with a fresh key. Expect three sales, 4,000 cents and 6 pieces worth 3,600 cents. Check the supplier debt of 6,000 cents.
+4. On a separate disposable installation, [restore](#restoring) the backup with the matching program. Changing `EMBRYO_DB` alone will not isolate a restore. The script replaces the database named `embryo` and restarts its service. Expect only the first two sales and their balances. Both databases can pass `check` even though only one has all three sales.
