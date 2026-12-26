@@ -221,3 +221,58 @@ async fn vouchers_at_the_same_moment_end_as_if_they_came_in_turn() {
         wrong.join("\n")
     );
 }
+
+/// A file of old sales is stopped before each of its steps. A sale does not wait for it, and
+/// another file for the same days is there as a whole or not at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_of_old_sales_holds_up_no_sale_and_mixes_with_no_other_file() {
+    let world = World::open().await;
+    let sale = world
+        .changes()
+        .into_iter()
+        .find(|ask| ask.name == "sell below zero")
+        .unwrap();
+    world.close();
+    let mut results = Vec::new();
+    for name in ["X", "Y"] {
+        let shops = world.copy();
+        assert!(shops.send("sale", &sale).await.worked());
+        assert_eq!(shops.import_old_sales(name).await, Ok(6));
+        results.push(shops.content());
+    }
+    let mut steps = 0;
+    for step in 0.. {
+        let mut shops = world.copy();
+        shops.gate.set(Plan::StopBefore(step));
+        let held = tokio::spawn(shops.import_old_sales("X"));
+        until("stopping the file", || {
+            shops.gate.was_reached() || held.is_finished()
+        })
+        .await;
+        if !shops.gate.was_reached() {
+            break;
+        }
+        let limit = Duration::from_secs(20);
+        let sold = tokio::time::timeout(limit, shops.send("sale", &sale)).await;
+        assert!(sold.expect("the sale waits").worked(), "step {step}");
+        let other = tokio::spawn(shops.import_old_sales("Y"));
+        let began = Instant::now();
+        until("running the other file", || {
+            other.is_finished() || shops.someone_waits() || began.elapsed() > QUIET
+        })
+        .await;
+        shops.gate.release();
+        for file in [held, other] {
+            let done = tokio::time::timeout(limit, file).await.expect("stuck");
+            assert_eq!(done.unwrap(), Ok(6), "step {step}");
+        }
+        let content = shops.content();
+        assert!(
+            results.contains(&content),
+            "step {step}:\n{}",
+            difference(&results[0], &content)
+        );
+        steps += 1;
+    }
+    assert!(steps > 6, "only {steps} steps");
+}
