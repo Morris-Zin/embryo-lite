@@ -1,0 +1,10 @@
+[Unit]
+Description=Prepare a new full backup after an archive gap
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=5min
+Unit=embryo-pitr@repair.service
+
+[Install]
+WantedBy=timers.target

@@ -2,10 +2,11 @@
 # Only prepare an isolated cluster. Never move or start the live database.
 set -eu
 usage() {
-    echo "usage: recover NEW_ABSOLUTE_DIRECTORY BACKUP_LABEL (latest | 'YYYY-MM-DD HH:MM:SS+00')" >&2
+    echo "usage: recover NEW_ABSOLUTE_DIRECTORY BACKUP_LABEL (latest | 'YYYY-MM-DD HH:MM:SS+00') --through SYSTEM_ID/LAST_VERIFIED_WAL" >&2
     exit 2
 }
-[ "$#" = 3 ] || usage
+[ "$#" = 5 ] && [ "$4" = --through ] || usage
+through=$5
 case "$1" in /*) ;; *) usage ;; esac
 case "$2" in ''|*[!0-9FDI_-]*) usage ;; esac
 case "$3" in
@@ -15,6 +16,7 @@ case "$3" in
         set -- "$1" "$2" --type=time "--target=$3" --target-action=promote ;;
     *) usage ;;
 esac
+"$(dirname "$0")/run" audit "$2" "$through"
 # mkdir without -p rejects even an empty existing cluster directory or symlink.
 mkdir -m 700 -- "$1"
 dest=$1
