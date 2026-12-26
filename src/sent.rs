@@ -2,6 +2,7 @@
 //! leave out is shown when the customer orders again.
 
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use axum::Json;
 use axum::extract::{Path, State};
@@ -22,11 +23,19 @@ use crate::rights::Right;
 /// about.
 pub const DAYS: i64 = 180;
 
+/// How many of a line `l` of a sale never left the shop, as a correction said later.
+const NEVER_LEFT: &str = "(SELECT COALESCE(SUM(b.qty), 0)
+    FROM correction_lines b JOIN corrections k ON k.id = b.correction_id
+    WHERE b.sale_line_id = l.id AND k.status = 'approved'
+      AND k.reason IN ('not_found', 'typed_wrong'))";
+
 /// The lines of the orders `$1`, each with its goods and what was sent of them, in pieces. A
 /// pack counts as the pieces that were in it then, whichever code it was ordered or sold by. The
 /// same code always counts as the same. What was sent of something fills its lines from the first
 /// one on.
-const LINES: &str = "WITH wanted AS (
+static LINES: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "WITH wanted AS (
         SELECT l.id, l.order_id, l.product_id, l.qty, l.units,
                COALESCE(l.stock_product_id, l.product_id) AS holder, l.qty * l.units AS pieces,
                SUM(l.qty * l.units) OVER (
@@ -38,25 +47,29 @@ const LINES: &str = "WITH wanted AS (
         FROM wanted GROUP BY 1, 2
     ), sold AS (
         SELECT o.order_id, COALESCE(c.holder, l.stock_product_id, l.product_id) AS holder,
-               SUM(l.qty * COALESCE(c.units, l.units)) AS pieces
+               SUM((l.qty - u.qty) * COALESCE(c.units, l.units)) AS pieces
         FROM order_sales o JOIN sale_lines l ON l.sale_id = o.sale_id
+        CROSS JOIN LATERAL (SELECT {NEVER_LEFT} AS qty) u
         LEFT JOIN codes c ON c.order_id = o.order_id AND c.product_id = l.product_id
         WHERE o.order_id = ANY($1) GROUP BY 1, 2
     ), filled AS (
         SELECT w.*, LEAST(w.pieces, GREATEST(0, COALESCE(s.pieces, 0) - (w.until - w.pieces)))::BIGINT
                         AS sent
         FROM wanted w LEFT JOIN sold s USING (order_id, holder)
-    )";
+    )"
+    )
+});
 
 /// The lines of one order. What is not a whole number of packs is only given in pieces.
 pub fn lines(db: &Connection, order: i64) -> ApiResult<Vec<Value>> {
     Ok(db.query(
         &format!(
-            "{LINES} SELECT f.product_id, p.code, p.name, f.qty, p.sale_unit AS unit, f.units,
+            "{} SELECT f.product_id, p.code, p.name, f.qty, p.sale_unit AS unit, f.units,
                     f.sent AS sent_pieces, f.pieces - f.sent AS missing_pieces,
                     CASE WHEN f.sent % f.units = 0 THEN f.sent / f.units END AS sent_qty,
                     CASE WHEN f.sent % f.units = 0 THEN f.qty - f.sent / f.units END AS missing_qty
-             FROM filled f JOIN products p ON p.id = f.product_id ORDER BY f.id"
+             FROM filled f JOIN products p ON p.id = f.product_id ORDER BY f.id",
+            *LINES
         ),
         params![vec![order]],
         object,
@@ -68,13 +81,14 @@ pub fn lines(db: &Connection, order: i64) -> ApiResult<Vec<Value>> {
 pub fn totals(db: &Connection, orders: &[i64]) -> ApiResult<HashMap<i64, Value>> {
     let rows: Vec<(i64, Value)> = db.query(
         &format!(
-            "{LINES} SELECT order_id, SUM(sent)::BIGINT AS sent_pieces,
+            "{} SELECT order_id, SUM(sent)::BIGINT AS sent_pieces,
                     SUM(pieces - sent)::BIGINT AS missing_pieces,
                     CASE WHEN BOOL_AND(sent % units = 0)
                          THEN SUM(sent / units)::BIGINT END AS sent_qty,
                     CASE WHEN BOOL_AND(sent % units = 0)
                          THEN SUM(qty - sent / units)::BIGINT END AS missing_qty
-             FROM filled GROUP BY order_id"
+             FROM filled GROUP BY order_id",
+            *LINES
         ),
         params![orders],
         |row| Ok((row.get(0)?, object(row)?)),
@@ -91,7 +105,7 @@ pub fn totals(db: &Connection, orders: &[i64]) -> ApiResult<HashMap<i64, Value>>
 pub fn still_to_take(db: &Connection, orders: &[i64], holder: i64) -> ApiResult<i64> {
     Ok(db.query_one(
         &format!(
-            "{LINES}, short AS (
+            "{}, short AS (
                  SELECT f.order_id, SUM(((f.pieces - f.sent) * p.base_units + f.units - 1)
                                         / f.units) AS pieces
                  FROM filled f JOIN products p ON p.id = f.product_id
@@ -104,9 +118,9 @@ pub fn still_to_take(db: &Connection, orders: &[i64], holder: i64) -> ApiResult<
                             WHEN EXISTS (SELECT 1 FROM wanted w WHERE w.order_id = o.id
                                              AND w.product_id = l.product_id)
                                 THEN CASE WHEN COALESCE(p.base_product_id, p.id) = $2
-                                          THEN l.qty * p.base_units END
+                                          THEN (l.qty - {NEVER_LEFT}) * p.base_units END
                             WHEN COALESCE(l.stock_product_id, l.product_id) = $2
-                                THEN l.qty * l.units END) AS pieces
+                                THEN (l.qty - {NEVER_LEFT}) * l.units END) AS pieces
                  FROM sales v JOIN sale_lines l ON l.sale_id = v.id
                  JOIN products p ON p.id = l.product_id
                  WHERE v.customer_id = o.customer_id AND v.shop_id = o.shop_id
@@ -115,7 +129,8 @@ pub fn still_to_take(db: &Connection, orders: &[i64], holder: i64) -> ApiResult<
                               COALESCE(l.stock_product_id, l.product_id))
                    AND NOT EXISTS (SELECT 1 FROM order_sales j
                                    WHERE j.sale_id = v.id AND j.order_id = o.id)) b
-             WHERE f.pieces > 0 AND NOT o.settled AND o.cancelled_reason IS NULL"
+             WHERE f.pieces > 0 AND NOT o.settled AND o.cancelled_reason IS NULL",
+            *LINES
         ),
         params![orders, holder],
         |row| row.get(0),
@@ -180,7 +195,7 @@ pub async fn missed(
             // part of a pack is asked for in pieces.
             let rows: Vec<Value> = db.query(
                 &format!(
-                    "{LINES}, short AS MATERIALIZED (
+                    "{}, short AS MATERIALIZED (
                          SELECT f.*, (SELECT MIN(sale_id) FROM order_sales
                                       WHERE order_id = f.order_id) AS first_sale
                          FROM filled f WHERE f.sent < f.pieces
@@ -197,7 +212,7 @@ pub async fn missed(
                                 j.order_id, MAX(v.id) AS last
                          FROM sales v JOIN sale_lines l ON l.sale_id = v.id
                          LEFT JOIN order_sales j ON j.sale_id = v.id
-                         WHERE v.customer_id = $2 AND v.shop_id = $3
+                         WHERE v.customer_id = $2 AND v.shop_id = $3 AND l.qty > {NEVER_LEFT}
                            AND v.id > (SELECT MIN(first_sale) FROM short)
                          GROUP BY 1, 2, 3
                      )
@@ -222,7 +237,8 @@ pub async fn missed(
                        AND NOT EXISTS (SELECT 1 FROM bought a
                                        WHERE a.holder = f.holder AND a.last > f.first_sale
                                          AND a.order_id IS DISTINCT FROM f.order_id)
-                     ORDER BY f.order_id DESC, f.id"
+                     ORDER BY f.order_id DESC, f.id",
+                    *LINES
                 ),
                 params![orders, customer, shop],
                 object,

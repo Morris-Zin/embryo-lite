@@ -18,6 +18,7 @@ use crate::admin::{Adjustment, Reason, post_adjustment};
 use crate::arrivals::{Filter, NOTE, PHOTO};
 use crate::auth::{self, Session};
 use crate::clock;
+use crate::corrections;
 use crate::db::{Connection, lock, params};
 use crate::error::{ApiError, ApiResult};
 use crate::history::object;
@@ -137,6 +138,7 @@ pub async fn create(
                     differences
                 ],
             )?;
+            corrections::counted(db, shop, &products)?;
             let differs: i64 = db.query_one(
                 "SELECT COUNT(*) FROM stock_check_lines WHERE check_id = $1 AND status = 'open'",
                 [id],
