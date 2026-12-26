@@ -236,7 +236,6 @@ fn free(db: &Connection, book: i64, shop: i64, asked: &[Value]) -> ApiResult<Opt
         return Ok(None);
     };
     let orders: Vec<i64> = (asked.iter())
-        .filter(|row| row["order_status"] != "cancelled")
         .filter_map(|row| row["order_id"].as_i64())
         .collect();
     let left = here - sent::still_to_take(db, &orders, holder)?;

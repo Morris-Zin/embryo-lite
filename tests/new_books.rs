@@ -628,7 +628,7 @@ async fn what_is_free_counts_in_pieces_when_the_code_changes() {
     let first = order(1, 1, 10).await;
     assert_eq!(shop.count(&book, "free_qty").await, 90);
     assert_eq!(code(pack).await, 9);
-    order(pack, 2, 3).await;
+    let second = order(pack, 2, 3).await;
     assert_eq!(shop.count(&book, "free_qty").await, 6);
     assert_eq!(code(1).await, 60);
     // What was sent has left the stock and is not needed any more.
@@ -640,8 +640,24 @@ async fn what_is_free_counts_in_pieces_when_the_code_changes() {
     // Another book takes nothing from these.
     assert_eq!(code(other).await, 0);
     assert_eq!(code(1).await, 60);
-    let cancel = format!("/orders/{first}/cancel");
+    // The customer does not want the rest, or does after all.
+    let settle = format!("/orders/{first}/settled");
+    for (settled, free) in [(true, 66), (false, 60)] {
+        shop.ok(&shop.clerk, "POST", &settle, json!({ "settled": settled }))
+            .await;
+        assert_eq!(shop.count(&book, "free_qty").await, free);
+    }
+    let cancel = format!("/orders/{second}/cancel");
     shop.ok(&shop.clerk, "POST", &cancel, json!({ "reason": "enough" }))
         .await;
-    assert_eq!(shop.count(&book, "free_qty").await, 66);
+    assert_eq!(shop.count(&book, "free_qty").await, 90);
+    // The rest goes with a later order: until it is sold it is still to be taken, and then it is
+    // not taken twice.
+    let again = json!({ "customer_id": 1, "lines": [{ "product_id": 1, "qty": 6 }] });
+    let again = shop.ok(&shop.clerk, "POST", "/orders", again).await;
+    assert_eq!(shop.count(&book, "free_qty").await, 90);
+    let sale = json!({ "customer_id": 1, "order_id": again["id"], "paid_cents": 600,
+                       "lines": [{ "product_id": 1, "qty": 6 }] });
+    shop.ok(&shop.clerk, "POST", "/sales", sale).await;
+    assert_eq!(shop.count(&book, "free_qty").await, 90);
 }
