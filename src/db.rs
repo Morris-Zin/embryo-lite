@@ -33,7 +33,7 @@ use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::unflushed::Unflushed;
 
-pub const SCHEMA_VERSION: i64 = 26;
+pub const SCHEMA_VERSION: i64 = 27;
 
 /// Vouchers saved at the same time. Fewer keep two processor cores and the disk busy, but on a
 /// busy day several wait for goods that another voucher is just taking, and they must not keep a

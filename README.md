@@ -28,6 +28,7 @@ The server listens on `127.0.0.1:8088`. Change that with `EMBRYO_BIND`. `EMBRYO_
 | `import products\|customers\|suppliers\|sellers <file.csv>` | Adds every row, or none if any row is wrong. `sellers` says which suppliers sell goods that were never bought here |
 | `import stock <shop code> <file.csv>` | Adds opening stock for one shop |
 | `import debts <shop code> <file.csv>` | Adds what customers already owed one shop, a row for each unpaid voucher |
+| `import people\|attendance\|arrivals\|owed-goods\|old-records\|photos <file.csv>` | Brings over what the shops still work with from the program they used before, and their old records, only for looking up. The same file can come again |
 | `import supplier-debts <shop code> <file.csv>` | Adds what one shop already owed its suppliers, a row for each unpaid voucher |
 | `upgrade` | Brings the database of an older version to this one, with everything in it, or changes nothing. See [Moving to a newer version](docs/deploy.md#moving-to-a-newer-version) |
 | `check` | Recalculates every total from the vouchers and reports differences |

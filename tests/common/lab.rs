@@ -89,6 +89,7 @@ pub struct Ids {
     /// It cleared a sale and a part of the next one.
     pub shared_receipt: i64,
     pub old_debt: i64,
+    pub old_record: i64,
     pub old_supplier_debt: i64,
     pub purchase: i64,
     pub debt_purchase: i64,
@@ -202,6 +203,27 @@ impl<'a> Setup<'a> {
     }
 }
 
+/// What the shop wrote down today in the program it used before: an expense, a purchase, whose
+/// amount is a cost, and an expense that was deleted. Returns the id of the first.
+pub fn old_records(db: &Database, shop: i64, amount: i64, cost: i64) -> i64 {
+    let row = |kind: &str, id: &str, amount: i64, deleted: bool| {
+        format!(
+            "('{kind}', '{id}-{shop}', {shop}, (now() AT TIME ZONE 'Asia/Yangon')::DATE, {amount},
+              'Thing', '', 'note', '{{}}', {deleted}, 'thing')"
+        )
+    };
+    db.run(&format!(
+        "INSERT INTO old_records (kind, outside_id, shop_id, business_date, amount_cents, title,
+                                  status, note, details, deleted, search_text)
+         VALUES {}, {}, {}",
+        row("expense", "e", amount, false),
+        row("purchase", "p", cost, false),
+        row("expense", "gone", amount + 7, true)
+    ));
+    let id = format!("SELECT id FROM old_records WHERE outside_id = 'e-{shop}'");
+    db.query(&id, |row| row.get(0))[0]
+}
+
 impl World {
     pub async fn open() -> Self {
         let db = Database::new();
@@ -279,6 +301,7 @@ impl World {
             { "customer_id": 1, "number": "A-1", "date": "2020-01-02", "due_cents": 1_000 }] });
         let old = setup.ok(first, "POST", "/old-debts", old).await;
         ids.old_debt = old["ids"][0].as_i64().unwrap();
+        ids.old_record = old_records(&db, 2, 5_000, 3_000);
         let old = json!({ "shop_id": 2, "debts": [
             { "supplier_id": 1, "number": "A-1", "date": "2020-01-02", "due_cents": 1_000 }] });
         let old = setup.ok(first, "POST", "/old-supplier-debts", old).await;

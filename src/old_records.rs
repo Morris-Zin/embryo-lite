@@ -1,0 +1,328 @@
+//! What the shops wrote down in the program they used before this one: payments, expenses,
+//! arrivals and so on. These records are only for looking up. No day, drawer, debt or profit of
+//! this system counts them, so nothing else may read this table.
+
+use std::collections::BTreeSet;
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::App;
+use crate::auth::Session;
+use crate::clock;
+use crate::db::{self, Connection, params};
+use crate::error::{ApiError, ApiResult};
+use crate::history::{self, object};
+use crate::rights::Right;
+use crate::sales::checked_date;
+use crate::text;
+
+/// Records saved with one question.
+const AT_ONCE: usize = 1_000;
+const PAGE: usize = 100;
+
+/// Who sees a kind, beside the right to see all vouchers. Nobody has old records of their own.
+enum Seen {
+    ByAll,
+    With(Right),
+    ByOwner,
+}
+
+const KINDS: &[(&str, Seen)] = &[
+    ("payment", Seen::ByAll),
+    ("expense", Seen::ByAll),
+    ("cash", Seen::ByAll),
+    ("arrival", Seen::ByAll),
+    ("owed", Seen::ByAll),
+    ("delivery", Seen::ByAll),
+    ("stock_check", Seen::ByAll),
+    // What a whole day brought in.
+    ("day", Seen::With(Right::SeeProfit)),
+    ("purchase", Seen::With(Right::SeeCosts)),
+    ("debt", Seen::With(Right::SeeCosts)),
+    // A bank account belongs to no single shop.
+    ("bank", Seen::ByOwner),
+];
+
+pub fn is_kind(name: &str) -> bool {
+    KINDS.iter().any(|(kind, _)| *kind == name)
+}
+
+/// The kinds that this person may see.
+fn kinds(session: &Session) -> Vec<String> {
+    let may = |seen: &Seen| match seen {
+        Seen::ByAll => true,
+        Seen::With(right) => session.may(*right),
+        Seen::ByOwner => session.is_owner(),
+    };
+    let seen = KINDS.iter().filter(|(_, seen)| may(seen));
+    seen.map(|(kind, _)| (*kind).to_owned()).collect()
+}
+
+// ------------------------------------------------------------------ bringing them in
+
+pub struct Record {
+    pub kind: String,
+    /// What the program before called it. Together with the kind it is there once.
+    pub outside_id: String,
+    pub shop: Option<i64>,
+    pub date: String,
+    pub at: Option<i64>,
+    pub amount: Option<i64>,
+    pub title: String,
+    pub status: String,
+    pub note: String,
+    /// Whatever else it said, as names with texts.
+    pub details: Value,
+    pub deleted: bool,
+}
+
+impl Record {
+    fn searched(&self) -> String {
+        let details = self.details.as_object().into_iter().flatten();
+        let details = details.filter_map(|(_, value)| value.as_str());
+        text::search_text(
+            [&*self.title, &self.status, &self.note]
+                .into_iter()
+                .chain(details),
+        )
+    }
+}
+
+/// Saves new records and changes those that a file has differently now. Nobody else changes them,
+/// so the same file can come again. Returns how many are new and how many changed.
+pub fn save(db: &Connection, records: &[Record]) -> Result<(usize, usize), String> {
+    let mut known = BTreeSet::new();
+    for record in records {
+        if !known.insert((&record.kind, &record.outside_id)) {
+            return Err(format!(
+                "{} {} is in the file twice",
+                record.kind, record.outside_id
+            ));
+        }
+    }
+    let (mut new, mut changed) = (0, 0);
+    for some in records.chunks(AT_ONCE) {
+        let done = insert(db, some).map_err(|error| error.to_string())?;
+        let added = done.iter().filter(|new| **new).count();
+        new += added;
+        changed += done.len() - added;
+    }
+    db.execute("ANALYZE old_records", ())
+        .map_err(|error| error.to_string())?;
+    Ok((new, changed))
+}
+
+/// Whether each one is new. Those that are there already and say the same are left out.
+fn insert(db: &Connection, records: &[Record]) -> db::Result<Vec<bool>> {
+    let texts = |field: fn(&Record) -> String| records.iter().map(field).collect::<Vec<_>>();
+    let numbers = |field: fn(&Record) -> Option<i64>| records.iter().map(field).collect::<Vec<_>>();
+    db.query(
+        "INSERT INTO old_records AS o (kind, outside_id, shop_id, business_date, happened_at,
+                                       amount_cents, title, status, note, details, deleted, search_text)
+         SELECT kind, outside_id, shop, day::DATE, at, amount, title, status, note, details::JSONB,
+                deleted, searched
+         FROM UNNEST($1::TEXT[], $2::TEXT[], $3::BIGINT[], $4::TEXT[], $5::BIGINT[], $6::BIGINT[],
+                     $7::TEXT[], $8::TEXT[], $9::TEXT[], $10::TEXT[], $11::BOOLEAN[], $12::TEXT[])
+             WITH ORDINALITY AS r(kind, outside_id, shop, day, at, amount, title, status, note,
+                                  details, deleted, searched, place)
+         ORDER BY place
+         ON CONFLICT (kind, outside_id) DO UPDATE
+             SET shop_id = EXCLUDED.shop_id, business_date = EXCLUDED.business_date,
+                 happened_at = EXCLUDED.happened_at, amount_cents = EXCLUDED.amount_cents,
+                 title = EXCLUDED.title, status = EXCLUDED.status, note = EXCLUDED.note,
+                 details = EXCLUDED.details, deleted = EXCLUDED.deleted,
+                 search_text = EXCLUDED.search_text
+             WHERE (o.shop_id, o.business_date, o.happened_at, o.amount_cents, o.title, o.status,
+                    o.note, o.details, o.deleted)
+                 IS DISTINCT FROM (EXCLUDED.shop_id, EXCLUDED.business_date, EXCLUDED.happened_at,
+                    EXCLUDED.amount_cents, EXCLUDED.title, EXCLUDED.status, EXCLUDED.note,
+                    EXCLUDED.details, EXCLUDED.deleted)
+         RETURNING old.id IS NULL",
+        params![
+            texts(|r| r.kind.clone()),
+            texts(|r| r.outside_id.clone()),
+            numbers(|r| r.shop),
+            texts(|r| r.date.clone()),
+            numbers(|r| r.at),
+            numbers(|r| r.amount),
+            texts(|r| r.title.clone()),
+            texts(|r| r.status.clone()),
+            texts(|r| r.note.clone()),
+            texts(|r| r.details.to_string()),
+            records.iter().map(|r| r.deleted).collect::<Vec<_>>(),
+            texts(Record::searched),
+        ],
+        |row| row.get(0),
+    )
+}
+
+// ------------------------------------------------------------------ looking them up
+
+const SELECT: &str = "SELECT v.id, v.kind, v.shop_id, h.name AS shop, v.business_date AS date,
+        v.happened_at, v.amount_cents, v.title, v.status, v.note, v.deleted, true AS old_program";
+/// `$1` is the shop, or all of them, `$2` to `$3` the days
+/// and `$4` the kinds.
+const WHERE: &str = "FROM old_records v LEFT JOIN shops h ON h.id = v.shop_id
+    WHERE ($1::BIGINT IS NULL OR v.shop_id = $1) AND v.business_date BETWEEN $2 AND $3
+        AND v.kind = ANY($4)";
+
+#[derive(Deserialize)]
+pub struct Asked {
+    kind: Option<String>,
+    shop_id: Option<i64>,
+    from: Option<String>,
+    to: Option<String>,
+    before_id: Option<i64>,
+    q: Option<String>,
+    by: Option<By>,
+}
+
+/// What a question may cover.
+struct Scope {
+    shop: Option<i64>,
+    from: String,
+    to: String,
+    kinds: Vec<String>,
+}
+
+impl Asked {
+    fn scope(&self, db: &Connection, session: &Session) -> ApiResult<Scope> {
+        session.require(Right::SeeAllVouchers)?;
+        let shop = session.shop_or_all(self.shop_id)?;
+        let mut from = checked_date(self.from.as_deref(), clock::FIRST_DAY.into())?;
+        if let Some(shop) = shop {
+            from = from.max(session.earliest_visible(db, shop)?);
+        }
+        let mut kinds = kinds(session);
+        if let Some(asked) = &self.kind {
+            if !is_kind(asked) {
+                return Err(ApiError::invalid("unknown_kind"));
+            }
+            kinds.retain(|kind| kind == asked);
+        }
+        Ok(Scope {
+            shop,
+            from,
+            to: checked_date(self.to.as_deref(), "9999-12-31".into())?,
+            kinds,
+        })
+    }
+}
+
+/// The newest hundred, or those after `before_id`. Only the owner sees what was deleted.
+pub async fn list(
+    State(app): State<App>,
+    session: Session,
+    Query(asked): Query<Asked>,
+) -> ApiResult<Json<Value>> {
+    let typed = text::words(asked.q.as_deref().unwrap_or_default()).concat();
+    app.db
+        .read_or_list(!typed.is_empty(), move |db| {
+            let scope = asked.scope(db, &session)?;
+            let (day, before) = history::start(db, "old_records", scope.to, asked.before_id)?;
+            let sql = format!(
+                "{SELECT} {WHERE} AND (v.business_date, v.id) < ($3, $5) AND ($6 OR NOT v.deleted)
+                   AND ($7 = '' OR STRPOS(v.search_text, $7) > 0
+                        OR v.amount_cents % 100 = 0 AND ABS(v.amount_cents / 100)::TEXT = $7)
+                 ORDER BY v.business_date DESC, v.id DESC LIMIT {PAGE}"
+            );
+            let owner = session.is_owner();
+            let rows: Vec<Value> = db.query(
+                &sql,
+                params![
+                    scope.shop,
+                    scope.from,
+                    day,
+                    scope.kinds,
+                    before,
+                    owner,
+                    typed
+                ],
+                object,
+            )?;
+            Ok(Json(json!(rows)))
+        })
+        .await
+}
+
+/// One record with everything it said.
+pub async fn show(
+    State(app): State<App>,
+    session: Session,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    session.require(Right::SeeAllVouchers)?;
+    app.db
+        .read(move |db| {
+            check_seen(db, &session, id)?;
+            let sql = format!(
+                "{SELECT}, v.details::JSON AS details
+                 FROM old_records v LEFT JOIN shops h ON h.id = v.shop_id WHERE v.id = $1"
+            );
+            let row = db.query_opt(&sql, [id], object)?;
+            Ok(Json(row.ok_or_else(ApiError::not_found)?))
+        })
+        .await
+}
+
+/// Refuses a record as "not found" if the list would not show it to this person.
+pub fn check_seen(db: &Connection, session: &Session, id: i64) -> ApiResult<()> {
+    session.require(Right::SeeAllVouchers)?;
+    let row: Option<(Option<i64>, String, String, bool)> = db.query_opt(
+        "SELECT shop_id, business_date, kind, deleted FROM old_records WHERE id = $1",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    let seen = match row {
+        None => false,
+        Some(_) if session.is_owner() => true,
+        Some((None, ..) | (.., true)) => false,
+        Some((Some(shop), day, kind, _)) => {
+            session.readable_shop(Some(shop)).is_ok()
+                && kinds(session).contains(&kind)
+                && day >= session.earliest_visible(db, shop)?
+        }
+    };
+    seen.then_some(()).ok_or_else(ApiError::not_found)
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum By {
+    Kind,
+    Month,
+}
+
+/// How many there are and what they add up to. Nothing deleted is in a sum.
+pub async fn totals(
+    State(app): State<App>,
+    session: Session,
+    Query(asked): Query<Asked>,
+) -> ApiResult<Json<Value>> {
+    session.require(Right::SeeProfit)?;
+    let month = match asked.by.unwrap_or(By::Kind) {
+        By::Kind => "",
+        By::Month => "TO_CHAR(v.business_date, 'YYYY-MM') AS month,",
+    };
+    app.db
+        .report(move |db| {
+            let scope = asked.scope(db, &session)?;
+            let sql = format!(
+                "SELECT v.kind, v.shop_id, h.name AS shop, {month}
+                        COUNT(*) AS records, COALESCE(SUM(v.amount_cents), 0) AS amount_cents,
+                        MIN(v.business_date) AS first_date, MAX(v.business_date) AS last_date
+                 {WHERE} AND NOT v.deleted
+                 GROUP BY v.kind, v.shop_id, h.name{group}
+                 ORDER BY v.kind{order}, v.shop_id",
+                group = if month.is_empty() { "" } else { ", month" },
+                order = if month.is_empty() { "" } else { ", month DESC" },
+            );
+            let values = params![scope.shop, scope.from, scope.to, scope.kinds];
+            let rows: Vec<Value> = db.query(&sql, values, object)?;
+            Ok(Json(json!(rows)))
+        })
+        .await
+}

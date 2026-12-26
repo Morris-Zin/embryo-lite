@@ -31,6 +31,7 @@ use crate::db::{Connection, lock, params};
 use crate::error::{ApiError, ApiResult};
 use crate::history::object;
 use crate::new_books;
+use crate::old_records;
 use crate::rights::Right;
 use crate::sales::checked_date;
 
@@ -78,6 +79,7 @@ pub enum Kind {
     Attendance,
     LateScan,
     Person,
+    OldRecord,
 }
 
 /// Whose vouchers somebody sees.
@@ -256,6 +258,16 @@ const RULES: &[Rule] = &[
         other_shop: "NULL",
         title: "v.name",
     },
+    // Whoever may see the record, which its kind decides. See `old_records`.
+    Rule {
+        title: "v.title",
+        ..work(
+            Kind::OldRecord,
+            "old_record",
+            "old_records",
+            &[Right::SeeAllVouchers],
+        )
+    },
 ];
 
 /// Something that has photos, as far as this person may see it.
@@ -286,7 +298,7 @@ impl Kind {
     fn load(self, db: &Connection, id: i64) -> ApiResult<(Thing, Option<i64>, Option<i64>)> {
         let rule = self.rule();
         let maker = match self {
-            Self::Product | Self::Person => "NULL",
+            Self::Product | Self::Person | Self::OldRecord => "NULL",
             _ => "v.user_id",
         };
         let shop = match self {
@@ -320,6 +332,10 @@ impl Kind {
             return Err(ApiError::missing_right(first.name()));
         }
         let (thing, other_shop, maker) = self.load(db, id)?;
+        if self == Self::OldRecord {
+            old_records::check_seen(db, session, id)?;
+            return Ok(thing);
+        }
         if self.everywhere() {
             return Ok(thing);
         }
@@ -351,6 +367,8 @@ impl Kind {
             Self::Product => session.require(Right::ChangePrices)?,
             Self::Person => session.require(Right::ManagePeople)?,
             Self::NewBook => session.require(Right::ChangePrices)?,
+            // Nobody changes what the program before said.
+            Self::OldRecord => return Err(ApiError::not_found()),
             // Whoever scans may not see the list of who came when, but the camera belongs to
             // the scan.
             Self::Attendance | Self::LateScan if !session.may(Right::ManagePeople) => {
@@ -430,7 +448,7 @@ impl Of {
 }
 
 /// A photo that has been looked at.
-struct Picture {
+pub struct Picture {
     whole: Bytes,
     small: Vec<u8>,
     width: i64,
@@ -439,7 +457,7 @@ struct Picture {
 }
 
 impl Picture {
-    fn read(whole: Bytes) -> ApiResult<Self> {
+    pub fn read(whole: Bytes) -> ApiResult<Self> {
         let (width, height, small) =
             shrink(&whole).ok_or_else(|| ApiError::invalid("invalid_photo"))?;
         Ok(Self {
@@ -521,10 +539,7 @@ pub async fn add(
         .await
         .map_err(ApiError::internal)??
     };
-    let mut number = [0; 8];
-    getrandom::fill(&mut number).map_err(ApiError::internal)?;
-    // Exact in every language, and nobody can guess another one.
-    let id = i64::try_from(u64::from_le_bytes(number) >> 11).map_err(ApiError::internal)?;
+    let id = new_number()?;
     let shown = app
         .write_as(session, move |db, session| {
             let id = keep(db, session, id, &picture)?;
@@ -558,6 +573,13 @@ pub async fn add(
         .await?;
     forget_unused(&app).await;
     Ok(Json(shown))
+}
+
+/// Exact in every language, and nobody can guess another one.
+fn new_number() -> ApiResult<i64> {
+    let mut number = [0; 8];
+    getrandom::fill(&mut number).map_err(ApiError::internal)?;
+    i64::try_from(u64::from_le_bytes(number) >> 11).map_err(ApiError::internal)
 }
 
 fn keep(db: &Connection, session: &Session, id: i64, picture: &Picture) -> ApiResult<i64> {
@@ -617,6 +639,42 @@ async fn forget_unused(app: &App) {
             )?)
         })
         .await;
+}
+
+/// Keeps a photo of the program that was used before, on the day of what it belongs to. Gives 0
+/// if it is there already.
+pub fn carry(
+    db: &Connection,
+    owner: &Session,
+    kind: Kind,
+    of: i64,
+    picture: &Picture,
+) -> ApiResult<u64> {
+    let (thing, ..) = kind.load(db, of)?;
+    let photo = keep(db, owner, new_number()?, picture)?;
+    // One that somebody took off here since does not come back.
+    let known = db.exists(
+        "SELECT 1 FROM photo_links WHERE kind = $1 AND of_id = $2 AND photo_id = $3",
+        params![kind.rule().name, of, photo],
+    )?;
+    if known || link(db, owner, &thing, &[photo])? == 0 {
+        return Ok(0);
+    }
+    db.execute(
+        &format!(
+            "UPDATE photo_links l SET business_date = v.business_date FROM ({}) v
+             WHERE l.kind = $1 AND l.of_id = $2 AND l.photo_id = $3 AND v.business_date IS NOT NULL",
+            match kind {
+                Kind::Person => "SELECT joined AS business_date FROM people WHERE id = $2".to_owned(),
+                Kind::Attendance => "SELECT a.business_date FROM attendance a
+                     JOIN attendance_events e ON e.attendance_id = a.id WHERE e.id = $2"
+                    .to_owned(),
+                _ => format!("SELECT business_date FROM {} WHERE id = $2", kind.rule().table),
+            }
+        ),
+        params![kind.rule().name, of, photo],
+    )?;
+    Ok(1)
 }
 
 /// Says that waiting photos belong to a voucher that is being saved. Whoever saves it has the
@@ -783,6 +841,7 @@ fn show(mut row: Value, session: &Session) -> Value {
         let may = match kind {
             Some(Kind::Product) => session.may(Right::ChangePrices),
             Some(Kind::Person) => session.may(Right::ManagePeople),
+            Some(Kind::OldRecord) => false,
             _ => own || session.is_owner(),
         };
         let there = fields["removed_at"].is_null();
@@ -1065,6 +1124,7 @@ pub async fn remove(
         match kind {
             Kind::Product => session.require(Right::ChangePrices)?,
             Kind::Person => session.require(Right::ManagePeople)?,
+            Kind::OldRecord => return Err(ApiError::not_found()),
             _ if own_today => {}
             _ => session.require_owner()?,
         }

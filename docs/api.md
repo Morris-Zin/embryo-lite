@@ -220,6 +220,29 @@ Such a debt is then a purchase with `"old_debt": true`, no lines and no transpor
 
 `POST /old-supplier-debts/{id}/correct` **key** sets `goods_cents`, what the shop owed for it when it was entered, with `seen_goods_cents`. It is not what is left of it now: payments stay, and what returned goods took off it is set off anew, the oldest first. So a wrong debt that is set to 0 gives that back to the others, or the supplier owes it again. Less than was paid for it is refused with `less_than_paid` and `paid_cents`. Undo the payment first. The reply has `goods_cents`, `paid_cents`, `credited_cents` and `due_cents`. In `changes` of the list, both amounts are `goods_cents` before and after.
 
+### Records from before
+
+What the shops wrote down in the program they used before can be looked up here: payments, expenses, arrivals and so on. Such records only come in with [a file](#what-the-shops-go-on-working-with) on the server, and nobody can change them here. Nothing else counts them: no day, drawer, debt, profit or bank check, and no other list shows them.
+
+| Route | Notes |
+|---|---|
+| `GET /old-records` | Needs `can_see_all_vouchers`, because nobody has old records of their own. `kind`, `from`, `to`, `shop_id`, `before_id` and `q`, which looks through all texts of a record or is its amount in kyat. The newest hundred, without dates beginning with the last one |
+| `GET /old-records/{id}` | The same rights. One record with its `details` |
+| `GET /old-records/totals?by=&kind=&from=&to=&shop_id=` | Needs `can_see_profit` too. A row for each kind and shop, or with `by=month` for each kind, shop and `month`, such as `2026-01`: `records`, `amount_cents`, `first_date` and `last_date`. Nothing deleted is in it |
+
+Staff only get their own shop, within its `history_days`, and nothing that was deleted. An owner also gets what belongs to no single shop, with `shop_id` `null`.
+
+A record has `id`, `kind`, `shop_id`, `shop`, `date`, `happened_at` in seconds since 1970 or `null`, `amount_cents` or `null`, `title`, `status`, `note`, `deleted`, and `"old_program": true`. Show a clear mark that it is from the program before. An amount below zero is money that went out. `details` has whatever else it said, as names with texts. Its photos are those of `old_record`, see [Photos](#photos).
+
+| `kind` | Also needs |
+|---|---|
+| `payment`, `expense`, `cash`, `arrival`, `owed`, `delivery`, `stock_check` | |
+| `day`, what a whole day brought in | `can_see_profit` |
+| `purchase`, `debt` between a shop and its suppliers | `can_see_costs` |
+| `bank`, a line of a bank statement without a payment | Owner |
+
+A kind that somebody may not see is left out of the list without a word.
+
 ### Selling below zero
 
 While a shop's `sell_without_stock` is `true`, staff can sell goods that are on the shelf but not in the computer. `stock_here` then goes below zero. When it is `false`, such a sale gives `not_enough_stock`. Everything else that takes stock away is always refused when the shop holds too little.
@@ -356,6 +379,7 @@ Every request needs the usual sign-in, also for the picture itself: a number alo
 | `new_book` | Whoever sees the book. Adding needs `can_change_prices` |
 | `attendance` | An event of a day's record, by the `event_id` of the scan. `can_manage_people` sees it. Whoever scanned the badge can add it, until the next day |
 | `late_scan` | The same for a badge that was scanned while the server was away. Once a manager agrees, its photos belong to that day |
+| `old_record` | Whoever sees the [record](#records-from-before). Nobody adds one or takes one off |
 | `person` | A face. `can_record_attendance` or `can_manage_people` sees it in every shop. Adding needs `can_manage_people` |
 
 Sending the same photo again gives the same `id`, so it needs no `Idempotency-Key`. A request may take 60 seconds. 503 `busy` means that many photos are arriving at once, or four from this person: send it again.
@@ -1124,5 +1148,25 @@ The first row must hold these exact column names. Columns can be in any order. A
 Two customers or two suppliers in a file may have the same phone number if their names differ. The same name and phone a second time, in the file or on the server, is refused with `already_exists`. Spaces and letter case do not make another name.
 
 [Debts from before](#debts-from-before) says what becomes of the rows of `debts` and `supplier-debts`. The dates are like `2026-12-01`.
+
+### What the shops go on working with
+
+These files bring over what the shops still work with when they leave the program they used before. `id` is what that program called the thing, up to 100 characters, and the server remembers it. So the same file can come again and adds only what is not here yet. What people did here since stays as it is. A file comes in whole or not at all, except `photos`.
+
+| File | Needed | Optional |
+|---|---|---|
+| people | `id`, `name`, `shop`, `joined`, `active`, which is `true` or `false` | `monthly_pay`, `here` |
+| attendance | `id`, `person`, which is the `id` of a row of `people`, `date`, `shop` | `came`, `left`. Without `came` the person was absent |
+| arrivals | `id`, `shop`, `at`, `supplier`. Only those that still wait | `note` |
+| owed-goods | `id`, `shop`, `at`, `customer`, `note`, `receipt_back`. Only those that still wait | `phone`, `here` |
+| old-records | `kind`, `id`, `date`, `title`, `deleted`. See [Records from before](#records-from-before) | `shop`, `at`, `amount`, `status`, `note`, `details`, a JSON object whose values are all texts |
+| photos | `for`, `id`, `file`, which lies beside the list or in a folder there | |
+
+- Bring them in this order. `shop` is the code of a shop. Days are like `2026-12-01`, and `came`, `left` and `at` like `2026-12-01 08:05:30` or `2026-12-01 08:05`, in the time of the shops. None can be in the future.
+- `here` is the number of the same person or customer on this server. A person who was entered here by hand has to be named that way, or a file with the same name is refused. They keep what was entered here, only `joined` becomes the earlier day.
+- A customer is found by name, and by phone if there is one. If that is not exactly one, the file is refused until `here` says which.
+- A person has one record a day. `left` can be in the night after.
+- An old record that the file has differently now is changed, because nobody can change it here. The `id` has to be the only one of its kind.
+- `for` in `photos` is `person`, `came` or `left` with the `id` of an attendance, `arrival`, `owed`, or `old` with a kind, such as `old expense`. A photo must be one that `POST /photos` takes. They come in a few at a time while people can go on working. Those that cannot be read are named at the end, and all others are in. After an interruption, send the same list again. A photo that somebody took off here since does not come back.
 
 A spreadsheet can spoil a file when it saves it. A code, barcode or phone such as `8.85E+12` and a text with `??` are refused. A lost 0 at the start of a code cannot be noticed.

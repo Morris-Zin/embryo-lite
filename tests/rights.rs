@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::Request;
-use common::lab::{Answer, Ask, CLERK_OFFLINE, PEN, Setup, World, id, rights, send};
+use common::lab::{Answer, Ask, CLERK_OFFLINE, PEN, Setup, World, id, old_records, rights, send};
 use common::{Database, seen};
 use embryo_lite::{App, admin, router};
 use serde_json::{Value, json};
@@ -1115,6 +1115,27 @@ fn routes(world: &World) -> Vec<Line> {
         ),
         ("GET", "/old-debts", Owner, "", null.clone()),
         (
+            "GET",
+            "/old-records",
+            Staff(&["can_see_all_vouchers"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/old-records/{id}",
+            Staff(&["can_see_all_vouchers"]),
+            path(format!("/old-records/{}", ids.old_record)),
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/old-records/totals",
+            Staff(&["can_see_profit", "can_see_all_vouchers"]),
+            "",
+            null.clone(),
+        ),
+        (
             "POST",
             "/old-debts",
             Owner,
@@ -1967,6 +1988,9 @@ impl Twin {
         ] {
             Self::a_day(&setup, token, secret, cost).await;
         }
+        for (shop, secret) in [(1, other), (2, 0)] {
+            old_records(&db, shop, 5_000 + secret, 3_000 + cost);
+        }
         let tea = json!({ "category": "Tea", "amount_cents": 40 + drawer });
         let there = setup.login("owner", Some(2)).await;
         setup.ok(&there, "POST", "/expenses", tea).await;
@@ -2103,6 +2127,8 @@ fn questions() -> Vec<(&'static str, String, Value)> {
         "?before_id=3",
         "?ids=1,2",
         "?q=thing&stock=all",
+        "?by=month&shop_id=1",
+        "?by=month&kind=purchase",
         "?kind=sale",
         "?kind=purchase",
         "?customer_id=1",
