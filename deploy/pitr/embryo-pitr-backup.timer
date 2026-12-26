@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily physical backup for Embryo
+
+[Timer]
+OnCalendar=*-*-* 21:30:00 UTC
+Persistent=true
+Unit=embryo-pitr@backup.service
+
+[Install]
+WantedBy=timers.target
