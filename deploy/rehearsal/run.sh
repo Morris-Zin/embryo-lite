@@ -33,7 +33,8 @@ made_up() { [ -f "$work/filled" ] || { echo "the made-up shops are not in this s
 case "${1:-}" in
 fill)
   [ -z "$(sql -c "SELECT to_regclass('users')")" ] || { echo "somebody uses this server already" >&2; exit 1; }
-  CARGO_TARGET_DIR="$work/build" nice /root/.cargo/bin/cargo build --release --locked --manifest-path "$here/storm/Cargo.toml"
+  # From its own folder, because the version of Rust is written down in this checkout.
+  (cd "$here/storm" && CARGO_TARGET_DIR="$work/build" nice /root/.cargo/bin/cargo build --release --locked)
   install -m 700 build/release/storm storm
   systemctl stop embryo-lite
   touch filled
