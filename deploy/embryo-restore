@@ -20,7 +20,10 @@ as postgres psql --quiet --set ON_ERROR_STOP=1 --dbname "$new" --command ANALYZE
 program() { as embryo env EMBRYO_DB="postgresql:///$new?host=/var/run/postgresql" /usr/local/bin/embryo-lite "$@"; }
 # A backup from before the tables changed is upgraded first. Only then, because an old program
 # that was put back does not know how, and does not have to.
-program check || { program upgrade && program check; }
+if ! program check; then
+    program upgrade
+    program check
+fi
 # The backup only names the photos. They lie beside it as files. A missing one is no reason to
 # keep the shops waiting.
 program restore-photos "$(dirname "$backup")/photos" ||

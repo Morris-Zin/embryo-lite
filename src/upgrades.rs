@@ -10,7 +10,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::db::{self, Connection, SCHEMA_VERSION, lock};
-use crate::error::ApiError;
+use crate::error::{ApiError, ApiResult};
 use crate::ops;
 
 /// The oldest version whose data can be kept.
@@ -49,20 +49,7 @@ fn run(db: &Connection, first: i64, steps: &[&str]) -> Result<i64, String> {
         if missing.is_empty() {
             return Ok(found);
         }
-        // A server that is working would go on writing as it did before. One without connections
-        // finds out when it opens the next (`Pool::open`). PostgreSQL's own helpers have no user.
-        let others: i64 = db.query_one(
-            "SELECT COUNT(*) FROM pg_stat_activity
-             WHERE datname = current_database() AND usesysid IS NOT NULL
-                 AND pid <> pg_backend_pid()",
-            (),
-            |row| row.get(0),
-        )?;
-        if others > 0 {
-            return Err(stopped(format!(
-                "stop the server first: this database has {others} other connections"
-            )));
-        }
+        nobody_else(db)?;
         let transaction = || -> db::Result<String> {
             db.query_one("SELECT pg_current_xact_id()::TEXT", (), |row| row.get(0))
         };
@@ -81,15 +68,37 @@ fn run(db: &Connection, first: i64, steps: &[&str]) -> Result<i64, String> {
             }
         }
         db.execute("UPDATE schema_version SET version = $1", [newest])?;
-        match ops::problems(db)? {
-            problems if problems.is_empty() => Ok(found),
-            problems => Err(stopped(problems.join("\n"))),
+        let problems = ops::problems(db)?;
+        if !problems.is_empty() {
+            return Err(stopped(problems.join("\n")));
         }
+        // A server may have come back meanwhile, and now waits to write as it did before.
+        nobody_else(db).map(|()| found)
     });
     done.map_err(|error| match error.detail {
         Value::String(why) => why,
         _ => error.code.to_owned(),
     })
+}
+
+/// A server that is working would go on writing as it did before. One without connections finds
+/// out when it opens the next (`Pool::open`).
+fn nobody_else(db: &Connection) -> ApiResult<()> {
+    // Otherwise PostgreSQL gives the same answer again. Its own helpers have no user.
+    db.batch("SELECT pg_stat_clear_snapshot()")?;
+    let others: i64 = db.query_one(
+        "SELECT COUNT(*) FROM pg_stat_activity
+         WHERE datname = current_database() AND usesysid IS NOT NULL
+             AND pid <> pg_backend_pid()",
+        (),
+        |row| row.get(0),
+    )?;
+    match others {
+        0 => Ok(()),
+        _ => Err(stopped(format!(
+            "stop the server first: this database has {others} other connections"
+        ))),
+    }
 }
 
 fn stopped(why: String) -> ApiError {
@@ -233,6 +242,24 @@ mod tests {
                     INSERT INTO colours VALUES (77)";
         let error = shops.upgrade(&[step]).unwrap_err();
         assert!(error.contains("colours_shop_id_fkey"), "{error}");
+        assert_eq!(shops.now(), (SCHEMA_VERSION, 0));
+    }
+
+    #[test]
+    fn a_server_that_comes_back_meanwhile_is_in_the_way() {
+        let shops = Shops::open("embryo_steps_back");
+        let address = shops.address.clone();
+        let server = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            // As a program from before `Pool::open` looked at the version.
+            let db = Connection::open(&address).unwrap();
+            let sql = "INSERT INTO shops (code, name) VALUES ('B', 'Shop B')";
+            db.batch(sql).unwrap();
+        });
+        let slow = format!("{ADD}; SELECT pg_sleep(2)");
+        let error = shops.upgrade(&[&slow]).unwrap_err();
+        assert!(error.starts_with("stop the server first"), "{error}");
+        server.join().unwrap();
         assert_eq!(shops.now(), (SCHEMA_VERSION, 0));
     }
 }
