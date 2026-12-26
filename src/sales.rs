@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::db::{self, Connection, Row, lock, params};
+use crate::db::{self, Asked, Connection, Row, lock, params};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 
@@ -33,7 +33,7 @@ use crate::vouchers::{Sent, Then, ask_numbers, next_number, parse, post_once};
 
 pub const MAX_LINES: usize = 500;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewSale {
     pub customer_id: Option<i64>,
@@ -65,7 +65,7 @@ pub struct NewSale {
     pub seen_sales: i64,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewSaleLine {
     pub product_id: i64,
@@ -117,6 +117,24 @@ struct Priced {
     amount: i64,
     discount: i64,
     foc: bool,
+}
+
+impl Priced {
+    /// What one costs without any discount.
+    fn full(&self, when: &When) -> i64 {
+        let agreed = when.agreed(self.product, self.unit_price);
+        let list = || self.list_price.unwrap_or(0).max(self.unit_price);
+        agreed.map_or_else(list, |agreed| agreed.full)
+    }
+}
+
+/// What was settled about the price of a line when somebody asked for a sale.
+#[derive(Deserialize, Serialize)]
+pub struct Settled {
+    /// The list has it, or it was agreed before. Any other needs `can_type_prices` from whoever
+    /// allows it.
+    pub listed: bool,
+    pub full: i64,
 }
 
 pub fn check_lines<T>(lines: &[T]) -> ApiResult<()> {
@@ -172,11 +190,30 @@ async fn create_by(
                 let first = sent.ask_first(db)?;
                 let when = When::now();
                 let ready = goods.lock(db, &session, &input, &when)?;
-                sent.if_first(db, first, || post(db, &session, &input, &when, ready))
-                    .map(Json)
+                sent.if_first(db, first, || {
+                    told(db, &session, post(db, &session, &input, &when, ready)?)
+                })
+                .map(Json)
             })
         })
         .await
+}
+
+/// A moment and the business day it belongs to. What is posted together takes it once, or midnight
+/// could put the halves on two days.
+#[derive(Clone)]
+pub struct Moment {
+    pub date: String,
+    pub at: i64,
+}
+
+impl Moment {
+    pub fn now() -> Self {
+        Self {
+            date: clock::text(clock::today()),
+            at: clock::now(),
+        }
+    }
 }
 
 /// When a sale took place.
@@ -186,14 +223,42 @@ pub struct When {
     /// It is over: the goods and the money have changed hands while the server could not be
     /// reached. Nothing about them can be refused any more.
     pub over: bool,
+    /// Products and prices of a voucher that this one mends. They may be asked again, although
+    /// the list has others by now.
+    pub agreed: Vec<Agreed>,
+    /// Products that the customer of that voucher has already. They are sold again with other
+    /// terms, also when they went off sale since.
+    pub had: Vec<i64>,
+    /// What one of each line costs without any discount, when that was settled before.
+    pub full: Vec<i64>,
+}
+
+/// A price that nobody has to allow any more.
+pub struct Agreed {
+    pub product: i64,
+    pub price: i64,
+    /// What the owner compares it with, to see a discount: the list when it was agreed.
+    pub full: i64,
 }
 
 impl When {
-    fn now() -> Self {
+    fn agreed(&self, product: i64, price: i64) -> Option<&Agreed> {
+        let mut agreed = self.agreed.iter();
+        agreed.find(|it| (it.product, it.price) == (product, price))
+    }
+
+    pub fn now() -> Self {
+        Self::at(Moment::now())
+    }
+
+    pub fn at(Moment { date, at }: Moment) -> Self {
         Self {
-            date: clock::text(clock::today()),
-            at: clock::now(),
+            date,
+            at,
             over: false,
+            agreed: Vec::new(),
+            had: Vec::new(),
+            full: Vec::new(),
         }
     }
 }
@@ -204,6 +269,22 @@ pub fn post_sale(
     input: &NewSale,
     when: &When,
 ) -> ApiResult<Value> {
+    told(db, session, sell(db, session, input, when)?)
+}
+
+/// Writes the line for the owner about a voucher that was just posted.
+fn told(db: &Connection, session: &Session, (answer, did): (Value, Did)) -> ApiResult<Value> {
+    did.save(db, session)?;
+    Ok(answer)
+}
+
+/// The same without telling the owner, for a sale that is a part of something else.
+pub fn sell(
+    db: &Connection,
+    session: &Session,
+    input: &NewSale,
+    when: &When,
+) -> ApiResult<(Value, Did)> {
     check_lines(&input.lines)?;
     if let Some(order) = input.order_id {
         orders::to_sell(db, session, order, input.customer_id, input.seen_sales)?;
@@ -270,20 +351,7 @@ impl Goods {
         when: &'a When,
     ) -> ApiResult<Ready<'a>> {
         let shop = session.shop()?;
-        let settings = db.ask(
-            "SELECT (SELECT c.price_level FROM customers c
-                 WHERE c.id = $2 AND s.uses_customer_prices),
-                s.default_price_level, s.sell_without_stock
-         FROM shops s WHERE s.id = $1",
-            params![shop, input.customer_id],
-            |row| {
-                Ok(Settings {
-                    customer_level: row.get(0)?,
-                    shop_level: row.get(1)?,
-                    below_zero: row.get(2)?,
-                })
-            },
-        )?;
+        let settings = Settings::ask(db, shop, input.customer_id)?;
         parked::finish(db, session, parked::Kind::Sale, input.parked_id)?;
         let holders: BTreeSet<i64> = self.codes.values().map(|code| code.holder.id).collect();
         let mut stock = Stock::lock(db, session.user_id, &when.date, &[shop], holders)?;
@@ -306,7 +374,7 @@ fn post(
     input: &NewSale,
     when: &When,
     ready: Ready,
-) -> ApiResult<Value> {
+) -> ApiResult<(Value, Did)> {
     let Ready {
         settings,
         goods: Goods {
@@ -346,19 +414,14 @@ fn post(
     if discounted && !when.over {
         session.require(Right::Discount)?;
     }
-    let amounts: Vec<i64> = priced.iter().map(|line| line.amount).collect();
-    let shares = share_discount(input.discount_cents, &amounts)?;
-    let subtotal = money::sum(amounts)?;
-    let total = subtotal - input.discount_cents;
-    let parts = cash::parts(input.paid_cents, &input.payments)?;
-    let paid = money::sum(parts.iter().map(|(_, amount)| *amount))?;
-    let due = money::check_cents(input.due_cents)?;
-    if paid + due != total {
-        return Err(ApiError::conflict("total_changed").with(json!({ "total_cents": total })));
-    }
-    if due > 0 && input.customer_id.is_none() {
-        return Err(ApiError::invalid("credit_needs_customer"));
-    }
+    let Sum {
+        shares,
+        subtotal,
+        total,
+        parts,
+        paid,
+        due,
+    } = add_up(input, &priced)?;
 
     // From here on the shop's next sale waits, so everything else travels in one go.
     let ids = db.ask_ids("sale_lines", priced.len())?;
@@ -413,15 +476,17 @@ fn post(
     save_lines(db, sale, &ids, &priced, &shares, &costs)?;
     stock.save()?;
     // Free goods and prices typed below the list are a discount too.
-    let full: i64 = (priced.iter())
-        .map(|line| line.list_price.unwrap_or(0).max(line.unit_price))
-        .zip(&priced)
-        .map(|(price, line)| price.saturating_mul(line.qty))
+    let full: i64 = (priced.iter().enumerate())
+        .map(|(place, line)| {
+            let settled = when.full.get(place).copied();
+            let price = settled.unwrap_or_else(|| line.full(when));
+            price.saturating_mul(line.qty)
+        })
         .fold(0, i64::saturating_add);
     let discount = full.saturating_sub(total);
     // Only the first time, or goods that are never counted would hide everything else.
     let below_zero = there.iter().any(|holder| stock.on_hand(shop, *holder) < 0);
-    Did::new("sale")
+    let did = Did::new("sale")
         .of(sale)
         .numbered(&number)
         .about(input.customer_id.map(Name::Customer))
@@ -431,17 +496,17 @@ fn post(
         .with("due_cents", (due > 0).then_some(due))
         .with("sold_at", when.over.then_some(when.at))
         .unusual(Unusual::BigDiscount, is_big_discount(full, discount))
-        .unusual(Unusual::BelowZero, below_zero)
-        .save(db, session)?;
+        .unusual(Unusual::BelowZero, below_zero);
     for (number, (method, amount)) in numbers.zip(parts) {
         record_receipt(db, session, &number, sale, method, amount, date)?;
     }
     photos::attach(db, session, Kind::Sale, sale, &input.photos)?;
-    Ok(json!({
+    let answer = json!({
         "id": sale, "number": number, "subtotal_cents": subtotal,
         "discount_cents": input.discount_cents, "total_cents": total,
         "paid_cents": paid, "due_cents": due,
-    }))
+    });
+    Ok((answer, did))
 }
 
 struct Settings {
@@ -449,6 +514,110 @@ struct Settings {
     shop_level: i64,
     /// Whether this shop sells goods that the computer does not know of.
     below_zero: bool,
+}
+
+impl Settings {
+    fn ask(db: &Connection, shop: i64, customer: Option<i64>) -> ApiResult<Asked<'_, Self>> {
+        Ok(db.ask(
+            "SELECT (SELECT c.price_level FROM customers c
+                     WHERE c.id = $2 AND s.uses_customer_prices),
+                    s.default_price_level, s.sell_without_stock
+             FROM shops s WHERE s.id = $1",
+            params![shop, customer],
+            |row| {
+                Ok(Self {
+                    customer_level: row.get(0)?,
+                    shop_level: row.get(1)?,
+                    below_zero: row.get(2)?,
+                })
+            },
+        )?)
+    }
+}
+
+/// What a sale comes to and how it is paid.
+struct Sum {
+    shares: Vec<i64>,
+    subtotal: i64,
+    total: i64,
+    parts: Vec<(Option<i64>, i64)>,
+    paid: i64,
+    due: i64,
+}
+
+fn add_up(input: &NewSale, lines: &[Priced]) -> ApiResult<Sum> {
+    let amounts: Vec<i64> = lines.iter().map(|line| line.amount).collect();
+    let shares = share_discount(input.discount_cents, &amounts)?;
+    let subtotal = money::sum(amounts)?;
+    let total = subtotal - input.discount_cents;
+    let parts = cash::parts(input.paid_cents, &input.payments)?;
+    let paid = money::sum(parts.iter().map(|(_, amount)| *amount))?;
+    let due = money::check_cents(input.due_cents)?;
+    if paid + due != total {
+        return Err(ApiError::conflict("total_changed").with(json!({ "total_cents": total })));
+    }
+    if due > 0 && input.customer_id.is_none() {
+        return Err(ApiError::invalid("credit_needs_customer"));
+    }
+    Ok(Sum {
+        shares,
+        subtotal,
+        total,
+        parts,
+        paid,
+        due,
+    })
+}
+
+/// Looks whether a sale that somebody asks for could be made, and writes the price of each line
+/// into it. The stock is only looked at when it is made.
+pub fn settle_prices(
+    db: &Connection,
+    session: &Session,
+    input: &mut NewSale,
+    when: &When,
+) -> ApiResult<Vec<Settled>> {
+    check_lines(&input.lines)?;
+    let goods = Goods::read(db, input)?;
+    let settings = Settings::ask(db, session.shop()?, input.customer_id)?.one()?;
+    let anyone = session.with(&[Right::TypePrices]);
+    let mut priced = Vec::with_capacity(input.lines.len());
+    let mut settled = Vec::with_capacity(input.lines.len());
+    for line in &input.lines {
+        let code = (goods.codes)
+            .get(&line.product_id)
+            .ok_or_else(|| ApiError::unknown_product(line.product_id))?;
+        let prices = goods.prices.get(&line.product_id);
+        let found = price(&anyone, input, &settings, line, code, prices, when)?;
+        code.holder.pieces(line.qty)?;
+        settled.push(Settled {
+            listed: line.foc || is_listed(prices, line.product_id, found.unit_price, when),
+            full: found.full(when),
+        });
+        priced.push(found);
+    }
+    add_up(input, &priced)?;
+    for (line, found) in input.lines.iter_mut().zip(&priced) {
+        line.unit_price_cents = Some(found.unit_price);
+        line.price_level = found.level.or(line.price_level);
+    }
+    Ok(settled)
+}
+
+/// Whether a line has a price that is neither agreed nor on the list now, as posting it finds.
+pub fn has_typed_price(db: &Connection, input: &NewSale, when: &When) -> ApiResult<bool> {
+    let products: Vec<i64> = input.lines.iter().map(|line| line.product_id).collect();
+    let lists = products::price_lists(products::ask_prices(db, &products)?)?;
+    Ok(input.lines.iter().any(|line| {
+        let prices = lists.get(&line.product_id);
+        let known = |price| is_listed(prices, line.product_id, price, when);
+        !line.foc && !line.unit_price_cents.is_some_and(known)
+    }))
+}
+
+fn is_listed(prices: Option<&BTreeMap<i64, i64>>, product: i64, price: i64, when: &When) -> bool {
+    prices.is_some_and(|prices| prices.values().any(|it| *it == price))
+        || when.agreed(product, price).is_some()
 }
 
 /// Finds the price of a line and checks that this person may ask it.
@@ -463,7 +632,7 @@ fn price(
 ) -> ApiResult<Priced> {
     let product = line.product_id;
     let qty = money::check_qty(line.qty)?;
-    if !code.active && !when.over {
+    if !code.active && !when.over && !when.had.contains(&product) {
         return Err(ApiError::invalid("product_off_sale").with(json!({ "product_id": product })));
     }
     let at = |level: i64| prices.and_then(|prices| prices.get(&level)).copied();
@@ -487,7 +656,7 @@ fn price(
             ApiError::invalid("price_missing")
                 .with(json!({ "product_id": product, "price_level": level }))
         })?;
-    let listed = prices.is_some_and(|prices| prices.values().any(|price| *price == unit_price));
+    let listed = is_listed(prices, product, unit_price, when);
     if !line.foc && !listed && !when.over && !session.may(Right::TypePrices) {
         return Err(ApiError::new(StatusCode::FORBIDDEN, "price_not_allowed")
             .with(json!({ "product_id": product })));
@@ -580,7 +749,7 @@ fn record_receipt(
 }
 
 /// Keeps what the customer of a sale owes as it is. A sale never changes its customer.
-fn lock_buyer(db: &Connection, sale: i64) -> ApiResult<()> {
+pub fn lock_buyer(db: &Connection, sale: i64) -> ApiResult<()> {
     let sql = "SELECT customer_id FROM sales WHERE id = $1";
     if let Some(Some(customer)) = db.query_opt(sql, [sale], |row| row.get(0))? {
         lock::customer(db, customer)?;
@@ -760,6 +929,62 @@ impl Sale {
         }
         Ok(sale)
     }
+}
+
+/// What somebody who wants to have a sale corrected has to know about it.
+pub struct Mended {
+    pub number: String,
+    pub shop: i64,
+    pub date: String,
+}
+
+/// A sale that the caller may see and that has goods.
+pub fn to_mend(db: &Connection, session: &Session, id: i64) -> ApiResult<Mended> {
+    check_sent(db, session, id)?;
+    mended(db, id)
+}
+
+pub fn mended(db: &Connection, id: i64) -> ApiResult<Mended> {
+    Ok(db.query_one(
+        "SELECT number, shop_id, business_date FROM sales WHERE id = $1",
+        [id],
+        |row| {
+            Ok(Mended {
+                number: row.get(0)?,
+                shop: row.get(1)?,
+                date: row.get(2)?,
+            })
+        },
+    )?)
+}
+
+/// What these goods would be worth now if they mend this sale, and how much of it would go back
+/// in money, as `post_linked_return` works it out.
+/// `None` when some of them came back since somebody looked.
+pub fn would_refund(
+    db: &Connection,
+    sale_id: i64,
+    lines: &[LinkedLine],
+) -> ApiResult<Option<(i64, i64)>> {
+    let sql = format!("{} WHERE s.id = $1", Sale::SELECT);
+    let sale = db.query_one(&sql, [sale_id], Sale::from_row)?;
+    let mut total = 0;
+    for line in lines {
+        let (sold, amount, returned, given): (i64, i64, i64, i64) = db.query_one(
+            "SELECT qty, amount_cents, returned_qty,
+                    (SELECT COALESCE(SUM(amount_cents), 0)::BIGINT FROM sale_return_lines
+                     WHERE sale_line_id = sale_lines.id)
+             FROM sale_lines WHERE id = $1 AND sale_id = $2",
+            [line.sale_line_id, sale_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        if returned != line.seen_returned_qty {
+            return Ok(None);
+        }
+        total += worth(amount, returned + line.qty, sold, given);
+    }
+    let refund = Credit::split(vec![sale.debt()], total).refund;
+    Ok(Some((total, refund)))
 }
 
 /// Refuses a sale that the caller may not see, or that has no goods that could be sent.
@@ -1085,14 +1310,14 @@ enum NewReturn {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct LinkedLine {
-    sale_line_id: i64,
-    qty: i64,
+pub struct LinkedLine {
+    pub sale_line_id: i64,
+    pub qty: i64,
     /// How many had come back when they looked.
-    seen_returned_qty: i64,
+    pub seen_returned_qty: i64,
     /// Goes to the broken goods instead of back into stock.
     #[serde(default)]
-    broken: bool,
+    pub broken: bool,
 }
 
 #[derive(Deserialize)]
@@ -1106,12 +1331,14 @@ struct UnlinkedLine {
 }
 
 /// How money goes back to the customer.
-struct Refund {
-    method: Option<i64>,
+pub struct Refund {
+    pub method: Option<i64>,
     /// How much the person at the counter was told it would be.
-    seen: Option<i64>,
+    pub seen: Option<i64>,
     /// Comes off what is owed for the sale of the goods, and off no other.
-    only_this_sale: bool,
+    pub only_this_sale: bool,
+    /// Somebody trusted looked at it then, so the last one also works after the day of the sale.
+    pub allowed: Option<Moment>,
 }
 
 struct ReturnLine {
@@ -1124,6 +1351,12 @@ struct ReturnLine {
     /// Known for goods from a sale. Otherwise worked out as the goods go in.
     cost: Option<i64>,
     broken: bool,
+}
+
+/// What goods that come back are worth, when `after` of the `sold` ones are back with them and
+/// `given` was paid for those before.
+pub fn worth(amount: i64, after: i64, sold: i64, given: i64) -> i64 {
+    (money::share_kyat(amount, after, sold) - given).max(0)
 }
 
 pub async fn give_back(
@@ -1162,8 +1395,13 @@ pub async fn give_back(
                     method: *refund_method_id,
                     seen: *seen_refund_cents,
                     only_this_sale: *only_this_sale,
+                    allowed: None,
                 };
-                post_linked_return(db, session, &lookups, *sale_id, lines, refund)
+                told(
+                    db,
+                    session,
+                    post_linked_return(db, session, &lookups, *sale_id, lines, refund)?,
+                )
             }
             NewReturn::Unlinked {
                 customer_id,
@@ -1176,8 +1414,13 @@ pub async fn give_back(
                     method: *refund_method_id,
                     seen: *seen_refund_cents,
                     only_this_sale: false,
+                    allowed: None,
                 };
-                post_unlinked_return(db, session, &lookups, *customer_id, lines, refund)
+                told(
+                    db,
+                    session,
+                    post_unlinked_return(db, session, &lookups, *customer_id, lines, refund)?,
+                )
             }
         },
     )
@@ -1189,14 +1432,14 @@ pub async fn give_back(
     Ok(Json(answer))
 }
 
-fn post_linked_return(
+pub fn post_linked_return(
     db: &Connection,
     session: &Session,
     lookups: &Lookups,
     sale_id: i64,
     lines: &[LinkedLine],
     refund: Refund,
-) -> ApiResult<Value> {
+) -> ApiResult<(Value, Did)> {
     session.require(Right::TakeReturns)?;
     check_lines(lines)?;
     lock_buyer(db, sale_id)?;
@@ -1206,7 +1449,8 @@ fn post_linked_return(
     if sale.is_closed_to(session) {
         lookups.check(session.user_id)?;
     }
-    if refund.only_this_sale && sale.date != clock::text(clock::today()) {
+    if refund.only_this_sale && refund.allowed.is_none() && sale.date != clock::text(clock::today())
+    {
         return Err(ApiError::conflict("too_late"));
     }
     // A purchase being voided changes what these goods cost, so their stock is locked first.
@@ -1293,7 +1537,7 @@ fn post_linked_return(
             },
             // What all pieces so far are worth, less what was given for them, so that part
             // returns add up to the full line.
-            amount: (money::share_kyat(amount, after, sold) - given).max(0),
+            amount: worth(amount, after, sold, given),
             cost: Some(money::share(cost, after, sold) - money::share(cost, before, sold)),
             broken: line.broken,
         });
@@ -1332,7 +1576,7 @@ fn post_unlinked_return(
     customer: Option<i64>,
     lines: &[UnlinkedLine],
     refund: Refund,
-) -> ApiResult<Value> {
+) -> ApiResult<(Value, Did)> {
     require_loose_return(db, session)?;
     check_lines(lines)?;
     if let Some(customer) = customer {
@@ -1395,9 +1639,9 @@ fn save_return(
     lines: &[ReturnLine],
     total: i64,
     refund: Refund,
-) -> ApiResult<Value> {
+) -> ApiResult<(Value, Did)> {
     let shop = session.shop()?;
-    let date = clock::text(clock::today());
+    let Moment { date, at } = refund.allowed.unwrap_or_else(Moment::now);
     let holders: BTreeSet<i64> = lines.iter().map(|line| line.holder.id).collect();
     let mut stock = Stock::lock(db, session.user_id, &date, &[shop], holders)?;
     let ids = db.new_ids("sale_return_lines", lines.len())?;
@@ -1428,7 +1672,7 @@ fn save_return(
             total,
             credit.refund,
             refund.method,
-            clock::now()
+            at
         ],
     )?;
     credit.save(db, id)?;
@@ -1487,7 +1731,7 @@ fn save_return(
         .unusual(Unusual::WithoutVoucher, sale.is_none());
     let broken = lines.iter().filter(|line| line.broken).count();
     did = did.with("broken", (broken > 0).then_some(broken));
-    did.save(db, session)?;
-    Ok(json!({ "id": id, "number": number, "total_cents": total,
-               "refund_cents": credit.refund, "credits": credit.shown() }))
+    let answer = json!({ "id": id, "number": number, "total_cents": total,
+                         "refund_cents": credit.refund, "credits": credit.shown() });
+    Ok((answer, did))
 }

@@ -27,6 +27,18 @@ pub fn next_number(db: &Connection, shop: i64, kind: &str) -> ApiResult<String> 
     Ok(ask_numbers(db, shop, &[(kind, 1)])?.one()?)
 }
 
+/// Holds the numbers of these kinds for a voucher that takes some of them later, after it has
+/// locked days. Whoever locks numbers after days could wait for somebody who does it in order.
+pub fn hold_numbers(db: &Connection, shop: i64, kinds: &[&str]) -> ApiResult<()> {
+    db.later(
+        "INSERT INTO counters AS c (shop_id, kind, last)
+         SELECT $1, kind, 0 FROM UNNEST($2::TEXT[]) kind ORDER BY kind
+         ON CONFLICT (shop_id, kind) DO UPDATE SET last = c.last",
+        params![shop, kinds],
+    )?;
+    Ok(())
+}
+
 /// As many numbers of each kind as asked for, in the order of `kinds`. Nobody else in this
 /// shop gets one of these until the voucher is saved, so this comes as late as possible.
 pub fn ask_numbers<'a>(

@@ -196,6 +196,9 @@ impl Slip<'_> {
             at: self.sold_at,
             date: self.pass.date.clone(),
             over: true,
+            agreed: Vec::new(),
+            had: Vec::new(),
+            full: Vec::new(),
         };
         let sale = self.sale.usual();
         let saved = post_sale(db, session, &sale, &when)?;

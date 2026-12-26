@@ -68,6 +68,14 @@ pub fn look(db: &Database, method: &str, path: &str, body: &mut Value) {
             let sql = "SELECT total_cents - received_cents - credited_cents FROM purchase_returns WHERE id =";
             add(body, "seen_open_cents", number(format!("{sql} {id}")));
         }
+        ("POST", ["corrections"]) => {
+            let less = body.get_mut("less").and_then(Value::as_array_mut);
+            for line in less.into_iter().flatten() {
+                let sql = "SELECT returned_qty FROM sale_lines WHERE id =";
+                let seen = number(format!("{sql} {}", of(line, "sale_line_id")));
+                add(line, "seen_returned_qty", seen);
+            }
+        }
         ("POST", ["returns" | "purchase-returns"]) => {
             for line in lines(body) {
                 for (kind, column, field) in [
