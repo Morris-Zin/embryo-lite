@@ -20,7 +20,7 @@ use crate::history::object;
 use crate::money;
 use crate::suppliers;
 use crate::text;
-use crate::vouchers::{parse, post_once};
+use crate::vouchers::{parse, post_once, still};
 
 const MOST: usize = 500;
 /// Letters in the number of an old voucher.
@@ -188,7 +188,10 @@ impl Debt {
     fn check(side: Side, debt: NewDebt) -> ApiResult<Self> {
         let party = match (side, debt.customer_id, debt.supplier_id) {
             (Side::Customers, Some(id), None) | (Side::Suppliers, None, Some(id)) => id,
-            _ => return Err(ApiError::invalid("invalid_request")),
+            _ => {
+                let only = format!("a debt needs `{}` and no other", side.names().party_id);
+                return Err(ApiError::invalid("invalid_request").with(only.into()));
+            }
         };
         Self::new(party, &debt.number, &debt.date, debt.due_cents)
     }
@@ -289,7 +292,8 @@ pub fn save(
     side.settle(db, shop, &parties)?;
     Did::new(side.names().done)
         .at(shop)
-        .worth(money::sum(dues.iter().copied())?)
+        // A long file can be worth more than one voucher may be.
+        .worth(dues.iter().sum())
         .with("vouchers", numbers.clone())
         .save(db, owner)?;
     Ok(ids)
@@ -360,102 +364,159 @@ async fn newest(app: App, session: Session, side: Side, filter: Filter) -> ApiRe
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Correction {
-    /// What is really owed for it now.
+    /// What the customer really owes for it now.
     due_cents: i64,
     /// What it said when they looked.
     seen_due_cents: i64,
-}
-
-pub async fn correct(
-    app: State<App>,
-    session: Session,
-    id: Path<i64>,
-    headers: HeaderMap,
-    body: Json<Value>,
-) -> ApiResult<Json<Value>> {
-    change(app.0, session, Side::Customers, id.0, &headers, body.0).await
-}
-
-pub async fn correct_supplier(
-    app: State<App>,
-    session: Session,
-    id: Path<i64>,
-    headers: HeaderMap,
-    body: Json<Value>,
-) -> ApiResult<Json<Value>> {
-    change(app.0, session, Side::Suppliers, id.0, &headers, body.0).await
+    /// Tells apart a debt that was paid meanwhile from one that nobody touched. Older apps do not
+    /// send it.
+    seen_total_cents: Option<i64>,
 }
 
 /// For an amount that was copied wrong. What was paid for it since then stays.
-async fn change(
-    app: App,
+pub async fn correct(
+    State(app): State<App>,
     session: Session,
-    side: Side,
-    id: i64,
-    headers: &HeaderMap,
-    body: Value,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     session.require_owner()?;
     let input: Correction = parse(&body)?;
     let wanted = money::check_cents(input.due_cents)?;
-    let route = format!("{}/{id}", side.names().route);
-    post_once(&app, session, headers, &route, body, move |db, session| {
-        let Names {
-            vouchers,
-            total,
-            party_id,
-            changes,
-            voucher_id,
-            ..
-        } = side.names();
-        let (party, shop): (i64, i64) = db
-            .query_opt(
-                &format!("SELECT {party_id}, shop_id FROM {vouchers} WHERE id = $1 AND old_debt"),
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?
-            .ok_or_else(ApiError::not_found)?;
-        side.lock(db, &[party])?;
-        let due = || {
-            db.query_one(
-                &format!(
-                    "SELECT {total} - paid_cents - credited_cents FROM {vouchers} WHERE id = $1"
-                ),
-                [id],
-                |row| row.get(0),
-            )
-        };
-        let before: i64 = due()?;
-        if input.seen_due_cents != before {
-            let now = json!({ "seen_due_cents": before });
+    let route = format!("old-debt/{id}");
+    post_once(&app, session, &headers, &route, body, move |db, session| {
+        let (customer, shop) = whose(db, Side::Customers, id)?;
+        lock::customer(db, customer)?;
+        let (total, due): (i64, i64) = db.query_one(
+            "SELECT total_cents, total_cents - paid_cents - credited_cents FROM sales WHERE id = $1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if input.seen_due_cents != due || input.seen_total_cents.is_some_and(|seen| seen != total) {
+            let now = json!({ "seen_due_cents": due, "seen_total_cents": total });
             return Err(ApiError::conflict("due_changed").with(now));
         }
         db.execute(
-            &format!(
-                "INSERT INTO {changes} ({voucher_id}, user_id, created_at, due_before_cents, due_cents)
-                 VALUES ($1, $2, $3, $4, $5)"
-            ),
-            params![id, session.user_id, clock::now(), before, wanted],
-        )?;
-        db.execute(
-            &format!(
-                "UPDATE {vouchers} SET {total} = paid_cents + credited_cents + $2 WHERE id = $1"
-            ),
+            "UPDATE sales SET total_cents = paid_cents + credited_cents + $2 WHERE id = $1",
             [id, wanted],
         )?;
-        side.settle(db, shop, &[party])?;
-        Did::new(side.names().changed)
-            .of(id)
-            .at(shop)
-            .called(Name::Number(vouchers, id))
-            .about(match side {
-                Side::Customers => Name::Customer(party),
-                Side::Suppliers => Name::Supplier(party),
-            })
-            .worth(wanted)
-            .with("due_before_cents", before)
-            .save(db, session)?;
-        Ok(json!({ "id": id, "due_cents": due()? }))
+        write_down(db, session, Side::Customers, (id, customer, shop), due, wanted)?;
+        Ok(json!({ "id": id, "due_cents": wanted }))
     })
     .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SupplierCorrection {
+    /// What the shop really owed for it when it was entered.
+    goods_cents: i64,
+    /// What it said when they looked.
+    seen_goods_cents: i64,
+}
+
+/// Corrects what was owed at first, not what is left of it. That way it does not matter what was
+/// paid or set off meanwhile, and nobody can add the same correction twice. What goods that went
+/// back took off it is free again and is set off anew, because a wrong debt must not keep it.
+pub async fn correct_supplier(
+    State(app): State<App>,
+    session: Session,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    session.require_owner()?;
+    let input: SupplierCorrection = parse(&body)?;
+    let wanted = money::check_cents(input.goods_cents)?;
+    let route = format!("old-supplier-debt/{id}");
+    post_once(&app, session, &headers, &route, body, move |db, session| {
+        let (supplier, shop) = whose(db, Side::Suppliers, id)?;
+        lock::suppliers(db, &[supplier])?;
+        let (before, paid): (i64, i64) = db.query_one(
+            "SELECT goods_cents, paid_cents FROM purchases WHERE id = $1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        still(
+            "due_changed",
+            "seen_goods_cents",
+            input.seen_goods_cents,
+            before,
+        )?;
+        if wanted < paid {
+            return Err(ApiError::invalid("less_than_paid").with(json!({ "paid_cents": paid })));
+        }
+        suppliers::unsettle(db, suppliers::Side::Purchase, id)?;
+        db.execute(
+            "UPDATE purchases SET goods_cents = $2 WHERE id = $1",
+            [id, wanted],
+        )?;
+        suppliers::settle(db, supplier, shop, None)?;
+        write_down(
+            db,
+            session,
+            Side::Suppliers,
+            (id, supplier, shop),
+            before,
+            wanted,
+        )?;
+        let credited: i64 = db.query_one(
+            "SELECT credited_cents FROM purchases WHERE id = $1",
+            [id],
+            |row| row.get(0),
+        )?;
+        Ok(json!({ "id": id, "goods_cents": wanted, "paid_cents": paid,
+                   "credited_cents": credited, "due_cents": wanted - paid - credited }))
+    })
+    .await
+}
+
+/// The customer or supplier of an old debt, and its shop. They never change.
+fn whose(db: &Connection, side: Side, id: i64) -> ApiResult<(i64, i64)> {
+    let Names {
+        vouchers, party_id, ..
+    } = side.names();
+    db.query_opt(
+        &format!("SELECT {party_id}, shop_id FROM {vouchers} WHERE id = $1 AND old_debt"),
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?
+    .ok_or_else(ApiError::not_found)
+}
+
+/// Keeps what a correction changed, for the list and for the owner's history.
+fn write_down(
+    db: &Connection,
+    session: &Session,
+    side: Side,
+    (id, party, shop): (i64, i64, i64),
+    before: i64,
+    after: i64,
+) -> ApiResult<()> {
+    let Names {
+        vouchers,
+        changes,
+        voucher_id,
+        changed,
+        ..
+    } = side.names();
+    db.execute(
+        &format!(
+            "INSERT INTO {changes} ({voucher_id}, user_id, created_at, due_before_cents, due_cents)
+             VALUES ($1, $2, $3, $4, $5)"
+        ),
+        params![id, session.user_id, clock::now(), before, after],
+    )?;
+    Did::new(changed)
+        .of(id)
+        .at(shop)
+        .called(Name::Number(vouchers, id))
+        .about(match side {
+            Side::Customers => Name::Customer(party),
+            Side::Suppliers => Name::Supplier(party),
+        })
+        .worth(after)
+        .with("due_before_cents", before)
+        .save(db, session)
 }

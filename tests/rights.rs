@@ -1146,7 +1146,7 @@ fn routes(world: &World) -> Vec<Line> {
                 "/old-supplier-debts/{}/correct",
                 ids.old_supplier_debt
             )),
-            json!({ "due_cents": 900 }),
+            json!({ "goods_cents": 900 }),
         ),
         (
             "POST",
