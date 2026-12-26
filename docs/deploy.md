@@ -94,10 +94,30 @@ Once you are sure, remove the replaced database with `dropdb`, because it takes 
 
 ## Updating
 
+Before replacing the running program, [try the update](#trying-an-update) on a separate machine with made-up shops. The database version and the [API numbers](api.md#signing-in) are different things. Even if the old till understands the new API, the new program may refuse the old tables. There is no automatic migration.
+
 1. Run `systemctl start embryo-backup.service`.
 2. Keep the old program: `cp /usr/local/bin/embryo-lite /root/embryo-lite.old`.
-3. Install the new one and run `systemctl restart embryo-lite`.
+3. Install the new one and run `systemctl restart embryo-lite`. Use the [installation check](#install) to confirm that `/health` answers `ok`. The service keeps trying even when the program refuses to start.
 
 Do this with `systemctl restart` or `stop`, not with `kill -9`. A server that stops in peace leaves the file `/var/lib/embryo/copies`, so that the computers and phones in the shops then fetch only what changed, and not every product again. The file holds the products, their prices and the stock, but no costs, and only the account `embryo` can read it. The first restart after a week makes them fetch everything all the same, so that no fault in one of their copies lasts longer. It may be deleted at any time. Nothing else depends on it.
 
-A program refuses to start on tables of another version. To go back, install the old program and restore the backup from step 1. Vouchers entered since then are lost, so decide early.
+If the new program refuses the database version on its first start, it has left the tables alone. Put the old program back and restart it on the same database. There is no need to restore a backup for this refusal.
+
+If the new program has accepted vouchers, pause sales, including offline sales, and disconnect the tills before deciding how to go back. The old program may refuse a request that uses a new field, even with the key of an already saved voucher.
+
+Installing the old program and [restoring](#restoring) the backup from step 1 loses every change since the backup, including sales made before the restart. It also loses the replies kept for their keys. A retry can make a new sale, and an old number can now mean a different sale. The restore starts the service again by itself. Keep the newer database and reconcile missing vouchers and unanswered requests before reconnecting the tills.
+
+### Trying an update
+
+Use a disposable machine with [the installation above](#install), no real data and no other tills. Changing `EMBRYO_DB` alone will not do. The restore script replaces the database named `embryo` and restarts `embryo-lite.service`. Keep both programs and do this on one business day.
+
+1. With the old program, [create](api.md#setup) Shop A with zero opening cash, a supplier and a product at 1,000 cents a piece. Buy 10 pieces at 600 cents each on credit (`paid_cents` set to `0`). Sell 2 for cash. Take a backup. Sell one more for cash. Use a fresh [key](api.md#posting-vouchers-safely) for each voucher and keep the sale numbers, bodies and keys.
+2. Leave the old server running. Put the new executable at `/usr/local/bin/embryo-lite.new` and run the following check. If it fails, stop the update and check that the old program still shows both sales. Never change the version number by hand.
+
+   ```bash
+   sudo -u embryo env EMBRYO_DB='postgresql:///embryo?host=/var/run/postgresql' /usr/local/bin/embryo-lite.new check
+   ```
+
+3. If it passes, save the old executable, install `embryo-lite.new` as `/usr/local/bin/embryo-lite` and restart the service. Check `/health` and its `api` header. Send the second sale again from the same shop with the same body and key. Expect the same number, two sales, 3,000 cents in the drawer and 7 pieces worth 4,200 cents. Sell one more for cash with a fresh key. Expect three sales and 6 pieces worth 3,600 cents.
+4. Only in this rehearsal, put the old program back and restore the backup. Expect just the first sale, 2,000 cents and 8 pieces worth 4,800 cents. Both databases can pass `check` even though only one has all three sales.
