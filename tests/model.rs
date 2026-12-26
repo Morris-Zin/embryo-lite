@@ -5,7 +5,6 @@ mod common;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -112,11 +111,15 @@ const HELPERS: [Helper; 4] = [
     },
 ];
 
-/// Staff who work in every shop and see all its vouchers: one who can only ask for a correction of
-/// a sale, and one who can also allow it, at any price.
-const CHANGERS: [&str; 2] = ["asker", "fixer"];
+/// Staff who see all vouchers of the shops where they work: one who can only ask for a correction
+/// of a sale, one who can also allow it, at any price, and one who can allow it but has no right
+/// to type prices, and does not work in the last shop.
+const CHANGERS: [&str; 3] = ["asker", "fixer", "clerk"];
 const ASKER: Sender = Sender::Changer(0);
 const FIXER: Sender = Sender::Changer(1);
+const CLERK: Sender = Sender::Changer(2);
+/// The clerk works in the first shops, as many as this.
+const CLERK_SHOPS: usize = 2;
 
 /// Who sends a request.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -282,6 +285,19 @@ struct Priced {
     /// The customer's usual level decided it.
     customers: bool,
     list: Option<i64>,
+    /// The price at every level, and how many pieces are in the code.
+    listed: Levels,
+    units: i64,
+}
+
+/// Whether the prices of a correction need the right to type prices from who approves it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Typed {
+    /// Each is of the list, now or when somebody asked, or of the sale itself.
+    Fine,
+    NeedsRight,
+    /// The rule leaves room, such as for the price that free goods keep.
+    Unsaid,
 }
 
 /// A correction of a sale as somebody asks for it.
@@ -1450,8 +1466,6 @@ struct Model {
     wishes: Vec<Wish>,
     /// What corrections say was not found, until it is counted.
     lost: Vec<Lost>,
-    /// When stock was last counted.
-    counted_at: Option<Instant>,
     /// The business date, which vouchers are shown with.
     today: String,
     /// What each drawer should have held when the owner last accepted the day.
@@ -2166,7 +2180,8 @@ impl Model {
             sale.customer == Some(0)
                 && sale.shop == order.shop
                 && !order.sales.contains(&v)
-                && sale.lines.iter().any(|l| same(l.product, l.stock))
+                // Goods that a correction says were never sent were not bought either.
+                && (sale.lines.iter()).any(|l| l.unsent < l.qty && same(l.product, l.stock))
         });
         ordered || bought
     }
@@ -3295,7 +3310,6 @@ impl Model {
         }
         if count {
             self.totals[shop].counts += value;
-            self.counted_at = Some(Instant::now());
             let before = self.lost.len();
             // A code and its packs share one stock, so counting one of them counts all.
             let lost = std::mem::take(&mut self.lost);
@@ -3470,6 +3484,8 @@ impl Model {
                 level,
                 customers,
                 list,
+                listed: [1, 2, 3].map(|level| self.list_price(item.product, level)),
+                units: self.stock_of(item.product).1,
             }
         };
         items.iter().map(priced).collect()
@@ -3553,6 +3569,7 @@ impl Model {
                 level: chosen,
                 customers,
                 list,
+                ..
             } = prices[i];
             let usual = self.customer_level.filter(|_| {
                 customer && self.uses_customer_prices[shop] && item.level.or(level).is_none()
@@ -3719,6 +3736,93 @@ impl Model {
         less.any(|l| sale.lines[l.0].returned != wish.returned[l.0])
     }
 
+    /// The first code to be sold that holds another number of pieces than when somebody asked.
+    fn repacked(&self, wish: &Wish) -> Option<usize> {
+        let items = wish.asked.more.iter().flat_map(|more| &more.items);
+        let codes = items.map(|item| item.product);
+        codes
+            .zip(&wish.prices)
+            .find(|&(code, then)| self.stock_of(code).1 != then.units)
+            .map(|(code, _)| code)
+    }
+
+    /// Whether who approves a correction needs the right to type prices. A price of the sale is
+    /// good for the same product and customer, and for no more goods than come off at that price.
+    fn typed(&self, wish: &Wish) -> Typed {
+        let Some(more) = &wish.asked.more else {
+            return Typed::Fine;
+        };
+        let own = &self.sales[wish.asked.sale];
+        let mut unsaid = false;
+        let mut others: BTreeMap<(usize, i64), i64> = BTreeMap::new();
+        for (item, then) in more.items.iter().zip(&wish.prices) {
+            let Some(price) = item.price else { continue };
+            let now = [1, 2, 3].map(|level| self.list_price(item.product, level));
+            if then.listed.contains(&Some(price)) || now.contains(&Some(price)) {
+                continue;
+            }
+            if item.foc {
+                unsaid = true;
+                continue;
+            }
+            *others.entry((item.product, price)).or_default() += item.qty;
+        }
+        for ((product, price), qty) in others {
+            let (mut off, mut perhaps) = (0, 0);
+            for &(line, less, _) in &wish.asked.less {
+                let line = &own.lines[line];
+                if own.customer != more.customer || (line.product, line.price) != (product, price) {
+                    continue;
+                }
+                // Free goods have a price that nobody paid, and a pack may have held other pieces.
+                if line.foc || line.units != self.stock_of(product).1 {
+                    perhaps += less;
+                } else {
+                    off += less;
+                }
+            }
+            if qty > off + perhaps {
+                return Typed::NeedsRight;
+            }
+            unsaid |= qty > off;
+        }
+        if unsaid { Typed::Unsaid } else { Typed::Fine }
+    }
+
+    /// Whether a price of a correction is good only because it is one of the sale.
+    fn at_own_price(&self, wish: &Wish) -> bool {
+        let mut alone = wish.clone();
+        alone.asked.less.clear();
+        self.typed(wish) == Typed::Fine && self.typed(&alone) == Typed::NeedsRight
+    }
+
+    /// Often the clerk answers instead of the fixer, where they may. What is drawn comes from the
+    /// key, so that the run's operations do not depend on it.
+    fn for_clerk(&self, mut op: Op, shop: usize, key: &str) -> (Op, usize) {
+        let may = |index: usize, prices: bool| {
+            let wish = &self.wishes[index];
+            let works = self.sales[wish.asked.sale].shop < CLERK_SHOPS;
+            works && (!prices || self.typed(wish) == Typed::Fine)
+        };
+        let by = match &mut op {
+            Op::Approve(index, _, by) if may(*index, true) => by,
+            Op::Refuse(index, _, by) if may(*index, false) => by,
+            _ => return (op, shop),
+        };
+        let sum = key
+            .bytes()
+            .fold(7, |n, b| (n * 137 + u64::from(b)) % 1_000_000_007);
+        if *by == FIXER && Rng(sum).chance(60) {
+            *by = CLERK;
+        }
+        let shop = if *by == CLERK {
+            shop % CLERK_SHOPS
+        } else {
+            shop
+        };
+        (op, shop)
+    }
+
     /// What approving a correction hands back, unless its goods came back meanwhile.
     fn refund_of_wish(&self, wish: &Wish) -> Option<i64> {
         if self.has_moved(wish) {
@@ -3752,6 +3856,9 @@ impl Model {
         }
         if off != 0 {
             wrong.push("refund_changed");
+        }
+        if self.repacked(&wish).is_some() {
+            wrong.push("pack_changed");
         }
         // What the shop could give out before the goods came back.
         let short = asked.more.as_ref().is_some_and(|more| {
@@ -3814,9 +3921,14 @@ impl Model {
         }
         let mut order = self.orders.iter_mut().find(|o| o.sales.contains(&own));
         if let (Some(order), Some(new)) = (order.as_mut(), sold)
-            && self.sales[own].customer == self.sales[new].customer
+            && (!order.customer || self.sales[new].customer == Some(0))
         {
+            // An order without a customer can become anyone's sale.
             order.sales.push(new);
+            if self.sales[own].customer != self.sales[new].customer {
+                self.noted
+                    .insert("sale of a correction for another customer joins the order");
+            }
             self.noted
                 .insert("new sale of a correction joins the order");
         }
@@ -6548,14 +6660,15 @@ impl Server {
     }
 
     /// An account that works in every shop, with a session in each.
-    async fn hire(&self, owner: &str, name: &str, rights: Value) -> Vec<String> {
+    /// Someone who works in these shops, and a session for each.
+    async fn hire(&self, owner: &str, name: &str, shops: &[i64], rights: Value) -> Vec<String> {
         let mut staff = rights;
         staff["username"] = name.into();
         staff["password"] = "staff-password".into();
-        staff["shop_ids"] = json!(self.shops);
+        staff["shop_ids"] = json!(shops);
         self.made("/staff", owner, staff).await;
         let mut tokens = Vec::new();
-        for shop in &self.shops {
+        for shop in shops {
             let login = json!({ "username": name, "password": "staff-password",
                 "shop_id": shop });
             let token = self.made("/login", "", login).await["token"].clone();
@@ -6656,13 +6769,18 @@ impl Server {
         for helper in &HELPERS {
             let rights = json!({ "can_take_returns": helper.returns,
                 "can_take_old_returns": helper.old_returns });
-            let tokens = server.hire(owner, helper.name, rights).await;
+            let tokens = server.hire(owner, helper.name, &server.shops, rights).await;
             server.helpers.push(tokens);
         }
-        for (name, may) in CHANGERS.into_iter().zip([false, true]) {
-            let rights = json!({ "can_see_all_vouchers": true, "can_fix_recent_vouchers": may,
-                "can_type_prices": may });
-            let tokens = server.hire(owner, name, rights).await;
+        let may = [(false, false), (true, true), (true, false)];
+        for (c, (name, (fix, price))) in CHANGERS.into_iter().zip(may).enumerate() {
+            let rights = json!({ "can_see_all_vouchers": true, "can_fix_recent_vouchers": fix,
+                "can_type_prices": price });
+            let works = match Sender::Changer(c) {
+                CLERK => &server.shops[..CLERK_SHOPS],
+                _ => &server.shops[..],
+            };
+            let tokens = server.hire(owner, name, works, rights).await;
             server.changers.push(tokens);
         }
         for name in &METHODS[1..] {
@@ -7727,30 +7845,30 @@ impl Server {
             shown["new_sale_id"] = sold.id.into();
             shown["new_sale_number"] = sold.number.clone().into();
             shown["sold_cents"] = sold.total.into();
-            // What it says once a payment made with it was voided is not said.
-            let of_it = |r: &Receipt| wish.sold == Some(r.parts[0].0) && !r.shared;
-            if !model.receipts.iter().any(|r| r.voided && of_it(r)) {
-                shown["paid_cents"] = wish.asked.more.as_ref().map(|more| more.paid).into();
-            }
+            // What is paid or voided later does not change it.
+            shown["paid_cents"] = wish.asked.more.as_ref().map(|more| more.paid).into();
         }
         shown
     }
 
-    /// One correction, with the sale before and after, and what approving it would do now.
+    /// One correction, with the sale before and after, and what approving it would do now. Which
+    /// shop somebody is signed in to makes no difference.
     async fn check_wish(&self, model: &Model, index: usize) {
         let wish = &model.wishes[index];
         let sale = &model.sales[wish.asked.sale];
-        for by in [Sender::Owner, FIXER, ASKER] {
+        let viewers = [Sender::Owner, FIXER, ASKER, CLERK].into_iter().enumerate();
+        for (v, by) in viewers {
+            let shops = if by == CLERK { CLERK_SHOPS } else { SHOPS };
             let call = Call {
                 method: "GET",
-                shop: sale.shop,
+                shop: (index + v) % shops,
                 path: format!("/corrections/{}", wish.id),
                 key: String::new(),
                 body: Value::Null,
                 sender: by,
             };
             let (status, shown) = self.post(&call).await;
-            if by == ASKER && wish.asked.by != ASKER {
+            if by == ASKER && wish.asked.by != ASKER || sale.shop >= shops {
                 assert!(matches!(status, 403 | 404), "{status} {shown}");
                 continue;
             }
@@ -7764,12 +7882,46 @@ impl Server {
             let lines: Vec<Value> = lines.collect();
             assert_subset(&lines.into(), &shown["lines"]);
             if wish.status == "open" && by != ASKER {
+                let now = &shown["now"];
+                // Which of several problems is told is not said.
+                let mut problems = Vec::new();
                 if model.has_moved(wish) {
-                    assert_eq!(shown["now"]["problem"], "returned_changed", "{shown}");
+                    problems.push("returned_changed");
                 } else {
-                    let refund = model.refund_of_wish(wish);
-                    assert_eq!(shown["now"]["refund_cents"], json!(refund), "{shown}");
-                    assert_eq!(shown["now"]["problem"], Value::Null, "{shown}");
+                    assert_eq!(now["refund_cents"], json!(model.refund_of_wish(wish)));
+                }
+                if model.repacked(wish).is_some() {
+                    problems.push("pack_changed");
+                }
+                let typed = model.typed(wish);
+                if by == CLERK && typed == Typed::NeedsRight {
+                    problems.push("forbidden");
+                }
+                let told = now["problem"].as_str();
+                let unsaid = by == CLERK && typed == Typed::Unsaid && told == Some("forbidden");
+                assert!(
+                    unsaid || told.map_or(problems.is_empty(), |told| problems.contains(&told)),
+                    "{by:?}: {problems:?}: {shown}"
+                );
+                match told {
+                    Some("forbidden") => assert_eq!(now["right"], "can_type_prices", "{shown}"),
+                    Some("pack_changed") => {
+                        assert_eq!(
+                            now["product_id"],
+                            json!(self.repacked_id(model, wish)),
+                            "{shown}"
+                        );
+                    }
+                    _ => {}
+                }
+                // With the same price on several lines, which of them are too many is not said.
+                if wish.asked.more.is_some()
+                    && typed != Typed::Unsaid
+                    && model.repacked(wish).is_none()
+                {
+                    let lines = shown["more"]["lines"].as_array().expect("lines of more");
+                    let listed = lines.iter().all(|line| line["listed"] == true);
+                    assert_eq!(listed, typed == Typed::Fine, "{shown}");
                 }
             } else {
                 assert_eq!(shown["now"], Value::Null, "{shown}");
@@ -7781,6 +7933,10 @@ impl Server {
             let shown = self.get(sold.shop, &format!("/sales/{}", sold.id)).await;
             assert_eq!(shown["sold_by"], wish.asked.by.name(sold.shop), "{shown}");
         }
+    }
+
+    fn repacked_id(&self, model: &Model, wish: &Wish) -> Option<i64> {
+        model.repacked(wish).map(|code| self.products[code])
     }
 
     /// All that a correction changed when it was approved.
@@ -7828,10 +7984,15 @@ impl Server {
             }
         }
         for (filter, fits) in &asked {
-            // Who can answer sees those of every shop. Others see their own in the shop that they
-            // signed in to.
+            // Who can answer sees those of every shop where they work, others only their own.
+            // Which shop they signed in to makes no difference.
             let askers = (0..SHOPS).map(|shop| (ASKER, shop));
-            for (by, shop) in [(Sender::Owner, 0), (FIXER, 0)].into_iter().chain(askers) {
+            let others = [(Sender::Owner, 0), (FIXER, 0), (CLERK, 0), (CLERK, 1)];
+            for (by, shop) in others.into_iter().chain(askers) {
+                // What is said of a shop where somebody does not work is not said.
+                if by == CLERK && *filter == format!("shop_id={}", self.shops[CLERK_SHOPS]) {
+                    continue;
+                }
                 let mut listed: Vec<Value> = Vec::new();
                 loop {
                     let before = listed
@@ -7853,8 +8014,10 @@ impl Server {
                         break;
                     }
                 }
-                let sees = |w: &Wish| {
-                    by != ASKER || (w.asked.by == ASKER && model.sales[w.asked.sale].shop == shop)
+                let sees = |w: &Wish| match by {
+                    ASKER => w.asked.by == ASKER,
+                    CLERK => model.sales[w.asked.sale].shop < CLERK_SHOPS,
+                    _ => true,
                 };
                 let expected: Vec<Value> = (0..model.wishes.len())
                     .rev()
@@ -7901,6 +8064,40 @@ impl Server {
             found.sort_unstable();
             assert_eq!(found, expected, "not found in shop {s}: {shown}");
         }
+    }
+
+    /// Before a correction is approved, the clerk tries where that takes the right to type prices
+    /// or is about a shop where they do not work. `expected` is what somebody with the right gets.
+    async fn try_clerk(
+        &self,
+        model: &Model,
+        index: usize,
+        call: &Call,
+        expected: &Outcome,
+        seen: &mut Seen,
+    ) {
+        let wish = &model.wishes[index];
+        let away = model.sales[wish.asked.sale].shop >= CLERK_SHOPS;
+        if wish.status != "open" || (!away && model.typed(wish) != Typed::NeedsRight) {
+            return;
+        }
+        let mut tried = call.clone();
+        tried.key.push_str("-clerk");
+        (tried.sender, tried.shop) = (CLERK, call.shop % CLERK_SHOPS);
+        let (status, body) = self.post(&tried).await;
+        let code = body["error"].as_str().unwrap_or_default();
+        if away {
+            let fits = matches!((status, code), (403, "forbidden") | (404, "not_found"));
+            assert!(fits, "correction of another shop approved: {status} {body}");
+            seen.insert(("correction of another shop approved", false));
+            return;
+        }
+        // Which of several broken rules is told first is not said.
+        if expected.as_ref().is_err_and(|codes| codes.contains(&code)) {
+            return;
+        }
+        assert_eq!(code, "price_not_allowed", "typed price: {status} {body}");
+        seen.insert(("correction at a typed price without the right", false));
     }
 
     /// Before a correction is answered, somebody who may not do it tries.
@@ -8848,37 +9045,49 @@ fn only_steps(first: usize) -> Vec<(usize, Op)> {
     .collect()
 }
 
-/// Fixed steps for corrections: a price of the list that changes before the answer, and a shop
-/// that has the goods for the new sale only because the correction brings them back. `sale` and
+/// Fixed steps for corrections: a price of the list that changes before the answer, a shop that
+/// has the goods for the new sale only because the correction brings them back, a price of the sale
+/// itself for fewer and for more goods, goods counted right before and right after they were not
+/// found, and a code that becomes a pack. `sale` and
 /// `wish` are the numbers of the next sale and of the next correction.
 fn change_steps(sale: usize, wish: usize) -> Vec<(usize, Op)> {
     let listed = |price| Op::Prices(4, vec![(1, Some(price))]);
-    // As many as come off, at the price of the list.
-    let ask = |sale, qty, price: i64| {
-        let item = Item {
-            product: 4,
-            qty,
-            price: None,
-            discount: None,
-            foc: false,
-            level: None,
-        };
+    // How many come off the only line, and what is sold instead.
+    let change = |sale, reason, off, more| {
         Op::Ask(Asking {
             sale,
             by: ASKER,
-            reason: "typed_wrong",
+            reason,
             note: None,
-            less: vec![(0, qty, 0)],
+            less: vec![(0, off, 0)],
             method: None,
-            more: Some(Selling {
-                items: vec![item],
-                level: None,
-                voucher: None,
-                paid: qty * price,
-                customer: None,
-                parts: Vec::new(),
-            }),
+            more,
         })
+    };
+    let sell = |product, qty, price, paid, customer| Selling {
+        items: vec![Item {
+            product,
+            qty,
+            price,
+            discount: None,
+            foc: false,
+            level: None,
+        }],
+        level: None,
+        voucher: None,
+        paid,
+        customer,
+        parts: Vec::new(),
+    };
+    // As many as come off, at the price of the list.
+    let ask = |sale, qty, price: i64| {
+        let more = sell(4, qty, None, qty * price, None);
+        change(sale, "typed_wrong", qty, Some(more))
+    };
+    // At the price of `sold_of`, which is not of the list, for the same customer.
+    let again = |sale, product, off, qty| {
+        let more = sell(product, qty, Some(200), 0, Some(0));
+        change(sale, "typed_wrong", off, Some(more))
     };
     vec![
         (0, bought(4, 12, 100)),
@@ -8893,6 +9102,21 @@ fn change_steps(sale: usize, wish: usize) -> Vec<(usize, Op)> {
         (2, sold_of(4, 3)),
         (2, ask(sale + 3, 3, 701)),
         (0, Op::Approve(wish + 2, 0, Sender::Owner)),
+        (0, sold_of(4, 3)),
+        (0, again(sale + 5, 4, 2, 1)),
+        (1, Op::Approve(wish + 3, 0, CLERK)),
+        (0, again(sale + 5, 4, 1, 2)),
+        (0, Op::Approve(wish + 4, 0, FIXER)),
+        (0, change(sale + 7, "not_found", 1, None)),
+        (0, Op::Adjust(4, 1, 100, true)),
+        (0, Op::Approve(wish + 5, 0, FIXER)),
+        (0, Op::Adjust(4, 1, 100, true)),
+        (0, bought(3, 7, 100)),
+        (0, sold_of(3, 1)),
+        (0, again(sale + 8, 3, 1, 1)),
+        (0, Op::Link(3, Some((2, 2)))),
+        (0, Op::Approve(wish + 6, 0, FIXER)),
+        (0, Op::Refuse(wish + 6, Some("Not so"), FIXER)),
     ]
 }
 
@@ -9078,6 +9302,8 @@ async fn perform(
     posted: &mut Vec<(Call, Value)>,
     seen: &mut Seen,
 ) {
+    // Often the clerk answers, where they may.
+    let (op, shop) = model.for_clerk(op, shop, &key);
     let mut call = server.call(model, shop, &op, key);
     server.say_version(&mut call).await;
     // Its own numbers, so that the run's operations do not depend on what is added here.
@@ -9232,15 +9458,18 @@ async fn perform(
             .try_loose(model, lines, &expected, &mut call, &mut people, seen)
             .await;
     }
-    // The server's clock has whole seconds, and what is not found right after a count has to be
-    // listed. So a second passes in between.
-    if let Op::Approve(index, ..) = &op
-        && model.wishes[*index].asked.reason == "not_found"
-        && let Some(counted) = model.counted_at
-    {
-        std::thread::sleep(Duration::from_secs(1).saturating_sub(counted.elapsed()));
-    }
     server.try_answer(model, &op, &call, &mut aside, seen).await;
+    if let Op::Approve(index, _, by) = op {
+        let typed = model.typed(&model.wishes[index]);
+        if by != CLERK {
+            server.try_clerk(model, index, &call, &expected, seen).await;
+        } else if typed == Typed::Fine && expected.is_ok() {
+            seen.insert(("correction approved without the right to type prices", true));
+            if model.at_own_price(&model.wishes[index]) {
+                seen.insert(("correction at a price of its sale", true));
+            }
+        }
+    }
     let (status, body) = server.post(&call).await;
     if call.sender != Sender::Owner {
         assert_blind(&body);
@@ -9448,6 +9677,10 @@ async fn perform(
                     seen.insert(("old refund of a correction", false));
                     let refund = model.refund_of_wish(&model.wishes[*index]);
                     Some(json!({ "seen_refund_cents": refund }))
+                }
+                Op::Approve(index, ..) if code == "pack_changed" => {
+                    let code = server.repacked_id(model, &model.wishes[*index]);
+                    Some(json!({ "product_id": code }))
                 }
                 Op::Loose(lines, who, ..) if code == "refund_changed" => {
                     seen.insert(("old refund of a return without a sale", false));
@@ -9708,6 +9941,9 @@ fn the_server_agrees_with_the_reference_model() {
         "goods of a correction came back meanwhile",
         "short sale of a correction",
         "correction approved without the right",
+        "correction at a typed price without the right",
+        "correction of another shop approved",
+        "pack_changed",
         "correction refused without the right",
         "correction withdrawn by somebody else",
         "many refused for their number",
@@ -9802,6 +10038,8 @@ fn the_server_agrees_with_the_reference_model() {
         "correction handing nothing back",
         "correction handing money back",
         "correction at the price of before",
+        "correction at a price of its sale",
+        "correction approved without the right to type prices",
         "correction selling goods that it brings back",
         "correction after the drawer was counted",
         "correction approved after other goods came back",
@@ -9809,6 +10047,7 @@ fn the_server_agrees_with_the_reference_model() {
         "correction withdrawn after its goods came back",
         "corrected sale asked about again",
         "new sale of a correction joins the order",
+        "sale of a correction for another customer joins the order",
         "corrected goods of an order not sent",
         "goods that were not found",
         "goods that were not found counted",
