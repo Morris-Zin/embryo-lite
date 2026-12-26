@@ -10,13 +10,14 @@ use crate::App;
 use crate::auth::Session;
 use crate::clock;
 use crate::costs;
-use crate::db::{self, Connection, lock};
+use crate::db::{self, Connection, lock, params};
 use crate::error::{ApiError, ApiResult};
 use crate::links::{self, Holder};
 use crate::money;
 use crate::old_debts::{self, Debt};
 use crate::parties::{Kind, Party, normal_phone};
 use crate::products::{self, NewProduct};
+use crate::sellers;
 use crate::stock::{Source, Stock};
 use crate::text;
 
@@ -64,11 +65,21 @@ struct StockRow {
 #[serde(deny_unknown_fields)]
 struct DebtRow {
     phone: String,
-    /// Must fit too. The list of customers may have left out one of two who share a phone.
+    /// Must fit too, because two customers can share a phone.
     name: String,
     number: String,
     date: String,
     due: String,
+}
+
+/// Who sells a product that nobody bought here yet.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SellerRow {
+    code: String,
+    supplier: String,
+    /// Needed only where two suppliers have one name.
+    phone: Option<String>,
 }
 
 /// Refuses what a spreadsheet spoiled when it saved the file: a long number as `8.85E+12`, and
@@ -113,7 +124,7 @@ fn kyat(value: &str) -> Result<i64, String> {
 }
 
 /// Imports a CSV file whole or not at all. Returns how many rows were added.
-/// `kind` is `products`, `customers`, `suppliers`, or `stock` or `debts` with a shop code.
+/// `kind` is `products`, `customers`, `suppliers`, `sellers`, or `stock` or `debts` with a shop code.
 pub async fn import(
     app: &App,
     kind: &str,
@@ -181,6 +192,20 @@ fn import_rows(
                 })?;
             Ok(count)
         }
+        "sellers" => {
+            let mut theirs: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+            let count = each(db, bytes, |row: SellerRow| {
+                let (supplier, product) = seller(db, &row)?;
+                theirs.entry(supplier).or_default().push(product);
+                Ok(())
+            })?;
+            lock::product_list(db).map_err(|error| error.to_string())?;
+            for (supplier, products) in theirs {
+                sellers::set(db, supplier, &products, true)
+                    .map_err(|error| error.code.to_owned())?;
+            }
+            Ok(count)
+        }
         _ => Err(format!("cannot import \"{kind}\"")),
     }
 }
@@ -199,6 +224,36 @@ fn shop_id(db: &Connection, kind: &str, shop: Option<&str>) -> Result<i64, Strin
         |row| row.get(0),
     )
     .map_err(|_| format!("there is no shop with code {code}"))
+}
+
+/// The supplier and the product. Two suppliers with one name are told apart by the phone.
+fn seller(db: &Connection, row: &SellerRow) -> Result<(i64, i64), String> {
+    let phone = row
+        .phone
+        .as_deref()
+        .filter(|phone| !phone.trim().is_empty());
+    unspoiled([&*row.code, &row.supplier, phone.unwrap_or_default()])?;
+    let read = |found: db::Result<Vec<i64>>| found.map_err(|error| error.to_string());
+    let suppliers = read(db.query(
+        "SELECT id FROM suppliers
+         WHERE search_text = $1 AND ($2::TEXT IS NULL OR phone = $2) LIMIT 2",
+        params![text::search_text([&*row.supplier]), phone.map(normal_phone)],
+        |row| row.get(0),
+    ))?;
+    let products = read(db.query(
+        "SELECT id FROM products WHERE LOWER(code) = LOWER($1)",
+        [text::code(&row.code)],
+        |row| row.get(0),
+    ))?;
+    match (&suppliers[..], &products[..]) {
+        ([supplier], [product]) => Ok((*supplier, *product)),
+        ([_], _) => Err(format!("there is no product with code {}", row.code)),
+        ([], _) => Err(format!("there is no supplier called {}", row.supplier)),
+        _ => Err(format!(
+            "two suppliers are called {}, so add the phone",
+            row.supplier
+        )),
+    }
 }
 
 fn old_debt(db: &Connection, row: &DebtRow) -> Result<Debt, String> {
@@ -329,8 +384,9 @@ fn add_product(
 fn add_party(db: &Connection, kind: Kind, row: &PartyRow) -> Result<(), String> {
     let address = row.address.as_deref().unwrap_or_default();
     unspoiled([&*row.name, &row.phone, address])?;
+    // Two people can share a phone, such as a family. The same name and phone is one person twice.
     Party::check(&row.name, &row.phone, address)
-        .and_then(|party| party.insert(db, kind, false))
+        .and_then(|party| party.insert_named(db, kind))
         .map(drop)
         .map_err(|error| format!("{} {}: {}", row.name, row.phone, error.code))
 }

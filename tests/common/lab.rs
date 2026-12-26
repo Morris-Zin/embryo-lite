@@ -601,6 +601,18 @@ impl World {
                     { "product_id": PEN, "level": 2, "seen_cents": 900, "price_cents": 800 }] }),
             ),
             post(
+                "say that a supplier no longer sells something",
+                a,
+                "/price-list/sellers".into(),
+                json!({ "supplier_id": 1, "products": [PEN_BOX], "sells": false }),
+            ),
+            post(
+                "say that a supplier sells something",
+                b,
+                "/price-list/sellers".into(),
+                json!({ "supplier_id": 2, "products": [PEN, CUP], "sells": true }),
+            ),
+            post(
                 "sold offline by staff",
                 CLERK_OFFLINE,
                 "/offline-sales".into(),

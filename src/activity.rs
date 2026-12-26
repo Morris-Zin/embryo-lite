@@ -97,6 +97,7 @@ pub const KINDS: &[&str] = &[
     "product_link",
     "price_change",
     "price_copy",
+    "seller",
     "short_name",
     "short_name_change",
     // The people the shops deal with, and those who work there.
