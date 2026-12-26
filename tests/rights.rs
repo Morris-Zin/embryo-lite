@@ -1409,6 +1409,40 @@ fn the_guide_names_every_route() {
     );
 }
 
+/// A 409 comes from what the shops hold, not from a mistake in the app, so staff can meet it.
+#[test]
+fn the_guide_explains_every_conflict() {
+    // Only commands on the server say these, never a route.
+    let of_commands = ["owner_exists", "this is not a shop database"];
+    let guide = include_str!("../docs/api.md");
+    let (mut found, mut missing) = (0, BTreeSet::new());
+    for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap() {
+        let file = file.unwrap().path();
+        if file.extension().is_none_or(|kind| kind != "rs") {
+            continue;
+        }
+        let source = std::fs::read_to_string(file).unwrap();
+        // `still` answers with the code that it is given.
+        for call in ["ApiError::conflict(", "still("] {
+            for given in source.split(call).skip(1) {
+                let Some(given) = given.trim_start().strip_prefix('"') else {
+                    continue;
+                };
+                let code = given.split('"').next().unwrap();
+                found += 1;
+                if !guide.contains(&format!("`{code}`")) && !of_commands.contains(&code) {
+                    missing.insert(code.to_owned());
+                }
+            }
+        }
+    }
+    assert!(found > 40, "only {found} conflicts read from src/");
+    assert!(
+        missing.is_empty(),
+        "docs/api.md does not explain these codes. Add them to the table under Errors: {missing:?}"
+    );
+}
+
 async fn staff_with(
     setup: &Setup<'_>,
     owner: &str,
