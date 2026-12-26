@@ -552,6 +552,79 @@ async fn credit_part_payment_and_returns_keep_the_balance_right() {
 }
 
 #[tokio::test]
+async fn return_values_are_stock_even_when_the_refund_is_small() {
+    let t = Shops::open().await;
+    let staff = t.staff("clerk", &[t.retail], false).await;
+    t.trust("clerk", t.retail, &["take_returns", "take_old_returns"])
+        .await;
+    let item = t.product("ITEM", json!({"1": 100})).await;
+    let pack = t.product("PACK", json!({"1": 200})).await;
+    t.ok(
+        "PUT",
+        &format!("/products/{pack}/link"),
+        &t.owner,
+        json!({"base_product_id": item, "units": 2}),
+    )
+    .await;
+    let line = |code, qty| json!({"product_id":code, "qty":qty, "unit_price_cents":100});
+    // Even when an earlier item has no cost, reject the invalid pack first.
+    let bad = json!({"lines":[line(item,1), line(pack,50_000_001)]});
+    t.refused("POST", "/returns", &staff, bad, "invalid_quantity")
+        .await;
+
+    t.opening(t.wholesale, item, 1, 600_000_000_001).await;
+    let body = json!({"lines":[line(pack,1),line(item,1)]});
+    let saved = t.ok("POST", "/returns", &staff, body).await;
+    assert_eq!(saved["refund_cents"], 200);
+    assert!(saved.get("cost_cents").is_none());
+    assert_eq!(
+        t.number("SELECT cost_cents FROM sale_returns"),
+        1_800_000_000_003
+    );
+    assert_eq!(
+        t.number("SELECT value_cents FROM stock WHERE qty = 3"),
+        1_800_000_000_003
+    );
+
+    let other = t.product("OTHER", json!({"1": 100})).await;
+    t.opening(t.wholesale, other, 1, 600_000_000_001).await;
+    // The stock safety limit still applies, with no valuation details.
+    for lines in [
+        json!([line(item, 2000)]),
+        json!([line(item, 1000), line(other, 1000)]),
+    ] {
+        let detail = t
+            .refused(
+                "POST",
+                "/returns",
+                &staff,
+                json!({"lines":lines}),
+                "invalid_amount",
+            )
+            .await;
+        assert!(detail.is_null());
+    }
+    assert_eq!(t.number("SELECT count(*) FROM sale_returns"), 1);
+    assert_eq!(t.stock(item, t.retail).await, 3);
+
+    // The same valuation applies if a returned pack is found to be usable later.
+    let mut damaged = line(pack, 1);
+    damaged["broken"] = json!(true);
+    t.ok("POST", "/returns", &staff, json!({"lines":[damaged]}))
+        .await;
+    let waiting = t.ok("GET", "/broken", &t.owner, Value::Null).await;
+    let here = t.login("owner", "owner-password", Some(t.retail)).await;
+    let path = format!("/broken/{}/check", waiting[0]["id"]);
+    t.ok("POST", &path, &here, json!({"qty":1,"outcome":"good"}))
+        .await;
+    assert_eq!(
+        t.number("SELECT value_cents FROM stock WHERE qty = 5"),
+        3_000_000_000_005
+    );
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
 async fn a_return_without_a_voucher_needs_the_right_and_a_known_cost() {
     let t = Shops::open().await;
     let pen = t.product("PEN", json!({ "1": 1_000 })).await;
