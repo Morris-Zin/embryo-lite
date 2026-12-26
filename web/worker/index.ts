@@ -21,7 +21,7 @@ export interface Env {
   READER_KEY?: string
 }
 
-const POSTS = new Set(['/login', '/logout', '/switch-shop', '/orders', '/photos', '/products/likely'])
+const POSTS = new Set(['/together', '/login', '/logout', '/switch-shop', '/orders', '/photos', '/products/likely'])
 /** Answered here, and not by the server. */
 const READ_PAGE = '/order-page'
 /** After this the other server is asked. */
