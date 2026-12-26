@@ -23,9 +23,9 @@
 
 {#if report.value}
   <div class="search">
-    <input type="search" bind:value={query} placeholder="ဖောက်သည်အမည် သို့မဟုတ် ဖုန်း" aria-label="ဖောက်သည် ရှာရန်" autocomplete="off" spellcheck="false" />
+    <input type="search" bind:value={query} placeholder="ဝယ်သူအမည် သို့မဟုတ် ဖုန်း" aria-label="ဝယ်သူ ရှာရန်" autocomplete="off" spellcheck="false" />
   </div>
-  <dl class="total"><div><dt>ကျန်ငွေ စုစုပေါင်း</dt><dd>{money(sum)}</dd></div></dl>
+  <dl class="total"><div><dt>စုစုပေါင်း ကျန်ငွေ</dt><dd>{money(sum)}</dd></div></dl>
   {#each rows.slice(0, shown) as debt (`${debt.customer_id}-${debt.shop_id}`)}
     <div class="debt">
       <span class="name">{debt.customer}</span>

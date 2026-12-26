@@ -64,7 +64,7 @@ type Amount = Exclude<keyof ShopProfit, 'shop' | 'shop_id'>
 /** In the order they are added and taken off. The same words as in the desktop app. */
 export const PROFIT_LINES: [Amount, string][] = [
   ['net_sales_cents', 'အသားတင် ရောင်းချတန်ဖိုး'],
-  ['cost_of_goods_cents', 'ရောင်းကုန် ကုန်ကျစရိတ်'],
+  ['cost_of_goods_cents', 'ကုန်ကျစရိတ်'],
   ['gross_profit_cents', 'အကြမ်းအမြတ်'],
   ['expenses_cents', 'အသုံးစရိတ်'],
   ['stock_count_changes_cents', 'လက်ကျန်စစ်ဆေးမှု ကွာခြားချက်'],

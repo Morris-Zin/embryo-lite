@@ -65,10 +65,10 @@
 {#if first}
   {#if first.from > days.from}<p class="note">{day(first.from)} မှစ၍သာ ကြည့်ခွင့် ရှိသည်</p>{/if}
   <dl class="total">
-    <div><dt>ဘောက်ချာ</dt><dd>{count(first.totals.vouchers)}</dd></div>
-    <div><dt>သင့်ငွေ</dt><dd>{money(first.totals.total_cents)}</dd></div>
+    <div><dt>ပြေစာ</dt><dd>{count(first.totals.vouchers)}</dd></div>
+    <div><dt>သင့်ငွေပေါင်း</dt><dd>{money(first.totals.total_cents)}</dd></div>
     {#if first.totals.returns_cents}<div><dt>ပြန်ပို့</dt><dd>{money(first.totals.returns_cents)}</dd></div>{/if}
-    <div><dt>ကျန်ငွေ</dt><dd>{money(first.totals.due_cents)}</dd></div>
+    <div><dt>စုစုပေါင်း ကျန်ငွေ</dt><dd>{money(first.totals.due_cents)}</dd></div>
     <div>
       <dt>အကြမ်းအမြတ်ပေါင်း</dt>
       <dd class={{ bad: first.totals.gross_profit_after_returns_cents < 0 }}>{kyat(first.totals.gross_profit_after_returns_cents)}</dd>
@@ -80,7 +80,7 @@
         <span class="name">{voucher.number} <small>{voucher.customer ?? ''}</small></span>
         <b>{money(voucher.total_cents)}</b>
         <small>{days.from === days.to ? '' : `${day(voucher.date)} `}{clock(voucher.created_at)} {voucher.shop}</small>
-        <small class={{ bad: voucher.gross_profit_cents < 0 }}>အမြတ် {kyat(voucher.gross_profit_cents)}</small>
+        <small class={{ bad: voucher.gross_profit_cents < 0 }}>အကြမ်းအမြတ် {kyat(voucher.gross_profit_cents)}</small>
       </summary>
       <dl>
         {#each voucher.lines as line (line.id)}
@@ -95,7 +95,7 @@
       </dl>
     </details>
   {:else}
-    <p class="note">ဘောက်ချာ မရှိပါ</p>
+    <p class="note">ပြေစာ မရှိပါ</p>
   {/each}
   {#if told}<p class="note bad" role="alert">{told}</p>{/if}
   {#if more}<button class="more" disabled={busy} onclick={next}>{busy ? 'ခဏစောင့်ပါ…' : 'နောက်ထပ် ပြမည်'}</button>{/if}

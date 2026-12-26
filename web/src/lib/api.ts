@@ -69,7 +69,7 @@ export function problem(error: unknown): string {
     case 'invalid_date':
       return 'ဤနေ့ကို မရွေးနိုင်ပါ'
     case 'too_many_lookups':
-      return 'ဖောက်သည်များ၏ ယခင်ဝယ်မှုကို ကြည့်သည့်အကြိမ် များလွန်းသည်။ တစ်နာရီအတွင်း ထပ်လုပ်ပါ'
+      return 'ဝယ်သူများ၏ ယခင်ဝယ်မှုကို ကြည့်သည့်အကြိမ် များလွန်းသည်။ တစ်နာရီအတွင်း ထပ်လုပ်ပါ'
     case 'no_reader':
       return 'ဓာတ်ပုံဖတ်ခြင်းကို မဖွင့်ရသေးပါ'
     case 'reader_busy':
