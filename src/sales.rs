@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::db::{self, Asked, Connection, Row, lock, params};
+use crate::db::{self, Connection, Row, lock, params};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -18,13 +18,13 @@ use crate::error::{ApiError, ApiResult};
 use crate::guesses::Lookups;
 use crate::history::{self, Filter, Shops, object, start};
 use crate::layers::Layers;
-use crate::links::{self, Code, Holder};
+use crate::links::{Code, Holder};
 use crate::money;
 use crate::orders;
 use crate::parked;
 use crate::parties::optional;
 use crate::photos::{self, Kind};
-use crate::products::{self, PriceRow};
+use crate::products;
 use crate::rights::Right;
 use crate::sent;
 use crate::stock::{Source, Stock};
@@ -166,7 +166,7 @@ async fn create_by(
             activity::told(db, || {
                 db.keep_plans();
                 let session = caller.ask(db)?;
-                let goods = Goods::ask(db, &input)?;
+                let goods = Goods::read(db, &input)?;
                 let session = session.done()?;
                 let sent = Sent::new(&headers, "sale", session.shop().ok(), &body)?;
                 let first = sent.ask_first(db)?;
@@ -208,35 +208,61 @@ pub fn post_sale(
     if let Some(order) = input.order_id {
         orders::to_sell(db, session, order, input.customer_id, input.seen_sales)?;
     }
-    let ready = Goods::ask(db, input)?.lock(db, session, input, when)?;
+    let ready = Goods::read(db, input)?.lock(db, session, input, when)?;
     post(db, session, input, when, ready)
 }
 
-/// The codes and prices of what is sold, on their way from the database.
-struct Goods<'a> {
-    prices: Asked<'a, PriceRow>,
-    codes: Asked<'a, (i64, Code)>,
+/// The codes and prices of what is sold.
+struct Goods {
+    prices: HashMap<i64, BTreeMap<i64, i64>>,
+    codes: HashMap<i64, Code>,
 }
 
 /// All that a sale has to know, with the stock locked.
 struct Ready<'a> {
     settings: Settings,
-    prices: HashMap<i64, BTreeMap<i64, i64>>,
-    codes: HashMap<i64, Code>,
+    goods: Goods,
     stock: Stock<'a>,
 }
 
-impl<'a> Goods<'a> {
-    fn ask(db: &'a Connection, input: &NewSale) -> ApiResult<Self> {
+impl Goods {
+    // This travels with the session query. Finish reading both before queuing
+    // the retry key, so the key can travel with the settings and stock locks.
+    fn read(db: &Connection, input: &NewSale) -> ApiResult<Self> {
         lock::keep_links(db)?;
         let products: Vec<i64> = input.lines.iter().map(|line| line.product_id).collect();
-        Ok(Self {
-            prices: products::ask_prices(db, &products)?,
-            codes: links::ask_codes(db, &products)?,
-        })
+        let mut codes = HashMap::with_capacity(products.len());
+        let mut prices: HashMap<i64, BTreeMap<i64, i64>> = HashMap::with_capacity(products.len());
+        db.query(
+            &format!(
+                "SELECT p.id, COALESCE(p.base_product_id, p.id), p.base_units, p.active,
+                        p.units_per_purchase_unit, price.level, price.price_cents
+                 FROM products p LEFT JOIN {} ON true WHERE p.id = ANY($1)",
+                products::LEVELS
+            ),
+            params![products],
+            |row| {
+                let id = row.get::<i64>(0)?;
+                if let std::collections::hash_map::Entry::Vacant(entry) = codes.entry(id) {
+                    entry.insert(Code {
+                        holder: Holder {
+                            id: row.get(1)?,
+                            units: row.get(2)?,
+                        },
+                        active: row.get(3)?,
+                        units_per_purchase_unit: row.get(4)?,
+                    });
+                }
+                if let Some(level) = row.get::<Option<i64>>(5)? {
+                    prices.entry(id).or_default().insert(level, row.get(6)?);
+                }
+                Ok(())
+            },
+        )?;
+        Ok(Self { codes, prices })
     }
 
-    fn lock(
+    fn lock<'a>(
         self,
         db: &'a Connection,
         session: &Session,
@@ -244,7 +270,6 @@ impl<'a> Goods<'a> {
         when: &'a When,
     ) -> ApiResult<Ready<'a>> {
         let shop = session.shop()?;
-        let codes: HashMap<i64, Code> = self.codes.all()?.into_iter().collect();
         let settings = db.ask(
             "SELECT (SELECT c.price_level FROM customers c
                  WHERE c.id = $2 AND s.uses_customer_prices),
@@ -260,7 +285,7 @@ impl<'a> Goods<'a> {
             },
         )?;
         parked::finish(db, session, parked::Kind::Sale, input.parked_id)?;
-        let holders: BTreeSet<i64> = codes.values().map(|code| code.holder.id).collect();
+        let holders: BTreeSet<i64> = self.codes.values().map(|code| code.holder.id).collect();
         let mut stock = Stock::lock(db, session.user_id, &when.date, &[shop], holders)?;
         if when.over {
             stock.moved_at(when.at);
@@ -269,8 +294,7 @@ impl<'a> Goods<'a> {
         settings.below_zero |= when.over;
         Ok(Ready {
             settings,
-            prices: products::price_lists(self.prices)?,
-            codes,
+            goods: self,
             stock,
         })
     }
@@ -285,8 +309,10 @@ fn post(
 ) -> ApiResult<Value> {
     let Ready {
         settings,
-        prices: price_lists,
-        codes,
+        goods: Goods {
+            prices: price_lists,
+            codes,
+        },
         mut stock,
     } = ready;
     let shop = session.shop()?;
@@ -337,8 +363,12 @@ fn post(
     // From here on the shop's next sale waits, so everything else travels in one go.
     let ids = db.ask_ids("sale_lines", priced.len())?;
     let numbers = ask_numbers(db, shop, &[("S", 1), ("R", parts.len())])?;
-    let sale = db.ask_ids("sales", 1)?.one()?;
-    let (ids, mut numbers) = (ids.all()?, numbers.all()?.into_iter());
+    let sale: i64 = db.query_one(
+        "SELECT NEXTVAL(PG_GET_SERIAL_SEQUENCE('sales', 'id'))",
+        (),
+        |row| row.get(0),
+    )?;
+    let (ids, mut numbers) = (ids.one()?, numbers.all()?.into_iter());
     let number = numbers.next().ok_or(db::Error::NoRow)?;
     db.later(
         "INSERT INTO sales (id, number, shop_id, customer_id, user_id, business_date, created_at,
