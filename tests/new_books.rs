@@ -661,3 +661,59 @@ async fn what_is_free_counts_in_pieces_when_the_code_changes() {
     shop.ok(&shop.clerk, "POST", "/sales", sale).await;
     assert_eq!(shop.count(&book, "free_qty").await, 90);
 }
+
+/// The numbers customers want count in the unit of the book's code. Whoever changes it has seen all
+/// of them, and whoever writes one down has seen the code.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_wish_changes_its_unit_unseen() {
+    let shop = Shop::open().await;
+    let pack = json!({ "code": "B10", "name": "Grade 5, pack", "sale_unit": "pack", "prices": { "1": 900 } });
+    let pack = id(&shop.ok(&shop.owner, "POST", "/products", pack).await);
+    let body = json!({ "name": "Caf\u{e9}", "product_id": 1 });
+    let made = shop.ok(&shop.owner, "POST", "/new-books", body).await;
+    assert_eq!(made["version"], 1);
+    let book = format!("/new-books/{}", made["id"]);
+    let change = |name: &str, product: Value, version: i64| {
+        json!({ "name": name, "about": "", "message": "", "price_cents": null,
+                "expected_on": null, "product_id": product, "version": version })
+    };
+    // The same letters in another spelling change nothing, and the answer says so.
+    let same = change("Cafe\u{301}", json!(1), 1);
+    let saved = shop.ok(&shop.owner, "PUT", &book, same).await;
+    assert_eq!(saved["version"], 1);
+
+    // A colleague writes down four while the owner has the book open.
+    shop.says(&book, 1, json!(4), 0).await;
+    let path = |seen: i64| format!("{book}?seen_waiting_qty={seen}");
+    let packs = change("Caf\u{e9}", json!(pack), 1);
+    let (status, answer) = shop.ask(&shop.owner, "PUT", &path(0), packs).await;
+    assert_eq!((status, &answer["error"]), (409, &json!("waiting_changed")));
+    assert_eq!(answer["detail"]["seen_waiting_qty"], 4);
+    assert_eq!(shop.count(&book, "product_id").await, 1);
+    // Other changes do not depend on it.
+    let named = change("Grade 5", json!(1), 1);
+    let saved = shop.ok(&shop.owner, "PUT", &path(0), named).await;
+    assert_eq!(saved["version"], 2);
+    let packs = change("Grade 5", json!(pack), 2);
+    let saved = shop.ok(&shop.owner, "PUT", &path(4), packs.clone()).await;
+    assert_eq!(saved["version"], 3);
+    // Sent again after a lost answer, also when somebody ordered meanwhile.
+    shop.says(&book, 2, json!(1), 0).await;
+    let again = shop.ok(&shop.owner, "PUT", &path(4), packs).await;
+    assert_eq!(again["version"], 3);
+
+    // The other way round: the clerk still sees single books.
+    let wants = json!({ "answer": "order", "qty": 6, "note": "", "seen_answers": 1 });
+    let answer = |seen: i64| format!("{book}/customers/1/answer?seen_product_id={seen}");
+    let detail = shop
+        .refused("POST", &answer(1), wants, "code_changed")
+        .await;
+    assert_eq!(detail["seen_product_id"], pack);
+    let later = json!({ "answer": "later", "qty": null, "note": "", "seen_answers": 1 });
+    shop.ok(&shop.clerk, "POST", &answer(1), later).await;
+    let wants = json!({ "answer": "order", "qty": 6, "note": "", "seen_answers": 2 });
+    shop.ok(&shop.clerk, "POST", &answer(pack), wants.clone())
+        .await;
+    // Sent again, it is the answer that is there.
+    shop.ok(&shop.clerk, "POST", &answer(1), wants).await;
+}
