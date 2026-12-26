@@ -5192,6 +5192,43 @@ async fn the_owner_sees_what_each_voucher_earned() {
 }
 
 #[tokio::test]
+async fn earnings_keep_every_field_of_a_sale_at_a_typed_price() {
+    let t = Shops::open().await;
+    let path = "/reports/sales-profit";
+    let empty = t.ok("GET", path, &t.owner, Value::Null).await;
+    assert_eq!(empty["vouchers"], json!([]));
+
+    let pen = t.product("PEN", json!({ "1": 200 })).await;
+    t.opening(t.retail, pen, 10, 100).await;
+    let seller = t.login("owner", "owner-password", Some(t.retail)).await;
+    let sale = json!({ "lines": [{ "product_id": pen, "qty": 3,
+        "unit_price_cents": 173, "discount_cents": 9 }],
+        "discount_cents": 7, "paid_cents": 503 });
+    let sold = t.ok("POST", "/sales", &seller, sale).await;
+    let detail = format!("/sales/{}", sold["id"]);
+    let saved = t.ok("GET", &detail, &seller, Value::Null).await;
+    let report = t.ok("GET", path, &t.owner, Value::Null).await;
+    assert_eq!(
+        report["vouchers"],
+        json!([{
+            "id": sold["id"], "number": sold["number"], "date": saved["date"],
+            "created_at": saved["created_at"], "shop_id": t.retail, "shop": "Shop A",
+            "customer": null, "entered_by": "owner", "remark": null,
+            "subtotal_cents": 510, "discount_cents": 7, "total_cents": 503,
+            "returned_cents": 0, "paid_cents": 503, "credited_cents": 0, "due_cents": 0,
+            "cost_cents": 300, "gross_profit_cents": 203,
+            "lines": [{
+                "sale_id": sold["id"], "id": saved["lines"][0]["id"], "product_id": pen,
+                "code": "PEN", "name": "Product PEN", "unit": "pcs", "qty": 3,
+                "foc": false, "price_level": null, "unit_price_cents": 173,
+                "discount_cents": 9, "voucher_discount_cents": 7,
+                "amount_cents": 510, "cost_cents": 300, "gross_profit_cents": 203
+            }]
+        }])
+    );
+}
+
+#[tokio::test]
 async fn long_pages_of_what_vouchers_earned_hold_the_same_as_short_ones() {
     let t = Shops::open().await;
     let pen = t.product("PEN", json!({ "1": 200, "2": 200 })).await;
