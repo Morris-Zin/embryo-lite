@@ -119,10 +119,14 @@ elif [ -n "$missing" ]; then
   trap - EXIT
   stop_seed
 fi
-if [ -z "$missing" ] || [ "$kind" = test ]; then as embryo env EMBRYO_DB="postgresql:///embryo?$sockets" embryo-lite check; fi
+# Without an owner there is nothing in it, and the server does not start.
+owner=$(sql embryo -c "SELECT to_regclass('users')")
+if [ -n "$owner" ]; then as embryo env EMBRYO_DB="postgresql:///embryo?$sockets" embryo-lite check; fi
 systemctl enable embryo-lite.service embryo-backup.timer
-systemctl start embryo-backup.timer
-systemctl restart embryo-lite
+if [ -n "$owner" ]; then
+  systemctl start embryo-backup.timer
+  systemctl restart embryo-lite
+fi
 
 rm -rf /var/www/embryo
 install -d /var/www/embryo
@@ -132,6 +136,10 @@ rm -f /var/www/embryo/_headers
 policy=$(sed -n 's/^ *Content-Security-Policy: //p' web/dist/_headers)
 awk -v host="$host" -v policy="$policy" '{ gsub(/HOST/, host); gsub(/POLICY/, policy); print }' "$here/Caddyfile" > /etc/caddy/Caddyfile
 systemctl restart caddy
+if [ -z "$owner" ]; then
+  echo "setup done. Now create-owner, then: systemctl start embryo-lite embryo-backup.timer"
+  exit
+fi
 curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:8088/health
 echo
 echo "setup done"
