@@ -6276,7 +6276,16 @@ async fn many_goods_are_corrected_at_once_or_none() {
     let mut found = line(ink, 2, 0);
     found["unit_cost_cents"] = json!(50);
     let lines = body(vec![line(dozen, -1, 30), line(cup, 2, 5), found]);
-    let saved = t.ok("POST", path, &t.owner, lines).await;
+    let (status, saved) = t.send("POST", path, &t.owner, "many-key", lines).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let again = t
+        .send("POST", path, &t.owner, "many-key", body(vec![]))
+        .await;
+    let reused = json!("idempotency_key_reused");
+    assert_eq!(
+        (again.0, &again.1["error"]),
+        (StatusCode::CONFLICT, &reused)
+    );
     let expected = json!([{ "product_id": dozen, "on_hand": 1 }, { "product_id": cup, "on_hand": 7 },
                           { "product_id": ink, "on_hand": 2 }]);
     assert_eq!(saved["lines"], expected);
