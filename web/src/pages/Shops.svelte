@@ -13,7 +13,7 @@
       <span class="name">{shop.shop}</span>
       <b>{kyat(shop.net_sales_cents)}</b>
       <span class="bar"><i style:width="{Math.max(0, (shop.net_sales_cents / most) * 100)}%"></i></span>
-      <small class={{ bad: shop.gross_profit_cents < 0 }}>အမြတ် {kyat(shop.gross_profit_cents)}</small>
+      <small class={{ bad: shop.gross_profit_cents < 0 }}>အကြမ်းအမြတ် {kyat(shop.gross_profit_cents)}</small>
     </summary>
     <dl>
       {#each profitLines(shop) as [name, cents] (name)}

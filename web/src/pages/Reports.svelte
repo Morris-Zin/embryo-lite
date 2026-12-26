@@ -8,8 +8,8 @@
   const me = session.me
   const reports = [
     { id: 'profit', name: 'ဆိုင်အလိုက် အမြတ်' },
-    ...(me?.can_see_all_vouchers && me.can_see_costs ? [{ id: 'vouchers', name: 'ပြေစာများနှင့် အမြတ်' }] : []),
-    { id: 'debts', name: 'အကြွေးစာရင်း' },
+    ...(me?.can_see_all_vouchers && me.can_see_costs ? [{ id: 'vouchers', name: 'ကုန်ရောင်းပြေစာများနှင့် အကြမ်းအမြတ်' }] : []),
+    { id: 'debts', name: 'ရရန်ကျန်သူများ စာရင်း' },
   ]
   const open = $derived(reports.find(({ id }) => id === place.part) ?? reports[0]!)
 </script>

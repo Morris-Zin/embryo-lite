@@ -35,7 +35,7 @@
   <p>{day(date)} ရောင်းရငွေ</p>
   <strong>{all ? kyat(all.net_sales_cents) : own ? kyat(own.net_sales_cents) : '…'}</strong>
   {#if past}<p>မနေ့က တစ်နေ့လုံး {kyat(past.net_sales_cents)}</p>{/if}
-  {#if own}<p>ဘောက်ချာ {count(own.vouchers)} စောင်</p>{/if}
+  {#if own}<p>ပြေစာ {count(own.vouchers)} စောင်</p>{/if}
 </section>
 
 {#if all}

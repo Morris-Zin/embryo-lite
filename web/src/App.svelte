@@ -13,7 +13,7 @@
 
   const TODAY = { id: 'today', name: 'ယနေ့' }
   const GOODS = { id: 'goods', name: 'ကုန်ပစ္စည်း' }
-  const ORDER = { id: 'order', name: 'အော်ဒါ' }
+  const ORDER = { id: 'order', name: 'ကုန်ရောင်း အမှာ (SO)' }
   const REPORTS = { id: 'reports', name: 'အစီရင်ခံစာ' }
 
   const pages = $derived([
