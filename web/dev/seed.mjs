@@ -1,5 +1,6 @@
 // Fills an empty database with made-up shops, goods and two weeks of vouchers, by asking the
-// server itself. Run it with the server started and the owner "owner" / "owner-password":
+// server itself. Run it with the server started and the owner "owner" / "owner-password". With
+// SEED_PASSWORD=x that is "owner-x", and everybody else's password ends in it too:
 //   EMBRYO_DB=postgresql://… node dev/seed.mjs http://127.0.0.1:8088
 import { execFileSync } from 'node:child_process'
 
@@ -10,6 +11,7 @@ if (!database || !/@(localhost|127\.0\.0\.1)[:/]/.test(database)) throw new Erro
 const address = new URL(database)
 const password = decodeURIComponent(address.password)
 address.password = ''
+const secret = process.env.SEED_PASSWORD ?? 'password'
 const DAYS = 14
 const GOODS = Number(process.env.GOODS ?? 600)
 
@@ -27,7 +29,7 @@ async function ask(method, path, token, body) {
   return text ? JSON.parse(text) : null
 }
 const login = async (username, shop_id) =>
-  (await ask('POST', '/login', null, { username, password: `${username}-password`, shop_id })).token
+  (await ask('POST', '/login', null, { username, password: `${username}-${secret}`, shop_id })).token
 
 const owner = await login('owner')
 const NAMES = ['ဆိုင် က', 'ဆိုင် ခ', 'ဆိုင် ဂ', 'ဆိုင် ဃ', 'ဆိုင် င', 'ဆိုင် စ']
@@ -47,9 +49,9 @@ for (const [index, name] of NAMES.entries())
   )
 
 // Three people who may see different things.
-await ask('POST', '/staff', owner, { username: 'manager', password: 'manager-password', shop_ids: shops.slice(0, 2), can_see_totals: true, can_see_profit: true, can_see_all_vouchers: true, can_see_costs: true })
-await ask('POST', '/staff', owner, { username: 'cashier', password: 'cashier-password', shop_ids: [shops[2]], can_see_totals: true, can_see_other_shops_stock: false })
-await ask('POST', '/staff', owner, { username: 'helper', password: 'helper-password', shop_ids: [shops[3]] })
+await ask('POST', '/staff', owner, { username: 'manager', password: `manager-${secret}`, shop_ids: shops.slice(0, 2), can_see_totals: true, can_see_profit: true, can_see_all_vouchers: true, can_see_costs: true })
+await ask('POST', '/staff', owner, { username: 'cashier', password: `cashier-${secret}`, shop_ids: [shops[2]], can_see_totals: true, can_see_other_shops_stock: false })
+await ask('POST', '/staff', owner, { username: 'helper', password: `helper-${secret}`, shop_ids: [shops[3]] })
 
 const KINDS = [['ဗလာစာအုပ်', 'အုပ်', 60], ['ဘောပင်', 'ချောင်း', 20], ['ခဲတံ', 'ချောင်း', 10], ['ရောင်စုံခဲတံ', 'ဘူး', 250], ['ပေတံ', 'ချောင်း', 30], ['ခဲဖျက်', 'ခု', 15], ['ကော်ဘူး', 'ဘူး', 70], ['ကတ်ကြေး', 'ခု', 180], ['စာရေးစက္ကူ', 'ထုပ်', 900], ['ဖိုင်တွဲ', 'ခု', 120], ['ကျောပိုးအိတ်', 'လုံး', 2500], ['ရေဘူး', 'ဘူး', 700]]
 const BRANDS = ['Lotus', 'Star', 'Pyi', 'Orchid', 'Delta', 'Comet']

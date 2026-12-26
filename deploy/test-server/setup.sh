@@ -113,8 +113,8 @@ if [ -n "$missing" ] && [ "$kind" = real ]; then
   new_database embryo
 elif [ -n "$missing" ]; then
   systemctl stop caddy embryo-lite
-  # The seed's passwords are public. So this is called embryo only once nobody can sign in with
-  # them, and what an earlier try left half done never is.
+  # The seed's people get a password for this one run. This is called embryo only once nothing
+  # given out meanwhile opens it, and what an earlier try left half done never is.
   stop_seed() {
     systemctl stop embryo-seed 2>/dev/null || true
     PGOPTIONS='-c client_min_messages=warning' sql -c 'DROP DATABASE IF EXISTS embryo_seeding WITH (FORCE)' -c 'DROP ROLE IF EXISTS embryo_seeder'
@@ -124,14 +124,24 @@ elif [ -n "$missing" ]; then
   new_database embryo_seeding
   # The seed moves vouchers into the past, which only a superuser may, and signs in over TCP.
   seed=$(openssl rand -hex 24)
+  people=$(openssl rand -hex 24)
   sql <<<"CREATE ROLE embryo_seeder SUPERUSER LOGIN PASSWORD '$seed'"
-  echo owner-password | as embryo env EMBRYO_DB="postgresql:///embryo_seeding?$sockets" embryo-lite create-owner owner
+  echo "owner-$people" | as embryo env EMBRYO_DB="postgresql:///embryo_seeding?$sockets" embryo-lite create-owner owner
   systemd-run --quiet --collect --unit embryo-seed --uid embryo --setenv "EMBRYO_DB=postgresql:///embryo_seeding?$sockets" /usr/local/bin/embryo-lite serve
   curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:8088/health
-  EMBRYO_DB="postgresql://embryo_seeder:$seed@127.0.0.1/embryo_seeding" node web/dev/seed.mjs http://127.0.0.1:8088
+  EMBRYO_DB="postgresql://embryo_seeder:$seed@127.0.0.1/embryo_seeding" SEED_PASSWORD="$people" node web/dev/seed.mjs http://127.0.0.1:8088
   systemctl stop embryo-seed
-  # The seed also leaves its sign-ins open.
-  sql embryo_seeding -c 'UPDATE users SET active = false' -c 'DELETE FROM sessions'
+  # Sign-ins, keys of assistants and offline passes would outlive a new password.
+  sql embryo_seeding <<'SQL'
+BEGIN;
+UPDATE users SET active = false;
+DELETE FROM sessions;
+UPDATE agents SET ended_at = extract(epoch FROM now())::bigint WHERE ended_at IS NULL;
+DELETE FROM agent_codes;
+DELETE FROM agent_tokens;
+UPDATE offline_passes SET token_hash = 'withdrawn ' || id;
+COMMIT;
+SQL
   # What the shops' computers hold belongs to the database before this one.
   rm -f /var/lib/embryo/copies
   sql -c 'ALTER DATABASE embryo_seeding RENAME TO embryo'
