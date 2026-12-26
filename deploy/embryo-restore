@@ -17,11 +17,16 @@ as embryo pg_restore --exit-on-error --no-owner --dbname "$new" < "$backup"
 # A backup does not say how much there is of what. Until the database has counted that by itself,
 # the first lists after the restore could take a minute each.
 as postgres psql --quiet --set ON_ERROR_STOP=1 --dbname "$new" --command ANALYZE
-as embryo env EMBRYO_DB="postgresql:///$new?host=/var/run/postgresql" /usr/local/bin/embryo-lite check
+program() { as embryo env EMBRYO_DB="postgresql:///$new?host=/var/run/postgresql" /usr/local/bin/embryo-lite "$@"; }
+# A backup from before the tables changed is upgraded first. Only then, because an old program
+# that was put back does not know how, and does not have to.
+if ! program check; then
+    program upgrade
+    program check
+fi
 # The backup only names the photos. They lie beside it as files. A missing one is no reason to
 # keep the shops waiting.
-as embryo env EMBRYO_DB="postgresql:///$new?host=/var/run/postgresql" \
-    /usr/local/bin/embryo-lite restore-photos "$(dirname "$backup")/photos" ||
+program restore-photos "$(dirname "$backup")/photos" ||
     photos="Not all photos are back, see above. The server works without them."
 
 # Whatever happens to the swap, the server starts again.

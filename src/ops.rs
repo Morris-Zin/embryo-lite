@@ -922,7 +922,7 @@ const CHECKS: &[(&str, &str)] = &[
     ),
 ];
 
-fn problems(db: &Connection) -> ApiResult<Vec<String>> {
+pub fn problems(db: &Connection) -> ApiResult<Vec<String>> {
     let mut found = Vec::new();
     for (message, sql) in CHECKS {
         let count: i64 = db.query_one(sql, (), |row| row.get(0))?;

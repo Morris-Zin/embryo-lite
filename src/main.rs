@@ -2,7 +2,9 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::{env, io};
 
-use embryo_lite::{App, THREADS, admin, ops, photo_copies, router, serve, standby};
+use embryo_lite::{
+    App, SCHEMA_VERSION, THREADS, admin, ops, photo_copies, router, serve, standby, upgrades,
+};
 
 const DATABASE: &str = "postgresql://embryo@localhost/embryo";
 const USAGE: &str = "usage:
@@ -15,6 +17,7 @@ const USAGE: &str = "usage:
   embryo-lite import old-sales <shop code> <file.csv>
   embryo-lite remove-old-sales <shop code> <from> <to>
   embryo-lite check
+  embryo-lite upgrade
   embryo-lite save-photos <folder>
   embryo-lite restore-photos <folder>
 
@@ -81,6 +84,11 @@ async fn run() -> Result<(), String> {
             } else {
                 Err(problems.join("\n"))
             }
+        }
+        ["upgrade"] => {
+            let found = upgrades::upgrade(&address)?;
+            println!("the database had version {found} and now has {SCHEMA_VERSION}");
+            Ok(())
         }
         ["save-photos", folder] => {
             let (saved, missing) = photo_copies::save(&address, Path::new(folder))?;

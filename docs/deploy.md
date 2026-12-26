@@ -100,4 +100,27 @@ Once you are sure, remove the replaced database with `dropdb`, because it takes 
 
 Do this with `systemctl restart` or `stop`, not with `kill -9`. A server that stops in peace leaves the file `/var/lib/embryo/copies`, so that the computers and phones in the shops then fetch only what changed, and not every product again. The file holds the products, their prices and the stock, but no costs, and only the account `embryo` can read it. The first restart after a week makes them fetch everything all the same, so that no fault in one of their copies lasts longer. It may be deleted at any time. Nothing else depends on it.
 
-A program refuses to start on tables of another version. To go back, install the old program and restore the backup from step 1. Vouchers entered since then are lost, so decide early.
+### Moving to a newer version
+
+When the tables changed, a program for the old ones cannot use them, and the other way round. So the order matters. As root, with the new program in this folder, while no shop is selling:
+
+```bash
+systemctl stop embryo-lite &&
+systemctl start embryo-backup.service &&
+install -m 755 embryo-lite /usr/local/bin/embryo-lite.new &&
+sudo -u embryo env EMBRYO_DB='postgresql:///embryo?host=/var/run/postgresql' embryo-lite.new upgrade &&
+cp /usr/local/bin/embryo-lite /root/embryo-lite.old &&
+mv /usr/local/bin/embryo-lite.new /usr/local/bin/embryo-lite &&
+rm -f /var/lib/embryo/copies
+systemctl start embryo-lite
+```
+
+`deploy/test-server/setup.sh` does the same by itself.
+
+`upgrade` changes the tables and keeps what is in them. It recalculates every total before it saves. If a step fails or something does not add up, it says so, the database stays as it was, and the old program goes on. Try it first on a copy: `embryo-restore` upgrades a backup of an older version too, and does so beside the live database.
+
+No server may run meanwhile. `upgrade` changes nothing when one is connected, and a server without connections finds out and stops writing. Programs from before `upgrade` existed do not find out and could still save a sale. So each of them must be stopped and unable to start again, on every machine that reaches the database: `systemctl disable --now embryo-lite` elsewhere, then `pgrep embryo-lite` finds none.
+
+With [a second server](standby.md), stop the program on both, put the new one on both, and run `upgrade` on the main one. The other database follows by itself.
+
+To go back, install the old program and restore the backup from before. Vouchers entered since then are lost, so decide early.
