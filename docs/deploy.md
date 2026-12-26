@@ -105,19 +105,19 @@ Do this with `systemctl restart` or `stop`, not with `kill -9`. A server that st
 When the tables changed, a program for the old ones cannot use them, and the other way round. So the order matters. As root, with the new program in this folder, while no shop is selling:
 
 ```bash
-systemctl stop embryo-lite
-systemctl start embryo-backup.service
-install -m 755 embryo-lite /usr/local/bin/embryo-lite.new
-sudo -u embryo env EMBRYO_DB='postgresql:///embryo?host=/var/run/postgresql' embryo-lite.new upgrade
-cp /usr/local/bin/embryo-lite /root/embryo-lite.old
-mv /usr/local/bin/embryo-lite.new /usr/local/bin/embryo-lite
+systemctl stop embryo-lite &&
+systemctl start embryo-backup.service &&
+install -m 755 embryo-lite /usr/local/bin/embryo-lite.new &&
+sudo -u embryo env EMBRYO_DB='postgresql:///embryo?host=/var/run/postgresql' embryo-lite.new upgrade &&
+cp /usr/local/bin/embryo-lite /root/embryo-lite.old &&
+mv /usr/local/bin/embryo-lite.new /usr/local/bin/embryo-lite &&
 rm -f /var/lib/embryo/copies
 systemctl start embryo-lite
 ```
 
 `deploy/test-server/setup.sh` does the same by itself.
 
-`upgrade` changes the tables and keeps what is in them. It recalculates every total before it saves. If a step fails or something does not add up, it says so and the database stays as it was. Then leave the old program in place and start it again. Try it first on a copy: `embryo-restore` upgrades a backup of an older version too, and does so beside the live database.
+`upgrade` changes the tables and keeps what is in them. It recalculates every total before it saves. If a step fails or something does not add up, it says so, the database stays as it was, and the old program goes on. Try it first on a copy: `embryo-restore` upgrades a backup of an older version too, and does so beside the live database.
 
 No server may run meanwhile. `upgrade` changes nothing when one is connected, and a server without connections finds out and stops writing. Programs from before `upgrade` existed do not find out, so check with `pgrep embryo-lite` that none is left.
 
