@@ -422,13 +422,17 @@ pub struct PurchaseUndo {
 impl PurchaseUndo {
     /// Does the slow part. The shops go on selling these products meanwhile.
     pub fn prepare(db: &Connection, id: i64) -> ApiResult<Self> {
-        let (shop, voided): (i64, bool) = db
+        let (shop, voided, old_debt): (i64, bool, bool) = db
             .query_opt(
-                "SELECT shop_id, voided FROM purchases WHERE id = $1",
+                "SELECT shop_id, voided, old_debt FROM purchases WHERE id = $1",
                 [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?
             .ok_or_else(ApiError::not_found)?;
+        if old_debt {
+            // It has an own way to correct it, which keeps what was owed before.
+            return Err(ApiError::conflict("old_debt"));
+        }
         if voided {
             return Err(ApiError::conflict("already_voided"));
         }
