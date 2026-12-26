@@ -67,7 +67,7 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `waiting_for_owner` | Staff counted the drawer wrong too often | |
 | `already_closed` | The day's cash is right or accepted | |
 | `day_changed` | The owner accepts a count that is no longer the newest, or the cash changed meanwhile | |
-| `too_late` | The voucher is too old for this person to replace or void | |
+| `too_late` | The voucher is too old for this person to replace or void, or a return with `only_this_sale` is of a sale from another day | |
 | `more_than_waiting` | Deciding about more broken goods than are left | `left_qty` |
 | `reason_required` | A void or a replacement without a reason | |
 | `offline_sales_off` | The shop does not sell while the server cannot be reached | |
@@ -133,7 +133,7 @@ Two people can work on the same thing without knowing of each other. So whoever 
 | `POST /sale-steps/{id}/take-back` | The mark's `id`, in the path | The sale's `steps` | Nothing. A mark that a colleague took back stays taken back, and a newer one stays |
 | `POST /sales/{id}/receipts`, `POST /purchases/{id}/payments` | `seen_due_cents` | `due_cents` | `due_changed`, with `seen_due_cents` |
 | `POST /sales` with an `order_id` | `seen_sales`, 0 if left out | The number of the order's `sales` | `already_sold`, with `seen_sales` |
-| `POST /returns`, which may leave it out | `seen_refund_cents` | The value of the goods minus `due_cents` in `GET /customers/{id}/due`, not below 0 | `refund_changed`, with `seen_refund_cents` |
+| `POST /returns`, which may leave it out | `seen_refund_cents` | The value of the goods minus `due_cents` in `GET /customers/{id}/due`, not below 0. With `only_this_sale`, minus the sale's own `due_cents` | `refund_changed`, with `seen_refund_cents` |
 | `POST /old-debts/{id}/correct` | `seen_due_cents` | its `due_cents` | `due_changed`, with `seen_due_cents` |
 | `POST /customers/{id}/receipts` | `seen_due_cents` | the sum of `due_cents` in `GET /customers/{id}/unpaid` | `due_changed`, with `seen_due_cents` |
 | `POST /purchase-returns/{id}/receive` | `seen_open_cents` | `open_cents` | `due_changed`, with `seen_open_cents` |
@@ -281,6 +281,7 @@ A parked voucher holds no stock and has no number. Send its id as `parked_id` wh
 - Returning `qty` pays back `floor(net * (returned + qty) / sold)`, less what was already given for this line, where `net` is `amount_cents - voucher_discount_cents`. If `net` is in whole kyat, `floor` rounds down to whole kyat, otherwise to cents. The last pieces give the rest, so a sale that comes back completely gives back exactly what it cost.
 - The value of a return comes off the customer's oldest unpaid sale first, then the next, whichever sale the goods are from. These are the sales in `GET /customers/{id}/unpaid`. `refund_cents` in the reply is what is left, to hand back. `credits` in `GET /returns/{id}` lists the sales, with `sale_id`, `number`, `date` and `amount_cents`, for people with `can_collect_debts`.
 - Before a return is saved, `GET /customers/{id}/due` gives the `due_cents` that it comes off first. Send what the person was told would be handed back as `seen_refund_cents`. If it is not that any more, the answer is `refund_changed` with the right `seen_refund_cents`, and nothing is saved. It can be left out, because the reply says how much to hand back before anybody does.
+- `"only_this_sale": true` mends a sale that was typed wrong, such as for the wrong customer: take its goods back with it, then enter the right sale. The value comes off what this sale itself still owes, and all of the rest is `refund_cents`. The customer's other sales stay as they are. It works in the first form only, otherwise the answer is `invalid_request`, and only on the day of the sale, also for the owner. Later it is `too_late`. A sale that was paid in two ways needs a return for each way, because a return hands back in one. If the sale belongs to an order, its goods still count as sent, so save the order again with only the right sale in `sale_ids`.
 - `GET /customers/{id}/products/{product}` helps to decide whether to accept goods without a voucher, and gives what the first form needs: `sale_id`, `number`, `date`, `sale_line_id`, `product_id`, `code`, `unit`, `qty`, `returned_qty`, `unit_price_cents`, `foc` and `refundable_cents`, newest first, up to 100 lines. Packs and single pieces are found by either code, if they share their stock now or did when they were sold. Without `can_take_old_returns` it shows the days in the shop's history.
 - `broken` works in both forms. See [Broken goods](#broken-goods).
 - `can_take_old_returns` is needed for a sale outside the shop's history, and for the second form.

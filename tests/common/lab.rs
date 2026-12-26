@@ -622,6 +622,13 @@ impl World {
                 back(ids.credit_line, ids.credit_sale, 4),
             ),
             post(
+                "mend a sale",
+                b,
+                "/returns".into(),
+                json!({ "sale_id": ids.credit_sale, "only_this_sale": true,
+                        "lines": [{ "sale_line_id": ids.credit_line, "qty": 4 }] }),
+            ),
+            post(
                 "take back some",
                 b,
                 "/returns".into(),

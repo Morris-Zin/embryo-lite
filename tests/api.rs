@@ -1576,6 +1576,153 @@ async fn goods_that_come_back_clear_the_oldest_debt() {
 }
 
 #[tokio::test]
+async fn mending_a_sale_of_today_leaves_the_other_debts_alone() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 1_000 })).await;
+    t.opening(t.retail, pen, 90, 60).await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    let customer = t.party("customers", "09111111").await;
+    let wallet = json!({ "name": "Wallet" });
+    let wallet = t.ok("POST", "/payment-methods", &t.owner, wallet).await["id"].clone();
+    on_credit(&t, &staff, customer, pen, 2, 1).await;
+    settle_days(&t);
+    let sell = |customer: Value, paid: i64, due: i64| {
+        json!({ "customer_id": customer, "paid_cents": paid, "due_cents": due,
+                "lines": [{ "product_id": pen, "qty": 5 }] })
+    };
+    let mut sales = Vec::new();
+    for sale in [
+        sell(json!(customer), 5_000, 0),
+        sell(json!(customer), 3_000, 2_000),
+        sell(Value::Null, 5_000, 0),
+    ] {
+        sales.push(t.ok("POST", "/sales", &staff, sale).await["id"].clone());
+    }
+    let back = |sale: usize, qty: i64, refund: i64| {
+        json!({ "sale_id": sales[sale], "only_this_sale": true, "seen_refund_cents": refund,
+                "lines": [{ "sale_line_id": sale + 2, "qty": qty }] })
+    };
+
+    // Paid in full: all of it goes back, with the method of the request, though more is owed.
+    let now = t
+        .refused(
+            "POST",
+            "/returns",
+            &staff,
+            back(0, 5, 3_000),
+            "refund_changed",
+        )
+        .await;
+    assert_eq!(now, json!({ "seen_refund_cents": 5_000 }));
+    let mut whole = back(0, 5, 5_000);
+    whole["refund_method_id"] = wallet;
+    whole["lines"][0]["seen_returned_qty"] = json!(0);
+    let (status, answer) = t
+        .send("POST", "/returns", &staff, "mend-once", whole.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let again = t.send("POST", "/returns", &staff, "mend-once", whole).await;
+    assert_eq!(again, (status, answer.clone()));
+    assert_eq!(answer["refund_cents"], 5_000);
+    assert_eq!(dues(&t), [2_000, 0, 2_000, 0]);
+    let path = format!("/returns/{}", answer["id"]);
+    let shown = t.ok("GET", &path, &t.owner, Value::Null).await;
+    assert_eq!(
+        [&shown["refund_method"], &shown["credits"]],
+        [&json!("Wallet"), &json!([])]
+    );
+
+    // Paid in part, and brought back in two parts: first off its own debt, the rest in money.
+    let answer = t.ok("POST", "/returns", &staff, back(1, 1, 0)).await;
+    assert_eq!(answer["refund_cents"], 0);
+    assert_eq!(dues(&t), [2_000, 0, 1_000, 0]);
+    let answer = t.ok("POST", "/returns", &staff, back(1, 4, 3_000)).await;
+    assert_eq!(answer["refund_cents"], 3_000);
+    assert_eq!(dues(&t), [2_000, 0, 0, 0]);
+    let path = format!("/returns/{}", answer["id"]);
+    let shown = t.ok("GET", &path, &t.owner, Value::Null).await;
+    let credits = shown["credits"].as_array().unwrap();
+    assert_eq!(credits.len(), 1);
+    assert_eq!(
+        [&credits[0]["sale_id"], &credits[0]["amount_cents"]],
+        [&sales[1], &json!(1_000)]
+    );
+
+    // Somebody who is not a customer.
+    let answer = t.ok("POST", "/returns", &staff, back(2, 5, 5_000)).await;
+    assert_eq!(answer["refund_cents"], 5_000);
+    // No sale gave back more than was paid for it.
+    let more = "SELECT COUNT(*) FROM sales s WHERE paid_cents <
+                    (SELECT SUM(refund_cents) FROM sale_returns WHERE sale_id = s.id)";
+    assert_eq!(t.number(more), 0);
+    let today = t.ok("GET", &t.today(), &t.owner, Value::Null).await;
+    assert_eq!(today["net_sales_cents"], 0);
+    assert_eq!(today["received_cents"], 13_000);
+    assert_eq!(today["refunded_cents"], 13_000);
+    let did = t
+        .ok("GET", "/activity?kind=return", &t.owner, Value::Null)
+        .await;
+    assert_eq!(did.as_array().unwrap().len(), 4, "{did}");
+    assert_adds_up(&t);
+
+    // The payment of the mended sale never came: the customer owes what was handed out for it.
+    let receipt = t.number(&format!(
+        "SELECT receipt_id FROM receipt_parts WHERE sale_id = {}",
+        sales[1]
+    ));
+    let void = format!("/receipts/{receipt}/void");
+    t.ok("POST", &void, &t.owner, json!({ "reason": "never came" }))
+        .await;
+    assert_eq!(dues(&t), [2_000, 0, 3_000, 0]);
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn only_a_known_sale_of_today_is_mended() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 1_000 })).await;
+    t.opening(t.retail, pen, 90, 60).await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    let bob = t.staff("bob", &[t.retail], false).await;
+    let here = t.login("owner", "owner-password", Some(t.retail)).await;
+    let customer = t.party("customers", "09111111").await;
+    let sale = on_credit(&t, &staff, customer, pen, 5, 0).await;
+    let back = |only: bool| {
+        json!({ "sale_id": sale, "only_this_sale": only,
+                "lines": [{ "sale_line_id": 1, "qty": 1 }] })
+    };
+    let loose = |only: bool| {
+        json!({ "customer_id": customer, "only_this_sale": only,
+                "lines": [{ "product_id": pen, "qty": 1, "unit_price_cents": 1_000 }] })
+    };
+    t.refused("POST", "/returns", &here, loose(true), "invalid_request")
+        .await;
+    t.ok("POST", "/returns", &here, loose(false)).await;
+    t.ok("POST", "/returns", &bob, back(true)).await;
+    assert_eq!(dues(&t), [3_000]);
+    // Trying amounts on a colleague's sale counts as looking it up.
+    let mut guess = back(true);
+    guess["seen_refund_cents"] = json!(1);
+    for _ in 0..30 {
+        t.refused("POST", "/returns", &bob, guess.clone(), "refund_changed")
+            .await;
+    }
+    t.refused("POST", "/returns", &bob, guess, "too_many_lookups")
+        .await;
+
+    t.sql("UPDATE sales SET business_date = business_date - 1");
+    settle_days(&t);
+    t.trust("a", t.retail, &["take_returns", "take_old_returns"])
+        .await;
+    for who in [&staff, &here] {
+        t.refused("POST", "/returns", who, back(true), "too_late")
+            .await;
+        t.ok("POST", "/returns", who, back(false)).await;
+    }
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
 async fn debts_from_before_are_cleared_first_and_count_in_no_day() {
     let t = Shops::open().await;
     let pen = t.product("PEN", json!({ "1": 1_000 })).await;
