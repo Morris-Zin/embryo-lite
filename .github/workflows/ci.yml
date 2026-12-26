@@ -17,7 +17,7 @@ concurrency:
 jobs:
   # Everything runs on every change. It is split over machines so that nobody waits for the
   # sum of it. A new test file lands in `main` by itself. The other parts share out what is
-  # left so that all take about as long: the connection cuts are 1/2, 2/4 and 4/4.
+  # left so that all take about as long: the connection cuts are 1/2 and 2/2.
   test:
     name: ${{ matrix.part }}
     runs-on: ubuntu-latest
