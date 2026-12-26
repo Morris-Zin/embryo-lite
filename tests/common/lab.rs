@@ -681,8 +681,8 @@ impl World {
                 "ask for another correction",
                 b,
                 "/corrections".into(),
-                json!({ "sale_id": ids.credit_sale, "reason": "typed_wrong",
-                        "less": [{ "sale_line_id": ids.credit_line, "qty": 1 }] }),
+                json!({ "sale_id": ids.paid_sale, "reason": "not_found",
+                        "less": [{ "sale_line_id": ids.paid_line, "qty": 1 }] }),
             ),
             post(
                 "allow a correction",
