@@ -55,7 +55,11 @@ async fn exchange(
     if stream.read_line(&mut line).await? == 0 {
         return Err(gone());
     }
-    let status = line.split(' ').nth(1).and_then(|s| s.parse().ok()).ok_or_else(gone)?;
+    let status = line
+        .split(' ')
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(gone)?;
     let (mut length, mut wait, mut close) = (0, 0, false);
     loop {
         line.clear();
@@ -87,7 +91,9 @@ fn cost(product: u64) -> u64 {
 fn request(kind: &str, r: u64) -> (&'static str, String, String) {
     let product = r % 20000 + 1;
     let month = |days: i64| {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
         let day = (now.as_secs() as i64 + 23400) / 86400 - days;
         // Civil date from a day number (Howard Hinnant's method).
         let z = day + 719468;
@@ -96,14 +102,19 @@ fn request(kind: &str, r: u64) -> (&'static str, String, String) {
         let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
         let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
         let mp = (5 * doy + 2) / 153;
-        let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+        let (d, m) = (
+            doy - (153 * mp + 2) / 5 + 1,
+            if mp < 10 { mp + 3 } else { mp - 9 },
+        );
         let y = yoe + era * 400 + i64::from(m <= 2);
         format!("{y:04}-{m:02}-{d:02}")
     };
     let sale = |products: Vec<u64>, qty: u64| {
         let total: u64 = products.iter().map(|p| cost(*p) * qty).sum();
-        let lines: Vec<String> =
-            products.iter().map(|p| format!("{{\"product_id\":{p},\"qty\":{qty}}}")).collect();
+        let lines: Vec<String> = products
+            .iter()
+            .map(|p| format!("{{\"product_id\":{p},\"qty\":{qty}}}"))
+            .collect();
         let body = format!("{{\"lines\":[{}],\"paid_cents\":{total}}}", lines.join(","));
         ("POST", "/sales".to_owned(), body)
     };
@@ -111,15 +122,24 @@ fn request(kind: &str, r: u64) -> (&'static str, String, String) {
     match kind {
         "sale" => sale((0..10).map(|j| (product + j * 37) % 20000 + 1).collect(), 2),
         // The products everyone buys: a tenth of the sales touch each of them.
-        "busy" => sale((0..10).map(|j| (r >> (j * 5)) % 32 + 1 + j * 32).collect(), 1),
+        "busy" => sale(
+            (0..10).map(|j| (r >> (j * 5)) % 32 + 1 + j * 32).collect(),
+            1,
+        ),
         // Everyone sells the same product at the same moment.
         "hot" => sale(vec![7], 1),
         // One voucher as long as the server allows.
-        "huge" => sale((0..500).map(|j| (product + j * 37) % 20000 + 1).collect(), 1),
+        "huge" => sale(
+            (0..500).map(|j| (product + j * 37) % 20000 + 1).collect(),
+            1,
+        ),
         "scan" => get(format!("/products?q=885{product:010}")),
         "name" => get(format!("/products?q=Pen%20{}", product % 1000)),
         "stock" => get(format!("/products?stock=all&q=Pen%20{}", product % 1000)),
-        "cust" => get(format!("/parties/customers?q=Customer%20{}", product % 5000)),
+        "cust" => get(format!(
+            "/parties/customers?q=Customer%20{}",
+            product % 5000
+        )),
         "today" => get("/reports/today".into()),
         "list" => get("/sales".into()),
         "past" => get("/sales?from=2000-01-01".into()),
@@ -138,12 +158,20 @@ fn request(kind: &str, r: u64) -> (&'static str, String, String) {
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
     let addr = args[1].clone();
-    let tokens: Arc<Vec<String>> =
-        Arc::new(std::fs::read_to_string(&args[2]).unwrap().lines().map(Into::into).collect());
+    let tokens: Arc<Vec<String>> = Arc::new(
+        std::fs::read_to_string(&args[2])
+            .unwrap()
+            .lines()
+            .map(Into::into)
+            .collect(),
+    );
     let length = Duration::from_secs_f64(args[3].parse().unwrap());
     // How long the app waits before it gives up on an answer.
     let patience = Duration::from_secs(
-        std::env::var("PATIENCE").ok().and_then(|s| s.parse().ok()).unwrap_or(30),
+        std::env::var("PATIENCE")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(30),
     );
     let run = std::process::id();
     let all: All = All::default();
@@ -189,11 +217,7 @@ async fn main() {
                     loop {
                         let (code, wait) = match timeout(patience, client.send(&text)).await {
                             Ok(Ok((status, wait, answer))) => {
-                                if status == 200 && method == "POST" {
-                                    if show {
-                                        println!("storm-{run}-{key}");
-                                    }
-                                }
+                                if show && status == 200 && method == "POST" { println!("storm-{run}-{key}"); }
                                 let code = match status {
                                     200 => "200".to_owned(),
                                     _ => format!("{status} {}", &answer[..answer.len().min(60)]),
@@ -232,7 +256,12 @@ async fn main() {
         job.await.unwrap();
     }
     let took = start.elapsed().as_secs_f64();
-    let mut all: Vec<_> = Arc::into_inner(all).unwrap().into_inner().unwrap().into_iter().collect();
+    let mut all: Vec<_> = Arc::into_inner(all)
+        .unwrap()
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .collect();
     all.sort_by(|a, b| a.0.cmp(&b.0));
     for (kind, mut seen) in all {
         seen.times.sort_by(f32::total_cmp);
@@ -240,7 +269,12 @@ async fn main() {
         let ok = seen.codes.get("200").copied().unwrap_or(0);
         println!(
             "{kind:7}{:8.0}/s  p50 {:8.1}  p95 {:8.1}  p99 {:8.1}  max {:8.1} ms  {:?}",
-            ok as f64 / took, at(0.5), at(0.95), at(0.99), at(1.0), seen.codes
+            ok as f64 / took,
+            at(0.5),
+            at(0.95),
+            at(0.99),
+            at(1.0),
+            seen.codes
         );
     }
 }
