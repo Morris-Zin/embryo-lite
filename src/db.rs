@@ -780,7 +780,7 @@ impl Connection {
     }
 
     /// Runs `work` in one transaction. Any error undoes everything.
-    fn transaction<T>(
+    pub fn transaction<T>(
         &self,
         unflushed: &Arc<Unflushed>,
         work: impl FnOnce(&Self) -> ApiResult<T>,
@@ -1327,7 +1327,8 @@ fn fits(found: Option<i64>) -> std::result::Result<(), String> {
     match found {
         Some(SCHEMA_VERSION) => Ok(()),
         Some(other) => Err(format!(
-            "this program cannot open database version {other}, only {SCHEMA_VERSION}"
+            "this program cannot open database version {other}, only {SCHEMA_VERSION}. The command \
+             upgrade can bring an older one there"
         )),
         None => Err("there are no shops in this database. create-owner sets it up.".to_owned()),
     }
@@ -1339,7 +1340,7 @@ pub fn check_copy(address: &str) -> std::result::Result<(), String> {
     fits(found.map_err(|error| format!("cannot open the database: {error}"))?)
 }
 
-fn version(db: &Connection) -> Result<Option<i64>> {
+pub fn version(db: &Connection) -> Result<Option<i64>> {
     if !db.exists(
         "SELECT 1 FROM pg_tables WHERE tablename = 'schema_version'",
         (),

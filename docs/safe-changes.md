@@ -33,3 +33,13 @@ The program on the counter shows the new value and lets the person decide. It ne
 ## 4. What if the same thing is typed in twice?
 
 Two people who each type in the same expense look like two expenses to the program. Nothing here can tell. Where paper comes with it, let the voucher name what it is for.
+
+## 5. What about shops that already sell?
+
+`schema.sql` and `work.sql` are for a new database. A database with vouchers in it gets there by `embryo-lite upgrade`. So whoever changes a table raises `SCHEMA_VERSION` and adds one step to `STEPS` in `src/upgrades.rs`, or it does not compile. Longer steps go into a file of their own.
+
+- Never change a step that is on `main`. A shop may have done it already.
+- Add columns with a default, or fill them in the same step from what is there. What cannot be known stays empty. A guess in the books is worse than a gap.
+- Change functions, triggers, views and constraints too. `tests/upgrades.rs` compares everything with a new database, and lists what differs. It starts from made-up shops of the oldest version, which have most kinds of vouchers.
+- New columns end up last, so nothing may depend on the order of columns.
+- Do not take away or rename what holds data that people entered, without asking the owner.
