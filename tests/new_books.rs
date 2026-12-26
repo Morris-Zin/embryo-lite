@@ -183,7 +183,7 @@ async fn a_book_goes_from_the_first_message_to_the_voucher() {
     // Nobody can gather a book that is not there.
     assert_eq!(shop.look("/orders?open=true").await, json!([]));
 
-    let wishes = json!({ "customers": [{ "customer_id": 1, "qty": 4 }] });
+    let mut wishes = json!({ "product_id": null, "customers": [{ "customer_id": 1, "qty": 4 }] });
     let make = format!("{book}/orders");
     shop.refused("POST", &make, wishes.clone(), "book_without_code")
         .await;
@@ -195,6 +195,10 @@ async fn a_book_goes_from_the_first_message_to_the_voucher() {
     shop.ok(&shop.owner, "POST", "/stock-adjustments", bought)
         .await;
     assert_eq!(shop.count(&book, "here_qty").await, 5);
+    // The window was opened before the book had a code.
+    let detail = (shop.refused("POST", &make, wishes.clone(), "code_changed")).await;
+    assert_eq!(detail["product_id"], 1);
+    wishes["product_id"] = json!(1);
 
     // Five came and seven are wanted, so one customer waits.
     let made = shop.ok(clerk, "POST", &make, wishes.clone()).await;
@@ -245,7 +249,7 @@ async fn nobody_replaces_an_answer_without_having_seen_it() {
 
     // The window still shows four.
     let make = format!("{book}/orders");
-    let old = json!({ "customers": [{ "customer_id": 1, "qty": 4 }] });
+    let old = json!({ "product_id": 1, "customers": [{ "customer_id": 1, "qty": 4 }] });
     let detail = shop.refused("POST", &make, old, "wishes_changed").await;
     assert_eq!(detail["customers"][0]["qty"], 6);
     for wrong in [
@@ -255,19 +259,18 @@ async fn nobody_replaces_an_answer_without_having_seen_it() {
         shop.refused(
             "POST",
             &make,
-            json!({ "customers": wrong }),
+            json!({ "product_id": 1, "customers": wrong }),
             "invalid_request",
         )
         .await;
     }
-    let stranger =
-        json!({ "customers": [{ "customer_id": 1, "qty": 6 }, { "customer_id": 2, "qty": 1 }] });
+    let stranger = json!({ "product_id": 1, "customers": [{ "customer_id": 1, "qty": 6 }, { "customer_id": 2, "qty": 1 }] });
     shop.refused("POST", &make, stranger, "wishes_changed")
         .await;
     assert_eq!(shop.look("/orders?open=true").await, json!([]));
 
     // Sent twice after a lost answer, it is made once.
-    let wishes = json!({ "customers": [{ "customer_id": 1, "qty": 6 }] });
+    let wishes = json!({ "product_id": 1, "customers": [{ "customer_id": 1, "qty": 6 }] });
     let first = shop
         .ask_with(&shop.clerk, "the-same-key", "POST", &make, wishes.clone())
         .await;
@@ -302,7 +305,7 @@ async fn nobody_replaces_an_answer_without_having_seen_it() {
     shop.ok(&shop.clerk, "POST", &path, less).await;
     assert_eq!(shop.count(&book, "waiting_qty").await, 2);
     // And the same number as in the cancelled order counts as a new wish.
-    let make_two = json!({ "customers": [{ "customer_id": 1, "qty": 2 }] });
+    let make_two = json!({ "product_id": 1, "customers": [{ "customer_id": 1, "qty": 2 }] });
     let made = shop.ok(&shop.clerk, "POST", &make, make_two).await;
     let order = made["orders"][0]["order_id"].as_i64().unwrap();
     let reason = json!({ "reason": "wrong button" });
@@ -509,7 +512,16 @@ async fn a_book_that_comes_in_packs_is_counted_in_packs() {
     let book = shop.book(Some(pack)).await;
     assert_eq!(shop.count(&book, "here_qty").await, 2);
     shop.says(&book, 1, json!(2), 0).await;
+    // Two single books on a screen from before are not two packs.
+    let make = format!("{book}/orders");
+    let single = json!({ "product_id": 1, "customers": [{ "customer_id": 1, "qty": 2 }] });
+    let detail = shop.refused("POST", &make, single, "code_changed").await;
+    assert_eq!(detail["product_id"], pack);
+    assert_eq!(shop.look("/orders?open=true").await, json!([]));
     let wishes = json!({ "customers": [{ "customer_id": 1, "qty": 2 }] });
+    shop.refused("POST", &make, wishes, "all_fields_required")
+        .await;
+    let wishes = json!({ "product_id": pack, "customers": [{ "customer_id": 1, "qty": 2 }] });
     let made = shop
         .ok(&shop.clerk, "POST", &format!("{book}/orders"), wishes)
         .await;

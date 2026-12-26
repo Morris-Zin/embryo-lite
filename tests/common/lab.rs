@@ -1186,7 +1186,7 @@ impl World {
                 "make orders of a new book",
                 b,
                 format!("/new-books/{}/orders", ids.new_book),
-                json!({ "customers": [{ "customer_id": 1, "qty": 2 }] }),
+                json!({ "product_id": 1, "customers": [{ "customer_id": 1, "qty": 2 }] }),
             ),
             post(
                 "end a new book",

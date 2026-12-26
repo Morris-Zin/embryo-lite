@@ -632,6 +632,8 @@ struct Wish {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Wishes {
+    /// As the person saw it. Four books of another code can be four packs.
+    product_id: Option<i64>,
     customers: Vec<Wish>,
 }
 
@@ -644,6 +646,7 @@ pub async fn make_orders(
     Path(id): Path<i64>,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
+    require_all(&body, &["product_id"])?;
     let mut input: Wishes = parse(&body)?;
     input
         .customers
@@ -664,6 +667,11 @@ pub async fn make_orders(
         )?;
         let product = match product {
             None => return Err(ApiError::conflict("book_without_code")),
+            Some((product, _)) if input.product_id != Some(product) => {
+                return Err(
+                    ApiError::conflict("code_changed").with(json!({ "product_id": product }))
+                );
+            }
             Some((product, false)) => {
                 return Err(
                     ApiError::invalid("product_off_sale").with(json!({ "product_id": product }))

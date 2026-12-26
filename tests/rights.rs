@@ -661,7 +661,7 @@ fn order_routes() -> Vec<Line> {
             "/new-books/{id}/orders",
             Staff(&["can_handle_orders"]),
             "/new-books/1/orders",
-            json!({ "customers": [{ "customer_id": 1, "qty": 2 }] }),
+            json!({ "product_id": 1, "customers": [{ "customer_id": 1, "qty": 2 }] }),
         ),
         (
             "POST",

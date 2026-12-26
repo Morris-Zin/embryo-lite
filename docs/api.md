@@ -91,9 +91,10 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `already_entered` | The arrival belongs to another purchase | `purchase_id` |
 | `already_sold` | The order became another sale meanwhile | `sale_id`, the newest one, and `seen_sales` |
 | `answer_changed` | Somebody else wrote down another answer about a new book | `seen_answers` |
-| `already_an_order` | The answer became an order. Change or cancel that one | `order_id` |
+| `already_an_order` | The answer became an order. Cancel that one and answer again | `order_id` |
 | `wishes_changed` | Answers changed, or became orders, before orders were made of them | `customers`, with what each one wants now |
 | `book_without_code` | Orders need the `product_id` of the new book | |
+| `code_changed` | The new book has another code by now, and its unit can be another one. Show it and ask again | `product_id` |
 | `waiting_changed` | More or fewer customers wait for a new book that is to be closed | `seen_waiting` |
 | `sale_of_another_order` | A sale is only for one order | `order_id` |
 | `already_matched` | A payment or a line of the bank is in another match already. Undo that one first | |
@@ -140,6 +141,7 @@ Two people can work on the same thing without knowing of each other. So whoever 
 | `POST /sales` with an `order_id` | `seen_sales`, 0 if left out | The number of the order's `sales` | `already_sold`, with `seen_sales` |
 | `POST /new-books/{id}/customers/{customer_id}/answer` | `seen_answers` | The customer's `answers`, or 0 | `answer_changed`, with `seen_answers` |
 | `POST /new-books/{id}/orders`, on every customer | `qty` | The customer's `qty` | `wishes_changed`, with `customers` |
+| `POST /new-books/{id}/orders` | `product_id` | The book's `product_id` | `code_changed`, with `product_id` |
 | `POST /new-books/{id}/close` | `seen_waiting` | The book's `waiting` | `waiting_changed`, with `seen_waiting` |
 | `POST /returns`, which may leave it out | `seen_refund_cents` | The value of the goods minus `due_cents` in `GET /customers/{id}/due`, not below 0. With `only_this_sale`, minus the sale's own `due_cents` | `refund_changed`, with `seen_refund_cents` |
 | `POST /old-debts/{id}/correct` | `seen_due_cents` | its `due_cents` | `due_changed`, with `seen_due_cents` |
@@ -883,14 +885,18 @@ A shop tells its customers of a book before it is there, and writes down who wan
 | `POST /new-books/{id}/customers/remove` | `customer_ids`. Who was told or has answered stays, and is counted in `kept` |
 | `POST /new-books/{id}/told` | `customer_ids`, and `told`: `true` after the message was sent, `false` to take that back |
 | `POST /new-books/{id}/customers/{customer_id}/answer` | `answer` (`order`, `later`, `no` or `null`), `qty` for an `order` and otherwise `null`, `note`, and `seen_answers`. Also for customers who are not on the list and called, with 0 |
-| `POST /new-books/{id}/orders` **key** | `customers`, up to 500 with `customer_id` and the `qty` on the screen. Makes one order for each and gives `orders` with `customer_id` and `order_id`. If too few books came, name only some: the others go on waiting |
+| `POST /new-books/{id}/orders` **key** | The `product_id` on the screen, and `customers`, up to 500 with `customer_id` and the `qty` on the screen. Makes one order for each and gives `orders` with `customer_id` and `order_id`. If too few books came, name only some: the others go on waiting |
 | `POST /new-books/{id}/close` | `closed`: `true` when the book is over, with `seen_waiting`, the `waiting` on the screen. `false` opens it again. A closed one cannot be changed (`not_open`), and is shown as long as the vouchers of that day |
 
 `{name}` in `message` stands for the customer's name. The app puts it in, and sends to `viber`, or to `phone` if that is empty.
 
 A book has these counts: `customers` on its list, `to_tell` who were neither told nor have answered, `later`, `refused`, `wanted` and `wanted_qty` for all pre-orders, and `waiting` and `waiting_qty` for those that are no order yet. `here_qty` is what the shop has of its code now, or `null`. So `here_qty` above 0 with `waiting` above 0 means: the book is here, send it.
 
-A customer in `asked` has `told_at`, `told_by`, `answer`, `qty`, `note`, `answers`, `answered_at`, `answered_by`, and once there is an order its `order_id`, `order_status`, `sales`, and `sent_qty` and `missing_qty` as in the next part. An answer that became an order is changed there (`already_an_order`). If that order is cancelled, `order_status` is `cancelled`, the wish does not count any more, and a new answer can be given.
+A customer in `asked` has `told_at`, `told_by`, `answer`, `qty`, `note`, `answers`, `answered_at`, `answered_by`, and once there is an order its `order_id`, `order_status`, `sales`, and `sent_qty` and `missing_qty` as in the next part. An answer that became an order cannot be changed (`already_an_order`), and neither can the lines of that order. If the order is cancelled, `order_status` is `cancelled`, the wish does not count any more, and a new answer can be given.
+
+A `qty` is counted in the `unit` of the book's code. So another code changes what the numbers mean: 4 of a single book become 4 packs. That also goes for answers from before the book had a code. An app says so before it saves another `product_id` while `waiting` is above 0.
+
+`sales` has only the number and the date of a voucher. In a book that is shown they stay for everybody who may see `asked`, also when the voucher is older than the days that person may open: whether a customer got the book is what the list is for. Opening such a voucher or order still gives 404.
 
 ### What was not sent
 
