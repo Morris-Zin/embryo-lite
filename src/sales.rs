@@ -862,6 +862,7 @@ pub async fn recent_of_product(
             let Some(first) = first else {
                 return Ok(Json(json!([])));
             };
+            db.plan_each_time();
             // Read from the newest back, so a busy product's old sales are not touched.
             // PostgreSQL takes l.product_id = $1 for a rare match, although only linked codes can
             // differ, and would read them all. The CASE keeps it from guessing.
