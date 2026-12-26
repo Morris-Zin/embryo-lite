@@ -28,19 +28,18 @@ jobs:
         include:
           - part: main
             run: cargo test --locked -- --exact --skip the_server_agrees_with_the_reference_model
-          - part: model
-            run: cargo test --locked --test model
+          - part: model and broken connections
+            cuts: 2/2
+            run: cargo test --locked --no-fail-fast --test model --test faults -- --include-ignored
           - part: lints, broken connections and a killed database
             cuts: 1/2
             lints: true
             run: cargo test --locked --no-fail-fast --test faults --test crash -- --ignored
           - part: overlaps, first half
-            cuts: 2/4
-            run: cargo test --locked --no-fail-fast --test overlap --test faults -- --ignored
+            run: cargo test --locked --test overlap -- --ignored
           - part: overlaps, second half
             half: 40
-            cuts: 4/4
-            run: cargo test --locked --no-fail-fast --test overlap --test faults -- --ignored
+            run: cargo test --locked --test overlap -- --ignored
     env:
       EMBRYO_TEST_DB: postgresql://embryo@localhost/postgres
       FAULTS_PART: ${{ matrix.cuts || '1/1' }}
