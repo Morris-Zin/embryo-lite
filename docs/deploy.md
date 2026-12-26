@@ -72,7 +72,7 @@ echo 'EMBRYO_COPY_TO=offsite:backups' > /etc/embryo/backup.env
 systemctl start embryo-backup.service && journalctl -u embryo-backup -n 5
 ```
 
-The last line should say `copied to offsite:backups`. For Cloudflare R2, `deploy/second-place.sh` does steps 1 to 4 without anybody seeing the key. Set how long the storage keeps old copies in its own settings.
+The last line should say `copied to offsite:backups`. For Cloudflare R2, `deploy/second-place.sh` does steps 1, 2 and 4 without anybody seeing the key. **Step 3 stays yours:** keep what `second-place.sh show` prints somewhere else. Set how long the storage keeps old copies in its own settings.
 
 `systemctl list-units --failed` shows when the last backup or copy failed. A copy that failed one night is caught up on the next.
 

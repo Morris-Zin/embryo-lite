@@ -57,9 +57,17 @@ C
   mv "$conf.new" "$conf"
   # The names stay readable, so that the bucket can delete old databases and keep the photos.
   echo 'EMBRYO_COPY_TO=offsite:'"$folder" > /etc/embryo/backup.env
-  systemctl start embryo-backup.service
-  journalctl -u embryo-backup -n 5 -o cat
   rm "$hand"
+  if ! systemctl start embryo-backup.service; then
+    journalctl -u embryo-backup -n 20 -o cat
+    echo "everything is set, but the first copy failed, see above. Repair the cause, then run:" >&2
+    echo "  systemctl start embryo-backup.service. If the token is wrong, delete $conf first, begin" >&2
+    echo "  again with 'key', and make a new token. That also makes new passwords." >&2
+    exit 1
+  fi
+  journalctl -u embryo-backup -n 5 -o cat
+  echo "NOW keep what 'show' prints in a safe place that is not this server. Without it nobody can"
+  echo "read the copies once this server is lost."
   ;;
 show) cat "$conf" ;;
 *)

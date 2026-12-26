@@ -28,18 +28,35 @@ sign_in() {
   done
 }
 storm() { ./storm 127.0.0.1:8088 tokens "$@"; }
-made_up() { [ -f "$work/filled" ] || { echo "the made-up shops are not in this server" >&2; exit 1; }; }
+# The mark lies in the database itself, so a backup and a renamed database have it too, and a
+# real database put in its place does not. Only what has the mark of this rehearsal is deleted.
+has_mark() {
+  local there
+  there=$(as postgres psql -qtA -v ON_ERROR_STOP=1 "$1" -c "SELECT to_regclass('rehearsal.mark')")
+  [ -n "$there" ] || return 1
+  there=$(as postgres psql -qtA -v ON_ERROR_STOP=1 "$1" -c 'SELECT mark FROM rehearsal.mark')
+  [ -n "$there" ] && [ "$there" = "$(cat "$work/filled")" ]
+}
+made_up() {
+  if [ ! -s "$work/filled" ] || ! has_mark embryo; then
+    echo "the database on this server is not the made-up one. Nothing was done" >&2
+    exit 1
+  fi
+}
 
 case "${1:-}" in
 fill)
-  [ -z "$(sql -c "SELECT to_regclass('users')")" ] || { echo "somebody uses this server already" >&2; exit 1; }
+  # On a line of its own, so that a database that does not answer stops this.
+  used=$(sql -c "SELECT to_regclass('users')")
+  [ -z "$used" ] || { echo "somebody uses this server already" >&2; exit 1; }
   # From its own folder, because the version of Rust is written down in this checkout.
   (cd "$here/storm" && CARGO_TARGET_DIR="$work/build" nice /root/.cargo/bin/cargo build --release --locked)
   install -m 700 build/release/storm storm
   systemctl stop embryo-lite
-  touch filled
   openssl rand -hex 24 > password
   lite create-owner owner < password
+  openssl rand -hex 16 > filled
+  as embryo psql -q -v ON_ERROR_STOP=1 embryo -c "CREATE SCHEMA rehearsal; CREATE TABLE rehearsal.mark AS SELECT '$(cat filled)' AS mark"
   sql < "$here/seed.sql"
   rm -f /var/lib/embryo/copies
   systemctl start embryo-lite
@@ -93,9 +110,16 @@ empty)
   made_up
   systemctl stop embryo-lite
   as postgres dropdb embryo
-  as postgres psql -qtAc "SELECT datname FROM pg_database WHERE datname LIKE 'embryo\_before\_%'" |
-    while read -r old; do as postgres dropdb "$old" < /dev/null; done
-  rm -rf /var/lib/embryo/copies /var/lib/embryo/backups
+  # What a rehearsed restore replaced.
+  older=$(as postgres psql -qtA -v ON_ERROR_STOP=1 -c "SELECT datname FROM pg_database WHERE datname LIKE 'embryo\_before\_%'")
+  for old in $older; do
+    if has_mark "$old"; then as postgres dropdb "$old"; else echo "left alone, not made-up: $old"; fi
+  done
+  # The made-up shops have no photos, so none are touched.
+  if [ -d /var/lib/embryo/backups ]; then
+    find /var/lib/embryo/backups -maxdepth 1 -name 'embryo-*.dump' -newer filled -delete
+  fi
+  rm -f /var/lib/embryo/copies
   new_database
   cd / && rm -r "$work"
   echo "empty again. Now create-owner, then: systemctl start embryo-lite"
