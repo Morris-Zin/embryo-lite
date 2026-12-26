@@ -51,7 +51,7 @@ speed)
   echo "== machine"
   nproc; free -m; df -h /
   echo "== how long one safe write to the disk takes"
-  as postgres /usr/lib/postgresql/18/bin/pg_test_fsync -s 2 -f /var/lib/postgresql/18/fsync.tmp | awk '/fdatasync/ && !told++'
+  as postgres /usr/lib/postgresql/18/bin/pg_test_fsync -s 2 -f /var/lib/postgresql/18/fsync.tmp | awk '/fdatasync .*ops/ && !told++'
   echo "== warming up"
   storm 5 sale:8 scan:4 name:2 list:2 > /dev/null
   vmstat 5 > vmstat.txt & watch=$!
