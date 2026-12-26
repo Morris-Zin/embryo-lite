@@ -505,7 +505,7 @@ pub async fn search(
             };
             let mut found = match (&query.ids, exact) {
                 (Some(ids), _) => named(db, ids)?,
-                (None, None) => browse(db, &session, &query, SHOWN)?,
+                (None, None) => browse(db, &session, &query, None, SHOWN)?,
                 (None, Some(exact)) => {
                     let mut names = names_for(&catalog, &session);
                     let found = similar(db, &mut names, exact, &query.q, SHOWN)?;
@@ -644,11 +644,13 @@ fn mark(mut products: Vec<Value>, exact: bool) -> Vec<Value> {
     products
 }
 
-/// Products of a group or brand by name, after the one with the id `after_id`.
+/// Products of a group or brand by name, after the one with the id `after_id`. `among` leaves
+/// all others out.
 pub fn browse(
     db: &Connection,
     session: &Session,
     query: &Search,
+    among: Option<&[i64]>,
     limit: usize,
 ) -> ApiResult<Vec<Value>> {
     list(
@@ -656,14 +658,16 @@ pub fn browse(
         "($1::TEXT IS NULL OR product_group = $1) AND ($2::TEXT IS NULL OR subgroup = $2)
          AND ($3::TEXT IS NULL OR brand = $3) AND (active OR $4)
          AND ($5::BIGINT IS NULL OR (name, id) > (SELECT a.name, a.id FROM products a WHERE a.id = $5))
-         AND NOT EXISTS (SELECT 1 FROM UNNEST($6::TEXT[]) word WHERE STRPOS(search_text, word) = 0)",
+         AND NOT EXISTS (SELECT 1 FROM UNNEST($6::TEXT[]) word WHERE STRPOS(search_text, word) = 0)
+         AND ($7::BIGINT[] IS NULL OR id = ANY($7))",
         params![
             query.group.as_deref().map(text::clean),
             query.subgroup.as_deref().map(text::clean),
             query.brand.as_deref().map(text::clean),
             session.may(Right::ChangePrices),
             query.after_id,
-            text::words(&query.q)
+            text::words(&query.q),
+            among
         ],
         limit,
     )
