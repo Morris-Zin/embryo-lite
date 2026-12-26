@@ -269,6 +269,24 @@ async fn a_sale_uses_the_shops_price_level_and_its_own_stock() {
 }
 
 #[tokio::test]
+async fn a_sale_accepts_five_hundred_lines_and_refuses_one_more() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100 })).await;
+    t.opening(t.retail, pen, 501, 60).await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    let sale = |n: usize| {
+        let lines = vec![json!({ "product_id": pen, "qty": 1 }); n];
+        json!({ "lines": lines, "paid_cents": n * 100 })
+    };
+    t.refused("POST", "/sales", &staff, sale(501), "invalid_line_count")
+        .await;
+    assert_eq!(t.stock(pen, t.retail).await, 501);
+    let sold = t.ok("POST", "/sales", &staff, sale(500)).await;
+    assert_eq!(sold["total_cents"], 50_000);
+    assert_eq!(t.stock(pen, t.retail).await, 1);
+}
+
+#[tokio::test]
 async fn a_failed_sale_leaves_nothing_behind() {
     let t = Shops::open().await;
     t.sql("UPDATE shops SET sell_without_stock = false");
@@ -1057,6 +1075,17 @@ async fn only_the_owner_can_void_and_only_while_goods_remain() {
                 "lines": [{ "product_id": pen, "qty": qty, "unit_price_cents": price },
                           { "product_id": pen, "qty": 1, "unit_price_cents": price }] })
     };
+    // Taking the last goods off the shelf is allowed even when going below zero is not.
+    let only = t.ok("POST", "/purchases", &staff, buy(2, 500)).await["id"].clone();
+    t.ok(
+        "POST",
+        &format!("/purchases/{only}/void"),
+        &t.owner,
+        json!({ "reason": "wrong delivery" }),
+    )
+    .await;
+    assert_eq!(t.stock(pen, t.retail).await, 0);
+
     let first = t.ok("POST", "/purchases", &staff, buy(10, 500)).await["id"].clone();
     let before = t.number("SELECT value_cents FROM stock");
     let second = t.ok("POST", "/purchases", &staff, buy(2, 90_000)).await["id"].clone();
@@ -1623,6 +1652,18 @@ async fn one_payment_clears_the_oldest_sales_first() {
     assert_eq!(dues(&t), [3_000, 2_000, 4_000, 5_000]);
     t.refused("POST", &void, &t.owner, reason, "already_voided")
         .await;
+
+    // Paying the exact balance clears every sale once, even if the reply is lost.
+    let settle = || t.send("POST", &pay, &staff, "settle-all", money(9_000, 9_000));
+    let (status, receipt) = settle().await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(receipt["due_cents"], 0);
+    assert_eq!(
+        parts(&receipt["sales"], "amount_cents"),
+        [2_000, 4_000, 3_000]
+    );
+    assert_eq!(settle().await, (status, receipt));
+    assert_eq!(dues(&t), [0, 0, 0, 5_000]);
     assert_adds_up(&t);
 }
 
@@ -1935,6 +1976,41 @@ async fn debts_from_before_are_cleared_first_and_count_in_no_day() {
         [&json!(true), &json!([])]
     );
     assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn an_old_debt_batch_of_five_hundred_is_posted_once() {
+    let t = Shops::open().await;
+    let supplier = t.party("suppliers", "09222222").await;
+    let path = "/old-supplier-debts";
+    let batch = |count: usize| {
+        let debts: Vec<_> = (1..=count)
+            .map(|n| {
+                json!({ "supplier_id": supplier, "number": format!("B{n}"),
+                             "date": "2024-05-01", "due_cents": 100 })
+            })
+            .collect();
+        json!({ "shop_id": t.retail, "debts": debts })
+    };
+    t.refused("POST", path, &t.owner, batch(501), "invalid_request")
+        .await;
+    let post = |body| t.send("POST", path, &t.owner, "debt-batch-1", body);
+    let (status, saved) = post(batch(500)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["ids"].as_array().unwrap().len(), 500);
+    assert_eq!(post(batch(500)).await, (status, saved));
+    let (status, changed) = post(batch(499)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(changed["error"], "idempotency_key_reused");
+    let owed = t
+        .ok(
+            "GET",
+            "/parties/suppliers?owing=true",
+            &t.owner,
+            Value::Null,
+        )
+        .await;
+    assert_eq!(owed[0]["due_cents"], 50_000);
 }
 
 #[tokio::test]
@@ -4689,6 +4765,14 @@ async fn what_a_supplier_is_owed_follows_every_payment() {
     let today = t.ok("GET", &t.today(), &t.owner, Value::Null).await;
     assert_eq!(today["paid_to_suppliers_cents"], 100);
     assert_adds_up(&t);
+
+    // The first purchase was entirely on credit. Remove its whole payment.
+    let credit = buy(2, json!(0), full["id"].clone());
+    let fixed = t.ok("POST", "/purchases", &first, credit).await;
+    assert_eq!(fixed["due_cents"], 100);
+    let today = t.ok("GET", &t.today(), &t.owner, Value::Null).await;
+    assert_eq!(today["paid_to_suppliers_cents"], 0);
+    assert_adds_up(&t);
 }
 
 #[tokio::test]
@@ -6258,6 +6342,10 @@ async fn only_who_may_see_debts_finds_customers_by_what_they_owe() {
     let bought = json!({ "supplier_id": supplier, "paid_cents": 200,
                          "lines": [{ "product_id": pen, "qty": 1, "unit_price_cents": 900 }] });
     t.ok("POST", "/purchases", &other, bought).await;
+    let activity = t
+        .ok("GET", "/activity?kind=purchase", &t.owner, Value::Null)
+        .await;
+    assert_eq!(activity[0]["detail"]["due_cents"], 700);
     let owed = "/parties/suppliers?owing=true";
     let owed = t.ok("GET", owed, &t.owner, Value::Null).await;
     assert_eq!(owed[0]["due_cents"], 700);
