@@ -126,7 +126,7 @@ pub const PURCHASES: Kind = Kind {
         v.discount_cents, v.goods_cents, v.freight_cents,
         m.name AS freight_method, v.paid_cents, v.credited_cents,
         CASE WHEN v.voided THEN 0 ELSE v.goods_cents - v.paid_cents - v.credited_cents END AS due_cents,
-        v.voided, v.remark, u.username AS entered_by
+        v.voided, v.old_debt, v.remark, u.username AS entered_by
     FROM purchases v JOIN suppliers p ON p.id = v.supplier_id JOIN users u ON u.id = v.user_id
         JOIN payment_methods m ON m.id = v.freight_method_id",
     searched: &["v.number", "p.search_text", "p.phone", "v.remark"],

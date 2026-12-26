@@ -36,6 +36,8 @@ pub const KINDS: &[&str] = &[
     "purchase",
     "purchase_correction",
     "supplier_payment",
+    "old_supplier_debt",
+    "old_supplier_debt_change",
     "purchase_return",
     "supplier_refund",
     "arrival",
