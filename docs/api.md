@@ -85,7 +85,7 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `stock_changed`, `due_changed`, `returned_changed`, `refund_changed`, `moved_since` | The stock, the debt or the goods are no longer as the person saw them, see [Saying what the person saw](#saying-what-the-person-saw) | What to send next |
 | `invalid_photo` | Not a JPEG, damaged, or too many pixels | |
 | `unknown_photo` | See [Photos](#photos) | `photo_id` |
-| `too_many_photos` | One thing has 20 at most | |
+| `too_many_photos` | One thing has 20 at most, only an [old record](#records-from-before) can have more | |
 | `price_changed` | Somebody else changed a price before it was typed over | `product_id`, `level`, `seen_cents` |
 | `prices_changed` | Prices are no longer as the preview showed them. Show it again | |
 | `price_too_low` | A change would leave goods without a price | `product_ids` |
@@ -236,7 +236,10 @@ A record has `id`, `kind`, `shop_id`, `shop`, `date`, `happened_at` in seconds s
 
 | `kind` | Also needs |
 |---|---|
-| `payment`, `expense`, `cash`, `arrival`, `owed`, `delivery`, `stock_check` | |
+| `payment`, `delivery`, `stock_check` | |
+| `expense` | `can_enter_expenses` |
+| `cash`, money put into the drawer or taken out | `can_move_cash` |
+| `arrival`, `owed` | `can_receive_goods` |
 | `day`, what a whole day brought in | `can_see_profit` |
 | `purchase`, `debt` between a shop and its suppliers | `can_see_costs` |
 | `bank`, a line of a bank statement without a payment | Owner |
@@ -361,7 +364,7 @@ An app makes a photo smaller before it sends it, for example to 1600 pixels on t
 | `GET /photos?for=expense&of=12` | Its photos in the order they were added. For a `receipt`, those of its sale follow. `may_remove` says whether to offer that |
 | `GET /photos/{id}` | The JPEG |
 | `GET /photos/{id}/small` | The same with 360 pixels on the longer side, for lists |
-| `GET /photos/recent` | All that the caller may see, newest first, in parts of up to 60. `for`, `shop_id`, `from` and `to` narrow it down. Returns `photos`, each with the `title` of what it belongs to, and `before` to send for the next part, or `null` after the last one |
+| `GET /photos/recent` | All that the caller may see, newest first, in parts of up to 60. Those of old records only with `for=old_record`. `for`, `shop_id`, `from` and `to` narrow it down. Returns `photos`, each with the `title` of what it belongs to, and `before` to send for the next part, or `null` after the last one |
 | `GET /photos/counts?for=sale&of=7,8,9` | How many each of up to 200 has, such as `{"8": 2}`, for a mark in a list |
 | `DELETE /photos/{id}?for=expense&of=12` | Takes it off. Staff can do that on the day they added it, the owner always. The owner still sees it in the list of that voucher, with `removed_at` and `removed_by`. Sent again it is back, and says who brought it |
 | `PUT /products/{id}/photos/{photo}/first` | Needs `can_change_prices`. The photo that stands for the product |

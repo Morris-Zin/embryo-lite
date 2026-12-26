@@ -651,15 +651,22 @@ pub fn carry(
     picture: &Picture,
 ) -> ApiResult<u64> {
     let (thing, ..) = kind.load(db, of)?;
-    let photo = keep(db, owner, new_number()?, picture)?;
+    lock::photos_of(db, kind.rule().name, of)?;
     // One that somebody took off here since does not come back.
     let known = db.exists(
-        "SELECT 1 FROM photo_links WHERE kind = $1 AND of_id = $2 AND photo_id = $3",
-        params![kind.rule().name, of, photo],
+        "SELECT 1 FROM photo_links l JOIN photos p ON p.id = l.photo_id
+         WHERE l.kind = $1 AND l.of_id = $2 AND p.hash = $3",
+        params![kind.rule().name, of, picture.hash],
     )?;
-    if known || link(db, owner, &thing, &[photo])? == 0 {
+    if known {
         return Ok(0);
     }
+    // Whoever brings many in goes on after a refusal, so this one has saved nothing by then.
+    if kind != Kind::OldRecord && linked(db, kind, of)? >= MOST as i64 {
+        return Err(ApiError::invalid("too_many_photos"));
+    }
+    let photo = keep(db, owner, new_number()?, picture)?;
+    link(db, owner, &thing, &[photo])?;
     db.execute(
         &format!(
             "UPDATE photo_links l SET business_date = v.business_date FROM ({}) v
@@ -710,6 +717,16 @@ pub fn attach_to_number(
     attach(db, session, kind, id, photos)
 }
 
+/// How many photos it has.
+fn linked(db: &Connection, kind: Kind, id: i64) -> ApiResult<i64> {
+    db.query_one(
+        "SELECT COUNT(*) FROM photo_links WHERE kind = $1 AND of_id = $2 AND removed_at IS NULL",
+        params![kind.rule().name, id],
+        |row| row.get(0),
+    )
+    .map_err(Into::into)
+}
+
 /// Gives how many of them did not belong to it yet.
 fn link(db: &Connection, session: &Session, thing: &Thing, photos: &[i64]) -> ApiResult<u64> {
     let photos = &once(photos);
@@ -754,12 +771,8 @@ fn link(db: &Connection, session: &Session, thing: &Thing, photos: &[i64]) -> Ap
             session.user_id
         ],
     )?;
-    let all: i64 = db.query_one(
-        "SELECT COUNT(*) FROM photo_links WHERE kind = $1 AND of_id = $2 AND removed_at IS NULL",
-        params![rule.name, thing.id],
-        |row| row.get(0),
-    )?;
-    if all > MOST as i64 {
+    // Nobody can add to an old record, so all that it had comes along.
+    if thing.kind != Kind::OldRecord && linked(db, thing.kind, thing.id)? > MOST as i64 {
         return Err(ApiError::invalid("too_many_photos"));
     }
     let mut first = 0;
@@ -980,7 +993,7 @@ pub async fn recent(
             let to = checked_date(filter.to.as_deref(), "9999-12-31".to_owned())?;
             let sql = format!(
                 "{SHOWN} WHERE l.removed_at IS NULL AND l.id < $3
-                   AND ($4::TEXT IS NULL OR l.kind = $4)
+                   AND (l.kind = $4 OR $4::TEXT IS NULL AND l.kind <> 'old_record')
                    AND ($5::BIGINT IS NULL OR l.shop_id = $5 OR l.kind = 'product'
                         OR l.kind = 'transfer' AND EXISTS (SELECT 1 FROM transfers t
                                WHERE t.id = l.of_id AND t.to_shop_id = $5)

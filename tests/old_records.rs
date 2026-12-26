@@ -127,7 +127,8 @@ impl Shops {
     /// Somebody who works in shop A with these rights.
     async fn staff(&self, name: &str, rights: &[&str]) -> String {
         let setup = Setup::new(&self.app, &self.db);
-        let mut body = json!({ "username": name, "password": "long-password", "shop_ids": [1] });
+        let mut body = json!({ "username": name, "password": "long-password", "shop_ids": [1],
+            "can_enter_expenses": false, "can_receive_goods": false });
         for right in rights {
             body[right] = json!(true);
         }
@@ -278,6 +279,43 @@ async fn a_wrong_file_changes_nothing() {
 }
 
 #[tokio::test]
+async fn old_records_need_the_rights_of_todays() {
+    let t = Shops::open().await;
+    let kinds = [
+        ("payment", ""),
+        ("delivery", ""),
+        ("stock_check", ""),
+        ("expense", "can_enter_expenses"),
+        ("cash", "can_move_cash"),
+        ("arrival", "can_receive_goods"),
+        ("owed", "can_receive_goods"),
+        ("day", "can_see_profit"),
+        ("purchase", "can_see_costs"),
+        ("debt", "can_see_costs"),
+    ];
+    let rows: Vec<_> = (kinds.iter())
+        .map(|(kind, _)| format!("{kind},1,A,{},,1,{kind},,,,false", t.day(0)))
+        .collect();
+    t.import("old-records", &rows.join("\n")).await.unwrap();
+    let mut rights: Vec<_> = kinds.iter().map(|(_, right)| *right).collect();
+    rights.sort_unstable();
+    rights.dedup();
+    for right in rights {
+        let mut has = vec!["can_see_all_vouchers"];
+        has.extend(Some(right).filter(|right| !right.is_empty()));
+        let who = t.staff(&format!("with {right}"), &has).await;
+        let mut seen = t.titles(&who, "/old-records").await;
+        seen.sort();
+        let mut expected: Vec<_> = (kinds.iter())
+            .filter(|(_, needed)| needed.is_empty() || *needed == right)
+            .map(|(kind, _)| (*kind).to_owned())
+            .collect();
+        expected.sort();
+        assert_eq!(seen, expected, "{right}");
+    }
+}
+
+#[tokio::test]
 async fn each_kind_is_seen_only_with_its_rights() {
     let t = Shops::open().await;
     let days = [0, 3, 4].map(|ago| t.day(ago));
@@ -293,8 +331,15 @@ async fn each_kind_is_seen_only_with_its_rights() {
         format!("bank,2,,{},,9,Bank of all,,,,false", days[0]),
     ];
     t.import("old-records", &rows.join("\n")).await.unwrap();
-    let plain = t.staff("plain", &["can_see_all_vouchers"]).await;
-    let trusted = &["can_see_all_vouchers", "can_see_profit", "can_see_costs"];
+    let plain = t
+        .staff("plain", &["can_see_all_vouchers", "can_enter_expenses"])
+        .await;
+    let trusted = &[
+        "can_see_all_vouchers",
+        "can_enter_expenses",
+        "can_see_profit",
+        "can_see_costs",
+    ];
     let trusted = t.staff("trusted", trusted).await;
     let nobody = t.staff("nobody", &["can_see_profit"]).await;
     let path = "/old-records";
@@ -516,7 +561,9 @@ came,a1,4.jpg\nleft,a1,5.jpg\narrival,g1,6.jpg";
     assert_eq!(links(), expected);
 
     // Staff see the photo of what they may look up, and nobody adds or takes off one.
-    let plain = t.staff("plain", &["can_see_all_vouchers"]).await;
+    let plain = t
+        .staff("plain", &["can_see_all_vouchers", "can_enter_expenses"])
+        .await;
     let of = |id: i64| format!("/photos?for=old_record&of={id}");
     for (id, status) in [(1, 404), (2, 404), (3, 200)] {
         assert_eq!(t.ask(&plain, &of(id)).await.0, status, "{id}");
@@ -535,12 +582,56 @@ came,a1,4.jpg\nleft,a1,5.jpg\narrival,g1,6.jpg";
         };
         assert_eq!(send(&t.app, &t.owner, "", &remove).await.status, 404);
     }
-    let recent = t.get(&plain, "/photos/recent").await;
+    // The newest photos are not hidden behind thousands of old ones.
+    let recent = t.get(&t.owner, "/photos/recent").await;
+    let recent = recent["photos"].as_array().unwrap().iter();
+    assert!(recent.clone().count() > 0);
+    assert!(recent.clone().all(|photo| photo["for"] != "old_record"));
+    let recent = t.get(&plain, "/photos/recent?for=old_record").await;
     let recent = recent["photos"].as_array().unwrap().iter();
     let recent: Vec<_> = recent
-        .filter(|photo| photo["for"] == "old_record")
         .map(|photo| photo["title"].as_str().unwrap())
         .collect();
     assert_eq!(recent, ["Tea"]);
+    t.adds_up();
+}
+
+#[tokio::test]
+async fn a_photo_that_is_refused_leaves_nothing_behind() {
+    let t = Shops::open().await;
+    t.import("old-records", "delivery,1,A,2026-01-05,,1,Tea,,,,false")
+        .await
+        .unwrap();
+    t.import("arrivals", "g1,A,2026-01-05 08:00,Someone,Boxes")
+        .await
+        .unwrap();
+    for number in 1..=23 {
+        t.file(&format!("{number}.jpg"), &jpeg(number));
+    }
+    let rows = |of: &str| {
+        let rows: Vec<_> = (1..=23).map(|n| format!("{of},{n}.jpg")).collect();
+        rows.join("\n")
+    };
+    let count = |kind: &str| {
+        let sql = format!("SELECT COUNT(*) FROM photo_links WHERE kind = '{kind}'");
+        t.db.query(&sql, |row| row.get::<_, i64>(0))
+    };
+    // Again and again, the same.
+    for _ in 0..2 {
+        let error = t.import("photos", &rows("arrival,g1")).await.unwrap_err();
+        assert!(error.starts_with("3 of 23 photos did not"), "{error}");
+        for file in ["21.jpg", "22.jpg", "23.jpg"] {
+            let said = format!("{file}: too_many_photos");
+            assert!(error.contains(&said), "{error}");
+        }
+        assert_eq!(count("arrival"), [20]);
+        let waiting = "SELECT COUNT(*) FROM photos";
+        assert_eq!(t.db.query(waiting, |row| row.get::<_, i64>(0)), [20]);
+    }
+    // Nobody can add to an old record later, so it keeps all of them.
+    for _ in 0..2 {
+        assert_eq!(t.import("photos", &rows("old delivery,1")).await, Ok(23));
+        assert_eq!(count("old_record"), [23]);
+    }
     t.adds_up();
 }

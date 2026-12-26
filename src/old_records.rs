@@ -32,10 +32,11 @@ enum Seen {
 
 const KINDS: &[(&str, Seen)] = &[
     ("payment", Seen::ByAll),
-    ("expense", Seen::ByAll),
-    ("cash", Seen::ByAll),
-    ("arrival", Seen::ByAll),
-    ("owed", Seen::ByAll),
+    // As with those of today.
+    ("expense", Seen::With(Right::EnterExpenses)),
+    ("cash", Seen::With(Right::MoveCash)),
+    ("arrival", Seen::With(Right::ReceiveGoods)),
+    ("owed", Seen::With(Right::ReceiveGoods)),
     ("delivery", Seen::ByAll),
     ("stock_check", Seen::ByAll),
     // What a whole day brought in.
