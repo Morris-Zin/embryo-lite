@@ -87,18 +87,40 @@ needed=$(sed -n 's/^pub const SCHEMA_VERSION: i64 = \([0-9]*\);$/\1/p' src/db.rs
 has=$(sql -c "SELECT 1 FROM pg_database WHERE datname = 'embryo'")
 if [ -n "$has" ]; then has=$(sql embryo -c "SELECT to_regclass('schema_version')"); fi
 if [ -n "$has" ]; then has=$(sql embryo -c 'SELECT version FROM schema_version'); fi
-if [ -n "$has" ] && [ "$has" != "$needed" ]; then
-  trap 'systemctl start embryo-lite; echo "not upgraded: the old program goes on" >&2' EXIT
+db="postgresql:///embryo?host=/var/run/postgresql"
+resume_setup() {
+  echo "Keep the shops paused and keep the database. Fix the error and rerun this checkout of setup.sh with the same arguments. Check /health and its api before reconnecting. See docs/deploy.md." >&2
+}
+upgrade_stopped() {
+  # Even a failed command may have committed. check waits for the upgrade lock.
+  if as embryo env EMBRYO_DB="$db" /usr/local/bin/embryo-lite check && systemctl start embryo-lite; then
+    echo "Upgrade stopped. The old program passed check. Confirm /health before reconnecting." >&2
+  else
+    resume_setup
+  fi
+}
+changing_tables() { [ -n "$has" ] && [ "$has" != "$needed" ]; }
+if changing_tables; then
+  trap upgrade_stopped EXIT
   systemctl stop embryo-lite
   systemctl start embryo-backup.service
-  install -m 755 target/release/embryo-lite /usr/local/bin/embryo-lite.new
-  as embryo env EMBRYO_DB="postgresql:///embryo?host=/var/run/postgresql" embryo-lite.new upgrade
-  cp /usr/local/bin/embryo-lite /root/embryo-lite.old
-  mv /usr/local/bin/embryo-lite.new /usr/local/bin/embryo-lite
-  trap - EXIT
+  cp /usr/local/bin/embryo-lite /root/embryo-lite.old.new
+  cmp /usr/local/bin/embryo-lite /root/embryo-lite.old.new
+  sync /root/embryo-lite.old.new
+  mv -T /root/embryo-lite.old.new /root/embryo-lite.old
+  # A retry after commit sees matching tables and skips this block.
   rm -f /var/lib/embryo/copies
 fi
-install -m 755 target/release/embryo-lite deploy/embryo-backup deploy/embryo-restore /usr/local/bin/
+install -m 755 target/release/embryo-lite /usr/local/bin/embryo-lite.new
+cmp target/release/embryo-lite /usr/local/bin/embryo-lite.new
+sync /usr/local/bin/embryo-lite.new
+if changing_tables; then
+  as embryo env EMBRYO_DB="$db" /usr/local/bin/embryo-lite.new upgrade
+  trap resume_setup EXIT
+fi
+# Replace once, by rename on the same filesystem. Never truncate the installed program.
+mv -T /usr/local/bin/embryo-lite.new /usr/local/bin/embryo-lite
+install -m 755 deploy/embryo-backup deploy/embryo-restore /usr/local/bin/
 install -m 644 deploy/*.service deploy/*.timer /etc/systemd/system/
 install -d -o embryo -g embryo -m 700 /var/lib/embryo
 install -m 644 deploy/embryo.conf /etc/postgresql/18/main/conf.d/embryo.conf
@@ -156,6 +178,7 @@ if [ -n "$owner" ]; then
   systemctl start embryo-backup.timer
   systemctl restart embryo-lite
 fi
+trap - EXIT
 
 rm -rf /var/www/embryo
 install -d /var/www/embryo
