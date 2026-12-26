@@ -556,7 +556,7 @@ impl Books {
                 }
                 ("old-supplier-debts", Some(id), Some("correct")) => {
                     let (home, supplier) = owed[&id];
-                    let more = number(body, "due_cents") - number(body, "seen_due_cents");
+                    let more = number(body, "goods_cents") - number(body, "seen_goods_cents");
                     add(Figure::Supplier(home, supplier), more);
                 }
                 ("transfers", None, _) => {

@@ -84,25 +84,29 @@ pub fn totals(db: &Connection, orders: &[i64]) -> ApiResult<HashMap<i64, Value>>
 
 /// What these orders still take out of the stock of `holder`, in the units it is held in. A pack
 /// counts with the pieces it holds today, because the stock goes down by those. A rest that the
-/// customer does not want, or has bought in another sale since the first one, is not taken any more.
-/// One that is only ordered again still is.
+/// customer does not want is not taken any more. What they bought in other sales since the first
+/// one comes off the rest. What they only ordered again does not, until it is sold.
 pub fn still_to_take(db: &Connection, orders: &[i64], holder: i64) -> ApiResult<i64> {
     Ok(db.query_one(
         &format!(
-            "{LINES} SELECT COALESCE(SUM(((f.pieces - f.sent) * p.base_units + f.units - 1)
-                                         / f.units), 0)::BIGINT
-             FROM filled f JOIN products p ON p.id = f.product_id
-             JOIN orders o ON o.id = f.order_id
-             WHERE COALESCE(p.base_product_id, p.id) = $2 AND f.sent < f.pieces
-               AND NOT o.settled AND o.cancelled_reason IS NULL
-               AND NOT EXISTS (
-                   SELECT 1 FROM sales v JOIN sale_lines l ON l.sale_id = v.id
-                   WHERE v.customer_id = o.customer_id AND v.shop_id = o.shop_id
-                     AND v.id > (SELECT MIN(sale_id) FROM order_sales WHERE order_id = o.id)
-                     AND (l.product_id = f.product_id
-                          OR COALESCE(l.stock_product_id, l.product_id) = f.holder)
-                     AND NOT EXISTS (SELECT 1 FROM order_sales j
-                                     WHERE j.sale_id = v.id AND j.order_id = o.id))"
+            "{LINES}, short AS (
+                 SELECT f.order_id, SUM(((f.pieces - f.sent) * p.base_units + f.units - 1)
+                                        / f.units) AS pieces
+                 FROM filled f JOIN products p ON p.id = f.product_id
+                 WHERE COALESCE(p.base_product_id, p.id) = $2 GROUP BY 1
+             )
+             SELECT COALESCE(SUM(GREATEST(0, f.pieces - COALESCE(b.pieces, 0))), 0)::BIGINT
+             FROM short f JOIN orders o ON o.id = f.order_id
+             CROSS JOIN LATERAL (
+                 SELECT SUM(l.qty * p.base_units) AS pieces
+                 FROM sales v JOIN sale_lines l ON l.sale_id = v.id
+                 JOIN products p ON p.id = l.product_id
+                 WHERE v.customer_id = o.customer_id AND v.shop_id = o.shop_id
+                   AND v.id > (SELECT MIN(sale_id) FROM order_sales WHERE order_id = o.id)
+                   AND COALESCE(p.base_product_id, p.id) = $2
+                   AND NOT EXISTS (SELECT 1 FROM order_sales j
+                                   WHERE j.sale_id = v.id AND j.order_id = o.id)) b
+             WHERE f.pieces > 0 AND NOT o.settled AND o.cancelled_reason IS NULL"
         ),
         params![orders, holder],
         |row| row.get(0),

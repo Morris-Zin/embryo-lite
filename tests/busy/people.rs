@@ -1617,8 +1617,15 @@ impl<'a> Person<'a> {
         }
         let shown = self.get(&format!("{path}?shop_id={}", shop.id));
         if let Some(debt) = shown.get(self.dice.pick(4)) {
-            let due = number(debt, "due_cents");
-            let body = json!({ "seen_due_cents": due, "due_cents": due / 2 + 100 });
+            let (due, goods) = (number(debt, "due_cents"), number(debt, "goods_cents"));
+            let body = match party {
+                // What is left stays above what was paid.
+                "supplier_id" => {
+                    json!({ "seen_goods_cents": goods, "goods_cents": goods + 100 - due / 2 })
+                }
+                _ => json!({ "seen_due_cents": due, "due_cents": due / 2 + 100,
+                             "seen_total_cents": debt["total_cents"] }),
+            };
             let correct = format!("{path}/{}/correct", debt["id"]);
             let answer = self.save(&correct, &body, Value::Null);
             if !answer.worked() {

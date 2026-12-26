@@ -20,8 +20,8 @@ use tower::ServiceExt;
 /// returns of broken and of loose goods. 105 and 114 reach goods found good after the cost
 /// changed, and 1001 an added payment made like the newest. 213 reaches that too, and 203 an old
 /// version of what is as sent. 3007 misses goods of an order in pieces and corrects no or too many
-/// products at once, and 3010 caps a return at what is left of its line.
-const SEEDS: [u64; 19] = [
+/// products at once, and 5018 caps a return at what is left of its line.
+const SEEDS: [u64; 20] = [
     6,
     13,
     42,
@@ -41,6 +41,7 @@ const SEEDS: [u64; 19] = [
     213,
     3007,
     3010,
+    5018,
 ];
 const STEPS: usize = 500;
 const FULL_CHECK_EVERY: usize = 80;
@@ -446,6 +447,8 @@ struct Sale {
     refunded: bool,
     /// The day of a debt from before. Every other sale is of today.
     old: Option<&'static str>,
+    /// What was owed for a debt from before, before and after each change. The first is the entry.
+    changes: Vec<(i64, i64)>,
 }
 
 impl Sale {
@@ -601,7 +604,7 @@ struct Purchase {
 #[derive(Clone)]
 struct Before {
     date: &'static str,
-    /// What was owed before and after each change. The first is the entry itself.
+    /// What was owed when it was entered, before and after each change. The first is the entry.
     changes: Vec<(i64, i64)>,
 }
 
@@ -1227,11 +1230,13 @@ enum Op {
     /// Debts from before as (customer, number as typed, date, what is owed), and whether staff
     /// try to enter them.
     OldDebts(Vec<(usize, String, &'static str, i64)>, bool),
-    /// Sale index of a debt from before, what is really owed now, and whether staff try it.
-    CorrectOld(usize, i64, bool),
-    /// The same two of debts to suppliers, with the supplier and the purchase index.
+    /// Sale index of a debt from before, what is really owed now, what the person saw as owed and,
+    /// where they say it, as the total, and whether staff try it.
+    CorrectOld(usize, i64, (i64, Option<i64>), bool),
+    /// The same two of debts to suppliers, with the supplier and the purchase index. A correction
+    /// has what was owed when the debt was entered, and what the person saw as that.
     OldPurchases(Vec<(usize, String, &'static str, i64)>, bool),
-    CorrectOldPurchase(usize, i64, bool),
+    CorrectOldPurchase(usize, i64, i64, bool),
 }
 
 /// One line of a correction of many products: the code named, the change in its units, the cost
@@ -1378,6 +1383,11 @@ struct Model {
     noted: BTreeSet<&'static str>,
     /// What the last refused correction of many products says with each code it may name.
     refused: Vec<(&'static str, Value)>,
+    /// Accepted corrections of debts from before as they were typed, to be typed again.
+    typed: Vec<(usize, i64, (i64, Option<i64>))>,
+    typed_purchases: Vec<(usize, i64, i64)>,
+    /// What screens showed of customers' debts from before: the sale, its due and its total.
+    screens: Vec<(usize, i64, i64)>,
 }
 
 /// What can be changed of the shops and the customer.
@@ -1967,6 +1977,10 @@ impl Model {
         for &(i, amount) in &receipt.parts {
             if self.sales[i].old.is_some() {
                 self.noted.insert("void of money of an old debt");
+            }
+            if self.sales[i].changes.len() > 1 {
+                self.noted
+                    .insert("void of money of an old debt that was corrected");
             }
             let sale = &mut self.sales[i];
             sale.paid -= amount;
@@ -2890,10 +2904,10 @@ impl Model {
                 self.customer_pays(shop, *who, *amount, *off, *method)
             }
             Op::OldDebts(debts, staff) => self.bring_over(shop, debts, *staff),
-            Op::CorrectOld(index, due, staff) => self.correct_old(*index, *due, *staff),
+            Op::CorrectOld(index, due, saw, staff) => self.correct_old(*index, *due, *saw, *staff),
             Op::OldPurchases(debts, staff) => self.owe_from_before(shop, debts, *staff),
-            Op::CorrectOldPurchase(index, due, staff) => {
-                self.correct_old_purchase(*index, *due, *staff)
+            Op::CorrectOldPurchase(index, goods, saw, staff) => {
+                self.correct_old_purchase(*index, *goods, *saw, *staff)
             }
             Op::Return(sale, lines, method, seeing, only) => {
                 let fields = self.take_back(shop, *sale, lines, only.unwrap_or(false))?;
@@ -2975,6 +2989,10 @@ impl Model {
                 let purchase = &self.purchases[*index];
                 if purchase.old.is_some() {
                     self.noted.insert("payment for an old supplier debt voided");
+                }
+                if self.was_corrected(*index) {
+                    self.noted
+                        .insert("payment for a corrected old supplier debt voided");
                 }
                 let purchase = &self.purchases[*index];
                 self.set_off(purchase.supplier, purchase.shop, None);
@@ -3331,27 +3349,61 @@ impl Model {
                 credited: 0,
                 refunded: false,
                 old: Some(date),
+                changes: vec![(0, due)],
             });
         }
         Ok(json!({}))
     }
 
     /// Sets what is owed now of a debt from before.
-    fn correct_old(&mut self, index: usize, due: i64, staff: bool) -> Outcome {
+    fn correct_old(
+        &mut self,
+        index: usize,
+        due: i64,
+        saw: (i64, Option<i64>),
+        staff: bool,
+    ) -> Outcome {
         if staff {
             return Err(vec!["forbidden"]);
         }
         let sale = self.sales.get_mut(index).ok_or(vec!["not_found"])?;
+        let (before, total) = (sale.due(), sale.total);
+        let mut broken = Vec::new();
+        if due < 0 {
+            broken.push("invalid_amount");
+        }
+        if saw.0 != before || saw.1.is_some_and(|saw| saw != total) {
+            broken.push("due_changed");
+        }
+        if !broken.is_empty() {
+            return Err(broken);
+        }
         if sale.paid + sale.credited > 0 {
             self.noted.insert("old debt corrected after money came in");
         }
         if due == 0 {
             self.noted.insert("old debt taken away");
         }
-        if due > sale.due() {
+        if due > before {
             self.noted.insert("old debt raised");
         }
+        self.noted.insert(if saw.1.is_some() {
+            "old debt corrected with its total"
+        } else {
+            "old debt corrected without its total"
+        });
+        if before == 0 && sale.paid > 0 && sale.changes.len() > 1 {
+            self.noted
+                .insert("old debt corrected from 0 again after it was corrected and paid");
+        }
         sale.total = sale.paid + sale.credited + due;
+        sale.changes.push((before, due));
+        let now = (index, due, sale.total);
+        self.screens.extend([(index, before, total), now]);
+        if self.typed.contains(&(index, due, saw)) {
+            self.noted.insert("old debt corrected the same way twice");
+        }
+        self.typed.push((index, due, saw));
         Ok(json!({}))
     }
 
@@ -3419,41 +3471,98 @@ impl Model {
         Ok(json!({}))
     }
 
-    /// Sets what is owed now of a debt to a supplier. What was paid and credited stays, and what
-    /// the supplier still has to give comes off at once.
-    fn correct_old_purchase(&mut self, index: usize, due: i64, staff: bool) -> Outcome {
+    /// Sets what was owed for a debt to a supplier when it was entered. Payments stay. What
+    /// returned goods took off it is open again, and all that is open is set off anew.
+    fn correct_old_purchase(&mut self, index: usize, goods: i64, saw: i64, staff: bool) -> Outcome {
         if staff {
             return Err(vec!["forbidden"]);
         }
         let found = self.purchases.get_mut(index).filter(|p| p.old.is_some());
         let purchase = found.ok_or(vec!["not_found"])?;
-        let before = purchase.due();
-        if purchase.paid() > 0 {
+        let (before, paid, credited) = (purchase.goods, purchase.paid(), purchase.credited);
+        // Where a negative amount is told among these is not said.
+        let mut broken = Vec::new();
+        if goods < 0 {
+            broken.push("invalid_amount");
+        }
+        if saw != before {
+            broken.push("due_changed");
+        } else if goods < paid {
+            broken.push("less_than_paid");
+        }
+        if !broken.is_empty() {
+            return Err(broken);
+        }
+        purchase.goods = goods;
+        purchase.credited = 0;
+        if let Some(old) = &mut purchase.old {
+            old.changes.push((before, goods));
+        }
+        let (supplier, shop) = (purchase.supplier, purchase.shop);
+        if paid > 0 {
             self.noted
                 .insert("old supplier debt corrected after it was paid");
         }
-        if purchase.credited > 0 {
+        if paid > 0 && goods == paid {
+            self.noted
+                .insert("old supplier debt lowered to what was paid");
+        }
+        if credited > 0 {
             self.noted
                 .insert("old supplier debt corrected after a return");
         }
-        if due == 0 {
-            self.noted.insert("old supplier debt taken away");
+        if goods == 0 {
+            self.noted.insert(if credited > 0 {
+                "old supplier debt taken away while a return is on it"
+            } else {
+                "old supplier debt taken away"
+            });
         }
-        if due > before {
+        if goods > before {
             self.noted.insert("old supplier debt raised");
         }
-        purchase.goods = purchase.paid() + purchase.credited + due;
-        if let Some(old) = &mut purchase.old {
-            old.changes.push((before, due));
+        if goods == before {
+            self.noted.insert("old supplier debt set to what it was");
         }
-        let (supplier, shop) = (purchase.supplier, purchase.shop);
+        if self.typed_purchases.contains(&(index, goods, saw)) {
+            self.noted
+                .insert("old supplier debt corrected the same way twice");
+        }
+        self.typed_purchases.push((index, goods, saw));
+
+        let taken = |model: &Self| -> i64 {
+            let others = model.purchases.iter().enumerate();
+            others
+                .filter(|&(i, _)| i != index)
+                .map(|(_, p)| p.credited)
+                .sum()
+        };
+        let by_others = taken(self);
+        for back in &mut self.backs {
+            back.credits.remove(&index);
+        }
         self.set_off(supplier, shop, None);
-        let now = self.purchases[index].due();
-        if now < due {
+        let now = &self.purchases[index];
+        let (due, credited_now) = (now.due(), now.credited);
+        if credited_now > credited {
             self.noted
                 .insert("return taken off an old supplier debt when it was raised");
         }
-        Ok(json!({ "due_cents": now }))
+        if credited > 0 && taken(self) > by_others {
+            self.noted
+                .insert("return freed by a correction taken off another purchase");
+        }
+        let mut backs = self.backs.iter();
+        if credited_now < credited
+            && backs.any(|b| (b.supplier, b.shop) == (supplier, shop) && b.open() > 0)
+        {
+            self.noted
+                .insert("supplier left owing by a correction of an old debt");
+        }
+        Ok(
+            json!({ "id": self.purchases[index].id, "goods_cents": goods, "paid_cents": paid,
+            "credited_cents": credited_now, "due_cents": due }),
+        )
     }
 
     fn sell(
@@ -3615,6 +3724,7 @@ impl Model {
             credited: 0,
             refunded: false,
             old: None,
+            changes: Vec::new(),
         });
         Ok(json!({ "total_cents": total, "paid_cents": paid, "due_cents": total - paid }))
     }
@@ -4310,8 +4420,22 @@ impl Model {
         }
         refund.voided = true;
         let (supplier, shop) = (back.supplier, back.shop);
+        let mut all = 0..self.purchases.len();
+        if all.any(|p| {
+            let of = &self.purchases[p];
+            (of.supplier, of.shop) == (supplier, shop) && self.was_corrected(p)
+        }) {
+            self.noted
+                .insert("supplier money voided after an old debt was corrected");
+        }
         self.set_off(supplier, shop, None);
         Ok(json!({}))
+    }
+
+    /// Whether it is a debt from before that is no longer as it was entered.
+    fn was_corrected(&self, purchase: usize) -> bool {
+        let old = self.purchases[purchase].old.as_ref();
+        old.is_some_and(|old| old.changes.len() > 1)
     }
 
     fn void_back(&mut self, index: usize) -> Outcome {
@@ -4326,6 +4450,10 @@ impl Model {
         for (&p, &amount) in &back.credits {
             self.purchases[p].credited -= amount;
             self.noted.insert("void of a return that had credits");
+            if self.was_corrected(p) {
+                self.noted
+                    .insert("void of a return on a corrected old supplier debt");
+            }
         }
         if back.received() > 0 {
             self.noted.insert("void of a return that had money");
@@ -5160,9 +5288,39 @@ impl Model {
         } else {
             old[rng.index(old.len())]
         };
-        let now = self.sales.get(index).map_or(0, Sale::due);
-        let due = rng.pick(&[0, now, now / 2 + 1, now + 1_009, 7_919]);
-        Some(Op::CorrectOld(index, due, rng.chance(8)))
+        let staff = rng.chance(8);
+        // The same once more, as if the first had never been answered.
+        if !self.typed.is_empty() && rng.chance(15) {
+            let (index, due, saw) = self.typed[rng.index(self.typed.len())];
+            return Some(Op::CorrectOld(index, due, saw, staff));
+        }
+        // From a screen that shows the same due although the debt was corrected and paid since.
+        let alike = |&&(i, due, total): &&(usize, i64, i64)| {
+            due == self.sales[i].due() && total != self.sales[i].total
+        };
+        let alike: Vec<_> = self.screens.iter().filter(alike).collect();
+        if !alike.is_empty() && rng.chance(25) {
+            let &(index, now, total) = alike[rng.index(alike.len())];
+            let due = rng.pick(&[0, now, now + 1_009, 7_919]);
+            let saw = (now, rng.chance(60).then_some(total));
+            return Some(Op::CorrectOld(index, due, saw, staff));
+        }
+        let (now, total) = self.sales.get(index).map_or((0, 0), |s| (s.due(), s.total));
+        let due = if rng.chance(2) {
+            -1
+        } else {
+            rng.pick(&[0, now, now / 2 + 1, now + 1_009, 7_919])
+        };
+        let off = |rng: &mut Rng| {
+            if rng.chance(6) {
+                rng.pick(&[1, -1, 1_009])
+            } else {
+                0
+            }
+        };
+        let saw_due = seen_sent(now, off(rng));
+        let saw_total = rng.chance(55).then(|| seen_sent(total, off(rng)));
+        Some(Op::CorrectOld(index, due, (saw_due, saw_total), staff))
     }
 
     /// One to three debts to suppliers from before, often to one that still has to give something,
@@ -5246,9 +5404,44 @@ impl Model {
                     3..6 => rng.index(self.purchases.len()),
                     _ => index,
                 };
-                let now = self.purchases.get(index).map_or(0, Purchase::due);
-                let due = rng.pick(&[0, now, now / 2 + 1, now + 1_009, 7_919]);
-                (shop, Op::CorrectOldPurchase(index, due, rng.chance(8)))
+                let staff = rng.chance(8);
+                let typed = &self.typed_purchases;
+                if !typed.is_empty() && rng.chance(15) {
+                    let (index, goods, saw) = typed[rng.index(typed.len())];
+                    return Some((shop, Op::CorrectOldPurchase(index, goods, saw, staff)));
+                }
+                let found = self.purchases.get(index);
+                let [now, paid, credited, due] =
+                    found.map_or([0; 4], |p| [p.goods, p.paid(), p.credited, p.due()]);
+                let other = if rng.chance(20) { -1 } else { now + 97 };
+                let goods = rng.pick(&[
+                    0,
+                    0,
+                    now,
+                    now / 2 + 1,
+                    now + 1_009,
+                    7_919,
+                    paid,
+                    (paid - 1).max(0),
+                    paid + credited,
+                    paid + credited / 2,
+                    other,
+                ]);
+                // Now and then what is left of it, or what it was before.
+                let before = found.and_then(|p| p.old.as_ref());
+                let before = before.map_or(now, |old| rng.pick(&old.changes).0);
+                let saw = match rng.below(100) {
+                    0..4 => due,
+                    4..8 => before,
+                    8..12 => seen_sent(now, rng.pick(&[1, -1, 1_009])),
+                    _ => now,
+                };
+                (shop, Op::CorrectOldPurchase(index, goods, saw, staff))
+            }
+            50..58 if self.backs.iter().any(|b| b.credits.contains_key(&index)) => {
+                let on = |&b: &usize| self.backs[b].credits.contains_key(&index);
+                let backs: Vec<usize> = (0..self.backs.len()).filter(on).collect();
+                (at, Op::VoidBack(rng.pick(&backs)))
             }
             50..70 => {
                 let amount = rng.pick(&[now, now / 3 + 1, now / 7 + 1, now + 1]);
@@ -5352,7 +5545,7 @@ impl Model {
         if rng.chance(2) {
             return (shop, self.generate_old_debts(rng));
         }
-        if rng.chance(2)
+        if rng.chance(3)
             && let Some(op) = self.generate_correct_old(rng)
         {
             return (shop, op);
@@ -5360,7 +5553,7 @@ impl Model {
         if rng.chance(2) {
             return self.generate_old_purchases(rng, shop);
         }
-        if rng.chance(4)
+        if rng.chance(6)
             && let Some(found) = self.generate_with_old_purchase(rng, shop)
         {
             return found;
@@ -6134,7 +6327,7 @@ impl Server {
 
     /// The same request with one value as an old screen had it, and the refusal that fits.
     /// Nothing where the request says nothing about what was seen.
-    fn outdated(&self, call: &Call, rng: &mut Rng) -> Option<Outdated> {
+    fn outdated(&self, model: &Model, op: &Op, call: &Call, rng: &mut Rng) -> Option<Outdated> {
         let mut old = call.clone();
         let stale = |old, code, detail, line| {
             Some(Outdated {
@@ -6149,7 +6342,20 @@ impl Server {
             old.body["version"] = (version - 1).into();
             return stale(old, "changed_since", json!({ "version": version }), 0);
         }
+        if let Op::CorrectOld(index, ..) = op {
+            // Either value may be the old one. Both are told.
+            let field = if call.body.get("seen_total_cents").is_some() && rng.chance(50) {
+                "seen_total_cents"
+            } else {
+                "seen_due_cents"
+            };
+            let seen = call.body[field].as_i64().unwrap();
+            old.body[field] = other_than(seen, false, rng).into();
+            let detail = model.sales.get(*index).map_or(Value::Null, both_seen);
+            return stale(old, "due_changed", detail, 0);
+        }
         let fields = [
+            ("seen_goods_cents", "due_changed"),
             ("seen_due_cents", "due_changed"),
             ("seen_open_cents", "due_changed"),
             ("seen_qty", "stock_changed"),
@@ -6533,12 +6739,14 @@ impl Server {
                 let body = json!({ "shop_id": self.shops[shop], "debts": debts });
                 ("/old-debts".into(), body)
             }
-            Op::CorrectOld(index, due, by_staff) => {
+            Op::CorrectOld(index, due, (saw_due, saw_total), by_staff) => {
                 staff = *by_staff;
                 let found = model.sales.get(*index);
                 let id = found.map_or(MISSING, |s| s.id);
-                let body = json!({ "due_cents": due,
-                    "seen_due_cents": found.map_or(0, Sale::due) });
+                let mut body = json!({ "due_cents": due, "seen_due_cents": saw_due });
+                if let Some(total) = saw_total {
+                    body["seen_total_cents"] = (*total).into();
+                }
                 (format!("/old-debts/{id}/correct"), body)
             }
             Op::OldPurchases(debts, by_staff) => {
@@ -6553,12 +6761,11 @@ impl Server {
                 let body = json!({ "shop_id": self.shops[shop], "debts": debts });
                 ("/old-supplier-debts".into(), body)
             }
-            Op::CorrectOldPurchase(index, due, by_staff) => {
+            Op::CorrectOldPurchase(index, goods, saw, by_staff) => {
                 staff = *by_staff;
                 let found = model.purchases.get(*index);
                 let id = found.map_or(MISSING, |p| p.id);
-                let body = json!({ "due_cents": due,
-                    "seen_due_cents": found.map_or(0, Purchase::due) });
+                let body = json!({ "goods_cents": goods, "seen_goods_cents": saw });
                 (format!("/old-supplier-debts/{id}/correct"), body)
             }
             Op::SendBack(sent) => {
@@ -7163,6 +7370,29 @@ impl Server {
             };
             path = format!("{first}&before_id={}", last["id"]);
             listed.extend(page.iter().cloned());
+        }
+    }
+
+    /// The debts of customers from before of each shop, with everything that was changed.
+    async fn check_old_debts(&self, model: &Model) {
+        for (s, &shop) in self.shops.iter().enumerate() {
+            let listed = self.pages(0, &format!("/old-debts?shop_id={shop}")).await;
+            let mut expected = Vec::new();
+            for sale in model.sales.iter().rev().filter(|sale| sale.shop == s) {
+                let (Some(date), Some(who)) = (sale.old, sale.customer) else {
+                    continue;
+                };
+                let change = |&(before, due): &(i64, i64)| json!({ "due_before_cents": before, "due_cents": due });
+                let changes: Vec<Value> = sale.changes.iter().map(change).collect();
+                expected.push(
+                    json!({ "id": sale.id, "number": sale.number, "shop_id": shop,
+                    "customer_id": self.customers[who], "customer": CUSTOMER_NAMES[who],
+                    "date": date, "total_cents": sale.total, "paid_cents": sale.paid,
+                    "credited_cents": sale.credited, "due_cents": sale.due(),
+                    "changes": changes }),
+                );
+            }
+            assert_subset(&Value::from(expected), &Value::from(listed));
         }
     }
 
@@ -7937,6 +8167,8 @@ impl Server {
         }
         self.check_customers(model).await;
         self.check_debt_report(model).await;
+        self.check_old_debts(model).await;
+        self.check_old_purchases(model).await;
         self.check_sale_lists(model).await;
         self.check_voucher_report(model).await;
         for shop in 0..SHOPS {
@@ -8062,6 +8294,11 @@ fn shop_body(
         "scan_asks_qty": true, "sell_without_stock": !strict,
         "takes_all_payments": takes_all, "uses_customer_prices": uses_prices,
         "cash_difference_cents": model.allowed[shop], "opening_cash_cents": model.opening[shop] })
+}
+
+/// What is told when a customer's debt from before is no longer as it was seen.
+fn both_seen(sale: &Sale) -> Value {
+    json!({ "seen_due_cents": sale.due(), "seen_total_cents": sale.total })
 }
 
 /// A value that is no longer right. Only stock can have been below zero.
@@ -8329,6 +8566,7 @@ async fn script(seen: &mut Seen) {
         doing: String::new(),
     };
     let (mut step, mut only_added, mut drawer_added) = (0, false, false);
+    let mut old_added = false;
     while let Some((shop, op)) = steps.pop_front() {
         (trace.step, trace.doing) = (step, format!("shop {shop} {op:?}"));
         let key = format!("script-{step:05}");
@@ -8354,6 +8592,10 @@ async fn script(seen: &mut Seen) {
         } else if steps.is_empty() && !drawer_added {
             steps.extend(drawer_steps(model.expected(1)));
             drawer_added = true;
+        } else if steps.is_empty() && !old_added {
+            steps.extend(old_debt_steps(model.sales.len(), model.receipts.len()));
+            steps.extend(old_supplier_steps(model.purchases.len(), model.backs.len()));
+            old_added = true;
         }
     }
     server.check_all(&model).await;
@@ -8395,6 +8637,121 @@ fn only_steps(first: usize) -> Vec<(usize, Op)> {
     .into_iter()
     .map(|op| (0, op))
     .collect()
+}
+
+/// Fixed steps for a customer's debt from before that is corrected and paid in turn, so that it
+/// shows the same due with another total. `sale` and `receipt` are the numbers of the next ones.
+fn old_debt_steps(sale: usize, receipt: usize) -> Vec<(usize, Op)> {
+    let correct =
+        |due, seen_due, seen_total| Op::CorrectOld(sale, due, (seen_due, seen_total), false);
+    [
+        Op::OldDebts(vec![(1, "Z-1".into(), OLD_DATES[1], 1_000)], false),
+        correct(0, 1_000, None),
+        correct(500, 0, Some(0)),
+        // The same again, which the due alone gives away.
+        correct(500, 0, Some(0)),
+        Op::Receipt(sale, 500, None),
+        // The due is 0 again. Only the total tells that something happened.
+        correct(700, 0, Some(0)),
+        correct(700, 0, Some(500)),
+        Op::Receipt(sale, 700, None),
+        // Without the total nothing tells.
+        correct(300, 0, None),
+        Op::VoidReceipt(receipt + 1),
+        correct(0, 1_000, Some(1_500)),
+        Op::VoidReceipt(receipt),
+    ]
+    .into_iter()
+    .map(|op| (2, op))
+    .collect()
+}
+
+/// Fixed steps for debts to a supplier from before that returned goods took something off.
+/// `purchase` and `back` are the numbers of the next ones. The shop and the supplier owe each
+/// other nothing yet.
+fn old_supplier_steps(purchase: usize, back: usize) -> Vec<(usize, Op)> {
+    let correct = |goods, seen| Op::CorrectOldPurchase(purchase, goods, seen, false);
+    let Op::Purchase(mut buying) = bought(2, 10, 100) else {
+        unreachable!()
+    };
+    (buying.supplier, buying.paid) = (1, Some(1_000));
+    let line = BackSent {
+        line: 0,
+        product: 2,
+        qty: 8,
+        sale_unit: false,
+        price: None,
+        bare: false,
+    };
+    let sent = Returning {
+        purchase: Some(purchase + 2),
+        supplier: None,
+        lines: vec![line],
+        received: None,
+        method: None,
+    };
+    [
+        Op::OldPurchases(vec![(1, "Y-1".into(), OLD_DATES[0], 1_000)], false),
+        Op::OldPurchases(vec![(1, "Y-2".into(), OLD_DATES[1], 700)], false),
+        Op::Purchase(buying),
+        // 800 come off the first.
+        Op::SendBack(sent),
+        correct(900, 1_000),
+        correct(900, 1_000),
+        // 700 go to the second, and 100 are open.
+        correct(0, 900),
+        correct(50, 0),
+        correct(500, 50),
+        Op::Pay(purchase, 400, None),
+        correct(399, 50),
+        correct(399, 500),
+        correct(400, 500),
+        Op::Receive(back, 40, None),
+        correct(430, 400),
+        Op::VoidRefund(back, 0),
+        correct(480, 430),
+        Op::VoidPayment(purchase, 0),
+        Op::VoidBack(back),
+    ]
+    .into_iter()
+    .map(|op| (2, op))
+    .collect()
+}
+
+#[test]
+fn a_corrected_debt_to_a_supplier_gives_back_what_returns_took_off() {
+    let mut model = starting_model(0);
+    let mut shown = Vec::new();
+    for (shop, op) in old_supplier_steps(0, 0) {
+        let refused = model.clone().apply(shop, &op).err();
+        if refused.is_none() {
+            model.apply(shop, &op).unwrap();
+        }
+        let of = |p: usize| model.purchases.get(p).map_or(0, |p| p.credited);
+        let open = model.backs.first().map_or(0, Back::open);
+        shown.push((of(0), of(1), open, refused.map(|codes| codes[0])));
+    }
+    assert_eq!(
+        shown[3..],
+        [
+            (800, 0, 0, None),
+            (800, 0, 0, None),
+            (800, 0, 0, Some("due_changed")),
+            (0, 700, 100, None),
+            (50, 700, 50, None),
+            (100, 700, 0, None),
+            (100, 700, 0, None),
+            (100, 700, 0, Some("due_changed")),
+            (100, 700, 0, Some("less_than_paid")),
+            (0, 700, 100, None),
+            (0, 700, 60, None),
+            (30, 700, 30, None),
+            (30, 700, 70, None),
+            (80, 700, 20, None),
+            (100, 700, 0, None),
+            (0, 0, 0, None),
+        ]
+    );
 }
 
 /// Fixed steps for the drawer: cash that changes and changes back after a right count, after a
@@ -8481,7 +8838,14 @@ async fn run(seed: u64, seen: &mut Seen) {
             let owners = op.is_owners();
             // Debts that can never be entered as they are written may be refused for that instead.
             let unfit = match model.clone().apply(shop, &op) {
-                Err(codes) if matches!(op, Op::OldPurchases(..)) => codes,
+                Err(codes)
+                    if matches!(
+                        op,
+                        Op::OldPurchases(..) | Op::CorrectOld(..) | Op::CorrectOldPurchase(..)
+                    ) =>
+                {
+                    codes
+                }
                 _ => Vec::new(),
             };
             let unfit = |code: &Value| {
@@ -8714,10 +9078,15 @@ async fn perform(
         }
     }
     // Now and then someone with an old screen comes first. Not before a request that is already
-    // about an old debt, as what is right is taken from the request.
+    // about an old debt, as what is right is taken from the request, nor before a correction with
+    // a negative amount, as it is not said which is told first.
     if aside.chance(10)
         && !matches!(op, Op::CustomerPays(_, _, off, _) if off != 0)
-        && let Some(old) = server.outdated(&call, &mut aside)
+        && !(matches!(op, Op::CorrectOld(..) | Op::CorrectOldPurchase(..))
+            && expected.as_ref().is_err_and(|codes| {
+                codes.contains(&"due_changed") || codes.contains(&"invalid_amount")
+            }))
+        && let Some(old) = server.outdated(model, &op, &call, &mut aside)
     {
         server
             .refuse_old_screen(model, &next, shop, &op, old, &expected, seen)
@@ -8816,6 +9185,33 @@ async fn perform(
                 server.check_suppliers(model).await;
                 server.check_old_purchases(model).await;
             }
+            // These may move what returns took off to other purchases of the supplier.
+            let moved = match &op {
+                Op::CorrectOldPurchase(index, ..) | Op::VoidPayment(index, _) => {
+                    let purchase = &model.purchases[*index];
+                    purchase
+                        .old
+                        .is_some()
+                        .then_some((purchase.supplier, purchase.shop))
+                }
+                Op::VoidBack(index) | Op::VoidRefund(index, _) => {
+                    let back = &model.backs[*index];
+                    Some((back.supplier, back.shop))
+                }
+                _ => None,
+            };
+            if let Some(whose) = moved {
+                for back in &model.backs {
+                    if (back.supplier, back.shop) == whose {
+                        server.check_back(model, back).await;
+                    }
+                }
+                for (i, purchase) in model.purchases.iter().enumerate() {
+                    if (purchase.supplier, purchase.shop) == whose && !purchase.voided {
+                        server.check_purchase(model, i).await;
+                    }
+                }
+            }
             let changed = match &op {
                 Op::OldPurchases(debts, _) => {
                     model.purchases.len() - debts.len()..model.purchases.len()
@@ -8859,6 +9255,7 @@ async fn perform(
             }
             if matches!(op, Op::OldDebts(..) | Op::CorrectOld(..)) {
                 server.check_debt_report(model).await;
+                server.check_old_debts(model).await;
                 server.check_sale_lists(model).await;
                 server.check_voucher_report(model).await;
                 let changed = match &op {
@@ -8904,6 +9301,28 @@ async fn perform(
                 Op::CustomerPays(who, ..) if code == "due_changed" => {
                     seen.insert(("customer payment with an old due", false));
                     Some(json!({ "seen_due_cents": model.owed(shop, *who) }))
+                }
+                Op::CorrectOld(index, _, saw, _) if code == "due_changed" => {
+                    assert_eq!(status, 409, "{body}");
+                    let sale = &model.sales[*index];
+                    if saw.0 == sale.due() {
+                        seen.insert(("old total of an old debt with the right due", false));
+                    }
+                    Some(both_seen(sale))
+                }
+                Op::CorrectOldPurchase(index, goods, saw, _) if code == "due_changed" => {
+                    assert_eq!(status, 409, "{body}");
+                    if model.typed_purchases.contains(&(*index, *goods, *saw)) {
+                        seen.insert(("old supplier debt corrected twice", false));
+                    }
+                    if *goods < model.purchases[*index].paid() {
+                        seen.insert(("old goods told before less than paid", false));
+                    }
+                    Some(json!({ "seen_goods_cents": model.purchases[*index].goods }))
+                }
+                Op::CorrectOldPurchase(index, ..) if code == "less_than_paid" => {
+                    assert_eq!(status, 422, "{body}");
+                    Some(json!({ "paid_cents": model.purchases[*index].paid() }))
                 }
                 Op::CustomerPays(who, ..) if code == "paid_more_than_due" => {
                     seen.insert(("customer payment above what is owed", false));
@@ -9246,6 +9665,10 @@ fn the_server_agrees_with_the_reference_model() {
         "old due of a purchase",
         "old amount of an old debt",
         "old amount of an old supplier debt",
+        "old total of an old debt with the right due",
+        "old supplier debt corrected twice",
+        "old goods told before less than paid",
+        "less_than_paid",
         "void of an old supplier debt",
         "replacement of an old supplier debt",
         "return naming an old supplier debt",
@@ -9480,6 +9903,11 @@ fn the_server_agrees_with_the_reference_model() {
         "old debt corrected after money came in",
         "old debt taken away",
         "old debt raised",
+        "old debt corrected with its total",
+        "old debt corrected without its total",
+        "old debt corrected from 0 again after it was corrected and paid",
+        "old debt corrected the same way twice",
+        "void of money of an old debt that was corrected",
         "old supplier debts sent again",
         "old supplier debt with the number of a customer's",
         "old supplier debt paid",
@@ -9488,6 +9916,15 @@ fn the_server_agrees_with_the_reference_model() {
         "old supplier debt corrected after a return",
         "old supplier debt taken away",
         "old supplier debt raised",
+        "old supplier debt lowered to what was paid",
+        "old supplier debt taken away while a return is on it",
+        "old supplier debt set to what it was",
+        "old supplier debt corrected the same way twice",
+        "return freed by a correction taken off another purchase",
+        "supplier left owing by a correction of an old debt",
+        "payment for a corrected old supplier debt voided",
+        "supplier money voided after an old debt was corrected",
+        "void of a return on a corrected old supplier debt",
         "return taken off an old supplier debt",
         "return taken off an old supplier debt when it was entered",
         "return taken off an old supplier debt when it was raised",
