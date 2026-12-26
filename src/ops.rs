@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use crate::App;
 use crate::auth::Session;
+use crate::carried;
 use crate::clock;
 use crate::costs;
 use crate::db::{self, Connection, lock, params};
@@ -101,7 +102,7 @@ fn unspoiled<'a>(values: impl IntoIterator<Item = &'a str>) -> Result<(), String
 }
 
 /// Reads kyat such as `1500` or `1500.50` into cents. Anything else is refused.
-fn kyat(value: &str) -> Result<i64, String> {
+pub fn kyat(value: &str) -> Result<i64, String> {
     let bad = || format!("\"{value}\" is not an amount in kyat");
     let (whole, part) = value.trim().split_once('.').unwrap_or((value.trim(), "0"));
     // Commas may only separate thousands. "1,5" is a typing mistake, not 15.
@@ -124,15 +125,26 @@ fn kyat(value: &str) -> Result<i64, String> {
         .ok_or_else(bad)
 }
 
+/// An amount that may be below zero.
+pub fn signed_kyat(value: &str) -> Result<i64, String> {
+    match value.trim().strip_prefix('-') {
+        Some(value) => kyat(value).map(|cents| -cents),
+        None => kyat(value),
+    }
+}
+
 /// Imports a CSV file whole or not at all. Returns how many rows were added.
-/// `kind` is `products`, `customers`, `suppliers`, `sellers`, or `stock`, `debts` or `supplier-debts` with
-/// a shop code.
+/// `kind` is `products`, `customers`, `suppliers`, `sellers` or one of `carried::import`, or `stock`,
+/// `debts` or `supplier-debts` with a shop code. Only `photos` come in a few at a time.
 pub async fn import(
     app: &App,
     kind: &str,
     shop: Option<&str>,
     file: &Path,
 ) -> Result<usize, String> {
+    if kind == "photos" {
+        return carried::photos(app, file).await;
+    }
     let bytes = std::fs::read(file).map_err(|error| error.to_string())?;
     let (kind, shop) = (kind.to_owned(), shop.map(str::to_owned));
     app.db
@@ -212,7 +224,8 @@ fn import_rows(
             }
             Ok(count)
         }
-        _ => Err(format!("cannot import \"{kind}\"")),
+        _ => carried::import(db, &owner, kind, bytes)
+            .unwrap_or_else(|| Err(format!("cannot import \"{kind}\""))),
     }
 }
 
@@ -288,7 +301,7 @@ fn old_debt(db: &Connection, side: Side, row: &DebtRow) -> Result<Debt, String> 
     result().map_err(|error| format!("{} {name} {}: {}", row.number, row.phone, error.code))
 }
 
-fn each<T: serde::de::DeserializeOwned>(
+pub fn each<T: serde::de::DeserializeOwned>(
     db: &Connection,
     bytes: &[u8],
     mut add: impl FnMut(T) -> Result<(), String>,
