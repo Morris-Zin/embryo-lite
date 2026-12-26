@@ -421,7 +421,7 @@ Do not sell a result with `"active": false`: it is off sale. Do not pick a resul
 
 ### Many prices at once
 
-The list for people who set prices, and changes of many of them. All of it needs `can_change_prices`. The last four rows also need `can_change_many_prices`.
+The list for people who set prices, and changes of many of them. All of it needs `can_change_prices`. The last six rows also need `can_change_many_prices`, and those about suppliers `can_purchase`.
 
 | Route | Body |
 |---|---|
@@ -429,6 +429,8 @@ The list for people who set prices, and changes of many of them. All of it needs
 | `POST /price-list/typed` | `prices`, up to 500, each with `product_id`, `level`, `seen_cents` and `price_cents`. `null` takes a price away. Each `seen_cents` is what the list showed before any of them. Answers with the `products` as the list shows them |
 | `POST /price-list/preview` | A change as below. Shows what it would do and saves nothing |
 | `POST /price-list/changes` **key** | The same change with `seen` from the preview |
+| `GET /price-list/suppliers` | See [Prices by supplier](#prices-by-supplier) |
+| `POST /price-list/sellers` | `supplier_id`, `products` and `sells`. See the same place |
 | `GET /price-list/copies` | The kept copies, the newest first: `id`, `name`, `username`, `created_at` and `change`. The newest 200 that changes made, and all that people made |
 | `POST /price-list/copies` **key** | `name`. Keeps all prices as they are now |
 
@@ -455,6 +457,26 @@ The preview has `seen`, the first 500 products as `lines` with their `prices` (`
 | `packs_left` | Packing codes with a price of their own that were not chosen, although their piece changes |
 
 `POST /price-list/changes` answers with the counts and `copy_id`: it first keeps a copy of all prices as they were.
+
+### Prices by supplier
+
+A supplier raises their prices by 5%, so everything that comes from them should cost more. `GET /price-list`, the preview and the change take two more fields for that:
+
+- `supplier_id`: only what this supplier sells.
+- `sold_by`: `one` for goods that only one supplier sells, `several` for those that more than one sells, `nobody` for those of which no supplier is known.
+
+Together, `{"supplier_id": 4, "sold_by": "one"}` are the goods that only come from this supplier. In a change they can stand alone. Beside `products`, `all`, `brands`, `groups` or `subgroups` they leave out some of those. With either of them, each product in the list also has `suppliers`, each with `id` and `name`. If somebody buys the same goods from another supplier between the preview and the change, and that alters which products are chosen, the answer is `prices_changed`.
+
+`GET /price-list/suppliers` answers with all `suppliers`, each with `id`, `name` and the number of products that are `one` and `several`, and with `nobody`, the number of products without a supplier. Products that are off sale count too.
+
+All of this needs `can_purchase` beside the two rights for prices, because it shows who sells what.
+
+Who sells a product:
+
+- The purchases of all shops tell it, except undone ones. Codes that are linked always have the same suppliers.
+- For goods that were never bought here, `POST /price-list/sellers` with `"sells": true` says it, or [a file](#csv-files).
+- `"sells": false` takes the products away from the supplier, for example when they no longer have them. It counts until the next purchase from them, also a corrected one, because that shows that they do. Whoever says it last is right, so it asks for nothing that the person saw.
+- The answer has `changed`, the number of products for which this was new.
 
 ### A copy in the shop
 
@@ -1035,7 +1057,10 @@ The first row must hold these exact column names. Columns can be in any order. A
 | products | `code`, `name`, `sale_unit` | `barcode`, `brand`, `group`, `subgroup`, `purchase_unit`, `units_per_purchase_unit`, `photo_url`, `price1` to `price5`, `pack_of` with `pack_units` |
 | customers, suppliers | `name`, `phone` | `address` |
 | stock | `code`, `qty`, `unit_cost` | |
+| sellers | `code`, `supplier`, which is the supplier's name | `phone`, needed only where two suppliers have the same name |
 | debts | `phone`, `name`, `number`, `date`, `due`. Phone and name must both fit the customer | |
+
+`sellers` says who sells goods that were never bought here, see [Prices by supplier](#prices-by-supplier). A row for each product and supplier. What is known already changes nothing, so the same file can come twice.
 
 `stock` is refused with `already_has_stock` for a product that ever got opening stock in that shop, even if it is sold out. Linking a code that has stock, or was sold below zero, counts too. Such goods can be added by hand with `POST /stock-adjustments`.
 

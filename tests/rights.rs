@@ -837,6 +837,39 @@ fn routes(world: &World) -> Vec<Line> {
             json!({ "name": "Before the new year" }),
         ),
         (
+            "GET",
+            "/price-list/suppliers",
+            Staff(&[
+                "can_change_prices",
+                "can_change_many_prices",
+                "can_purchase",
+            ]),
+            "",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/price-list?sold_by=nobody",
+            Staff(&[
+                "can_change_prices",
+                "can_change_many_prices",
+                "can_purchase",
+            ]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/price-list/sellers",
+            Staff(&[
+                "can_change_prices",
+                "can_change_many_prices",
+                "can_purchase",
+            ]),
+            "",
+            json!({ "supplier_id": 1, "products": [1], "sells": true }),
+        ),
+        (
             "PUT",
             "/products/{id}/link",
             Staff(&["can_change_prices"]),
@@ -2198,6 +2231,7 @@ const WITHOUT_KEY: &[(&str, &str, &str)] = &[
     ("POST", "/payment-methods", UNIQUE),
     ("POST", "/people/{id}/badge", NEWEST),
     ("POST", "/price-list/preview", NO_RECORD),
+    ("POST", "/price-list/sellers", SAME),
     ("POST", "/price-list/typed", SAME),
     ("POST", "/products", UNIQUE),
     ("POST", "/products/likely", NO_RECORD),
