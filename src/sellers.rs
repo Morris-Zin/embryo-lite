@@ -230,22 +230,19 @@ pub fn set(db: &Connection, supplier: i64, products: &[i64], sells: bool) -> Api
     Ok(new.len())
 }
 
-/// A correction is not a new purchase: what the supplier no longer sells stays so, if the
-/// purchase it replaces had those goods already.
+/// A correction is not a new purchase: the goods that the replaced one had already are as old as
+/// they were there. So what the supplier no longer sells stays so, whatever is undone later.
 pub fn purchase_replaced(db: &Connection, old: i64, new: i64) -> ApiResult<()> {
     db.execute(
-        "UPDATE said_sellers s SET no_until = $2
-         FROM purchases v, purchases w, products p
-         WHERE v.id = $1 AND w.id = $2 AND v.supplier_id = w.supplier_id
-           AND s.supplier_id = v.supplier_id AND s.no_until >= $1 AND p.id = s.product_id
-           AND COALESCE(p.base_product_id, p.id) IN
-               (SELECT COALESCE(o.base_product_id, o.id)
-                FROM purchase_lines l JOIN products o ON o.id = l.product_id
-                WHERE l.purchase_id = $1)
-           AND NOT EXISTS
-               (SELECT 1 FROM purchases n JOIN purchase_lines l ON l.purchase_id = n.id
-                WHERE l.product_id = s.product_id AND n.supplier_id = s.supplier_id
-                  AND n.id > s.no_until AND n.id NOT IN ($1, $2) AND NOT n.voided)",
+        "UPDATE purchase_lines l SET first_purchase_id = had.first
+         FROM (SELECT COALESCE(p.base_product_id, p.id) AS holder_id,
+                      MAX(COALESCE(o.first_purchase_id, o.purchase_id)) AS first
+               FROM purchase_lines o JOIN products p ON p.id = o.product_id
+               WHERE o.purchase_id = $1 GROUP BY 1) had,
+              products p, purchases v, purchases w
+         WHERE l.purchase_id = $2 AND p.id = l.product_id
+           AND had.holder_id = COALESCE(p.base_product_id, p.id)
+           AND v.id = $1 AND w.id = $2 AND v.supplier_id = w.supplier_id",
         [old, new],
     )?;
     Ok(())

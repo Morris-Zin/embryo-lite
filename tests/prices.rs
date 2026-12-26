@@ -862,3 +862,52 @@ async fn a_correction_of_an_old_purchase_brings_nothing_back() {
     correct(old, &[PEN, TAPE]).await;
     assert_eq!(shop.sold("supplier_id=1").await, [TAPE]);
 }
+
+#[tokio::test]
+async fn a_corrected_old_purchase_is_not_news_when_the_newer_one_goes() {
+    let shop = Shop::with_suppliers().await;
+    let undo = async |purchase: i64| {
+        let path = format!("/purchases/{purchase}/void");
+        shop.ok("POST", &path, json!({ "reason": "Typed twice" }))
+            .await;
+    };
+    let correct = async |old: i64, products: &[i64]| {
+        let lines: Vec<Value> = (products.iter())
+            .map(|id| json!({ "product_id": id, "qty": 1, "unit_price_cents": 40_000 }))
+            .collect();
+        let right = json!({ "supplier_id": 1, "replaces_id": old, "reason": "Other price",
+                            "lines": lines });
+        let made = shop.ok("POST", "/purchases", right).await;
+        made["id"].as_i64().unwrap()
+    };
+    let old = shop.buy(1, &[TAPE]).await;
+    shop.say(1, &[TAPE], false).await;
+    let newer = shop.buy(1, &[TAPE]).await;
+    let old = correct(old, &[TAPE]).await;
+    assert_eq!(shop.sold("supplier_id=1").await, [PEN, DOZEN, BOOK, TAPE]);
+    undo(newer).await;
+    assert_eq!(shop.sold("supplier_id=1").await, [PEN, DOZEN, BOOK]);
+
+    // The same when the tape was the mistake in the newer one, and the old one changes again.
+    let newer = shop.buy(1, &[TAPE, BOOK]).await;
+    correct(old, &[TAPE]).await;
+    correct(newer, &[BOOK]).await;
+    assert_eq!(shop.sold("supplier_id=1").await, [PEN, DOZEN, BOOK]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_correction_that_is_just_being_saved_brings_nothing_back() {
+    let shop = Shop::with_suppliers().await;
+    let old = shop.buy(1, &[TAPE]).await;
+    let right = json!({ "supplier_id": 1, "replaces_id": old, "reason": "Other price",
+                        "lines": [{ "product_id": TAPE, "qty": 1, "unit_price_cents": 40_000 }] });
+    // The correction has its lines, and waits before it undoes the old purchase.
+    shop.db
+        .run("BEGIN; LOCK TABLE voids IN ACCESS EXCLUSIVE MODE");
+    tokio::join!(shop.ok("POST", "/purchases", right), async {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        assert_eq!(shop.say(1, &[TAPE], false).await, 1);
+        shop.db.run("COMMIT");
+    });
+    assert_eq!(shop.sold("supplier_id=1").await, [PEN, DOZEN, BOOK]);
+}

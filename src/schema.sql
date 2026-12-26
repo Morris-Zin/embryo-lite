@@ -551,6 +551,9 @@ CREATE TABLE purchase_lines (
     -- What went back to the supplier, and what it gave for it.
     returned_stock_qty BIGINT NOT NULL DEFAULT 0,
     returned_cents BIGINT NOT NULL DEFAULT 0,
+    -- For the correction of a purchase that had these goods already: which purchase first
+    -- brought them from this supplier. Otherwise empty.
+    first_purchase_id BIGINT REFERENCES purchases(id),
     CHECK (returned_stock_qty BETWEEN 0 AND stock_qty),
     CHECK (returned_cents BETWEEN 0 AND amount_cents)
 );
@@ -570,7 +573,7 @@ CREATE TABLE said_sellers (
 -- Which suppliers sell a product, by the code that holds its stock.
 CREATE VIEW sold_by AS
     SELECT COALESCE(p.base_product_id, p.id) AS holder_id, b.supplier_id
-    FROM (SELECT l.product_id, v.supplier_id, MAX(v.id) AS newest
+    FROM (SELECT l.product_id, v.supplier_id, MAX(COALESCE(l.first_purchase_id, v.id)) AS newest
           FROM purchases v JOIN purchase_lines l ON l.purchase_id = v.id
           WHERE NOT v.voided GROUP BY l.product_id, v.supplier_id) b
     JOIN products p ON p.id = b.product_id
