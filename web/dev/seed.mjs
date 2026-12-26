@@ -104,4 +104,23 @@ for (let day = 0; day < DAYS; day++) {
     if (random() < 0.8) await ask('POST', '/expenses', till, { category: one(['ထမင်းဖိုး', 'သယ်ယူခ', 'မီတာခ']), note: '', amount_cents: whole(2, 20) * 100000 })
   }))
 }
+
+// Some goods come from two suppliers, and each shop asks its customers about a new book.
+const others = []
+for (const [n, name] of ['ကုန်ပေးသူ ၂', 'ကုန်ပေးသူ ၃'].entries())
+  others.push((await ask('POST', '/parties/suppliers', owner, { name, phone: `0900001000${n}` })).id)
+for (const [at, shop] of shops.entries()) {
+  const till = await login('owner', shop)
+  for (const [n, id] of others.entries()) {
+    const from = (at * 40 + n * 20) % products.length
+    await ask('POST', '/purchases', till, { supplier_id: id, lines: products.slice(from, from + 40).map((p) => ({ product_id: p.id, qty: whole(5, 40), unit_price_cents: p.cost })) })
+  }
+  const group = (await ask('POST', '/customer-groups', till, { name: 'ကျောင်းများ' })).id
+  await ask('POST', `/customer-groups/${group}/members`, till, { add: customers.slice(at, at + 9), remove: [] })
+  const book = (await ask('POST', '/new-books', till, { name: 'Lotus Grade 5 အင်္ဂလိပ်စာ (အသစ်)', price_cents: 450000 })).id
+  await ask('POST', `/new-books/${book}/customers`, till, { group_ids: [group], customer_ids: [] })
+  await ask('POST', `/new-books/${book}/told`, till, { customer_ids: customers.slice(at, at + 5), told: true })
+  for (const [n, answer] of ['order', 'order', 'later', 'no'].entries())
+    await ask('POST', `/new-books/${book}/customers/${customers[at + n]}/answer`, till, { answer, qty: answer === 'order' ? whole(5, 30) : null, note: '', seen_answers: 0 })
+}
 console.log(`${shops.length} shops, ${products.length} products, ${DAYS} days`)
