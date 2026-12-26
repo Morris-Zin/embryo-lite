@@ -60,6 +60,11 @@ jobs:
         run: cargo fmt --check
       - if: matrix.lints
         run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Rehearse restore and refused upgrades
+        if: matrix.lints
+        run: |
+          cargo build --locked
+          bash tests/restore.sh
       # Another fortieth of the overlaps each time, in two halves: of 80 parts, one and the
       # one that is 40 further. The log says which.
       - run: echo "OVERLAP_PART=$((GITHUB_RUN_NUMBER % 40 + 1 + ${{ matrix.half || 0 }}))/80" | tee -a "$GITHUB_ENV"
