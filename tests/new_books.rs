@@ -320,6 +320,59 @@ async fn nobody_replaces_an_answer_without_having_seen_it() {
     assert_eq!(shop.count(&book, "waiting_qty").await, 2);
 }
 
+#[tokio::test]
+async fn a_note_does_not_cost_the_place_in_the_line() {
+    let shop = Shop::open().await;
+    let book = shop.book(Some(1)).await;
+    // The clock counts seconds.
+    let later = || tokio::time::sleep(std::time::Duration::from_millis(1_100));
+    let change = async |qty: Value, note: &str, seen: i64| {
+        let answer = if qty.is_null() { "later" } else { "order" };
+        let body = json!({ "answer": answer, "qty": qty, "note": note, "seen_answers": seen });
+        let path = format!("{book}/customers/2/answer");
+        shop.ok(&shop.owner, "POST", &path, body).await;
+    };
+    let line = async || {
+        let asked = shop.look(&book).await;
+        let of = |customer| {
+            let one = of(&asked, customer);
+            (
+                one["answered_at"].as_i64().unwrap(),
+                one["answered_by"].clone(),
+            )
+        };
+        (of(2), of(1))
+    };
+    shop.says(&book, 2, json!(4), 0).await;
+    later().await;
+    shop.says(&book, 1, json!(4), 0).await;
+    later().await;
+    let before = line().await;
+    assert!(before.0.0 < before.1.0);
+
+    change(json!(4), "blue cover", 1).await;
+    assert_eq!(line().await, before);
+    change(json!(3), "blue cover", 2).await;
+    assert_eq!(line().await, before);
+    let seen = of(&shop.look(&book).await, 2);
+    assert_eq!(
+        (&seen["qty"], &seen["note"]),
+        (&json!(3), &json!("blue cover"))
+    );
+
+    // Who wants more, or did not want it in between, comes after the others.
+    change(json!(4), "blue cover", 3).await;
+    let more = line().await;
+    assert!(more.0.0 > more.1.0);
+    assert_eq!((&more.0.1, &more.1), (&json!("owner"), &before.1));
+    later().await;
+    change(Value::Null, "", 4).await;
+    later().await;
+    let between = line().await;
+    change(json!(1), "", 5).await;
+    assert!(line().await.0.0 > between.0.0);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wrong_group_can_be_taken_off_but_no_answer_is_lost() {
     let shop = Shop::open().await;

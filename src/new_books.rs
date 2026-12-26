@@ -589,6 +589,10 @@ pub async fn answer(
         if let Some(order) = order.filter(|_| !cancelled) {
             return Err(ApiError::conflict("already_an_order").with(json!({ "order_id": order })));
         }
+        // A note, or fewer books, does not cost the customer the place in the line. More books do:
+        // they are asked for only now.
+        let keeps = order.is_none()
+            && matches!((qty, input.qty), (Some(before), Some(wanted)) if wanted <= before);
         let now = clock::now();
         let answers: i64 = db.query_one(
             "INSERT INTO new_book_customers AS n (book_id, customer_id, added_at, answer, qty,
@@ -596,7 +600,9 @@ pub async fn answer(
              VALUES ($1, $2, $3, $4, $5, $6, 1, $3, $7)
              ON CONFLICT (book_id, customer_id) DO UPDATE
                  SET answer = $4, qty = $5, note = $6, answers = n.answers + 1,
-                     answered_at = $3, answered_by = $7, order_id = NULL
+                     answered_at = CASE WHEN $8 THEN n.answered_at ELSE $3 END,
+                     answered_by = CASE WHEN $8 THEN n.answered_by ELSE $7 END,
+                     order_id = NULL
              RETURNING n.answers",
             params![
                 id,
@@ -605,7 +611,8 @@ pub async fn answer(
                 input.answer,
                 input.qty,
                 note,
-                session.user_id
+                session.user_id,
+                keeps
             ],
             |row| row.get(0),
         )?;
