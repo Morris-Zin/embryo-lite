@@ -1,0 +1,27 @@
+# /etc/pgbackrest/pgbackrest.conf, owned by postgres, mode 0600.
+# Replace every uppercase placeholder. Use a separate mutable repository.
+[global]
+repo1-type=s3
+repo1-path=/embryo
+repo1-s3-endpoint=ENDPOINT
+repo1-s3-region=REGION
+repo1-s3-bucket=BUCKET
+repo1-s3-uri-style=path
+repo1-s3-key=ACCESS_KEY
+repo1-s3-key-secret=SECRET_KEY
+repo1-cipher-type=aes-256-cbc
+repo1-cipher-pass=ENCRYPTION_PASSPHRASE
+repo1-retention-full=2
+repo1-retention-archive-type=full
+repo1-retention-archive=2
+compress-type=zst
+compress-level=1
+process-max=1
+repo1-bundle=y
+repo1-block=y
+archive-async=n
+start-fast=n
+log-level-console=info
+
+[embryo]
+pg1-path=PGDATA

@@ -1,0 +1,22 @@
+#!/bin/sh
+# Run as postgres on both database hosts. Backups and archive probes follow the leader.
+set -eu
+case "${1:-}" in
+    backup) command=backup ;;
+    check) command=check ;;
+    *) exit 2 ;;
+esac
+case "$(psql -XAt -d postgres -v ON_ERROR_STOP=1 -c 'SELECT pg_is_in_recovery()')" in
+    t) echo "standby, skipping $command"; exit 75 ;;
+    f) ;;
+    *) echo 'cannot determine database role' >&2; exit 1 ;;
+esac
+if [ "$command" = check ]; then
+    exec pgbackrest --stanza=embryo --archive-timeout=60 check
+fi
+# The first differential becomes a full backup when the repository is empty.
+case "$(date -u +%u)" in
+    7) type=full ;;
+    *) type=diff ;;
+esac
+exec pgbackrest --stanza=embryo --type="$type" backup

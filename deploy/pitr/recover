@@ -1,0 +1,24 @@
+#!/bin/sh
+# Only prepare an isolated cluster. Never move or start the live database.
+set -eu
+usage() {
+    echo "usage: recover NEW_ABSOLUTE_DIRECTORY BACKUP_LABEL (latest | 'YYYY-MM-DD HH:MM:SS+00')" >&2
+    exit 2
+}
+[ "$#" = 3 ] || usage
+case "$1" in /*) ;; *) usage ;; esac
+case "$2" in ''|*[!0-9FDI_-]*) usage ;; esac
+case "$3" in
+    latest) set -- "$1" "$2" --type=default ;;
+    ????-??-??\ ??:??:??+00)
+        [ "$(date -u -d "$3" '+%Y-%m-%d %H:%M:%S+00')" = "$3" ] || usage
+        set -- "$1" "$2" --type=time "--target=$3" --target-action=promote ;;
+    *) usage ;;
+esac
+# mkdir without -p rejects even an empty existing cluster directory or symlink.
+mkdir -m 700 -- "$1"
+dest=$1
+label=$2
+shift 2
+exec pgbackrest --stanza=embryo --pg1-path="$dest" --set="$label" \
+    --archive-mode=off --tablespace-map-all="$dest/tablespaces" "$@" restore

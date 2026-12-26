@@ -1,0 +1,11 @@
+[Unit]
+Description=PostgreSQL archive %i for Embryo
+After=network-online.target
+
+[Service]
+Type=oneshot
+SuccessExitStatus=75
+User=postgres
+ExecStart=/usr/local/lib/embryo-pitr/run %i
+Nice=10
+NoNewPrivileges=yes
