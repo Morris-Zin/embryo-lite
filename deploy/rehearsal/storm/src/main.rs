@@ -173,7 +173,12 @@ async fn main() {
             .and_then(|s| s.parse().ok())
             .unwrap_or(30),
     );
-    let run = std::process::id();
+    // Not the process number, which can come again after a restart. The server would then answer
+    // with the sales of the run before.
+    let run = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
     let all: All = All::default();
     let show = std::env::var_os("STORM_KEYS").is_some();
     let start = Instant::now();
