@@ -109,17 +109,18 @@ sockets='host=/var/run/postgresql'
 new_database() { as postgres createdb --owner embryo --template template0 --encoding UTF8 --locale-provider builtin --locale C.UTF-8 "$1"; }
 if [ -z "$(sql -c "SELECT 1 FROM pg_roles WHERE rolname = 'embryo'")" ]; then as postgres createuser embryo; fi
 missing=$(sql -c "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'embryo')")
+stop_seed() {
+  systemctl stop embryo-seed 2>/dev/null || true
+  PGOPTIONS='-c client_min_messages=warning' sql -c 'DROP DATABASE IF EXISTS embryo_seeding WITH (FORCE)' -c 'DROP ROLE IF EXISTS embryo_seeder'
+}
+# What an earlier try left half done, wherever it stopped.
+if [ "$kind" = test ]; then stop_seed; fi
 if [ -n "$missing" ] && [ "$kind" = real ]; then
   new_database embryo
 elif [ -n "$missing" ]; then
   systemctl stop caddy embryo-lite
   # The seed's people get a password for this one run. This is called embryo only once nothing
-  # given out meanwhile opens it, and what an earlier try left half done never is.
-  stop_seed() {
-    systemctl stop embryo-seed 2>/dev/null || true
-    PGOPTIONS='-c client_min_messages=warning' sql -c 'DROP DATABASE IF EXISTS embryo_seeding WITH (FORCE)' -c 'DROP ROLE IF EXISTS embryo_seeder'
-  }
-  stop_seed
+  # given out meanwhile opens it.
   trap stop_seed EXIT
   new_database embryo_seeding
   # The seed moves vouchers into the past, which only a superuser may, and signs in over TCP.
@@ -144,9 +145,8 @@ COMMIT;
 SQL
   # What the shops' computers hold belongs to the database before this one.
   rm -f /var/lib/embryo/copies
-  sql -c 'ALTER DATABASE embryo_seeding RENAME TO embryo'
+  sql -c 'DROP ROLE embryo_seeder' -c 'ALTER DATABASE embryo_seeding RENAME TO embryo'
   trap - EXIT
-  stop_seed
 fi
 # Without an owner there is nothing in it, and the server does not start.
 owner=$(sql embryo -c "SELECT to_regclass('users')")
