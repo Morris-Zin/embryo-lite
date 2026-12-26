@@ -178,6 +178,23 @@ impl Sent {
         Ok(Self { key, fingerprint })
     }
 
+    /// Store the original result once. Decide what this caller may see after
+    /// any wait for a concurrent first request, including on a retry.
+    pub async fn post_with_reply(
+        self,
+        app: &App,
+        session: Session,
+        work: impl Fn(&Connection, &Session) -> ApiResult<Value> + Send + 'static,
+        reply: impl Fn(&Connection, &Session, &mut Value) -> ApiResult<()> + Send + 'static,
+    ) -> ApiResult<Json<Value>> {
+        app.write_as(session, move |db, session| {
+            let mut answer = self.once(db, || work(db, session))?;
+            reply(db, &session.again(db)?, &mut answer)?;
+            Ok(Json(answer))
+        })
+        .await
+    }
+
     /// Does the work the first time, and gives the same answer every other time.
     pub fn once(
         &self,

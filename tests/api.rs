@@ -6928,6 +6928,118 @@ async fn returned_goods_are_taken_from_the_code_that_holds_them_now() {
 }
 
 #[tokio::test]
+async fn retry_supplier_return_shows_only_the_current_callers_balance_fields() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({"1": 300})).await;
+    let supplier = t.party("suppliers", "09222222").await;
+    let staff = t.staff("buyer", &[t.retail], false).await;
+    let owner = t.login("owner", "owner-password", Some(t.retail)).await;
+    let bought = json!({"supplier_id": supplier, "paid_cents": 90,
+        "lines": [{"product_id": pen, "qty": 3, "unit_price_cents": 100}]});
+    t.ok("POST", "/purchases", &owner, bought).await;
+    let body = json!({"supplier_id":supplier, "lines":[{"product_id":pen,"qty":1,"unit_price_cents":300}]});
+    for (key, first, next, credit) in [
+        ("owner-first", &owner, &staff, 210),
+        ("buyer-first", &staff, &owner, 0),
+    ] {
+        let mut original = None;
+        for who in [first, next, first] {
+            let (status, answer) = t
+                .send("POST", "/purchase-returns", who, key, body.clone())
+                .await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            let saved = original.get_or_insert_with(|| answer.clone());
+            assert_eq!(answer["id"], saved["id"]);
+            if who == first {
+                assert_eq!(&answer, saved);
+            }
+            assert_eq!(answer["total_cents"], 300);
+            if who == &owner {
+                assert_eq!(answer["open_cents"], 300 - credit);
+                assert_eq!(answer["credited_cents"], credit);
+            } else {
+                for field in ["open_cents", "credited_cents", "credits"] {
+                    assert!(answer.get(field).is_none());
+                }
+            }
+        }
+    }
+    assert_eq!(t.stock(pen, t.retail).await, 1);
+    assert_eq!(t.number("SELECT count(*) FROM purchase_returns"), 2);
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn retry_transfer_respects_current_rights_and_history_without_editing_again() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({"1": 300})).await;
+    t.opening(t.wholesale, pen, 5, 100).await;
+    let sender = t.staff("sender", &[t.wholesale], false).await;
+    let receiver = t.staff("receiver", &[t.retail], false).await;
+    let send = json!({"to_shop_id":t.retail,"lines":[{"product_id":pen,"qty":2}]});
+    let id = t.ok("POST", "/transfers", &sender, send).await["id"].clone();
+    let body = json!({"lines":[{"product_id":pen,"qty":3}]});
+    let mut retries = vec![];
+    for (action, token, name, shop) in [
+        ("count", &receiver, "receiver", t.retail),
+        ("correct", &sender, "sender", t.wholesale),
+    ] {
+        let path = format!("/transfers/{id}/{action}");
+        let key = format!("retry-{action}");
+        let answer = t.send("POST", &path, token, &key, body.clone()).await;
+        assert_eq!(answer.0, StatusCode::OK, "{answer:?}");
+        retries.push((path, key, token, name, shop, answer));
+    }
+    let events = t.number("SELECT count(*) FROM transfer_events");
+    t.sql("UPDATE transfers SET business_date = business_date - 1");
+    for (path, key, token, name, shop, answer) in retries {
+        let retry = || t.send("POST", &path, token, &key, body.clone());
+        t.trust(name, shop, &[]).await;
+        assert_eq!(retry().await.0, StatusCode::FORBIDDEN);
+        t.trust(name, shop, &["transfer"]).await;
+        // A repeat reads the saved answer, even if a new correction would need extra rights.
+        assert_eq!(retry().await, answer);
+        t.sql("UPDATE transfers SET last_date = last_date - 100");
+        assert_eq!(retry().await.0, StatusCode::NOT_FOUND);
+        t.sql("UPDATE transfers SET last_date = last_date + 100");
+    }
+    assert_eq!(t.number("SELECT count(*) FROM transfer_events"), events);
+    assert_eq!(t.stock(pen, t.retail).await, 3);
+}
+
+#[tokio::test]
+async fn retry_supplier_refund_still_needs_payment_access() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({"1": 300})).await;
+    let supplier = t.party("suppliers", "09222222").await;
+    t.opening(t.retail, pen, 1, 100).await;
+    let buyer = t.staff("buyer", &[t.retail], false).await;
+    let body =
+        json!({"supplier_id":supplier,"lines":[{"product_id":pen,"qty":1,"unit_price_cents":300}]});
+    let returned = t.ok("POST", "/purchase-returns", &buyer, body).await;
+    let path = format!("/purchase-returns/{}/receive", returned["id"]);
+    let post = || {
+        t.send(
+            "POST",
+            &path,
+            &buyer,
+            "one-refund",
+            json!({"amount_cents":100,"seen_open_cents":300}),
+        )
+    };
+    t.trust("buyer", t.retail, &["pay_suppliers"]).await;
+    let answer = post().await;
+    assert_eq!(answer.0, StatusCode::OK, "{answer:?}");
+    assert_eq!(answer.1["open_cents"], 200);
+    t.trust("buyer", t.retail, &["purchase"]).await;
+    assert_eq!(post().await.0, StatusCode::FORBIDDEN);
+    t.trust("buyer", t.retail, &["pay_suppliers"]).await;
+    assert_eq!(post().await, answer);
+    assert_eq!(t.number("SELECT count(*) FROM supplier_refunds"), 1);
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
 async fn whoever_may_not_see_debts_does_not_learn_them_from_a_return() {
     let t = Shops::open().await;
     let pen = t.product("PEN", json!({ "1": 300 })).await;

@@ -27,7 +27,7 @@ use crate::rights::Right;
 use crate::sales::{check_lines, checked_date};
 use crate::stock::{Source, Stock};
 use crate::voids::check_recent;
-use crate::vouchers::{next_number, parse, post_once};
+use crate::vouchers::{Sent, next_number, parse, post_once};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -208,6 +208,17 @@ impl Transfer {
             })
         })?
         .ok_or_else(ApiError::not_found)
+    }
+
+    fn require_read(db: &Connection, session: &Session, id: i64) -> ApiResult<()> {
+        session.require(Right::Transfer)?;
+        let transfer = Transfer::load(db, id)?;
+        let mine = [transfer.from, transfer.to]
+            .into_iter()
+            .find(|shop| session.readable_shop(Some(*shop)).is_ok())
+            .ok_or_else(ApiError::not_found)?;
+        transfer.check_visible(db, session, mine)?;
+        Ok(())
     }
 
     /// Open transfers can always be seen by both shops. Finished ones follow the shop's history.
@@ -412,7 +423,8 @@ pub async fn count(
 ) -> ApiResult<Json<Value>> {
     let input: NewCount = parse(&body)?;
     let route = format!("transfer-count/{id}");
-    post_once(&app, session, &headers, &route, body, move |db, session| {
+    let sent = Sent::new(&headers, &route, session.shop().ok(), &body)?;
+    let work = move |db: &Connection, session: &Session| {
         session.require(Right::Transfer)?;
         lock::keep_links(db)?;
         lock::row(db, "transfers", id)?;
@@ -451,6 +463,9 @@ pub async fn count(
             .with("note", note)
             .save(db, session)?;
         Ok(json!({ "id": id, "lines": lines(db, id)? }))
+    };
+    sent.post_with_reply(&app, session, work, move |db, session, _| {
+        Transfer::require_read(db, session, id)
     })
     .await
 }
@@ -495,7 +510,8 @@ pub async fn correct(
 ) -> ApiResult<Json<Value>> {
     let input: NewCount = parse(&body)?;
     let route = format!("transfer-correct/{id}");
-    post_once(&app, session, &headers, &route, body, move |db, session| {
+    let sent = Sent::new(&headers, &route, session.shop().ok(), &body)?;
+    let work = move |db: &Connection, session: &Session| {
         session.require(Right::Transfer)?;
         lock::keep_links(db)?;
         lock::row(db, "transfers", id)?;
@@ -528,6 +544,9 @@ pub async fn correct(
             .with("note", note)
             .save(db, session)?;
         Ok(json!({ "id": id, "lines": lines(db, id)? }))
+    };
+    sent.post_with_reply(&app, session, work, move |db, session, _| {
+        Transfer::require_read(db, session, id)
     })
     .await
 }
@@ -799,13 +818,7 @@ pub async fn show(
 ) -> ApiResult<Json<Value>> {
     app.db
         .read(move |db| {
-            session.require(Right::Transfer)?;
-            let transfer = Transfer::load(db, id)?;
-            let mine = [transfer.from, transfer.to]
-                .into_iter()
-                .find(|shop| session.readable_shop(Some(*shop)).is_ok())
-                .ok_or_else(ApiError::not_found)?;
-            transfer.check_visible(db, &session, mine)?;
+            Transfer::require_read(db, &session, id)?;
             let mut shown = db.query_one(&format!("{} WHERE t.id = $1", select()), [id], object)?;
             shown["lines"] = json!(lines(db, id)?);
             let mut events = events(db, id)?;
