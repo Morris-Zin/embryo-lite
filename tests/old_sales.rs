@@ -284,6 +284,20 @@ async fn old_vouchers_are_found_by_day_words_amount_customer_and_page() {
 }
 
 #[tokio::test]
+async fn a_list_does_not_go_on_after_a_voucher_that_was_replaced() {
+    let t = Shops::open().await;
+    t.import("A", MONTH).await.unwrap();
+    let last = t.get("/old-sales").await[1]["id"].as_i64().unwrap();
+    let rest = format!("/old-sales?before_id={last}");
+    assert_eq!(t.numbers(&t.owner, &rest).await, ["V1"]);
+    t.import("A", MONTH).await.unwrap();
+    let (status, body) = t.ask(&t.owner, &rest).await;
+    assert_eq!((status, &body["error"]), (409, &json!("changed_since")));
+    let numbers = t.numbers(&t.owner, "/old-sales").await;
+    assert_eq!(numbers, ["R1", "V2", "V1"]);
+}
+
+#[tokio::test]
 async fn totals_add_up_the_same_in_every_way() {
     let t = Shops::open().await;
     t.import("A", MONTH).await.unwrap();

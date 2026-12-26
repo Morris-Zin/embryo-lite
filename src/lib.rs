@@ -383,6 +383,14 @@ fn selling() -> Router<App> {
         .route("/customers/{id}/products/{product}", get(debts::bought))
         .route("/old-debts", get(old_debts::list).post(old_debts::create))
         .route("/old-debts/{id}/correct", post(old_debts::correct))
+        .route(
+            "/old-supplier-debts",
+            get(old_debts::list_supplier).post(old_debts::create_supplier),
+        )
+        .route(
+            "/old-supplier-debts/{id}/correct",
+            post(old_debts::correct_supplier),
+        )
         .route("/offline-pass", post(offline::pass))
         .route("/offline-sales", get(offline::list).post(offline::record))
         .route("/offline-sales/{id}/seen", post(offline::seen))

@@ -245,6 +245,17 @@ pub async fn list(
             // They all lie in the past, so without dates it starts with the last ones.
             let from = checked_date(filter.from.as_deref(), clock::FIRST_DAY.into())?;
             let to = checked_date(filter.to.as_deref(), clock::text(clock::today()))?;
+            // A file that came again gave its vouchers new ids, and nobody knows any more where the
+            // last page ended.
+            if let Some(before) = filter.before_id
+                && !db.query_one(
+                    "SELECT EXISTS (SELECT 1 FROM old_sales WHERE id = $1)",
+                    [before],
+                    |row| row.get(0),
+                )?
+            {
+                return Err(ApiError::conflict("changed_since"));
+            }
             let (day, before) = history::start(db, "old_sales", to, filter.before_id)?;
             let asked = filter.condition(
                 &["v.number", "v.search_text", "v.phone"],
