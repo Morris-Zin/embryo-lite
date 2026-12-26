@@ -135,15 +135,18 @@ pub enum Unusual {
     /// More was sold than the computer knew of. Later sales of the same goods are not told of
     /// again until there is stock.
     BelowZero,
+    /// Goods came back and nobody showed the sale they are from.
+    WithoutVoucher,
 }
 
 impl Unusual {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Undone,
         Self::BigDiscount,
         Self::StockReduced,
         Self::PriceChanged,
         Self::BelowZero,
+        Self::WithoutVoucher,
     ];
 
     fn name(self) -> &'static str {
@@ -153,6 +156,7 @@ impl Unusual {
             Self::StockReduced => "stock_reduced",
             Self::PriceChanged => "price_changed",
             Self::BelowZero => "below_zero",
+            Self::WithoutVoucher => "without_voucher",
         }
     }
 }

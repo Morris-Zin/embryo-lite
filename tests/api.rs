@@ -1277,6 +1277,133 @@ async fn old_returns_need_the_right_and_clear_the_debt_first() {
 }
 
 #[tokio::test]
+async fn a_shop_can_take_goods_back_without_a_voucher_and_the_owner_hears_of_each() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 1_000 })).await;
+    t.opening(t.retail, pen, 10, 60).await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    let customer = t.party("customers", "09111111").await;
+    let loose = |customer: Value, price: i64| {
+        json!({ "customer_id": customer,
+                "lines": [{ "product_id": pen, "qty": 2, "unit_price_cents": price }] })
+    };
+    let refused =
+        |answer: &'static str, body: Value| t.refused("POST", "/returns", &staff, body, answer);
+    let switch = async |on: Option<bool>| {
+        let shops = t.ok("GET", "/shops", &t.owner, Value::Null).await;
+        let shops = shops.as_array().unwrap().iter();
+        let mut shop = shops
+            .clone()
+            .find(|it| it["id"] == t.retail)
+            .unwrap()
+            .clone();
+        let fields = shop.as_object_mut().unwrap();
+        fields.remove("id");
+        match on {
+            Some(on) => fields.insert("returns_without_voucher".into(), json!(on)),
+            None => fields.remove("returns_without_voucher"),
+        };
+        let path = format!("/shops/{}", t.retail);
+        t.refused("PUT", &path, &staff, shop.clone(), "forbidden")
+            .await;
+        t.ok("PUT", &path, &t.owner, shop).await;
+    };
+    let open = async || {
+        let shops = t.ok("GET", "/shops", &staff, Value::Null).await;
+        let shops = shops.as_array().unwrap().iter();
+        let shop = shops.clone().find(|it| it["id"] == t.retail).unwrap();
+        shop["returns_without_voucher"].clone()
+    };
+
+    assert_eq!(open().await, false);
+    refused("forbidden", loose(Value::Null, 1_000)).await;
+
+    switch(Some(true)).await;
+    assert_eq!(open().await, true);
+    let answer = t
+        .ok("POST", "/returns", &staff, loose(Value::Null, 1_000))
+        .await;
+    assert_eq!(answer["refund_cents"], 2_000);
+    t.ok("POST", "/returns", &staff, loose(json!(customer), 900))
+        .await;
+    // No more than the price list asks.
+    refused("price_not_allowed", loose(Value::Null, 1_001)).await;
+
+    // An app that does not know the switch leaves it alone.
+    switch(None).await;
+    assert_eq!(open().await, true);
+
+    // Whoever may take nothing back can't do it this way either.
+    t.trust("a", t.retail, &["sell"]).await;
+    refused("forbidden", loose(Value::Null, 1_000)).await;
+    t.trust("a", t.retail, &["sell", "take_returns"]).await;
+
+    // An older sale still needs the right of its own.
+    let sale = json!({ "paid_cents": 1_000, "lines": [{ "product_id": pen, "qty": 1 }] });
+    let sale = t.ok("POST", "/sales", &staff, sale).await;
+    let line = &t
+        .ok(
+            "GET",
+            &format!("/sales/{}", sale["id"]),
+            &staff,
+            Value::Null,
+        )
+        .await["lines"][0]["id"];
+    let back = json!({ "sale_id": sale["id"], "lines": [{ "sale_line_id": line, "qty": 1 }] });
+    t.sql("UPDATE sales SET business_date = business_date - 1");
+    refused("not_found", back).await;
+
+    switch(Some(false)).await;
+    refused("forbidden", loose(Value::Null, 1_000)).await;
+    t.trust("a", t.retail, &["take_old_returns"]).await;
+    t.ok("POST", "/returns", &staff, loose(Value::Null, 1_000))
+        .await;
+
+    let told = t
+        .ok(
+            "GET",
+            "/activity?unusual=without_voucher",
+            &t.owner,
+            Value::Null,
+        )
+        .await;
+    let told = told.as_array().unwrap();
+    let facts: Vec<_> = told
+        .iter()
+        .map(|line| {
+            assert_eq!(line["kind"], "return");
+            assert_eq!(line["username"], "a");
+            let named = !line["about"].is_null();
+            (line["amount_cents"].as_i64().unwrap(), named)
+        })
+        .collect();
+    assert_eq!(facts, [(2_000, false), (1_800, true), (2_000, false)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_return_that_waited_while_the_owner_switched_it_off_is_refused() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 1_000 })).await;
+    t.opening(t.retail, pen, 10, 60).await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    let customer = t.party("customers", "09111111").await;
+    t.sql("UPDATE shops SET returns_without_voucher = true");
+    t.db.run(&format!(
+        "BEGIN; SELECT 1 FROM customers WHERE id = {customer} FOR UPDATE"
+    ));
+    let loose = json!({ "customer_id": customer,
+                        "lines": [{ "product_id": pen, "qty": 1, "unit_price_cents": 1_000 }] });
+    tokio::join!(
+        t.refused("POST", "/returns", &staff, loose, "forbidden"),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            t.db.run("UPDATE shops SET returns_without_voucher = false; COMMIT");
+        }
+    );
+    assert_eq!(t.number("SELECT COUNT(*) FROM sale_returns"), 0);
+}
+
+#[tokio::test]
 async fn a_mistyped_receipt_can_be_voided_by_the_owner() {
     let t = Shops::open().await;
     let pen = t.product("PEN", json!({ "1": 1_000 })).await;

@@ -50,6 +50,7 @@ const SUPPLIERS: usize = 2;
 /// Customers who buy on credit. Only the first has a usual price level and orders. The number
 /// after the last stands for a customer the server does not know.
 const CUSTOMERS: usize = 2;
+const CUSTOMER_NAMES: [&str; CUSTOMERS] = ["Someone", "Another"];
 /// Prices of product 0, which is never linked, at levels 1 to 3 as a run starts. The others
 /// start without a list price. Level 2 is also one of the typed prices.
 const LIST_PRICES: Levels = [Some(503), Some(1_009), None];
@@ -72,6 +73,63 @@ const OLD_DATES: [&str; 3] = ["2020-02-29", "2023-06-15", "2023-06-16"];
 
 /// A method as it is sent: left out, which means cash, or named.
 type Method = Option<usize>;
+
+/// Someone who works in every shop, with or without the two rights to take goods back.
+struct Helper {
+    name: &'static str,
+    returns: bool,
+    old_returns: bool,
+    /// How their return without a voucher is called in what a run has seen.
+    did: &'static str,
+}
+
+const HELPERS: [Helper; 4] = [
+    Helper {
+        name: "helper-neither",
+        returns: false,
+        old_returns: false,
+        did: "return without a voucher by someone with neither right",
+    },
+    Helper {
+        name: "helper-returns",
+        returns: true,
+        old_returns: false,
+        did: "return without a voucher by someone who takes returns",
+    },
+    Helper {
+        name: "helper-old",
+        returns: false,
+        old_returns: true,
+        did: "return without a voucher by someone who takes only old returns",
+    },
+    Helper {
+        name: "helper-both",
+        returns: true,
+        old_returns: true,
+        did: "return without a voucher by someone with both rights",
+    },
+];
+
+/// Who sends a request.
+#[derive(Clone, Copy, PartialEq)]
+enum Sender {
+    Owner,
+    /// The staff member of the shop.
+    Staff,
+    /// One of `HELPERS`, signed in to the shop.
+    Helper(usize),
+}
+
+/// What the price list says of the prices of a return without a voucher that staff take.
+#[derive(Clone, Copy, PartialEq)]
+enum Asked {
+    /// No line is above any listed price of its product.
+    Within,
+    /// A line is above every listed price of its product.
+    Above,
+    /// The rule leaves room, such as a price between two listed ones, or nothing is listed.
+    Unsaid,
+}
 
 fn some_method(rng: &mut Rng) -> Method {
     rng.pick(&[None, None, Some(CASH), Some(CASH), Some(1), Some(2)])
@@ -176,6 +234,11 @@ struct Return {
     shop: usize,
     refund: i64,
     credits: Vec<(usize, i64)>,
+    value: i64,
+    /// Whether the goods came back without their sale.
+    loose: bool,
+    customer: Option<usize>,
+    by: Sender,
 }
 
 /// What a request says the person saw: the right value plus this. A value cannot be below zero,
@@ -1254,6 +1317,8 @@ struct Model {
     strict: [bool; SHOPS],
     takes_all: [bool; SHOPS],
     uses_customer_prices: [bool; SHOPS],
+    /// Shops where whoever takes returns also takes goods without a voucher.
+    without_voucher: [bool; SHOPS],
     customer_level: Option<usize>,
     broken: Vec<Broken>,
     orders: Vec<Order>,
@@ -1304,6 +1369,33 @@ impl Model {
             self.allowed,
             self.customer_level,
         )
+    }
+
+    /// Whether this person may take goods back without a voucher in the shop they signed in to.
+    fn may_take_loose(&self, shop: usize, who: &Helper) -> bool {
+        who.old_returns || (who.returns && self.without_voucher[shop])
+    }
+
+    /// Staff give back no more than the price list asks.
+    fn asked(&self, lines: &[(usize, i64, i64, bool)]) -> Asked {
+        let of_line = |&(code, _, price, _): &(usize, i64, i64, bool)| {
+            let listed = (1..=3).filter_map(|level| self.list_price(code, level));
+            let listed: Vec<i64> = listed.collect();
+            if listed.is_empty() {
+                Asked::Unsaid
+            } else if listed.iter().all(|&list| price <= list) {
+                Asked::Within
+            } else if listed.iter().all(|&list| price > list) {
+                Asked::Above
+            } else {
+                Asked::Unsaid
+            }
+        };
+        let lines: Vec<Asked> = lines.iter().map(of_line).collect();
+        [Asked::Above, Asked::Unsaid]
+            .into_iter()
+            .find(|asked| lines.contains(asked))
+            .unwrap_or(Asked::Within)
     }
 
     /// Every movement of money that stands.
@@ -1698,6 +1790,10 @@ impl Model {
             shop,
             refund,
             credits: parts,
+            value,
+            loose: from.is_none(),
+            customer: who,
+            by: Sender::Owner,
         });
         (refund, credits)
     }
@@ -1749,6 +1845,10 @@ impl Model {
             shop,
             refund,
             credits: parts,
+            value,
+            loose: false,
+            customer: self.sales[own].customer,
+            by: Sender::Owner,
         });
         (refund, credits)
     }
@@ -5139,8 +5239,7 @@ struct Call {
     path: String,
     key: String,
     body: Value,
-    /// Sent by the shop's staff member, not the owner.
-    staff: bool,
+    sender: Sender,
 }
 
 /// A request with one value from an old screen.
@@ -5163,6 +5262,8 @@ struct Server {
     suppliers: Vec<i64>,
     /// One staff session per shop.
     staff: Vec<String>,
+    /// For each of `HELPERS`, a session per shop.
+    helpers: Vec<Vec<String>>,
     /// Ids of the payment methods, in the order of `METHODS`.
     methods: Vec<i64>,
     today: String,
@@ -5197,13 +5298,12 @@ impl Server {
     }
 
     async fn post(&self, call: &Call) -> (u16, Value) {
-        let tokens = if call.staff {
-            &self.staff
-        } else {
-            &self.tokens
+        let token = match call.sender {
+            Sender::Owner => &self.tokens[call.shop],
+            Sender::Staff => &self.staff[call.shop],
+            Sender::Helper(h) => &self.helpers[h][call.shop],
         };
-        self.send(call.method, &call.path, &tokens[call.shop], Some(call))
-            .await
+        self.send(call.method, &call.path, token, Some(call)).await
     }
 
     /// The version of the shop or customer that this changes, as it is now.
@@ -5279,7 +5379,7 @@ impl Server {
                 path: "/arrivals".into(),
                 key: format!("{}-door", call.key),
                 body: json!({ "supplier_id": self.suppliers[party] }),
-                staff: false,
+                sender: Sender::Owner,
             };
             let (status, value) = self.post(&new).await;
             assert_eq!(status, 200, "POST /arrivals: {value}");
@@ -5336,7 +5436,7 @@ impl Server {
             path: "/orders".into(),
             key,
             body,
-            staff: false,
+            sender: Sender::Owner,
         };
         let (status, value) = self.post(&new).await;
         assert_eq!(status, 200, "POST /orders: {value}");
@@ -5513,7 +5613,7 @@ impl Server {
             path: format!("/products/{}", self.products[product]),
             key: "active-key".into(),
             body,
-            staff: false,
+            sender: Sender::Owner,
         };
         let (status, value) = self.post(&call).await;
         assert_eq!(status, 200, "active {active}: {value}");
@@ -5547,7 +5647,7 @@ impl Server {
                     path: format!("/orders/{}/settled", order.id),
                     key,
                     body: json!({ "settled": settled }),
-                    staff: false,
+                    sender: Sender::Owner,
                 };
                 let (status, value) = self.post(&call).await;
                 assert_eq!(status, 200, "settled {settled}: {value}");
@@ -5572,7 +5672,7 @@ impl Server {
                     path: format!("/orders/{}/cancel", order.id),
                     key,
                     body: json!({ "reason": "r" }),
-                    staff: false,
+                    sender: Sender::Owner,
                 };
                 let (status, value) = self.post(&call).await;
                 assert_eq!(status, 200, "cancel: {value}");
@@ -5652,7 +5752,7 @@ impl Server {
             path,
             key,
             body,
-            staff: false,
+            sender: Sender::Owner,
         };
         let got = self.post(&call).await;
         if let Some((_, other)) = other {
@@ -5833,7 +5933,7 @@ impl Server {
             path: path_owned,
             key,
             body,
-            staff: false,
+            sender: Sender::Owner,
         };
         let (status, value) = self.send("POST", path, token, Some(&call)).await;
         assert_eq!(status, 200, "POST {path}: {value}");
@@ -5855,14 +5955,19 @@ impl Server {
             customers: [0; CUSTOMERS],
             suppliers: Vec::new(),
             staff: Vec::new(),
+            helpers: Vec::new(),
             methods: Vec::new(),
             today: String::new(),
         };
         let login = json!({ "username": "owner", "password": "owner-password" });
         let owner = server.made("/login", "", login.clone()).await["token"].clone();
         let owner = owner.as_str().unwrap();
-        for code in ["A", "B", "C"] {
-            let shop = json!({ "code": code, "name": code });
+        for (s, code) in ["A", "B", "C"].into_iter().enumerate() {
+            let mut shop = json!({ "code": code, "name": code });
+            // Off unless it is said, and what follows leaves it as it is.
+            if model.without_voucher[s] {
+                shop["returns_without_voucher"] = true.into();
+            }
             let id = server.made("/shops", owner, shop).await["id"].clone();
             let mut login = login.clone();
             login["shop_id"] = id.clone();
@@ -5884,7 +5989,7 @@ impl Server {
                 path: format!("/shops/{id}"),
                 key: "setup-key".into(),
                 body: shop_body(model, s, s == 2, s == 1, s != 2),
-                staff: false,
+                sender: Sender::Owner,
             };
             server.say_version(&mut call).await;
             let (status, value) = server.post(&call).await;
@@ -5909,7 +6014,7 @@ impl Server {
             path,
             key: "setup-key".into(),
             body: json!({ "1": LIST_PRICES[0], "2": LIST_PRICES[1] }),
-            staff: false,
+            sender: Sender::Owner,
         };
         let (status, value) = server.post(&call).await;
         assert_eq!(status, 200, "{value}");
@@ -5922,6 +6027,20 @@ impl Server {
                 "shop_id": shop });
             let token = server.made("/login", "", login).await["token"].clone();
             server.staff.push(token.as_str().unwrap().into());
+        }
+        for helper in &HELPERS {
+            let staff = json!({ "username": helper.name, "password": "staff-password",
+                "shop_ids": server.shops, "can_take_returns": helper.returns,
+                "can_take_old_returns": helper.old_returns });
+            server.made("/staff", owner, staff).await;
+            let mut tokens = Vec::new();
+            for shop in &server.shops {
+                let login = json!({ "username": helper.name, "password": "staff-password",
+                    "shop_id": shop });
+                let token = server.made("/login", "", login).await["token"].clone();
+                tokens.push(token.as_str().unwrap().to_owned());
+            }
+            server.helpers.push(tokens);
         }
         for name in &METHODS[1..] {
             let method = json!({ "name": name, "active": true });
@@ -6355,7 +6474,7 @@ impl Server {
             path,
             key,
             body,
-            staff,
+            sender: if staff { Sender::Staff } else { Sender::Owner },
         }
     }
 
@@ -6860,6 +6979,175 @@ impl Server {
         assert_subset(&expected, &shown);
     }
 
+    /// Everybody sees which shops take goods back without a voucher.
+    async fn check_switches(&self, model: &Model) {
+        let tokens = [&self.tokens[0], &self.staff[0], &self.helpers[0][1]];
+        for token in tokens {
+            let (status, shown) = self.send("GET", "/shops", token, None).await;
+            assert_eq!(status, 200, "GET /shops: {shown}");
+            for row in shown.as_array().expect("shops") {
+                let shop = self.shops.iter().position(|&id| row["id"] == id).unwrap();
+                assert_eq!(
+                    row["returns_without_voucher"], model.without_voucher[shop],
+                    "switch of shop {shop}: {row}"
+                );
+            }
+        }
+        let all = self.get(0, "/shops").await;
+        assert_eq!(all.as_array().map(Vec::len), Some(SHOPS), "{all}");
+    }
+
+    /// Now and then the owner lets a shop take goods back without a voucher, or stops it.
+    async fn turn_switch(
+        &self,
+        model: &mut Model,
+        rng: &mut Rng,
+        key: String,
+        posted: &[(Call, Value)],
+        seen: &mut Seen,
+    ) {
+        if !rng.chance(8) {
+            return;
+        }
+        let shop = rng.below(SHOPS);
+        let on = rng.chance(50);
+        let (strict, takes_all) = (model.strict[shop], model.takes_all[shop]);
+        let uses_prices = model.uses_customer_prices[shop];
+        let mut body = shop_body(model, shop, strict, takes_all, uses_prices);
+        body["returns_without_voucher"] = on.into();
+        let mut call = Call {
+            method: "PUT",
+            shop,
+            path: format!("/shops/{}", self.shops[shop]),
+            key,
+            body,
+            sender: Sender::Helper(rng.below(HELPERS.len())),
+        };
+        self.say_version(&mut call).await;
+        let (status, answer) = self.post(&call).await;
+        assert_eq!((status, &answer["error"]), (403, &json!("forbidden")));
+        self.check_switches(model).await;
+        call.sender = Sender::Owner;
+        let (status, answer) = self.post(&call).await;
+        assert_eq!(status, 200, "switch of shop {shop} to {on}: {answer}");
+        if model.without_voucher[shop] != on {
+            seen.insert(("returns without a voucher switched", on));
+        }
+        model.without_voucher[shop] = on;
+        self.check_switches(model).await;
+        // What was saved while it was on is still answered when it is sent again.
+        let by_switch = posted.iter().rev().find(|(call, _)| {
+            let Sender::Helper(h) = call.sender else {
+                return false;
+            };
+            call.shop == shop && !model.may_take_loose(shop, &HELPERS[h])
+        });
+        if let Some((call, answer)) = by_switch {
+            let again = self.post(call).await;
+            assert_eq!(again, (200, answer.clone()), "saved return sent again");
+            seen.insert(("return sent again after the switch went off", true));
+        }
+    }
+
+    /// Before a return without a voucher is saved, everybody who may not take it tries. Then
+    /// somebody who may, or the owner, is made its sender. `expected` is the owner's outcome.
+    async fn try_loose(
+        &self,
+        model: &Model,
+        lines: &[(usize, i64, i64, bool)],
+        expected: &Outcome,
+        call: &mut Call,
+        rng: &mut Rng,
+        seen: &mut Seen,
+    ) {
+        let asked = model.asked(lines);
+        let mut may = Vec::new();
+        for (h, helper) in HELPERS.iter().enumerate() {
+            let allowed = model.may_take_loose(call.shop, helper);
+            if allowed && asked != Asked::Above {
+                may.push(h);
+                continue;
+            }
+            let mut tried = call.clone();
+            tried.sender = Sender::Helper(h);
+            tried.key.push_str(&format!("-{h}"));
+            let (status, body) = self.post(&tried).await;
+            let code = body["error"].as_str().unwrap_or_default();
+            if allowed {
+                // Which of several broken rules is told first is not said.
+                let also = expected.as_ref().is_err_and(|codes| codes.contains(&code));
+                assert!(
+                    (400..500).contains(&status) && (code == "price_not_allowed" || also),
+                    "{} above the price list: {status} {body}",
+                    helper.name
+                );
+                if code == "price_not_allowed" {
+                    seen.insert(("return without a voucher above the price list", false));
+                }
+            } else {
+                assert_eq!(
+                    (status, code),
+                    (403, "forbidden"),
+                    "{} with the switch {}: {body}",
+                    helper.name,
+                    model.without_voucher[call.shop]
+                );
+                seen.insert((helper.did, false));
+            }
+        }
+        self.check_stock(model);
+        self.check_debts(model);
+        if asked == Asked::Within && rng.chance(85) {
+            call.sender = Sender::Helper(rng.pick(&may));
+        }
+    }
+
+    /// The owner is told of every return without a voucher, and of no other in that way.
+    async fn check_activity(&self, model: &Model) {
+        for (filter, only_loose) in [("kind=return", false), ("unusual=without_voucher", true)] {
+            let mut lines: Vec<Value> = Vec::new();
+            loop {
+                let before = lines.last().map_or(String::new(), |line: &Value| {
+                    format!("&before_id={}", line["id"])
+                });
+                let page = self.get(0, &format!("/activity?{filter}{before}")).await;
+                let page = page.as_array().expect("lines");
+                lines.extend(page.iter().cloned());
+                if page.len() < 100 {
+                    break;
+                }
+            }
+            let wanted = model.returns.iter().filter(|r| r.loose || !only_loose);
+            assert_eq!(lines.len(), wanted.clone().count(), "lines of {filter}");
+            for back in wanted {
+                let mut of_it = lines.iter().filter(|line| line["ref_id"] == back.id);
+                let line = of_it
+                    .next()
+                    .unwrap_or_else(|| panic!("no line of {}", back.id));
+                assert!(of_it.next().is_none(), "two lines of return {}", back.id);
+                let marked = line["unusual"]
+                    .as_array()
+                    .is_some_and(|why| why.contains(&json!("without_voucher")));
+                assert_eq!(marked, back.loose, "{line}");
+                assert_eq!(line["kind"], "return", "{line}");
+                assert_eq!(line["shop_id"], self.shops[back.shop], "{line}");
+                assert_eq!(line["amount_cents"], back.value, "{line}");
+                let name = match back.by {
+                    Sender::Owner => "owner".to_owned(),
+                    Sender::Staff => format!("staff{}", back.shop),
+                    Sender::Helper(h) => HELPERS[h].name.to_owned(),
+                };
+                assert_eq!(line["username"], name, "{line}");
+                if back.loose {
+                    assert_eq!(line["detail"]["refund_cents"], back.refund, "{line}");
+                    assert_eq!(line["detail"]["without_voucher"], true, "{line}");
+                    let about = back.customer.map(|who| CUSTOMER_NAMES[who]);
+                    assert_eq!(line["about"], json!(about), "{line}");
+                }
+            }
+        }
+    }
+
     /// Every sale's money, straight from the table, as it is quick.
     fn check_debts(&self, model: &Model) {
         let found: Vec<[i64; 5]> = self.db.query(
@@ -7183,6 +7471,8 @@ impl Server {
         self.check_owed_and_broken(model).await;
         self.check_profit(model).await;
         self.check_drawers(model).await;
+        self.check_switches(model).await;
+        self.check_activity(model).await;
         self.check_books();
     }
 
@@ -7644,6 +7934,7 @@ fn starting_model(short_percent: usize) -> Model {
         strict: [false, false, true],
         takes_all: [false, true, false],
         uses_customer_prices: [true, true, false],
+        without_voucher: [false, true, false],
         short_percent,
         ..Model::default()
     };
@@ -7674,7 +7965,11 @@ async fn run(seed: u64, seen: &mut Seen) {
                 (other.shop, &other.path, &other.body) == (call.shop, &call.path, &call.body);
             // Staff who may not do a thing are refused for that first.
             let owners = matches!(op, Op::OldDebts(..) | Op::CorrectOld(..));
-            if !same && op.takes_key() && !(owners && other.staff) && rng.chance(30) {
+            if !same
+                && op.takes_key()
+                && !(owners && other.sender != Sender::Owner)
+                && rng.chance(30)
+            {
                 trace.doing = format!(
                     "key of {} reused on {} {}",
                     call.path, other.path, other.body
@@ -7724,6 +8019,11 @@ async fn run(seed: u64, seen: &mut Seen) {
         let mut doors = Rng(seed % 1_000_003 * 1_009 + step as u64);
         let key = format!("orders-{seed}-{step:05}");
         server.with_orders(&mut model, &mut doors, key, seen).await;
+        let mut switches = Rng(seed % 1_000_003 * 1_013 + 7 + step as u64);
+        let key = format!("switch-{seed}-{step:05}");
+        server
+            .turn_switch(&mut model, &mut switches, key, &posted, seen)
+            .await;
         server.check_stock(&model);
         server.check_debts(&model);
         server.check_payments(&model);
@@ -7895,8 +8195,15 @@ async fn perform(
             .await;
     }
     seen.extend(joined.map(|name| (name, true)));
+    if let Op::Loose(lines, ..) = &op {
+        // Its own numbers again.
+        let mut people = Rng(aside.0 + 2);
+        server
+            .try_loose(model, lines, &expected, &mut call, &mut people, seen)
+            .await;
+    }
     let (status, body) = server.post(&call).await;
-    if call.staff {
+    if call.sender != Sender::Owner {
         assert_blind(&body);
     }
     seen.insert((op.kind(), expected.is_ok()));
@@ -8013,7 +8320,15 @@ async fn perform(
                     server.check_sale(model, sale).await;
                 }
             }
+            if matches!(op, Op::Switch(..) | Op::CashAmounts(..)) {
+                // These leave out whether goods come back without a voucher.
+                server.check_switches(model).await;
+            }
             if matches!(op, Op::Return(..) | Op::Loose(..)) {
+                model.returns.last_mut().unwrap().by = call.sender;
+                if let Sender::Helper(h) = call.sender {
+                    seen.insert((HELPERS[h].did, true));
+                }
                 let back = model.returns.last().unwrap();
                 server.check_return(model, back).await;
                 for &(sale, _) in &back.credits {
@@ -8158,6 +8473,59 @@ async fn perform(
                 }
             }
             assert_eq!(server.post(&call).await, (status, body), "refused retry");
+        }
+    }
+}
+
+/// A sale from before the shop's history comes back only with the right to old returns, whether or
+/// not the shop takes goods without a voucher.
+#[tokio::test]
+async fn an_older_sale_needs_the_right_to_old_returns() {
+    let mut model = starting_model(2);
+    let server = Server::open(&model).await;
+    model.today.clone_from(&server.today);
+    let (mut rng, mut posted, mut seen) = (Rng(0), Vec::new(), Seen::new());
+    for shop in 0..2 {
+        for (step, op) in [bought(2, 11, 97), sold(3)].into_iter().enumerate() {
+            let key = format!("older-{shop}-{step}");
+            perform(
+                &server,
+                &mut model,
+                &mut rng,
+                shop,
+                op,
+                key,
+                false,
+                &mut posted,
+                &mut seen,
+            )
+            .await;
+        }
+    }
+    server
+        .db
+        .run("UPDATE sales SET business_date = business_date - 1");
+    assert_eq!(model.without_voucher[..2], [false, true]);
+    for shop in 0..2 {
+        let back = Op::Return(shop, vec![(0, 1, false)], None, None, None);
+        for (h, helper) in HELPERS.iter().enumerate() {
+            let mut call = server.call(&model, shop, &back, format!("older-{shop}-by-{h}"));
+            call.sender = Sender::Helper(h);
+            // Whether that right is enough without the one to take returns is not said.
+            if helper.old_returns && !helper.returns {
+                continue;
+            }
+            let (status, body) = server.post(&call).await;
+            if helper.old_returns {
+                assert_eq!(status, 200, "{} in shop {shop}: {body}", helper.name);
+            } else {
+                let code = body["error"].as_str().unwrap_or_default();
+                assert!(
+                    matches!((status, code), (404, "not_found") | (403, "forbidden")),
+                    "{} in shop {shop}: {status} {body}",
+                    helper.name
+                );
+            }
         }
     }
 }
@@ -8555,6 +8923,15 @@ fn the_server_agrees_with_the_reference_model() {
             ("shop switch", true),
             ("customer price", true),
             ("cash amounts", true),
+            ("returns without a voucher switched", true),
+            ("returns without a voucher switched", false),
+            ("return sent again after the switch went off", true),
+            ("return without a voucher above the price list", false),
+            (HELPERS[0].did, false),
+            (HELPERS[1].did, false),
+            (HELPERS[1].did, true),
+            (HELPERS[2].did, true),
+            (HELPERS[3].did, true),
         ]);
     let missing: Vec<_> = wanted.filter(|item| !seen.contains(item)).collect();
     assert!(missing.is_empty(), "never exercised: {missing:?}");

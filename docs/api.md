@@ -284,7 +284,8 @@ A parked voucher holds no stock and has no number. Send its id as `parked_id` wh
 - `"only_this_sale": true` mends a sale that was typed wrong, such as for the wrong customer: take its goods back with it, then enter the right sale. The value comes off what this sale itself still owes, and all of the rest is `refund_cents`. The customer's other sales stay as they are. It works in the first form only, otherwise the answer is `invalid_request`, and only on the day of the sale, also for the owner. Later it is `too_late`. A sale that was paid in two ways needs a return for each way, because a return hands back in one. If the sale belongs to an order, its goods still count as sent, so save the order again with only the right sale in `sale_ids`.
 - `GET /customers/{id}/products/{product}` helps to decide whether to accept goods without a voucher, and gives what the first form needs: `sale_id`, `number`, `date`, `sale_line_id`, `product_id`, `code`, `unit`, `qty`, `returned_qty`, `unit_price_cents`, `foc` and `refundable_cents`, newest first, up to 100 lines. Packs and single pieces are found by either code, if they share their stock now or did when they were sold. Without `can_take_old_returns` it shows the days in the shop's history.
 - `broken` works in both forms. See [Broken goods](#broken-goods).
-- `can_take_old_returns` is needed for a sale outside the shop's history, and for the second form.
+- `can_take_old_returns` is needed for a sale outside the shop's history, and for the second form. While the shop's `returns_without_voucher` is `true`, `can_take_returns` is enough for the second form. The owner can turn it on and off at any time.
+- Every return in the second form is [marked for the owner](#who-did-what-and-when) as `without_voucher`, with who took it, `amount_cents`, `refund_cents`, and the customer in `about`, empty if none was named. Nobody checks whether that customer owes something, so a return without a customer deserves a look. Nor does anybody notice if the same goods come back once more with their sale.
 - The second form works without `customer_id` too. Then all of it is handed back.
 
 ### Broken goods
@@ -647,6 +648,7 @@ A line has
 | `stock_reduced` | Stock was made smaller by hand, or goods lost in a transfer were written off |
 | `price_changed` | The price list changed |
 | `below_zero` | A sale took the stock of something below zero. Later sales of it do not count until there is stock again |
+| `without_voucher` | Goods came back without the sale they are from |
 
 A live list asks for the newest page again every few seconds and shows the lines whose `id` it does not have. Asking only for what is newer would miss a line: one that takes longer to save can appear below a newer one.
 
@@ -925,12 +927,12 @@ These are for the owner, except `GET /shops` and the vouchers' heading.
 
 | Route | Body |
 |---|---|
-| `GET /shops`, `POST /shops`, `PUT /shops/{id}` | `code`, `name`, `history_days`, `default_price_level`, `scan_asks_qty`, `sell_without_stock`, `takes_all_payments`, `uses_customer_prices`, `cash_difference_cents`, `opening_cash_cents`, `sells_offline`, `slip`. Only the owner gets the two amounts |
+| `GET /shops`, `POST /shops`, `PUT /shops/{id}` | `code`, `name`, `history_days`, `default_price_level`, `scan_asks_qty`, `sell_without_stock`, `takes_all_payments`, `uses_customer_prices`, `cash_difference_cents`, `opening_cash_cents`, `sells_offline`, `returns_without_voucher`, `slip`. Only the owner gets the two amounts |
 | `PUT /shops/{id}/slip` | `name`, `address`, `phones`, `footer`, `version`. Also for staff with `can_change_slip`, in the shop they signed in to |
 | `GET /staff`, `POST /staff` | `username`, `password`, `shop_ids`, and the rights below |
 | `PUT /staff` | `user_id`, `shop_ids`, `active`, `version`, and all the rights. `can_see_ledger` and `can_change_slip` stay as they are when they are left out |
 
-`scan_asks_qty` tells the till what a scan does: `true` asks for the quantity, `false` adds one at once. New shops start with `true`, and so does `sell_without_stock`. `takes_all_payments` and `uses_customer_prices` start with `false`. `PUT` needs `version` and every field up to `uses_customer_prices`. The two amounts are explained in [Counting the drawer](#counting-the-drawer) and start with `0`. `sells_offline` starts with `false`, see [Selling while the server cannot be reached](#selling-while-the-server-cannot-be-reached). Left out of a `PUT`, these three stay as they are, and so does `slip`.
+`scan_asks_qty` tells the till what a scan does: `true` asks for the quantity, `false` adds one at once. New shops start with `true`, and so does `sell_without_stock`. `takes_all_payments` and `uses_customer_prices` start with `false`. `PUT` needs `version` and every field up to `uses_customer_prices`. The two amounts are explained in [Counting the drawer](#counting-the-drawer) and start with `0`. `sells_offline` starts with `false`, see [Selling while the server cannot be reached](#selling-while-the-server-cannot-be-reached), and so does `returns_without_voucher`, see [Returns](#returns). Left out of a `PUT`, these four stay as they are, and so does `slip`.
 
 `slip` is what the vouchers of a shop say about it: `name`, `address`, `phones` and `footer`, all empty at first. Apps print the shop's `name` when `slip.name` is empty. Only `name` is a single line. At most 100, 300, 200 and 300 characters, or the code is `text_too_long`. Other control characters are `invalid_text`, because printers can take them for commands. The `version` is the one of the shop, from `GET /shops`. A voucher printed again shows the heading of today, not the one it was first printed with.
 
@@ -950,7 +952,7 @@ These are for the owner, except `GET /shops` and the vouchers' heading.
 | `can_change_prices` | Off | Changing products, links and the price list |
 | `can_change_many_prices` | Off | Changing many prices at once, and keeping and bringing back copies of the price list. Needs `can_change_prices` too |
 | `can_type_prices` | Off | Selling at a price that is not listed |
-| `can_take_old_returns` | Off | Returns without a voucher, or from an older sale |
+| `can_take_old_returns` | Off | Returns without a voucher, or from an older sale. A shop with `returns_without_voucher` allows the first to everybody with `can_take_returns` |
 | `can_see_all_vouchers` | Off | Vouchers made by others in the shop. Purchases and returns to suppliers also need `can_see_costs` |
 | `can_see_costs` | Off | What goods cost |
 | `can_see_other_shops_stock` | On | Stock in every shop |

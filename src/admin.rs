@@ -45,6 +45,7 @@ pub struct NewShop {
     opening_cash_cents: Option<i64>,
     /// Left out: stays as it is, or false for a new shop.
     sells_offline: Option<bool>,
+    returns_without_voucher: Option<bool>,
     /// Left out: stays as it is, or empty for a new shop.
     slip: Option<Slip>,
 }
@@ -103,6 +104,7 @@ struct ShopSettings {
     cash_difference: Option<i64>,
     opening_cash: Option<i64>,
     sells_offline: Option<bool>,
+    returns_without_voucher: Option<bool>,
     slip: Option<Slip>,
 }
 
@@ -130,6 +132,7 @@ impl NewShop {
                 .map(money::check_cents)
                 .transpose()?,
             sells_offline: self.sells_offline,
+            returns_without_voucher: self.returns_without_voucher,
             slip: self.slip.map(Slip::checked).transpose()?,
             opening_cash: self
                 .opening_cash_cents
@@ -176,7 +179,8 @@ pub async fn update_shop(
                     uses_customer_prices = $9,
                     cash_difference_cents = COALESCE($10, cash_difference_cents),
                     opening_cash_cents = COALESCE($11, opening_cash_cents),
-                    sells_offline = COALESCE($12, sells_offline)
+                    sells_offline = COALESCE($12, sells_offline),
+                    returns_without_voucher = COALESCE($13, returns_without_voucher)
                  WHERE id = $1",
             params![
                 id,
@@ -190,7 +194,8 @@ pub async fn update_shop(
                 new.customer_prices,
                 new.cash_difference,
                 new.opening_cash,
-                new.sells_offline
+                new.sells_offline,
+                new.returns_without_voucher
             ],
         )?;
         if let Some(slip) = &new.slip {
@@ -241,9 +246,10 @@ pub async fn create_shop(
         let id = db.insert(
             "INSERT INTO shops (code, name, history_days, default_price_level, scan_asks_qty,
                                     sell_without_stock, takes_all_payments, uses_customer_prices,
-                                    cash_difference_cents, opening_cash_cents, sells_offline)
+                                    cash_difference_cents, opening_cash_cents, sells_offline,
+                                    returns_without_voucher)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, COALESCE($9::BIGINT, 0), COALESCE($10::BIGINT, 0),
-                         COALESCE($11, false)) RETURNING id",
+                         COALESCE($11, false), COALESCE($12, false)) RETURNING id",
             params![
                 new.code,
                 new.name,
@@ -255,7 +261,8 @@ pub async fn create_shop(
                 new.customer_prices,
                 new.cash_difference,
                 new.opening_cash,
-                new.sells_offline
+                new.sells_offline,
+                new.returns_without_voucher
             ],
         )?;
         if let Some(slip) = &new.slip {
@@ -279,7 +286,8 @@ pub async fn list_shops(State(app): State<App>, session: Session) -> ApiResult<J
                     "SELECT id, code, name, history_days, default_price_level, scan_asks_qty, sell_without_stock,
                             takes_all_payments, uses_customer_prices, cash_difference_cents,
                             opening_cash_cents, sells_offline, version,
-                            slip_name, slip_address, slip_phones, slip_footer
+                            slip_name, slip_address, slip_phones, slip_footer,
+                            returns_without_voucher
                      FROM shops ORDER BY id", (), |row| {
                     Ok(json!({
                         "id": row.get::<i64>(0)?,
@@ -294,6 +302,7 @@ pub async fn list_shops(State(app): State<App>, session: Session) -> ApiResult<J
                         "cash_difference_cents": row.get::<i64>(9)?,
                         "opening_cash_cents": row.get::<i64>(10)?,
                         "sells_offline": row.get::<bool>(11)?,
+                        "returns_without_voucher": row.get::<bool>(17)?,
                         "version": row.get::<i64>(12)?,
                         "slip": {
                             "name": row.get::<String>(13)?,
