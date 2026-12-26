@@ -420,7 +420,7 @@ CREATE TABLE corrections (
     -- How money for the goods in correction_lines goes back.
     refund_method_id BIGINT REFERENCES payment_methods(id),
     -- `sale` is one as POST /sales takes it, with the price of each line. `listed` says which of
-    -- those the list had, and `units` how many pieces each code held.
+    -- those the list had, and `packs` which goods and how many of them each code held.
     added JSON,
     status TEXT NOT NULL DEFAULT 'open'
         CHECK (status IN ('open', 'approved', 'refused', 'withdrawn')),

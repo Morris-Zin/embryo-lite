@@ -103,7 +103,7 @@ pub fn totals(db: &Connection, orders: &[i64]) -> ApiResult<HashMap<i64, Value>>
 pub fn still_to_take(db: &Connection, orders: &[i64], holder: i64) -> ApiResult<i64> {
     Ok(db.query_one(
         &format!(
-            "{LINES} SELECT COALESCE(SUM(((f.pieces - f.sent) * p.base_units + f.units - 1)
+            "{} SELECT COALESCE(SUM(((f.pieces - f.sent) * p.base_units + f.units - 1)
                                          / f.units), 0)::BIGINT
              FROM filled f JOIN products p ON p.id = f.product_id
              JOIN orders o ON o.id = f.order_id
@@ -111,12 +111,13 @@ pub fn still_to_take(db: &Connection, orders: &[i64], holder: i64) -> ApiResult<
                AND NOT o.settled AND o.cancelled_reason IS NULL
                AND NOT EXISTS (
                    SELECT 1 FROM sales v JOIN sale_lines l ON l.sale_id = v.id
-                   WHERE v.customer_id = o.customer_id AND v.shop_id = o.shop_id
+                   WHERE v.customer_id = o.customer_id AND v.shop_id = o.shop_id AND l.qty > {NEVER_LEFT}
                      AND v.id > (SELECT MIN(sale_id) FROM order_sales WHERE order_id = o.id)
                      AND (l.product_id = f.product_id
                           OR COALESCE(l.stock_product_id, l.product_id) = f.holder)
                      AND NOT EXISTS (SELECT 1 FROM order_sales j
-                                     WHERE j.sale_id = v.id AND j.order_id = o.id))"
+                                     WHERE j.sale_id = v.id AND j.order_id = o.id))",
+            *LINES
         ),
         params![orders, holder],
         |row| row.get(0),
