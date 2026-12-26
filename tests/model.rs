@@ -14,13 +14,13 @@ use embryo_lite::{App, admin, ops, router};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-/// 1234 alone corrects a transfer downwards after a short count, and counts exactly what a
-/// correction added. 5010 alone sells at the shop's price where the customer's level has none.
-/// 187 and 105 count higher again after miscounted units were taken back. 105 and 1001 refuse to
-/// write off goods that the sender has already sold. 8007, 203 and 213 replay a return without its
-/// sale before any goods came in. 2020, 105 and 203 reach an added payment made like the newest,
-/// and 6, 151, 114 and 213 an old version of what is as sent. When corrections of sales came in,
-/// no seed had to be exchanged, but other seeds than before reach some of these.
+/// What only one of these seeds reaches, and the fixed steps do not: 151 corrects many products of
+/// which several have changed, 1234 joins a corrected sale for another customer to its order, 2020
+/// makes an added payment like the newest, and 3017 caps a return at what is left of its line.
+/// Only 8007 and 203 replay a return without its sale before any goods came in, only 42 and 8007
+/// replace a purchase settled by credit, only 1234 and 987_654_321 keep the method of transport,
+/// and only 114 and 987_654_321 find goods that the receiver has none of. A new kind of operation
+/// changes what each seed reaches.
 const SEEDS: [u64; 19] = [
     6,
     13,
@@ -40,7 +40,7 @@ const SEEDS: [u64; 19] = [
     203,
     213,
     3007,
-    3010,
+    3017,
 ];
 const STEPS: usize = 500;
 const FULL_CHECK_EVERY: usize = 80;
@@ -289,9 +289,9 @@ struct Priced {
     /// The customer's usual level decided it.
     customers: bool,
     list: Option<i64>,
-    /// The price at every level, and how many pieces are in the code.
+    /// The price at every level, and what the code holds: the goods, and how many pieces of them.
     listed: Levels,
-    units: i64,
+    holds: (usize, i64),
 }
 
 /// Whether the prices of a correction need the right to type prices from who approves it.
@@ -3530,7 +3530,7 @@ impl Model {
                 customers,
                 list,
                 listed: [1, 2, 3].map(|level| self.list_price(item.product, level)),
-                units: self.stock_of(item.product).1,
+                holds: self.stock_of(item.product),
             }
         };
         items.iter().map(priced).collect()
@@ -3882,46 +3882,62 @@ impl Model {
         less.any(|l| sale.lines[l.0].returned != wish.returned[l.0])
     }
 
-    /// The first code to be sold that holds another number of pieces than when somebody asked.
+    /// The first code to be sold that holds other goods, or another number of pieces, than when
+    /// somebody asked.
     fn repacked(&self, wish: &Wish) -> Option<usize> {
         let items = wish.asked.more.iter().flat_map(|more| &more.items);
         let codes = items.map(|item| item.product);
         codes
             .zip(&wish.prices)
-            .find(|&(code, then)| self.stock_of(code).1 != then.units)
+            .find(|&(code, then)| self.stock_of(code) != then.holds)
             .map(|(code, _)| code)
     }
 
     /// Whether who approves a correction needs the right to type prices. A price of the sale is
-    /// good for the same product and customer, and for no more goods than come off at that price.
+    /// good for the same product and customer, for no more goods than come off at that price, and
+    /// only while the code holds what it held when it was sold.
     fn typed(&self, wish: &Wish) -> Typed {
+        self.typed_at(wish, true)
+    }
+
+    /// The same as things are now, or as they were when somebody asked.
+    fn typed_at(&self, wish: &Wish, now: bool) -> Typed {
         let Some(more) = &wish.asked.more else {
             return Typed::Fine;
         };
         let own = &self.sales[wish.asked.sale];
         let mut unsaid = false;
-        let mut others: BTreeMap<(usize, i64), i64> = BTreeMap::new();
+        // By product and price: how many, and what the code holds.
+        let mut others: BTreeMap<(usize, i64), (i64, (usize, i64))> = BTreeMap::new();
         for (item, then) in more.items.iter().zip(&wish.prices) {
             let Some(price) = item.price else { continue };
-            let now = [1, 2, 3].map(|level| self.list_price(item.product, level));
-            if then.listed.contains(&Some(price)) || now.contains(&Some(price)) {
+            let since = [1, 2, 3].map(|level| self.list_price(item.product, level));
+            if then.listed.contains(&Some(price)) || now && since.contains(&Some(price)) {
                 continue;
             }
             if item.foc {
                 unsaid = true;
                 continue;
             }
-            *others.entry((item.product, price)).or_default() += item.qty;
+            let holds = if now {
+                self.stock_of(item.product)
+            } else {
+                then.holds
+            };
+            others.entry((item.product, price)).or_insert((0, holds)).0 += item.qty;
         }
-        for ((product, price), qty) in others {
+        for ((product, price), (qty, holds)) in others {
             let (mut off, mut perhaps) = (0, 0);
             for &(line, less, _) in &wish.asked.less {
                 let line = &own.lines[line];
-                if own.customer != more.customer || (line.product, line.price) != (product, price) {
+                if own.customer != more.customer
+                    || (line.product, line.price) != (product, price)
+                    || (line.stock, line.units) != holds
+                {
                     continue;
                 }
-                // Free goods have a price that nobody paid, and a pack may have held other pieces.
-                if line.foc || line.units != self.stock_of(product).1 {
+                // Free goods have a price that nobody paid.
+                if line.foc {
                     perhaps += less;
                 } else {
                     off += less;
@@ -3940,6 +3956,22 @@ impl Model {
         let mut alone = wish.clone();
         alone.asked.less.clear();
         self.typed(wish) == Typed::Fine && self.typed(&alone) == Typed::NeedsRight
+    }
+
+    /// Whether a price of a correction is good only because it came on the list since.
+    fn at_new_price(&self, wish: &Wish) -> bool {
+        self.typed(wish) == Typed::Fine && self.typed_at(wish, false) == Typed::NeedsRight
+    }
+
+    /// Whether a price of a correction would be good if the codes still held what they held when
+    /// the sale was made.
+    fn at_price_of_other_goods(&self, wish: &Wish) -> bool {
+        let mut before = self.clone();
+        for line in &self.sales[wish.asked.sale].lines {
+            let base = (line.stock, line.units);
+            before.links[line.product] = (base != (line.product, 1)).then_some(base);
+        }
+        self.typed(wish) == Typed::NeedsRight && before.at_own_price(wish)
     }
 
     /// Often the clerk answers instead of the fixer, where they may. What is drawn comes from the
@@ -8424,14 +8456,13 @@ impl Server {
                     }
                     _ => {}
                 }
-                // With the same price on several lines, which of them are too many is not said.
-                if wish.asked.more.is_some()
-                    && typed != Typed::Unsaid
-                    && model.repacked(wish).is_none()
-                {
+                // This is of the moment when they asked, whatever the list says by now. With the
+                // same price on several lines, which of them are too many is not said.
+                let asked = model.typed_at(wish, false);
+                if wish.asked.more.is_some() && asked != Typed::Unsaid {
                     let lines = shown["more"]["lines"].as_array().expect("lines of more");
                     let listed = lines.iter().all(|line| line["listed"] == true);
-                    assert_eq!(listed, typed == Typed::Fine, "{shown}");
+                    assert_eq!(listed, asked == Typed::Fine, "{shown}");
                 }
             } else {
                 assert_eq!(shown["now"], Value::Null, "{shown}");
@@ -8608,6 +8639,9 @@ impl Server {
         }
         assert_eq!(code, "price_not_allowed", "typed price: {status} {body}");
         seen.insert(("correction at a typed price without the right", false));
+        if model.at_price_of_other_goods(wish) {
+            seen.insert(("correction at the price of what a code held before", false));
+        }
     }
 
     /// Before a correction is answered, somebody who may not do it tries.
@@ -9561,7 +9595,8 @@ fn only_steps(first: usize) -> Vec<(usize, Op)> {
 /// Fixed steps for corrections: a price of the list that changes before the answer, a shop that
 /// has the goods for the new sale only because the correction brings them back, a price of the sale
 /// itself for fewer and for more goods, goods counted right before and right after they were not
-/// found, and a code that becomes a pack. `sale` and
+/// found, a code that becomes a pack, a price that comes on the list before the answer, and a pack
+/// that by the answer, or already when somebody asks, holds as many of other goods. `sale` and
 /// `wish` are the numbers of the next sale and of the next correction.
 fn change_steps(sale: usize, wish: usize) -> Vec<(usize, Op)> {
     let listed = |price| Op::Prices(4, vec![(1, Some(price))]);
@@ -9602,6 +9637,8 @@ fn change_steps(sale: usize, wish: usize) -> Vec<(usize, Op)> {
         let more = sell(product, qty, Some(200), 0, Some(0));
         change(sale, "typed_wrong", off, Some(more))
     };
+    let more = sell(4, 1, Some(907), 907, None);
+    let at_a_new_price = change(sale + 9, "typed_wrong", 1, Some(more));
     vec![
         (0, bought(4, 12, 100)),
         (0, listed(503)),
@@ -9630,6 +9667,21 @@ fn change_steps(sale: usize, wish: usize) -> Vec<(usize, Op)> {
         (0, Op::Link(3, Some((2, 2)))),
         (0, Op::Approve(wish + 6, 0, FIXER)),
         (0, Op::Refuse(wish + 6, Some("Not so"), FIXER)),
+        (0, bought(4, 3, 100)),
+        (0, sold_of(4, 1)),
+        (0, at_a_new_price),
+        (0, listed(907)),
+        (0, Op::Approve(wish + 7, 0, CLERK)),
+        // The code holds two of product 2, and then two of product 0.
+        (0, bought(2, 7, 100)),
+        (0, bought(0, 7, 100)),
+        (0, sold_of(3, 1)),
+        (0, again(sale + 11, 3, 1, 1)),
+        (0, Op::Link(3, Some((0, 2)))),
+        (0, Op::Approve(wish + 8, 0, FIXER)),
+        (0, Op::Refuse(wish + 8, Some("Not so"), FIXER)),
+        (0, again(sale + 11, 3, 1, 1)),
+        (0, Op::Approve(wish + 9, 0, FIXER)),
     ]
 }
 
@@ -9988,6 +10040,8 @@ async fn perform(
     }
     server.try_answer(model, &op, &call, &mut aside, seen).await;
     if let Op::Approve(index, _, by) = op {
+        // What is shown of it just before says the same as approving it does.
+        server.check_wish(model, index).await;
         let typed = model.typed(&model.wishes[index]);
         if by != CLERK {
             server.try_clerk(model, index, &call, &expected, seen).await;
@@ -9995,6 +10049,9 @@ async fn perform(
             seen.insert(("correction approved without the right to type prices", true));
             if model.at_own_price(&model.wishes[index]) {
                 seen.insert(("correction at a price of its sale", true));
+            }
+            if model.at_new_price(&model.wishes[index]) {
+                seen.insert(("correction at a price that came on the list since", true));
             }
         }
     }
@@ -10228,7 +10285,13 @@ async fn perform(
                     Some(json!({ "seen_refund_cents": refund }))
                 }
                 Op::Approve(index, ..) if code == "pack_changed" => {
-                    let code = server.repacked_id(model, &model.wishes[*index]);
+                    let wish = &model.wishes[*index];
+                    let items = wish.asked.more.iter().flat_map(|more| &more.items);
+                    let mut codes = items.map(|item| item.product).zip(&wish.prices);
+                    if codes.all(|(code, then)| model.stock_of(code).1 == then.holds.1) {
+                        seen.insert(("as many of other goods in a code", false));
+                    }
+                    let code = server.repacked_id(model, wish);
                     Some(json!({ "product_id": code }))
                 }
                 Op::Loose(lines, who, ..) if code == "refund_changed" => {
@@ -10508,6 +10571,8 @@ fn the_server_agrees_with_the_reference_model() {
         "short sale of a correction",
         "correction approved without the right",
         "correction at a typed price without the right",
+        "correction at the price of what a code held before",
+        "as many of other goods in a code",
         "correction of another shop approved",
         "pack_changed",
         "correction refused without the right",
@@ -10611,6 +10676,7 @@ fn the_server_agrees_with_the_reference_model() {
         "correction handing money back",
         "correction at the price of before",
         "correction at a price of its sale",
+        "correction at a price that came on the list since",
         "correction approved without the right to type prices",
         "correction selling goods that it brings back",
         "correction after the drawer was counted",
