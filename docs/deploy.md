@@ -4,6 +4,8 @@ These steps are for Ubuntu or Debian. A small rented server (2 cores, 4 GB) is e
 
 To try the apps on made-up shops, `deploy/test-server/setup.sh` does all of this on a fresh Ubuntu 24.04 with 1 GB of memory. Then set the passwords with `set-passwords.sh` beside it. `renew.sh` moves it to a newer version with fresh made-up shops and the same passwords.
 
+The same script does the steps below for the shops' own server: `deploy/test-server/setup.sh HOST real`, on a fresh Ubuntu 24.04 with 4 GB. It also serves the web app, opens only ports 22, 80 and 443, and has the machine install security updates by itself. Go on with `create-owner`, start the server as below, and set up [a second place](#a-second-place) for the backups. `deploy/rehearsal/run.sh` tries such a server with three years of made-up sales first, and says how.
+
 ## Install
 
 Install PostgreSQL 18 from [its own packages](https://www.postgresql.org/download/linux/ubuntu/), because the ones of Ubuntu and Debian can be older. It should only listen on the machine itself, which is how it comes.
@@ -70,7 +72,7 @@ echo 'EMBRYO_COPY_TO=offsite:backups' > /etc/embryo/backup.env
 systemctl start embryo-backup.service && journalctl -u embryo-backup -n 5
 ```
 
-The last line should say `copied to offsite:backups`. Set how long the storage keeps old copies in its own settings.
+The last line should say `copied to offsite:backups`. For Cloudflare R2, `deploy/second-place.sh` does steps 1, 2 and 4 without anybody seeing the key. **Step 3 stays yours:** keep what `second-place.sh show` prints somewhere else. Set how long the storage keeps old copies in its own settings.
 
 `systemctl list-units --failed` shows when the last backup or copy failed. A copy that failed one night is caught up on the next.
 
