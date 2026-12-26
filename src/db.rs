@@ -690,6 +690,13 @@ impl Connection {
         self.batch_later("SET LOCAL plan_cache_mode = force_generic_plan");
     }
 
+    /// Plans each statement for its own values until this transaction ends. After five uses
+    /// PostgreSQL may otherwise keep one plan for any product, and that can be one that reads
+    /// the whole history of a popular one.
+    pub fn plan_each_time(&self) {
+        self.batch_later("SET LOCAL plan_cache_mode = force_custom_plan");
+    }
+
     /// Runs several statements without values.
     pub fn batch(&self, sql: &str) -> Result<()> {
         self.wait(self.client.batch_execute(sql))
@@ -1371,6 +1378,30 @@ mod tests {
             .query_one("SHOW synchronous_commit", (), |row| row.get(0))
             .unwrap();
         assert_eq!(after, "off");
+    }
+
+    #[test]
+    fn a_plan_is_made_each_time_only_where_it_was_asked_for() {
+        let address = std::env::var("EMBRYO_TEST_DB")
+            .unwrap_or_else(|_| "postgresql://embryo@localhost/postgres".to_owned());
+        let db = Connection::open_with(&address, "", true).unwrap();
+        let kept = |each_time: bool| {
+            let sql = "SELECT oid::BIGINT FROM pg_class WHERE oid = $1::BIGINT";
+            for _ in 0..10 {
+                db.batch("BEGIN").unwrap();
+                if each_time {
+                    db.plan_each_time();
+                }
+                db.query_opt(sql, [1259_i64], |row| row.get::<i64>(0))
+                    .unwrap();
+                db.batch("COMMIT").unwrap();
+            }
+            let plans = "SELECT generic_plans FROM pg_prepared_statements WHERE statement = $1";
+            db.query_one(plans, [sql], |row| row.get::<i64>(0)).unwrap()
+        };
+        assert_eq!(kept(true), 0);
+        // Without it one plan is kept, and what is asked next is not touched by the setting.
+        assert!(kept(false) > 0);
     }
 
     fn numeric(weight: i16, sign: i16, digits: &[i16]) -> Vec<u8> {
