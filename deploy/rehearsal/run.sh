@@ -101,7 +101,7 @@ empty)
   echo "empty again. Now create-owner, then: systemctl start embryo-lite"
   ;;
 *)
-  sed -n '2,11p' "$0"
+  sed -n '2,11p' "$here/run.sh"
   exit 1
   ;;
 esac
