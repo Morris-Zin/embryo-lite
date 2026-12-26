@@ -30,6 +30,7 @@ use crate::clock;
 use crate::db::{Connection, lock, params};
 use crate::error::{ApiError, ApiResult};
 use crate::history::object;
+use crate::new_books;
 use crate::rights::Right;
 use crate::sales::checked_date;
 
@@ -71,6 +72,7 @@ pub enum Kind {
     Arrival,
     Owed,
     Order,
+    NewBook,
     Delivery,
     StockCheck,
     Attendance,
@@ -191,6 +193,17 @@ const RULES: &[Rule] = &[
         // While it is open, nobody has finished with it.
         day: "v.closed_on",
         ..work(Kind::Order, "order", "orders", &[Right::HandleOrders])
+    },
+    Rule {
+        // As long as the book is shown.
+        day: "v.closed_on",
+        title: "v.name",
+        ..work(
+            Kind::NewBook,
+            "new_book",
+            "new_books",
+            &new_books::SEEN_WITH,
+        )
     },
     Rule {
         day: "CASE WHEN v.delivered_at IS NOT NULL OR v.cancelled_reason IS NOT NULL
@@ -337,6 +350,7 @@ impl Kind {
         match self {
             Self::Product => session.require(Right::ChangePrices)?,
             Self::Person => session.require(Right::ManagePeople)?,
+            Self::NewBook => session.require(Right::ChangePrices)?,
             // Whoever scans may not see the list of who came when, but the camera belongs to
             // the scan.
             Self::Attendance | Self::LateScan if !session.may(Right::ManagePeople) => {

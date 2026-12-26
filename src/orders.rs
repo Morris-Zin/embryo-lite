@@ -193,7 +193,7 @@ pub async fn list(
 }
 
 /// A closed order is shown as long as the vouchers of the day it was closed.
-fn still_shown(
+pub fn still_shown(
     db: &Connection,
     session: &Session,
     shop: i64,

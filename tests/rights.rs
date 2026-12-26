@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::Request;
-use common::lab::{Answer, Ask, CLERK_OFFLINE, Setup, World, id, rights, send};
+use common::lab::{Answer, Ask, CLERK_OFFLINE, PEN, Setup, World, id, rights, send};
 use common::{Database, seen};
 use embryo_lite::{App, admin, router};
 use serde_json::{Value, json};
@@ -564,6 +564,111 @@ fn order_routes() -> Vec<Line> {
             Staff(&["can_handle_orders"]),
             "/orders/1/cancel",
             reason.clone(),
+        ),
+        (
+            "GET",
+            "/customer-groups",
+            Staff(&["can_handle_orders"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/customer-groups",
+            Staff(&["can_handle_orders", "can_add_customers"]),
+            "",
+            json!({ "name": "Poems" }),
+        ),
+        (
+            "GET",
+            "/customer-groups/{id}",
+            Staff(&["can_handle_orders"]),
+            "/customer-groups/1",
+            null.clone(),
+        ),
+        (
+            "PUT",
+            "/customer-groups/{id}",
+            Staff(&["can_handle_orders", "can_add_customers"]),
+            "/customer-groups/1",
+            json!({ "name": "Schools", "active": true }),
+        ),
+        (
+            "POST",
+            "/customer-groups/{id}/members",
+            Staff(&["can_handle_orders", "can_add_customers"]),
+            "/customer-groups/1/members",
+            json!({ "add": [2] }),
+        ),
+        (
+            "GET",
+            "/new-books",
+            AnyOf(&["can_handle_orders", "can_change_prices"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/new-books",
+            Staff(&["can_change_prices"]),
+            "",
+            json!({ "name": "Grade 7" }),
+        ),
+        (
+            "GET",
+            "/new-books/{id}",
+            AnyOf(&["can_handle_orders", "can_change_prices"]),
+            "/new-books/1",
+            null.clone(),
+        ),
+        (
+            "PUT",
+            "/new-books/{id}",
+            Staff(&["can_change_prices"]),
+            "/new-books/1",
+            json!({ "name": "Grade 5", "about": "", "message": "", "price_cents": null, "expected_on": null, "product_id": PEN }),
+        ),
+        (
+            "POST",
+            "/new-books/{id}/customers",
+            Staff(&["can_handle_orders"]),
+            "/new-books/1/customers",
+            json!({ "group_ids": [1] }),
+        ),
+        (
+            "POST",
+            "/new-books/{id}/customers/remove",
+            Staff(&["can_handle_orders"]),
+            "/new-books/1/customers/remove",
+            json!({ "customer_ids": [] }),
+        ),
+        (
+            "POST",
+            "/new-books/{id}/told",
+            Staff(&["can_handle_orders"]),
+            "/new-books/1/told",
+            json!({ "customer_ids": [1], "told": true }),
+        ),
+        (
+            "POST",
+            "/new-books/{id}/customers/{customer_id}/answer",
+            Staff(&["can_handle_orders"]),
+            "/new-books/1/customers/2/answer",
+            json!({ "answer": "later", "qty": null, "note": "", "seen_answers": 0 }),
+        ),
+        (
+            "POST",
+            "/new-books/{id}/orders",
+            Staff(&["can_handle_orders"]),
+            "/new-books/1/orders",
+            json!({ "customers": [{ "customer_id": 1, "qty": 2 }] }),
+        ),
+        (
+            "POST",
+            "/new-books/{id}/close",
+            Staff(&["can_handle_orders"]),
+            "/new-books/1/close",
+            json!({ "closed": false }),
         ),
         (
             "GET",
@@ -1665,7 +1770,7 @@ async fn questions_asked_together_are_answered_as_if_asked_alone() {
         .filter(|(method, ..)| *method == "GET")
         .map(|(_, route, _, path, _)| if path.is_empty() { *route } else { *path })
         .collect();
-    assert!((60..=100).contains(&paths.len()), "{}", paths.len());
+    assert!(paths.len() >= 60, "{}", paths.len());
     let app = router(App::open(&world.db.address).unwrap());
     let setup = Setup::new(&app, &world.db);
     let all = rights(&world.db);
@@ -1683,12 +1788,16 @@ async fn questions_asked_together_are_answered_as_if_asked_alone() {
             path: path.to_owned(),
             body,
         };
-        let body = json!({ "paths": paths });
-        let together = send(&app, token, "", &ask("POST", "/together", body)).await;
-        assert_eq!(together.status, 200, "{together:?}");
-        let answers = together.body["answers"].as_array().unwrap();
+        let mut answers = vec![];
+        // No more fit into one trip.
+        for part in paths.chunks(100) {
+            let body = json!({ "paths": part });
+            let together = send(&app, token, "", &ask("POST", "/together", body)).await;
+            assert_eq!(together.status, 200, "{together:?}");
+            answers.extend(together.body["answers"].as_array().unwrap().clone());
+        }
         assert_eq!(answers.len(), paths.len());
-        for (path, answer) in paths.iter().zip(answers) {
+        for (path, answer) in paths.iter().zip(&answers) {
             // Photos, what assistants may do, and what is not JSON.
             let elsewhere = [
                 "/photos",
@@ -2181,11 +2290,21 @@ const WITHOUT_KEY: &[(&str, &str, &str)] = &[
     ("POST", "/bank-matches/find", SAME),
     ("POST", "/bank-matches/{id}/undo", ONCE),
     ("POST", "/bank-statements/{id}/undo", ONCE),
+    ("POST", "/customer-groups/{id}/members", SAME),
     ("POST", "/deliveries/{id}/cancel", ONCE),
     ("POST", "/deliveries/{id}/deliver", ONCE),
     ("POST", "/login", NO_RECORD),
     ("POST", "/logout", NO_RECORD),
     ("POST", "/mcp", DRAFTS),
+    ("POST", "/new-books/{id}/close", SAME),
+    ("POST", "/new-books/{id}/customers", SAME),
+    ("POST", "/new-books/{id}/customers/remove", SAME),
+    (
+        "POST",
+        "/new-books/{id}/customers/{customer_id}/answer",
+        SAME,
+    ),
+    ("POST", "/new-books/{id}/told", SAME),
     ("POST", "/offline-missing/{pass_id}/seen", SAME),
     ("POST", "/offline-pass", NO_RECORD),
     ("POST", "/offline-sales/{id}/seen", SAME),
@@ -2213,6 +2332,8 @@ const WITHOUT_KEY: &[(&str, &str, &str)] = &[
     ("PUT", "/arrivals/{id}/purchase", ONCE),
     ("PUT", "/attendance", SAME),
     ("PUT", "/bank-accounts/{id}", VERSION),
+    ("PUT", "/customer-groups/{id}", VERSION),
+    ("PUT", "/new-books/{id}", VERSION),
     ("PUT", "/orders/{id}", VERSION),
     ("PUT", "/owed-goods/{id}", VERSION),
     ("PUT", "/parked/{id}", VERSION),

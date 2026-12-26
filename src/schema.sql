@@ -108,6 +108,8 @@ CREATE TABLE customers (
     name TEXT NOT NULL,
     phone TEXT NOT NULL,
     address TEXT NOT NULL DEFAULT '',
+    -- The number they use Viber with, if it is another one than their phone.
+    viber TEXT,
     search_text TEXT NOT NULL,
     price_level BIGINT CHECK (price_level BETWEEN 1 AND 5),
     -- The bus or cargo station that takes their goods, and when it is open, such as 08:00.
