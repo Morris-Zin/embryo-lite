@@ -1277,6 +1277,24 @@ fn post_linked_return(
     save_return(db, session, from, lookups, &returned, total, refund)
 }
 
+/// Whoever may take back goods without a voucher. The owner can let everybody in a shop do it who
+/// takes returns, and stop it again.
+fn require_loose_return(db: &Connection, session: &Session) -> ApiResult<()> {
+    if session.may(Right::TakeOldReturns) {
+        return Ok(());
+    }
+    let open: bool = db.query_one(
+        "SELECT returns_without_voucher FROM shops WHERE id = $1",
+        [session.shop()?],
+        |row| row.get(0),
+    )?;
+    session.require(if open {
+        Right::TakeReturns
+    } else {
+        Right::TakeOldReturns
+    })
+}
+
 fn post_unlinked_return(
     db: &Connection,
     session: &Session,
@@ -1285,24 +1303,14 @@ fn post_unlinked_return(
     lines: &[UnlinkedLine],
     refund: Refund,
 ) -> ApiResult<Value> {
-    if !session.may(Right::TakeOldReturns) {
-        // The owner can let everybody in a shop do it who takes returns, and stop it again.
-        let open: bool = db.query_one(
-            "SELECT returns_without_voucher FROM shops WHERE id = $1",
-            [session.shop()?],
-            |row| row.get(0),
-        )?;
-        session.require(if open {
-            Right::TakeReturns
-        } else {
-            Right::TakeOldReturns
-        })?;
-    }
+    require_loose_return(db, session)?;
     check_lines(lines)?;
     if let Some(customer) = customer {
         lock::customer(db, customer)?;
     }
     lock::keep_links(db)?;
+    // Again, because the owner may have switched it off while this waited.
+    require_loose_return(db, session)?;
     let mut returned = Vec::with_capacity(lines.len());
     for line in lines {
         let qty = money::check_qty(line.qty)?;

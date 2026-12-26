@@ -1380,6 +1380,29 @@ async fn a_shop_can_take_goods_back_without_a_voucher_and_the_owner_hears_of_eac
     assert_eq!(facts, [(2_000, false), (1_800, true), (2_000, false)]);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_return_that_waited_while_the_owner_switched_it_off_is_refused() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 1_000 })).await;
+    t.opening(t.retail, pen, 10, 60).await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    let customer = t.party("customers", "09111111").await;
+    t.sql("UPDATE shops SET returns_without_voucher = true");
+    t.db.run(&format!(
+        "BEGIN; SELECT 1 FROM customers WHERE id = {customer} FOR UPDATE"
+    ));
+    let loose = json!({ "customer_id": customer,
+                        "lines": [{ "product_id": pen, "qty": 1, "unit_price_cents": 1_000 }] });
+    tokio::join!(
+        t.refused("POST", "/returns", &staff, loose, "forbidden"),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            t.db.run("UPDATE shops SET returns_without_voucher = false; COMMIT");
+        }
+    );
+    assert_eq!(t.number("SELECT COUNT(*) FROM sale_returns"), 0);
+}
+
 #[tokio::test]
 async fn a_mistyped_receipt_can_be_voided_by_the_owner() {
     let t = Shops::open().await;

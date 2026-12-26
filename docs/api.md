@@ -285,7 +285,7 @@ A parked voucher holds no stock and has no number. Send its id as `parked_id` wh
 - `GET /customers/{id}/products/{product}` helps to decide whether to accept goods without a voucher, and gives what the first form needs: `sale_id`, `number`, `date`, `sale_line_id`, `product_id`, `code`, `unit`, `qty`, `returned_qty`, `unit_price_cents`, `foc` and `refundable_cents`, newest first, up to 100 lines. Packs and single pieces are found by either code, if they share their stock now or did when they were sold. Without `can_take_old_returns` it shows the days in the shop's history.
 - `broken` works in both forms. See [Broken goods](#broken-goods).
 - `can_take_old_returns` is needed for a sale outside the shop's history, and for the second form. While the shop's `returns_without_voucher` is `true`, `can_take_returns` is enough for the second form. The owner can turn it on and off at any time.
-- Every return in the second form is [marked for the owner](#who-did-what-and-when) as `without_voucher`, with who took it, `amount_cents`, `refund_cents`, and the customer in `about`, empty if none was named. Nobody checks whether that customer owes something, so a return without a customer deserves a look.
+- Every return in the second form is [marked for the owner](#who-did-what-and-when) as `without_voucher`, with who took it, `amount_cents`, `refund_cents`, and the customer in `about`, empty if none was named. Nobody checks whether that customer owes something, so a return without a customer deserves a look. Nor does anybody notice if the same goods come back once more with their sale.
 - The second form works without `customer_id` too. Then all of it is handed back.
 
 ### Broken goods
