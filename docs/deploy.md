@@ -102,18 +102,22 @@ Do this with `systemctl restart` or `stop`, not with `kill -9`. A server that st
 
 ### Moving to a newer version
 
-When the tables changed, the new program does not start and says which version it needs. Then, as root, with the new program installed, while no shop is selling:
+When the tables changed, a program for the old ones cannot use them, and the other way round. So the order matters. As root, with the new program in this folder, while no shop is selling:
 
 ```bash
 systemctl stop embryo-lite
 systemctl start embryo-backup.service
+cp /usr/local/bin/embryo-lite /root/embryo-lite.old
+install -m 755 embryo-lite /usr/local/bin/
 sudo -u embryo env EMBRYO_DB='postgresql:///embryo?host=/var/run/postgresql' embryo-lite upgrade
 rm -f /var/lib/embryo/copies
 systemctl start embryo-lite
 ```
 
-`upgrade` changes the tables and keeps what is in them. It recalculates every total before it saves. If a step fails or something does not add up, it says so and the database stays as it was, so the old program can be put back and started again. Try it first on a copy: `embryo-restore` upgrades a backup of an older version too, and does so beside the live database.
+`deploy/test-server/setup.sh` does the same by itself.
+
+`upgrade` changes the tables and keeps what is in them. It recalculates every total before it saves. If a step fails or something does not add up, it says so and the database stays as it was, so put the old program back and start it again. Try it first on a copy: `embryo-restore` upgrades a backup of an older version too, and does so beside the live database.
 
 With [a second server](standby.md), stop the program on both, put the new one on both, and run `upgrade` on the main one. The other database follows by itself.
 
-To go back, install the old program and restore the backup from step 1. Vouchers entered since then are lost, so decide early.
+To go back, install the old program and restore the backup from before. Vouchers entered since then are lost, so decide early.

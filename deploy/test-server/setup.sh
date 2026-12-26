@@ -79,6 +79,20 @@ rustup target add wasm32-unknown-unknown
 
 # As in docs/deploy.md.
 id embryo >/dev/null 2>&1 || useradd --system --home-dir /var/lib/embryo --shell /usr/sbin/nologin embryo
+# When the tables changed, what the shops entered moves with them. The backup is made by the
+# program that fits it.
+needed=$(sed -n 's/^pub const SCHEMA_VERSION: i64 = \([0-9]*\);$/\1/p' src/db.rs)
+has=$(sql embryo -c 'SELECT version FROM schema_version' 2>/dev/null || true)
+if [ -n "$has" ] && [ "$has" != "$needed" ]; then
+  cp /usr/local/bin/embryo-lite /root/embryo-lite.old
+  trap 'install -m 755 /root/embryo-lite.old /usr/local/bin/embryo-lite; systemctl start embryo-lite; echo "still on the old version" >&2' EXIT
+  systemctl stop embryo-lite
+  systemctl start embryo-backup.service
+  install -m 755 target/release/embryo-lite /usr/local/bin/
+  as embryo env EMBRYO_DB="postgresql:///embryo?host=/var/run/postgresql" embryo-lite upgrade
+  trap - EXIT
+  rm -f /var/lib/embryo/copies
+fi
 install -m 755 target/release/embryo-lite deploy/embryo-backup deploy/embryo-restore /usr/local/bin/
 install -m 644 deploy/*.service deploy/*.timer /etc/systemd/system/
 install -d -o embryo -g embryo -m 700 /var/lib/embryo
