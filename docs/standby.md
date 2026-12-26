@@ -30,7 +30,7 @@ Each server has its own address, such as `a.example.com` and `b.example.com`, an
 3. Use the one that answers 200. If both do, use the one with the higher number in the `reign` header. Remember the highest number seen, also after a restart, and never go back to a server with a lower one.
 4. Send the same request again with the same `Idempotency-Key`. If neither server answers, ask again every second. A request that adds something and has no such key must not be repeated without asking the person.
 
-A sign-in stays valid, because sign-ins are copied too. The number grows whenever the other server takes over, and also when everything is set up anew from a backup.
+During failover a sign-in stays valid because sign-ins are copied too. The reign grows when the other server takes over. Restoring a dump does not itself raise the reign. It comes from the PostgreSQL cluster creation time and timeline. Keep the highest observed reign in a trusted record outside the cluster. Use that record for the [restore checks](deploy.md#restoring) before reconnecting any shops. The web worker compares reigns during discovery in one running instance. A restart clears that memory, and a direct response from its usual address skips discovery. Never rely on the worker to fence an old server.
 
 ## What it needs
 
@@ -74,7 +74,7 @@ Install `jq` and `curl`, copy `embryo-alive` to `/usr/local/bin` and its two uni
 - **Switch on purpose**, for example before an update that needs a restart: `patronictl -c /etc/patroni/patroni.yml switchover`. Tills wait a few seconds.
 - **After a server was lost** and started again, it becomes the standby by itself. If `list` does not show it as `streaming` after ten minutes, copy it afresh: `patronictl -c /etc/patroni/patroni.yml reinit embryo NAME`.
 - **Update PostgreSQL or the machine**: first the standby, then switch, then the other one.
-- **Update embryo-lite**: put the new program on both servers, then restart it on the standby and on the main one.
+- **Update embryo-lite**: put the new program on both servers, then restart it on the standby and on the main one. When its tables are newer, follow [Moving to a newer version](deploy.md#moving-to-a-newer-version) instead.
 - **Never** end a database connection that waits for `SyncRep` with `pg_cancel_backend`, because a sale could then be confirmed that only one server has.
 
 ## When two of the three machines are gone
