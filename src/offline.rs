@@ -198,6 +198,7 @@ impl Slip<'_> {
             over: true,
             agreed: Vec::new(),
             had: Vec::new(),
+            full: Vec::new(),
         };
         let sale = self.sale.usual();
         let saved = post_sale(db, session, &sale, &when)?;

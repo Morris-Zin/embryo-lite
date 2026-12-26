@@ -26,7 +26,9 @@ use crate::history::object;
 use crate::links;
 use crate::parties::optional;
 use crate::rights::Right;
-use crate::sales::{self, Agreed, LinkedLine, MAX_LINES, Mended, NewSale, Refund, Settled, When};
+use crate::sales::{
+    self, Agreed, LinkedLine, MAX_LINES, Mended, Moment, NewSale, Refund, Settled, When,
+};
 use crate::sent;
 use crate::voids::check_recent;
 use crate::vouchers::{hold_numbers, parse, post_once};
@@ -90,8 +92,8 @@ struct Added {
     sale: NewSale,
     /// About the price of each line when they asked. The first sale counts as a list.
     settled: Vec<Settled>,
-    /// How many pieces the code of each line held.
-    units: Vec<i64>,
+    /// The goods and how many of them the code of each line held.
+    packs: Vec<(i64, i64)>,
 }
 
 /// Goods that come off a sale at one price.
@@ -99,29 +101,36 @@ struct Off {
     product: i64,
     price: i64,
     foc: bool,
-    /// Pieces in one when it was sold.
-    units: i64,
+    /// The goods and how many of them were in one when it was sold.
+    pack: (i64, i64),
     qty: i64,
 }
 
 /// What the new sale may repeat of the first one, although it is not on the list. That is only for
 /// goods that come off it and for the same customer, or one special price would open the list for
-/// everybody. A code that holds more pieces by now is not the same goods.
-fn repeated(db: &Connection, sale: i64, less: &[(i64, i64)], more: &NewSale) -> ApiResult<When> {
+/// everybody. A code that holds other goods or more pieces by now is not the same.
+fn repeated(
+    db: &Connection,
+    sale: i64,
+    less: &[(i64, i64)],
+    more: &NewSale,
+    moment: Moment,
+) -> ApiResult<When> {
     let (lines, taken): (Vec<i64>, Vec<i64>) = less.iter().copied().unzip();
     let off: Vec<Off> = db.query(
-        "SELECT l.product_id, l.unit_price_cents, l.foc, l.units, SUM(b.qty)::BIGINT
+        "SELECT l.product_id, l.unit_price_cents, l.foc,
+                COALESCE(l.stock_product_id, l.product_id), l.units, SUM(b.qty)::BIGINT
          FROM UNNEST($2::BIGINT[], $3::BIGINT[]) AS b(line, qty)
              JOIN sale_lines l ON l.id = b.line
-         WHERE l.sale_id = $1 GROUP BY 1, 2, 3, 4",
+         WHERE l.sale_id = $1 GROUP BY 1, 2, 3, 4, 5",
         params![sale, lines, taken],
         |row| {
             Ok(Off {
                 product: row.get(0)?,
                 price: row.get(1)?,
                 foc: row.get(2)?,
-                units: row.get(3)?,
-                qty: row.get(4)?,
+                pack: (row.get(3)?, row.get(4)?),
+                qty: row.get(5)?,
             })
         },
     )?;
@@ -141,7 +150,7 @@ fn repeated(db: &Connection, sale: i64, less: &[(i64, i64)], more: &NewSale) -> 
     let codes = links::codes(db, &products)?;
     let same_pack = |line: &Off| {
         let code = codes.get(&line.product);
-        code.is_some_and(|code| code.holder.units == line.units)
+        code.is_some_and(|code| pack(code) == line.pack)
     };
     let agreed = off.iter().filter(|line| {
         !line.foc
@@ -162,7 +171,7 @@ fn repeated(db: &Connection, sale: i64, less: &[(i64, i64)], more: &NewSale) -> 
     Ok(When {
         agreed: agreed.collect(),
         had: had.collect(),
-        ..When::now()
+        ..When::at(moment)
     })
 }
 
@@ -334,32 +343,43 @@ fn check_more(
     let less: Vec<(i64, i64)> = (wish.less.iter())
         .map(|line| (line.sale_line_id, line.qty))
         .collect();
-    let when = repeated(db, wish.sale_id, &less, &more)?;
+    let when = repeated(db, wish.sale_id, &less, &more, Moment::now())?;
     let there = session.allowing(session.user_id, sale.shop);
     let settled = sales::settle_prices(db, &there, &mut more, &when)?;
-    let units = units_of(db, &more)?;
+    let packs = packs_of(db, &more)?;
     let added = Added {
         sale: more,
         settled,
-        units,
+        packs,
     };
     serde_json::to_string(&added).map_err(ApiError::internal)
 }
 
-/// How many pieces the code of each line holds now.
-fn units_of(db: &Connection, sale: &NewSale) -> ApiResult<Vec<i64>> {
+fn pack(code: &links::Code) -> (i64, i64) {
+    (code.holder.id, code.holder.units)
+}
+
+/// What the code of each line holds now.
+fn packs_of(db: &Connection, sale: &NewSale) -> ApiResult<Vec<(i64, i64)>> {
     let products: Vec<i64> = sale.lines.iter().map(|line| line.product_id).collect();
     let codes = links::codes(db, &products)?;
-    let units = products.iter().map(|id| codes.get(id));
-    Ok(units.map(|it| it.map_or(1, |it| it.holder.units)).collect())
+    let packs = products.iter().map(|id| codes.get(id).map(pack));
+    let packs: Option<Vec<_>> = packs.collect();
+    packs.ok_or_else(|| ApiError::invalid("unknown_reference"))
 }
 
 /// What may be on the new sale although the list has something else by now.
-fn terms(db: &Connection, asked: &Asked, less: &[LinkedLine], added: &Added) -> ApiResult<When> {
+fn terms(
+    db: &Connection,
+    asked: &Asked,
+    less: &[LinkedLine],
+    added: &Added,
+    moment: Moment,
+) -> ApiResult<When> {
     let less: Vec<(i64, i64)> = (less.iter())
         .map(|line| (line.sale_line_id, line.qty))
         .collect();
-    let mut when = repeated(db, asked.sale_id, &less, &added.sale)?;
+    let mut when = repeated(db, asked.sale_id, &less, &added.sale, moment)?;
     // These were settled when they asked. Free goods say nothing about a price.
     when.agreed = (added.sale.lines.iter().zip(&added.settled))
         .filter(|(line, settled)| settled.listed && !line.foc)
@@ -371,6 +391,8 @@ fn terms(db: &Connection, asked: &Asked, less: &[LinkedLine], added: &Added) -> 
             })
         })
         .collect();
+    // By line, because two lines of one product at one price may have been two prices of the list.
+    when.full = added.settled.iter().map(|it| it.full).collect();
     Ok(when)
 }
 
@@ -391,12 +413,12 @@ fn still_possible(
     for part in &added.sale.payments {
         check_method(db, part.method_id)?;
     }
-    let had = terms(db, asked, less, added)?.had;
+    let had = terms(db, asked, less, added, Moment::now())?.had;
     let products: Vec<i64> = (added.sale.lines.iter())
         .map(|line| line.product_id)
         .collect();
     let codes = links::codes(db, &products)?;
-    for (product, units) in products.iter().zip(&added.units) {
+    for (product, was) in products.iter().zip(&added.packs) {
         let code = codes
             .get(product)
             .ok_or_else(|| ApiError::unknown_product(*product))?;
@@ -404,8 +426,8 @@ fn still_possible(
         if !code.active && !had.contains(product) {
             return Err(ApiError::invalid("product_off_sale").with(detail));
         }
-        // The price was for the pieces that were in it.
-        if code.holder.units != *units {
+        // The price was for what was in it.
+        if pack(code) != *was {
             return Err(ApiError::conflict("pack_changed").with(detail));
         }
     }
@@ -525,6 +547,9 @@ pub async fn approve(
         // Somebody may have answered it while this waited.
         let asked = to_answer(db, session, id)?;
         asked.check_open()?;
+        // One day for all of it, or the money given back and taken again would be missing from one
+        // day's cash and too much in the next.
+        let moment = Moment::now();
         let sale = sales::mended(db, asked.sale_id)?;
         check_recent(session, &sale.date)?;
         let less = less_of(db, id)?;
@@ -551,7 +576,7 @@ pub async fn approve(
                 method: asked.refund_method.filter(|_| input.seen_refund_cents != 0),
                 seen: Some(input.seen_refund_cents),
                 only_this_sale: true,
-                allowed: true,
+                allowed: Some(moment.clone()),
             };
             let (answer, part) =
                 sales::post_linked_return(db, &poster, &lookups, asked.sale_id, &less, refund)?;
@@ -565,7 +590,7 @@ pub async fn approve(
             return Err(ApiError::conflict("refund_changed").with(now));
         }
         if let Some(added) = &asked.added {
-            let when = terms(db, &asked, &less, added)?;
+            let when = terms(db, &asked, &less, added, moment.clone())?;
             let (answer, part) = sales::sell(db, &poster, &added.sale, &when)?;
             did = did
                 .also(&part)
@@ -578,9 +603,9 @@ pub async fn approve(
             }
             sold = answer;
         }
-        answered(db, session, id, "approved", "", (&back, &sold))?;
+        answered(db, session, id, ("approved", ""), (&back, &sold), &moment)?;
         if asked.reason == Reason::NotFound.name() {
-            write_not_found(db, id, sale.shop)?;
+            write_not_found(db, id, sale.shop, &moment)?;
         }
         did.with("asked_by", name_of(db, asked.asker)?)
             .save(db, session)?;
@@ -621,14 +646,14 @@ fn lock_order(db: &Connection, sale: i64) -> ApiResult<Option<(i64, Option<i64>)
 }
 
 /// Puts what nobody found on the list of goods to count.
-fn write_not_found(db: &Connection, id: i64, shop: i64) -> ApiResult<()> {
+fn write_not_found(db: &Connection, id: i64, shop: i64, moment: &Moment) -> ApiResult<()> {
     db.execute(
         "INSERT INTO not_found_goods (correction_id, shop_id, product_id, stock_product_id, qty,
                                       business_date, created_at)
          SELECT $1, $2, l.product_id, COALESCE(l.stock_product_id, l.product_id), b.qty, $3, $4
          FROM correction_lines b JOIN sale_lines l ON l.id = b.sale_line_id
          WHERE b.correction_id = $1 AND b.qty > 0 ORDER BY l.id",
-        params![id, shop, clock::text(clock::today()), clock::now()],
+        params![id, shop, moment.date, moment.at],
     )?;
     Ok(())
 }
@@ -672,9 +697,9 @@ fn answered(
     db: &Connection,
     session: &Session,
     id: i64,
-    status: &str,
-    answer: &str,
+    (status, answer): (&str, &str),
     (back, sold): (&Value, &Value),
+    moment: &Moment,
 ) -> ApiResult<()> {
     db.execute(
         "UPDATE corrections SET status = $2, answered_by = $3, answered_at = $4, answer = $5,
@@ -684,12 +709,12 @@ fn answered(
             id,
             status,
             session.user_id,
-            clock::now(),
+            moment.at,
             answer,
             back["id"].as_i64(),
             sold["id"].as_i64(),
             sold["paid_cents"].as_i64().unwrap_or(0),
-            clock::text(clock::today())
+            moment.date
         ],
     )?;
     Ok(())
@@ -758,7 +783,8 @@ fn close(
     status: &'static str,
     why: &str,
 ) -> ApiResult<Value> {
-    answered(db, session, id, status, why, (&Value::Null, &Value::Null))?;
+    let nothing = (&Value::Null, &Value::Null);
+    answered(db, session, id, (status, why), nothing, &Moment::now())?;
     let kind = match status {
         "refused" => "correction_refused",
         _ => "correction_withdrawn",
@@ -957,7 +983,13 @@ fn now(db: &Connection, session: &Session, id: i64, asked: &Asked) -> ApiResult<
         false => sales::would_refund(db, asked.sale_id, &less)?,
     };
     let added = asked.added.as_ref();
-    let typed = added.is_some_and(|added| added.settled.iter().any(|it| !it.listed));
+    let typed = match added {
+        Some(added) => {
+            let when = terms(db, asked, &less, added, Moment::now())?;
+            sales::has_typed_price(db, &added.sale, &when)?
+        }
+        None => false,
+    };
     let discounted = added.is_some_and(|Added { sale, .. }| {
         sale.discount_cents != 0
             || (sale.lines.iter()).any(|line| line.foc || line.discount_cents != 0)

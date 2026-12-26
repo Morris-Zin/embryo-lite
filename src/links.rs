@@ -3,7 +3,7 @@
 //! Stock is only ever held in pieces, under the piece code, so a packing code has no stock
 //! of its own. It can have its own prices. Those it lacks follow from the piece.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::db::{self, Asked, Connection, lock, params};
 use axum::Json;
@@ -225,106 +225,85 @@ fn remove(db: &Connection, id: i64) -> ApiResult<()> {
     Ok(())
 }
 
-/// The links of some products and their stock in one shop, on their way from the database.
-pub struct Linked<'a> {
+/// Read stock and prices together. Fetch packs separately so a product with
+/// several prices and several packs still returns each pack only once.
+pub fn show(
+    db: &Connection,
     shop: Option<i64>,
-    own: Asked<'a, (i64, i64)>,
-    packs: Asked<'a, (i64, Value)>,
-    codes: Asked<'a, (i64, Code)>,
-    held: Asked<'a, (i64, i64)>,
-}
-
-/// Asks for what `show` needs.
-pub fn ask<'a>(db: &'a Connection, shop: Option<i64>, ids: &[i64]) -> ApiResult<Linked<'a>> {
-    let own = db.ask(
-        "SELECT product_id, level FROM prices WHERE product_id = ANY($1) ORDER BY level",
-        params![ids],
-        |row| Ok((row.get::<i64>(0)?, row.get::<i64>(1)?)),
-    )?;
+    ids: &[i64],
+    products: &mut [Value],
+) -> ApiResult<HashMap<i64, Holder>> {
     let packs = db.ask(
         "SELECT id, code, name, sale_unit, base_units, base_product_id FROM products
          WHERE base_product_id = ANY($1) ORDER BY base_units, id",
         params![ids],
         |row| Ok((row.get::<i64>(5)?, linked(row, row.get(4)?)?)),
     )?;
-    let codes = ask_codes(db, ids)?;
-    let held = db.ask(
-        "SELECT p.id, k.qty FROM products p
-         JOIN stock k ON k.product_id = COALESCE(p.base_product_id, p.id) AND k.shop_id = $2
-         WHERE p.id = ANY($1)",
-        params![ids, shop],
-        |row| Ok((row.get::<i64>(0)?, row.get::<i64>(1)?)),
-    )?;
-    Ok(Linked {
-        shop,
-        own,
-        packs,
-        codes,
-        held,
-    })
-}
-
-/// Adds `base`, with its stock in the caller's shop, and `packs` to each product. Returns who
-/// holds the stock of each.
-pub fn show(
-    db: &Connection,
-    asked: Linked,
-    products: &mut [Value],
-) -> ApiResult<HashMap<i64, Holder>> {
-    let Linked {
-        shop,
-        own,
-        packs,
-        codes,
-        held,
-    } = asked;
-    let holders: HashMap<i64, Holder> = (codes.all()?.into_iter())
-        .map(|(id, code)| (id, code.holder))
-        .collect();
+    let mut holders = HashMap::with_capacity(ids.len());
+    let mut held = HashMap::new();
+    let mut prices: HashMap<i64, BTreeMap<i64, i64>> = HashMap::new();
     let mut own_prices: HashMap<i64, Vec<i64>> = HashMap::new();
-    for (product, level) in own.all()? {
-        own_prices.entry(product).or_default().push(level);
-    }
+    let mut bases = HashMap::new();
+    db.query(
+        &format!(
+            "SELECT p.id, COALESCE(p.base_product_id, p.id), p.base_units, k.qty,
+                    price.level, price.price_cents, price.own, b.code, b.name, b.sale_unit
+             FROM products p
+             LEFT JOIN stock k ON k.product_id = COALESCE(p.base_product_id, p.id) AND k.shop_id = $2
+             LEFT JOIN products b ON b.id = p.base_product_id
+             LEFT JOIN {} ON true WHERE p.id = ANY($1)",
+            products::LEVELS
+        ),
+        params![ids, shop],
+        |row| {
+            let id = row.get::<i64>(0)?;
+            let holder = Holder { id: row.get(1)?, units: row.get(2)? };
+            if holders.insert(id, holder).is_none() {
+                let qty = row.get::<Option<i64>>(3)?.unwrap_or(0);
+                held.insert(id, shop.map(|_| qty));
+                if holder.id != id {
+                    bases.insert(id, json!({
+                        "id": holder.id,
+                        "code": row.get::<String>(7)?,
+                        "name": row.get::<String>(8)?,
+                        "sale_unit": row.get::<String>(9)?,
+                        "units": holder.units,
+                        "stock_here": held[&id],
+                    }));
+                }
+            }
+            if let Some(level) = row.get::<Option<i64>>(4)? {
+                prices.entry(id).or_default().insert(level, row.get(5)?);
+                if holder.id != id && row.get::<bool>(6)? {
+                    own_prices.entry(id).or_default().push(level);
+                }
+            }
+            Ok(())
+        },
+    )?;
     let mut packs_of: HashMap<i64, Vec<Value>> = HashMap::new();
     for (base, pack) in packs.all()? {
         packs_of.entry(base).or_default().push(pack);
     }
-
-    let bases: Vec<i64> = holders
-        .iter()
-        .filter(|(id, holder)| holder.id != **id)
-        .map(|(_, holder)| holder.id)
-        .collect();
-    let bases: HashMap<i64, Value> = match bases.as_slice() {
-        [] => HashMap::new(),
-        bases => db
-            .query(
-                "SELECT id, code, name, sale_unit FROM products WHERE id = ANY($1)",
-                params![bases],
-                |row| Ok((row.get(0)?, linked(row, 1)?)),
-            )?
-            .into_iter()
-            .collect(),
-    };
-    let held: HashMap<i64, i64> = held.all()?.into_iter().collect();
 
     for product in products {
         let id = product["id"].as_i64().unwrap_or_default();
         let holder = *holders
             .get(&id)
             .ok_or_else(|| ApiError::unknown_product(id))?;
-        let held = shop.map(|_| held.get(&id).copied().unwrap_or(0));
+        let held = held[&id];
         // Only full packs. The loose pieces are sold under their own code.
         product["stock_here"] = json!(held.map(|pieces| pieces.div_euclid(holder.units)));
         product["base"] = Value::Null;
         product["own_prices"] = Value::Null;
-        if let Some(base) = bases.get(&holder.id).filter(|_| holder.id != id) {
-            product["own_prices"] = json!(own_prices.remove(&id).unwrap_or_default());
-            product["base"] = base.clone();
-            product["base"]["units"] = json!(holder.units);
-            product["base"]["stock_here"] = json!(held);
+        if let Some(base) = bases.remove(&id) {
+            let mut levels = own_prices.remove(&id).unwrap_or_default();
+            levels.sort_unstable();
+            product["own_prices"] = json!(levels);
+            product["base"] = base;
         }
-        product["packs"] = json!(packs_of.remove(&id).unwrap_or_default());
+        product["packs"] = Value::Array(packs_of.remove(&id).unwrap_or_default());
+        product["prices"] = json!(prices.remove(&id).unwrap_or_default());
     }
     Ok(holders)
 }

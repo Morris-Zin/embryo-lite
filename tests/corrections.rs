@@ -1571,3 +1571,77 @@ async fn goods_nobody_found_are_listed_for_thirty_days() {
         assert_eq!(list.as_array().unwrap().len(), there, "{days} days");
     }
 }
+
+/// Both lines have the same price, and only one of them had to be cheaper to get it.
+#[tokio::test]
+async fn the_order_of_the_lines_hides_no_discount() {
+    let shops = Shops::open().await;
+    let first = shops.sale(Some(1), 5, 1, 0).await.0;
+    let second = shops.sale(Some(1), 5, 1, 0).await.0;
+    shops
+        .prices(CUP, json!({ "1": 100_000, "2": 20_000 }))
+        .await;
+    let (few, many) = (
+        json!({ "product_id": CUP, "qty": 1, "price_level": 2, "unit_price_cents": 20_000 }),
+        json!({ "product_id": CUP, "qty": 4, "price_level": 1, "unit_price_cents": 20_000 }),
+    );
+    for (sale, lines) in [(first, json!([few, many])), (second, json!([many, few]))] {
+        let more = json!({ "customer_id": 1, "paid_cents": 100_000, "lines": lines });
+        shops.ok(&shops.ann, "POST", "/sales", more.clone()).await;
+        let by_hand = shops.unusual().await[0].clone();
+        assert_eq!(by_hand["unusual"], json!(["big_discount"]), "{lines}");
+        let wish = json!({ "sale_id": sale, "reason": "changed_mind", "more": more });
+        let wish = shops.wish(wish).await;
+        shops.approve(&shops.dan, wish).await;
+        let told = shops.unusual().await[0].clone();
+        assert_eq!(
+            told["unusual"],
+            json!(["undone", "big_discount"]),
+            "{lines}"
+        );
+    }
+    shops.close();
+}
+
+#[tokio::test]
+async fn a_price_that_came_on_the_list_since_needs_no_right() {
+    let shops = Shops::open().await;
+    let (sale, _, _) = shops.sale(Some(1), 5, 1, 0).await;
+    let more = json!({ "customer_id": 1, "paid_cents": 12_300,
+        "lines": [{ "product_id": CUP, "qty": 1, "unit_price_cents": 12_300 }] });
+    let wish = shops
+        .wish(json!({ "sale_id": sale, "reason": "changed_mind", "more": more }))
+        .await;
+    let now = shops.shown(&shops.dan, wish).await["now"].clone();
+    assert_eq!(now["right"], "can_type_prices");
+    shops
+        .prices(CUP, json!({ "1": 500_000, "2": 12_300 }))
+        .await;
+    let now = shops.shown(&shops.dan, wish).await["now"].clone();
+    assert_eq!(
+        (&now["problem"], &now["right"]),
+        (&json!(null), &json!(null))
+    );
+    shops.approve(&shops.dan, wish).await;
+    shops.close();
+}
+
+/// The box held ten pens, and holds ten cups by now.
+#[tokio::test]
+async fn a_box_of_other_goods_needs_a_new_price() {
+    let shops = Shops::open().await;
+    let (sale, _, _) = shops.sale(Some(1), 5, 1, 0).await;
+    let more = json!({ "customer_id": 1, "paid_cents": 900_000,
+        "lines": [{ "product_id": PEN_BOX, "qty": 1 }] });
+    let wish = shops
+        .wish(json!({ "sale_id": sale, "reason": "changed_mind", "more": more }))
+        .await;
+    let link = json!({ "base_product_id": CUP, "units": 10 });
+    let path = format!("/products/{PEN_BOX}/link");
+    shops.ok(&shops.owner, "PUT", &path, link).await;
+    let now = shops.shown(&shops.dan, wish).await["now"].clone();
+    assert_eq!(now["problem"], "pack_changed");
+    let answer = shops.try_approve(&shops.dan, wish).await;
+    assert_eq!(answer.body["error"], "pack_changed");
+    shops.close();
+}

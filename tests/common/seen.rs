@@ -56,7 +56,7 @@ pub fn look(db: &Database, method: &str, path: &str, body: &mut Value) {
                        WHERE customer_id =";
             add(body, "seen_due_cents", number(format!("{sql} {id}")));
         }
-        ("POST", ["purchases", id, "payments"]) => {
+        ("POST", ["purchases", id, "payments"] | ["old-supplier-debts", id, "correct"]) => {
             let sql = "SELECT goods_cents - paid_cents - credited_cents FROM purchases WHERE id =";
             add(body, "seen_due_cents", number(format!("{sql} {id}")));
         }

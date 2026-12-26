@@ -91,6 +91,7 @@ pub struct Ids {
     pub old_debt: i64,
     /// Asked for on the credit sale: fewer pens, and a cup more.
     pub correction: i64,
+    pub old_supplier_debt: i64,
     pub purchase: i64,
     pub debt_purchase: i64,
     pub supplier_payment: i64,
@@ -280,6 +281,10 @@ impl World {
             { "customer_id": 1, "number": "A-1", "date": "2020-01-02", "due_cents": 1_000 }] });
         let old = setup.ok(first, "POST", "/old-debts", old).await;
         ids.old_debt = old["ids"][0].as_i64().unwrap();
+        let old = json!({ "shop_id": 2, "debts": [
+            { "supplier_id": 1, "number": "A-1", "date": "2020-01-02", "due_cents": 1_000 }] });
+        let old = setup.ok(first, "POST", "/old-supplier-debts", old).await;
+        ids.old_supplier_debt = old["ids"][0].as_i64().unwrap();
         let one = |seen: Option<i64>, price: i64| {
             json!({ "prices": [{ "product_id": CUP, "level": 5, "seen_cents": seen,
                                  "price_cents": price }] })
@@ -733,6 +738,20 @@ impl World {
                 OWNER_IN[0],
                 format!("/old-debts/{}/correct", ids.old_debt),
                 json!({ "due_cents": 900 }),
+            ),
+            post(
+                "bring over old debts to suppliers",
+                OWNER_IN[0],
+                "/old-supplier-debts".into(),
+                json!({ "shop_id": 2, "debts": [
+                    { "supplier_id": 2, "number": "A-2", "date": "2020-01-03", "due_cents": 700 },
+                    { "supplier_id": 1, "number": "A-3", "date": "2020-01-01", "due_cents": 500 }] }),
+            ),
+            post(
+                "correct an old debt to a supplier",
+                OWNER_IN[0],
+                format!("/old-supplier-debts/{}/correct", ids.old_supplier_debt),
+                json!({ "due_cents": 1_200 }),
             ),
             post(
                 "take back without a voucher",

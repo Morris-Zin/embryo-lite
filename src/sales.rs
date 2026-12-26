@@ -18,13 +18,13 @@ use crate::error::{ApiError, ApiResult};
 use crate::guesses::Lookups;
 use crate::history::{self, Filter, Shops, object, start};
 use crate::layers::Layers;
-use crate::links::{self, Code, Holder};
+use crate::links::{Code, Holder};
 use crate::money;
 use crate::orders;
 use crate::parked;
 use crate::parties::optional;
 use crate::photos::{self, Kind};
-use crate::products::{self, PriceRow};
+use crate::products;
 use crate::rights::Right;
 use crate::sent;
 use crate::stock::{Source, Stock};
@@ -184,7 +184,7 @@ async fn create_by(
             activity::told(db, || {
                 db.keep_plans();
                 let session = caller.ask(db)?;
-                let goods = Goods::ask(db, &input)?;
+                let goods = Goods::read(db, &input)?;
                 let session = session.done()?;
                 let sent = Sent::new(&headers, "sale", session.shop().ok(), &body)?;
                 let first = sent.ask_first(db)?;
@@ -197,6 +197,23 @@ async fn create_by(
             })
         })
         .await
+}
+
+/// A moment and the business day it belongs to. What is posted together takes it once, or midnight
+/// could put the halves on two days.
+#[derive(Clone)]
+pub struct Moment {
+    pub date: String,
+    pub at: i64,
+}
+
+impl Moment {
+    pub fn now() -> Self {
+        Self {
+            date: clock::text(clock::today()),
+            at: clock::now(),
+        }
+    }
 }
 
 /// When a sale took place.
@@ -212,6 +229,8 @@ pub struct When {
     /// Products that the customer of that voucher has already. They are sold again with other
     /// terms, also when they went off sale since.
     pub had: Vec<i64>,
+    /// What one of each line costs without any discount, when that was settled before.
+    pub full: Vec<i64>,
 }
 
 /// A price that nobody has to allow any more.
@@ -229,12 +248,17 @@ impl When {
     }
 
     pub fn now() -> Self {
+        Self::at(Moment::now())
+    }
+
+    pub fn at(Moment { date, at }: Moment) -> Self {
         Self {
-            date: clock::text(clock::today()),
-            at: clock::now(),
+            date,
+            at,
             over: false,
             agreed: Vec::new(),
             had: Vec::new(),
+            full: Vec::new(),
         }
     }
 }
@@ -265,35 +289,61 @@ pub fn sell(
     if let Some(order) = input.order_id {
         orders::to_sell(db, session, order, input.customer_id, input.seen_sales)?;
     }
-    let ready = Goods::ask(db, input)?.lock(db, session, input, when)?;
+    let ready = Goods::read(db, input)?.lock(db, session, input, when)?;
     post(db, session, input, when, ready)
 }
 
-/// The codes and prices of what is sold, on their way from the database.
-struct Goods<'a> {
-    prices: Asked<'a, PriceRow>,
-    codes: Asked<'a, (i64, Code)>,
+/// The codes and prices of what is sold.
+struct Goods {
+    prices: HashMap<i64, BTreeMap<i64, i64>>,
+    codes: HashMap<i64, Code>,
 }
 
 /// All that a sale has to know, with the stock locked.
 struct Ready<'a> {
     settings: Settings,
-    prices: HashMap<i64, BTreeMap<i64, i64>>,
-    codes: HashMap<i64, Code>,
+    goods: Goods,
     stock: Stock<'a>,
 }
 
-impl<'a> Goods<'a> {
-    fn ask(db: &'a Connection, input: &NewSale) -> ApiResult<Self> {
+impl Goods {
+    // This travels with the session query. Finish reading both before queuing
+    // the retry key, so the key can travel with the settings and stock locks.
+    fn read(db: &Connection, input: &NewSale) -> ApiResult<Self> {
         lock::keep_links(db)?;
         let products: Vec<i64> = input.lines.iter().map(|line| line.product_id).collect();
-        Ok(Self {
-            prices: products::ask_prices(db, &products)?,
-            codes: links::ask_codes(db, &products)?,
-        })
+        let mut codes = HashMap::with_capacity(products.len());
+        let mut prices: HashMap<i64, BTreeMap<i64, i64>> = HashMap::with_capacity(products.len());
+        db.query(
+            &format!(
+                "SELECT p.id, COALESCE(p.base_product_id, p.id), p.base_units, p.active,
+                        p.units_per_purchase_unit, price.level, price.price_cents
+                 FROM products p LEFT JOIN {} ON true WHERE p.id = ANY($1)",
+                products::LEVELS
+            ),
+            params![products],
+            |row| {
+                let id = row.get::<i64>(0)?;
+                if let std::collections::hash_map::Entry::Vacant(entry) = codes.entry(id) {
+                    entry.insert(Code {
+                        holder: Holder {
+                            id: row.get(1)?,
+                            units: row.get(2)?,
+                        },
+                        active: row.get(3)?,
+                        units_per_purchase_unit: row.get(4)?,
+                    });
+                }
+                if let Some(level) = row.get::<Option<i64>>(5)? {
+                    prices.entry(id).or_default().insert(level, row.get(6)?);
+                }
+                Ok(())
+            },
+        )?;
+        Ok(Self { codes, prices })
     }
 
-    fn lock(
+    fn lock<'a>(
         self,
         db: &'a Connection,
         session: &Session,
@@ -301,10 +351,9 @@ impl<'a> Goods<'a> {
         when: &'a When,
     ) -> ApiResult<Ready<'a>> {
         let shop = session.shop()?;
-        let codes: HashMap<i64, Code> = self.codes.all()?.into_iter().collect();
         let settings = Settings::ask(db, shop, input.customer_id)?;
         parked::finish(db, session, parked::Kind::Sale, input.parked_id)?;
-        let holders: BTreeSet<i64> = codes.values().map(|code| code.holder.id).collect();
+        let holders: BTreeSet<i64> = self.codes.values().map(|code| code.holder.id).collect();
         let mut stock = Stock::lock(db, session.user_id, &when.date, &[shop], holders)?;
         if when.over {
             stock.moved_at(when.at);
@@ -313,8 +362,7 @@ impl<'a> Goods<'a> {
         settings.below_zero |= when.over;
         Ok(Ready {
             settings,
-            prices: products::price_lists(self.prices)?,
-            codes,
+            goods: self,
             stock,
         })
     }
@@ -329,8 +377,10 @@ fn post(
 ) -> ApiResult<(Value, Did)> {
     let Ready {
         settings,
-        prices: price_lists,
-        codes,
+        goods: Goods {
+            prices: price_lists,
+            codes,
+        },
         mut stock,
     } = ready;
     let shop = session.shop()?;
@@ -376,8 +426,12 @@ fn post(
     // From here on the shop's next sale waits, so everything else travels in one go.
     let ids = db.ask_ids("sale_lines", priced.len())?;
     let numbers = ask_numbers(db, shop, &[("S", 1), ("R", parts.len())])?;
-    let sale = db.ask_ids("sales", 1)?.one()?;
-    let (ids, mut numbers) = (ids.all()?, numbers.all()?.into_iter());
+    let sale: i64 = db.query_one(
+        "SELECT NEXTVAL(PG_GET_SERIAL_SEQUENCE('sales', 'id'))",
+        (),
+        |row| row.get(0),
+    )?;
+    let (ids, mut numbers) = (ids.one()?, numbers.all()?.into_iter());
     let number = numbers.next().ok_or(db::Error::NoRow)?;
     db.later(
         "INSERT INTO sales (id, number, shop_id, customer_id, user_id, business_date, created_at,
@@ -422,10 +476,12 @@ fn post(
     save_lines(db, sale, &ids, &priced, &shares, &costs)?;
     stock.save()?;
     // Free goods and prices typed below the list are a discount too.
-    let full: i64 = (priced.iter())
-        .map(|line| line.full(when))
-        .zip(&priced)
-        .map(|(price, line)| price.saturating_mul(line.qty))
+    let full: i64 = (priced.iter().enumerate())
+        .map(|(place, line)| {
+            let settled = when.full.get(place).copied();
+            let price = settled.unwrap_or_else(|| line.full(when));
+            price.saturating_mul(line.qty)
+        })
         .fold(0, i64::saturating_add);
     let discount = full.saturating_sub(total);
     // Only the first time, or goods that are never counted would hide everything else.
@@ -522,25 +578,20 @@ pub fn settle_prices(
     when: &When,
 ) -> ApiResult<Vec<Settled>> {
     check_lines(&input.lines)?;
-    let goods = Goods::ask(db, input)?;
-    let settings = Settings::ask(db, session.shop()?, input.customer_id)?;
-    let price_lists = products::price_lists(goods.prices)?;
-    let codes: HashMap<i64, Code> = goods.codes.all()?.into_iter().collect();
-    let settings = settings.one()?;
+    let goods = Goods::read(db, input)?;
+    let settings = Settings::ask(db, session.shop()?, input.customer_id)?.one()?;
     let anyone = session.with(&[Right::TypePrices]);
     let mut priced = Vec::with_capacity(input.lines.len());
     let mut settled = Vec::with_capacity(input.lines.len());
     for line in &input.lines {
-        let code = codes
+        let code = (goods.codes)
             .get(&line.product_id)
             .ok_or_else(|| ApiError::unknown_product(line.product_id))?;
-        let prices = price_lists.get(&line.product_id);
+        let prices = goods.prices.get(&line.product_id);
         let found = price(&anyone, input, &settings, line, code, prices, when)?;
         code.holder.pieces(line.qty)?;
         settled.push(Settled {
-            listed: line.foc
-                || when.agreed(line.product_id, found.unit_price).is_some()
-                || prices.is_some_and(|all| all.values().any(|it| *it == found.unit_price)),
+            listed: line.foc || is_listed(prices, line.product_id, found.unit_price, when),
             full: found.full(when),
         });
         priced.push(found);
@@ -551,6 +602,22 @@ pub fn settle_prices(
         line.price_level = found.level.or(line.price_level);
     }
     Ok(settled)
+}
+
+/// Whether a line has a price that is neither agreed nor on the list now, as posting it finds.
+pub fn has_typed_price(db: &Connection, input: &NewSale, when: &When) -> ApiResult<bool> {
+    let products: Vec<i64> = input.lines.iter().map(|line| line.product_id).collect();
+    let lists = products::price_lists(products::ask_prices(db, &products)?)?;
+    Ok(input.lines.iter().any(|line| {
+        let prices = lists.get(&line.product_id);
+        let known = |price| is_listed(prices, line.product_id, price, when);
+        !line.foc && !line.unit_price_cents.is_some_and(known)
+    }))
+}
+
+fn is_listed(prices: Option<&BTreeMap<i64, i64>>, product: i64, price: i64, when: &When) -> bool {
+    prices.is_some_and(|prices| prices.values().any(|it| *it == price))
+        || when.agreed(product, price).is_some()
 }
 
 /// Finds the price of a line and checks that this person may ask it.
@@ -589,8 +656,7 @@ fn price(
             ApiError::invalid("price_missing")
                 .with(json!({ "product_id": product, "price_level": level }))
         })?;
-    let listed = prices.is_some_and(|prices| prices.values().any(|price| *price == unit_price))
-        || when.agreed(product, unit_price).is_some();
+    let listed = is_listed(prices, product, unit_price, when);
     if !line.foc && !listed && !when.over && !session.may(Right::TypePrices) {
         return Err(ApiError::new(StatusCode::FORBIDDEN, "price_not_allowed")
             .with(json!({ "product_id": product })));
@@ -1271,8 +1337,8 @@ pub struct Refund {
     pub seen: Option<i64>,
     /// Comes off what is owed for the sale of the goods, and off no other.
     pub only_this_sale: bool,
-    /// Somebody trusted looked at it, so the last one also works after the day of the sale.
-    pub allowed: bool,
+    /// Somebody trusted looked at it then, so the last one also works after the day of the sale.
+    pub allowed: Option<Moment>,
 }
 
 struct ReturnLine {
@@ -1329,7 +1395,7 @@ pub async fn give_back(
                     method: *refund_method_id,
                     seen: *seen_refund_cents,
                     only_this_sale: *only_this_sale,
-                    allowed: false,
+                    allowed: None,
                 };
                 told(
                     db,
@@ -1348,7 +1414,7 @@ pub async fn give_back(
                     method: *refund_method_id,
                     seen: *seen_refund_cents,
                     only_this_sale: false,
-                    allowed: false,
+                    allowed: None,
                 };
                 told(
                     db,
@@ -1383,7 +1449,8 @@ pub fn post_linked_return(
     if sale.is_closed_to(session) {
         lookups.check(session.user_id)?;
     }
-    if refund.only_this_sale && !refund.allowed && sale.date != clock::text(clock::today()) {
+    if refund.only_this_sale && refund.allowed.is_none() && sale.date != clock::text(clock::today())
+    {
         return Err(ApiError::conflict("too_late"));
     }
     // A purchase being voided changes what these goods cost, so their stock is locked first.
@@ -1574,7 +1641,7 @@ fn save_return(
     refund: Refund,
 ) -> ApiResult<(Value, Did)> {
     let shop = session.shop()?;
-    let date = clock::text(clock::today());
+    let Moment { date, at } = refund.allowed.unwrap_or_else(Moment::now);
     let holders: BTreeSet<i64> = lines.iter().map(|line| line.holder.id).collect();
     let mut stock = Stock::lock(db, session.user_id, &date, &[shop], holders)?;
     let ids = db.new_ids("sale_return_lines", lines.len())?;
@@ -1605,7 +1672,7 @@ fn save_return(
             total,
             credit.refund,
             refund.method,
-            clock::now()
+            at
         ],
     )?;
     credit.save(db, id)?;
