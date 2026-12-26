@@ -502,7 +502,7 @@ To warn before a sale, add its `due_cents` to the one in `GET /customers/{id}/du
 
 `due_cents` is what is still owed to the caller's shop, or to every shop for an owner signed in without one. A shop with `takes_all_payments` also sees only its own here, and finds one customer's debts in all shops with `GET /customers/{id}/unpaid`. For suppliers it needs `can_pay_suppliers`.
 
-Use `/parties/suppliers` for suppliers. Suppliers need `can_purchase`, and adding or changing customers needs `can_add_customers`. Searches return up to 30: first the very name that was typed, then names that begin with it, then the others by name. A phone number already on file returns `possible_duplicate` with the matches. Send `"allow_duplicate": true` only after staff have looked at them.
+Use `/parties/suppliers` for suppliers. Suppliers need `can_purchase`, and adding or changing customers needs `can_add_customers`. Searches return up to 30: first the very name that was typed, then names that begin with it, then the others by name. A phone number already on file returns `possible_duplicate` with the matches. Send `"allow_duplicate": true` only after staff have looked at them. A `PUT` that keeps the name and the phone never gets it.
 
 ## Purchases and transport costs
 
@@ -1038,6 +1038,8 @@ The first row must hold these exact column names. Columns can be in any order. A
 | debts | `phone`, `name`, `number`, `date`, `due`. Phone and name must both fit the customer | |
 
 `stock` is refused with `already_has_stock` for a product that ever got opening stock in that shop, even if it is sold out. Linking a code that has stock, or was sold below zero, counts too. Such goods can be added by hand with `POST /stock-adjustments`.
+
+Two customers or two suppliers in a file may have the same phone number if their names differ. The same name and phone a second time, in the file or on the server, is refused with `already_exists`. Spaces and letter case do not make another name.
 
 [Debts from before](#debts-from-before) says what becomes of the rows of `debts`. The dates are like `2026-12-01`.
 
