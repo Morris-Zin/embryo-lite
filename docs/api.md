@@ -1166,6 +1166,20 @@ A route whose right is missing answers `forbidden` with the right's name. The ow
 
 Dates always come from the server. Nobody can post or change a voucher for another day. The one exception is a sale from a day on which the server could not be reached, and its day comes from the pass the server gave out.
 
+## Phones that stay signed in
+
+A phone that lies in a shop asks for no password every morning. It is an account of its own, so what it saves names the phone. Nobody can sign in to it with a password, and it is not in `GET /staff`.
+
+| Route | Notes |
+|---|---|
+| `GET /phones?shop_id=` | Needs `can_manage_people`, as the next three do, in the caller's shop. The owner sees every shop. `id`, `name`, `shop_id`, `shop`, `added_by`, `added_at`, `seen_at` to the hour, `status`, `code_waits` and what it may do. `status` is `new` before it began, `on`, `unused` after 30 days in which it saved nothing, or `off`. The `name` is saved in small letters. One that is switched off gets its number behind the name, and the name is free again |
+| `POST /phones` | `name`, `shop_id`, and what it may do: `can_record_attendance`, `can_receive_goods`, `can_enter_expenses` and `can_add_customers`, all on when left out. Nobody can give a phone a right they do not have. Answers with its `id` and the `code` that it begins with |
+| `POST /phones/{id}/code` | A new `code`, for a phone that lost its key or for another in its place. The one that has the key now works until the code is used |
+| `POST /phones/{id}/end` | Switches it off for good. What it was saving is saved before this answers, or refused |
+| `POST /phones/enroll` | Not signed in. `code`, and a `key` that the phone makes itself: 64 random hexadecimal digits. Answers with `id`, `name` and `shop_id`, and with the same when the phone asks again. A phone may keep its key when it gets the place of another, and leaves its own. A code works once and for ten minutes, or the code is `unknown_code` |
+
+From then on it sends `Authorization: Phone <key>` instead of `Bearer`. Everything else is `forbidden` but these: `/me`, `/attendance/look`, `/scan`, `/late` and `/today`, arrivals and owed goods except which purchase they were entered as, expenses, `GET /payment-methods`, finding and adding customers, sending and showing a photo, and `GET /photos` for an arrival, owed goods or an expense that it may see. It keeps its key when it is refused with 401, and shows that somebody has to let it begin again. An entry keeps its `Idempotency-Key` under a new key. Another place is another account, so a phone sends what still waits before it takes one, or an entry could be saved twice. It sees all expenses of its shop from today, not only its own, and may take back those that it entered itself.
+
 ## AI assistants
 
 An assistant that speaks the Model Context Protocol connects at `POST /mcp`, with a token that opens nothing else. It asks for one person, and never sees more than that person may see at that moment. It can park a voucher, but not save, void or pay one, or change a price.

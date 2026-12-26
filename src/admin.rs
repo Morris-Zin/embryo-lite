@@ -342,7 +342,7 @@ fn with_rights<T: DeserializeOwned>(mut body: Value) -> ApiResult<(T, Rights)> {
     Ok((parse(&body)?, rights))
 }
 
-fn save_rights(db: &Connection, user: i64, rights: &Rights) -> ApiResult<()> {
+pub fn save_rights(db: &Connection, user: i64, rights: &Rights) -> ApiResult<()> {
     let columns: Vec<String> = rights::names()
         .enumerate()
         .map(|(index, name)| format!("{name} = ${}", index + 2))
@@ -414,7 +414,7 @@ pub async fn update_staff(
             "UPDATE users SET active = $2, version = version +
                  ((SELECT ARRAY_AGG(shop_id ORDER BY shop_id) FROM user_shops WHERE user_id = $1)
                   IS DISTINCT FROM NULLIF($3::BIGINT[], '{}'))::INT
-             WHERE id = $1 AND role = 'staff'",
+             WHERE id = $1 AND role = 'staff' AND NOT phone",
             params![
                 input.user_id,
                 input.active,
@@ -453,7 +453,7 @@ pub async fn list_staff(State(app): State<App>, session: Session) -> ApiResult<J
         .read(|db| {
             let mut staff: Vec<Value> = db
                 .query(&format!(
-                    "SELECT id, username, active, version, {} FROM users WHERE role = 'staff' ORDER BY username",
+                    "SELECT id, username, active, version, {} FROM users WHERE role = 'staff' AND NOT phone ORDER BY username",
                     *rights::COLUMNS
                 ), (), |row| {
                     let mut person = json!({
@@ -502,7 +502,7 @@ pub async fn set_password(
         .db
         .read(move |db| {
             db.query_opt(
-                "SELECT username, password_hash FROM users WHERE id = $1",
+                "SELECT username, password_hash FROM users WHERE id = $1 AND NOT phone",
                 [user],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?
@@ -550,7 +550,7 @@ pub async fn reset_password(app: &App, username: &str, password: &str) -> ApiRes
         .write(move |db| {
             let user = db
                 .query_opt(
-                    "SELECT id FROM users WHERE username = $1",
+                    "SELECT id FROM users WHERE username = $1 AND NOT phone",
                     [&username],
                     |row| row.get(0),
                 )?

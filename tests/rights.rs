@@ -111,6 +111,48 @@ fn work_routes() -> Vec<Line> {
             "/agents/1/calls",
             null.clone(),
         ),
+        // The phones themselves are in tests/phones.rs.
+        (
+            "GET",
+            "/phones",
+            Staff(&["can_manage_people"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/phones",
+            Staff(&[
+                "can_manage_people",
+                "can_record_attendance",
+                "can_receive_goods",
+                "can_enter_expenses",
+                "can_add_customers",
+            ]),
+            "",
+            json!({ "name": "Phone N" }),
+        ),
+        (
+            "POST",
+            "/phones/{id}/code",
+            Staff(&["can_manage_people"]),
+            "/phones/2/code",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/phones/{id}/end",
+            Staff(&["can_manage_people"]),
+            "/phones/2/end",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/phones/enroll",
+            Everyone,
+            "",
+            json!({ "code": "unknown", "key": "0".repeat(64) }),
+        ),
         // Opened only by an assistant's own key. See tests/agents.rs.
         ("POST", "/mcp", PassOnly, "", json!({})),
         // Without an address of its own, the server has none of these.
@@ -2447,6 +2489,7 @@ const SAME: &str = "same";
 const UNIQUE: &str = "unique";
 const ONE_PHOTO: &str = "the same photo from the same person is kept once, see tests/photos.rs";
 const NEWEST: &str = "only the newest badge works, and the old one says so at the door";
+const NEWEST_CODE: &str = "only the newest code works";
 const REPLACED: &str =
     "allowing a person again replaces the first time, and a key nobody received can be ended";
 const DRAFTS: &str = "it only parks, with the name of the draft as the key";
@@ -2458,6 +2501,10 @@ const ONE_ROW: &str = "saves one row that no voucher counts with";
 const WITHOUT_KEY: &[(&str, &str, &str)] = &[
     ("DELETE", "/parked/{id}", ONCE),
     ("DELETE", "/photos/{id}", SAME),
+    ("POST", "/phones", UNIQUE),
+    ("POST", "/phones/enroll", ONCE),
+    ("POST", "/phones/{id}/code", NEWEST_CODE),
+    ("POST", "/phones/{id}/end", SAME),
     ("POST", "/photos", ONE_PHOTO),
     ("PUT", "/products/{id}/photos/{photo}/first", SAME),
     ("POST", "/agents", REPLACED),
@@ -2537,6 +2584,10 @@ const WITHOUT_KEY: &[(&str, &str, &str)] = &[
 /// others are here, with the reason.
 const NOT_IN_THE_LAB: &[(&str, &str, &str)] = &[
     ("POST", "/photos", ONE_PHOTO),
+    ("POST", "/phones", ONE_ROW),
+    ("POST", "/phones/enroll", ONE_ROW),
+    ("POST", "/phones/{id}/code", ONE_ROW),
+    ("POST", "/phones/{id}/end", ONE_ROW),
     ("POST", "/agents", ONE_ROW),
     ("POST", "/agents/{id}/end", ONE_ROW),
     ("POST", "/attendance/look", NO_RECORD),

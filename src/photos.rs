@@ -344,8 +344,10 @@ impl Kind {
             .flatten()
             .find(|shop| session.readable_shop(Some(*shop)).is_ok())
             .ok_or_else(ApiError::not_found)?;
+        // Several people use the shop's phones, and see what was spent today.
+        let todays = session.phone && self == Self::Expense;
         let everyones = match rule.whose {
-            _ if other_shop == Some(shop) => true,
+            _ if other_shop == Some(shop) || todays => true,
             Whose::All => true,
             Whose::Own => session.may(Right::SeeAllVouchers),
             Whose::OwnCosts => session.may(Right::SeeAllVouchers) && session.may(Right::SeeCosts),
@@ -353,8 +355,12 @@ impl Kind {
         if !everyones && maker != Some(session.user_id) {
             return Err(ApiError::not_found());
         }
+        let from = match todays {
+            true => clock::text(clock::today()),
+            false => session.earliest_visible(db, shop)?,
+        };
         if let Some(day) = &thing.day
-            && *day < session.earliest_visible(db, shop)?
+            && *day < from
         {
             return Err(ApiError::not_found());
         }
@@ -382,6 +388,13 @@ impl Kind {
                     true => Ok(thing),
                     false => Err(ApiError::not_found()),
                 };
+            }
+            // Its phone sees what others spent, and adds nothing to it.
+            Self::Expense if session.phone => {
+                let (_, _, maker) = self.load(db, id)?;
+                if maker != Some(session.user_id) {
+                    return Err(ApiError::not_found());
+                }
             }
             _ => {}
         }
@@ -877,6 +890,10 @@ pub async fn list(
     Query(of): Query<Of>,
 ) -> ApiResult<Json<Value>> {
     let (kind, id) = of.required()?;
+    let of_phones = [Kind::Arrival, Kind::Owed, Kind::Expense];
+    if session.phone && !of_phones.contains(&kind) {
+        return Err(ApiError::forbidden());
+    }
     app.db
         .read(move |db| {
             let thing = kind.seen(db, &session, id)?;

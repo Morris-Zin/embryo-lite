@@ -109,6 +109,14 @@ impl Rights {
         Self(vec![true; ALL.len()])
     }
 
+    pub fn only(rights: &[Right]) -> Self {
+        Self(
+            ALL.iter()
+                .map(|(right, ..)| rights.contains(right))
+                .collect(),
+        )
+    }
+
     /// Reads `COLUMNS`, starting at column `first`.
     pub fn from_row(row: &Row, first: usize) -> db::Result<Self> {
         (first..first + ALL.len())

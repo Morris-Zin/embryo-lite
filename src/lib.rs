@@ -38,6 +38,7 @@ mod orders;
 mod parked;
 mod parties;
 mod people;
+mod phones;
 pub mod photo_copies;
 mod photos;
 mod price_list;
@@ -183,7 +184,7 @@ impl App {
 
 /// What an app can rely on. Goes up by one with every change of a request or an answer that a newer
 /// app needs. An app only updates itself once the server in use offers what it needs.
-pub const API: u32 = 17;
+pub const API: u32 = 18;
 /// Apps that were written for less than this are refused. While shops use the app, they must go on
 /// working, so raise this only when none of them runs such an app any more.
 pub const OLDEST: u32 = 3;
@@ -301,6 +302,14 @@ fn accounts() -> Router<App> {
         .route(
             "/login",
             post(auth::login).layer(DefaultBodyLimit::max(4 * 1024)),
+        )
+        .route("/phones", get(phones::list).post(phones::add))
+        .route("/phones/{id}/code", post(phones::new_code))
+        .route("/phones/{id}/end", post(phones::end))
+        // Open to strangers too.
+        .route(
+            "/phones/enroll",
+            post(phones::begin).layer(DefaultBodyLimit::max(4 * 1024)),
         )
         .route("/logout", post(auth::logout))
         .route("/switch-shop", post(auth::switch_shop))
