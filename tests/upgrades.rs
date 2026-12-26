@@ -14,13 +14,22 @@ use embryo_lite::{App, ops, upgrades};
 /// only add one at the end.
 const MADE_OF: &str = "
     SELECT CONCAT_WS(' ', 'column', c.oid::REGCLASS, a.attname, FORMAT_TYPE(a.atttypid, a.atttypmod),
-               a.attnotnull, a.attidentity, a.attgenerated, PG_GET_EXPR(d.adbin, d.adrelid))
+               a.attnotnull, a.attidentity, a.attgenerated, a.attstorage, a.attcompression,
+               a.attcollation::REGCOLLATION, PG_GET_EXPR(d.adbin, d.adrelid))
     FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
         LEFT JOIN pg_attrdef d ON (d.adrelid, d.adnum) = (a.attrelid, a.attnum)
     WHERE c.relnamespace = 'public'::REGNAMESPACE AND c.relkind IN ('r', 'v', 'm', 'p')
         AND a.attnum > 0 AND NOT a.attisdropped
-    UNION ALL SELECT CONCAT_WS(' ', 'relation', relname, relkind, reloptions, relpersistence)
+    UNION ALL SELECT CONCAT_WS(' ', 'relation', relname, relkind, reloptions, relpersistence,
+                         relrowsecurity, relforcerowsecurity)
     FROM pg_class WHERE relnamespace = 'public'::REGNAMESPACE
+    UNION ALL SELECT CONCAT_WS(' ', 'policy', policyname, tablename, cmd, qual, with_check)
+    FROM pg_policies WHERE schemaname = 'public'
+    UNION ALL SELECT CONCAT_WS(' ', 'sequence', seqrelid::REGCLASS, FORMAT_TYPE(seqtypid, NULL),
+                         seqstart, seqincrement, seqmax, seqmin, seqcache, seqcycle)
+    FROM pg_sequence
+    UNION ALL SELECT CONCAT_WS(' ', 'statistics', PG_GET_STATISTICSOBJDEF(oid)) FROM pg_statistic_ext
+    UNION ALL SELECT CONCAT_WS(' ', 'schema', nspname) FROM pg_namespace WHERE nspname !~ '^pg_'
     UNION ALL SELECT CONCAT_WS(' ', 'view', viewname, definition)
     FROM pg_views WHERE schemaname = 'public'
     UNION ALL SELECT CONCAT_WS(' ', 'constraint', conrelid::REGCLASS, conname, convalidated,
@@ -37,6 +46,17 @@ const MADE_OF: &str = "
     FROM pg_type t WHERE typnamespace = 'public'::REGNAMESPACE AND typtype IN ('e', 'd', 'r')
     UNION ALL SELECT CONCAT_WS(' ', 'extension', extname) FROM pg_extension
     ORDER BY 1";
+
+/// The rows that come with the tables, such as the way of paying in cash.
+fn comes_with_it(db: &Database) -> Vec<String> {
+    let tables = "SELECT tablename::TEXT FROM pg_tables WHERE schemaname = 'public' ORDER BY 1";
+    let tables = db.query(tables, |row| row.get::<_, String>(0));
+    let rows = |table: &String| {
+        let sql = format!("SELECT '{table} ' || TO_JSONB(t)::TEXT FROM {table} t");
+        db.query(&sql, |row| row.get::<_, String>(0))
+    };
+    tables.iter().flat_map(rows).collect()
+}
 
 fn made_of(db: &Database) -> String {
     // A line for each, because `difference` compares lines.
@@ -61,6 +81,13 @@ async fn an_upgraded_database_is_like_a_new_one() {
         differences.is_empty(),
         "only in schema.sql and work.sql (-), only after the steps in upgrades.rs (+):\n{differences}"
     );
+    let there = comes_with_it(&old);
+    for row in comes_with_it(&new) {
+        assert!(
+            there.contains(&row),
+            "comes with new tables, not with the steps: {row}"
+        );
+    }
     assert_eq!(sales(), before);
     assert_eq!(ops::check(&old.address), Ok(vec![]));
     App::open_existing(&old.address).unwrap();

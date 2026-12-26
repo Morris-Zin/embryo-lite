@@ -933,9 +933,17 @@ impl Pool {
             match free {
                 Some(connection) if connection.is_closed() => {}
                 Some(connection) => return Ok(connection),
-                None => return Ok(Connection::open_with(&self.address, self.settings, true)?),
+                None => return self.open(),
             }
         }
+    }
+
+    /// A server can run for hours without a connection. If somebody upgraded the tables since it
+    /// started, it must not write to them. While that is going on, this waits.
+    fn open(&self) -> ApiResult<Connection> {
+        let db = Connection::open_with(&self.address, self.settings, true)?;
+        db.batch(&lock::same_tables(SCHEMA_VERSION))?;
+        Ok(db)
     }
 
     /// Runs `work`, and starts again if the database was not there. Also returns what `start`
@@ -1200,6 +1208,18 @@ pub mod lock {
     /// One program at a time creates the tables.
     pub fn tables(db: &Connection) -> Result<()> {
         exclusive(db, TABLES)
+    }
+
+    /// Fails unless the tables have this version. Waits for whoever is changing them.
+    pub fn same_tables(version: i64) -> String {
+        format!(
+            "DO $$ BEGIN
+                 PERFORM pg_advisory_xact_lock_shared({TABLES});
+                 IF NOT EXISTS (SELECT 1 FROM schema_version WHERE version = {version}) THEN
+                     RAISE 'the tables no longer have version {version}. This program must stop';
+                 END IF;
+             END $$"
+        )
     }
 
     /// One voucher, so that nobody else can change it or pay for it meanwhile.

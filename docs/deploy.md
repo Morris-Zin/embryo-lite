@@ -107,16 +107,17 @@ When the tables changed, a program for the old ones cannot use them, and the oth
 ```bash
 systemctl stop embryo-lite
 systemctl start embryo-backup.service
+install -m 755 embryo-lite /usr/local/bin/embryo-lite.new
+sudo -u embryo env EMBRYO_DB='postgresql:///embryo?host=/var/run/postgresql' embryo-lite.new upgrade
 cp /usr/local/bin/embryo-lite /root/embryo-lite.old
-install -m 755 embryo-lite /usr/local/bin/
-sudo -u embryo env EMBRYO_DB='postgresql:///embryo?host=/var/run/postgresql' embryo-lite upgrade
+mv /usr/local/bin/embryo-lite.new /usr/local/bin/embryo-lite
 rm -f /var/lib/embryo/copies
 systemctl start embryo-lite
 ```
 
 `deploy/test-server/setup.sh` does the same by itself.
 
-`upgrade` changes the tables and keeps what is in them. It recalculates every total before it saves. If a step fails or something does not add up, it says so and the database stays as it was, so put the old program back and start it again. Try it first on a copy: `embryo-restore` upgrades a backup of an older version too, and does so beside the live database.
+`upgrade` changes the tables and keeps what is in them. It recalculates every total before it saves. If a step fails or something does not add up, it says so and the database stays as it was. Then leave the old program in place and start it again. Try it first on a copy: `embryo-restore` upgrades a backup of an older version too, and does so beside the live database.
 
 With [a second server](standby.md), stop the program on both, put the new one on both, and run `upgrade` on the main one. The other database follows by itself.
 

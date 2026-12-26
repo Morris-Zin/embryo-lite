@@ -49,10 +49,11 @@ fn run(db: &Connection, first: i64, steps: &[&str]) -> Result<i64, String> {
         if missing.is_empty() {
             return Ok(found);
         }
-        // A server that is still running would go on writing as it did before.
+        // A server that is working would go on writing as it did before. One without connections
+        // finds out when it opens the next (`Pool::open`). PostgreSQL's own helpers have no user.
         let others: i64 = db.query_one(
             "SELECT COUNT(*) FROM pg_stat_activity
-             WHERE datname = current_database() AND backend_type = 'client backend'
+             WHERE datname = current_database() AND usesysid IS NOT NULL
                  AND pid <> pg_backend_pid()",
             (),
             |row| row.get(0),
@@ -62,10 +63,22 @@ fn run(db: &Connection, first: i64, steps: &[&str]) -> Result<i64, String> {
                 "stop the server first: this database has {others} other connections"
             )));
         }
+        let transaction = || -> db::Result<String> {
+            db.query_one("SELECT pg_current_xact_id()::TEXT", (), |row| row.get(0))
+        };
+        let whole = transaction()?;
         for (step, version) in missing.iter().zip(found + 1..) {
-            db.batch(step).map_err(|error| {
-                stopped(format!("the step to version {version} failed: {error}"))
-            })?;
+            // What is only checked at the end of a transaction is checked here, where it can be told.
+            db.batch(step)
+                .and_then(|()| db.batch("SET CONSTRAINTS ALL IMMEDIATE"))
+                .map_err(|error| {
+                    stopped(format!("the step to version {version} failed: {error}"))
+                })?;
+            if transaction()? != whole {
+                return Err(stopped(format!(
+                    "the step to version {version} has a COMMIT or ROLLBACK in it, so it may be half done"
+                )));
+            }
         }
         db.execute("UPDATE schema_version SET version = $1", [newest])?;
         match ops::problems(db)? {
@@ -189,6 +202,37 @@ mod tests {
         let error = shops.upgrade(&[ADD]).unwrap_err();
         assert!(error.starts_with("stop the server first"), "{error}");
         drop(server);
+        assert_eq!(shops.now(), (SCHEMA_VERSION, 0));
+    }
+
+    #[test]
+    fn a_server_without_connections_notices() {
+        let shops = Shops::open("embryo_steps_idle");
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let server = db::Db::open(&shops.address);
+        let count = |db: &Connection| {
+            Ok(db.query_one("SELECT COUNT(*) FROM shops", (), |row| row.get::<i64>(0))?)
+        };
+        assert_eq!(shops.upgrade(&[ADD]), Ok(SCHEMA_VERSION));
+        assert!(runtime.block_on(server.read(count)).is_err());
+        assert!(runtime.block_on(server.write(count)).is_err());
+    }
+
+    #[test]
+    fn a_step_cannot_end_the_transaction() {
+        let shops = Shops::open("embryo_steps_commit");
+        let error = shops.upgrade(&["ALTER TABLE shops ADD size BIGINT; COMMIT;", ADD]);
+        assert!(error.unwrap_err().contains("has a COMMIT"));
+    }
+
+    #[test]
+    fn what_is_checked_last_is_told_too() {
+        let shops = Shops::open("embryo_steps_last");
+        let step = "CREATE TABLE colours (shop_id BIGINT
+                        REFERENCES shops(id) DEFERRABLE INITIALLY DEFERRED);
+                    INSERT INTO colours VALUES (77)";
+        let error = shops.upgrade(&[step]).unwrap_err();
+        assert!(error.contains("colours_shop_id_fkey"), "{error}");
         assert_eq!(shops.now(), (SCHEMA_VERSION, 0));
     }
 }

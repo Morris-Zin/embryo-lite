@@ -80,16 +80,21 @@ rustup target add wasm32-unknown-unknown
 # As in docs/deploy.md.
 id embryo >/dev/null 2>&1 || useradd --system --home-dir /var/lib/embryo --shell /usr/sbin/nologin embryo
 # When the tables changed, what the shops entered moves with them. The backup is made by the
-# program that fits it.
+# program that fits it, and the new one takes its place only once the tables fit that. So whatever
+# stops this halfway, running it again goes on from there.
 needed=$(sed -n 's/^pub const SCHEMA_VERSION: i64 = \([0-9]*\);$/\1/p' src/db.rs)
-has=$(sql embryo -c 'SELECT version FROM schema_version' 2>/dev/null || true)
+# Each question by itself, so that this stops when there is no answer.
+has=$(sql -c "SELECT 1 FROM pg_database WHERE datname = 'embryo'")
+if [ -n "$has" ]; then has=$(sql embryo -c "SELECT to_regclass('schema_version')"); fi
+if [ -n "$has" ]; then has=$(sql embryo -c 'SELECT version FROM schema_version'); fi
 if [ -n "$has" ] && [ "$has" != "$needed" ]; then
-  cp /usr/local/bin/embryo-lite /root/embryo-lite.old
-  trap 'install -m 755 /root/embryo-lite.old /usr/local/bin/embryo-lite; systemctl start embryo-lite; echo "still on the old version" >&2' EXIT
+  trap 'systemctl start embryo-lite; echo "not upgraded: the old program goes on" >&2' EXIT
   systemctl stop embryo-lite
   systemctl start embryo-backup.service
-  install -m 755 target/release/embryo-lite /usr/local/bin/
-  as embryo env EMBRYO_DB="postgresql:///embryo?host=/var/run/postgresql" embryo-lite upgrade
+  install -m 755 target/release/embryo-lite /usr/local/bin/embryo-lite.new
+  as embryo env EMBRYO_DB="postgresql:///embryo?host=/var/run/postgresql" embryo-lite.new upgrade
+  cp /usr/local/bin/embryo-lite /root/embryo-lite.old
+  mv /usr/local/bin/embryo-lite.new /usr/local/bin/embryo-lite
   trap - EXIT
   rm -f /var/lib/embryo/copies
 fi
