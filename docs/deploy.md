@@ -76,17 +76,25 @@ The last line should say `copied to offsite:backups`. Set how long the storage k
 
 ### Restoring
 
-As root, with a backup from the server or fetched with `rclone copy`:
+Keep an independent record of the highest `reign` header from `GET /health`. Update it at each takeover. Keep the last issued number **per shop and voucher kind** with the underlying receipts or journal outside this database. A backup cannot tell you what happened after it.
+
+Before restoring, block access from shops and integrations to **both** servers, stop retries and fence any lost primary. Keep access blocked through service restarts. Save the current data if possible. Compare the highest trusted reign from the old service, monitoring and tills. If the records are incomplete, keep the replacement isolated until you can establish that bound.
+
+On a replacement cluster, as root, set `LAST_REIGN` to that highest number and run
 
 ```bash
-embryo-restore /var/lib/embryo/backups/NAME.dump
+embryo-restore /var/lib/embryo/backups/NAME.dump --after-reign "$LAST_REIGN" --reconcile-offline
 ```
+
+The replacement must have a strictly higher reign. A cluster initialized too early can fail this check even when its database is empty. Use a freshly initialized cluster with a correct clock. Never lower the recorded value to force a restore. Only when restoring in place on the **same** cluster and timeline, use `--same-reign` instead. That requires an exact match. The number alone cannot prove cluster identity. Verify the destination independently.
+
+`--reconcile-offline` confirms you have already blocked access. The script restarts the service for local checks. It does not close the network or change the numbering rules.
 
 Photos come back from the folder `photos` beside the backup. If some are missing, it says which and goes on. Put the files there later and run `embryo-lite restore-photos <folder>`.
 
-It loads the backup beside the live database and checks it before it stops the server. The database it replaces is renamed, not deleted, and the last line says to what. If anything fails, the live one stays as it was. **Try this once before you need it.**
+It loads the backup beside the live database and checks it before it stops the server. It renames the old database and prints its new name. If loading or validation fails before the swap, the live database stays in place. **Try this once before you need it.**
 
-Vouchers entered after the backup are gone, and their numbers will be used again. Enter those vouchers again from the printed receipts before anyone takes returns.
+Before reopening, check the actual `/health` reign against the recorded bound. Vouchers and retry keys entered after the backup are gone. Their numbers can be used again, even for different sales. Reconcile against the independent records, including payment receipts, in the original order for each shop and voucher kind. Re-enter only verified missing transactions, preserving retry keys where available. Compare the resulting numbers and linked records, money and stock. Run `embryo-lite check`. Reconcile cached voucher IDs, queued returns and pending retries against the actual restored transactions before reconnecting tills. An old ID can now point to a different sale. If anything is missing or cannot be matched, keep shops offline and recover a later durable copy or investigate the discrepancy. A number alone cannot reconstruct a sale. Never take returns against an unreconciled number.
 
 Once you are sure, remove the replaced database with `dropdb`, because it takes as much room as the live one.
 

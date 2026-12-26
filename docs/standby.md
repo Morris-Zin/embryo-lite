@@ -30,7 +30,7 @@ Each server has its own address, such as `a.example.com` and `b.example.com`, an
 3. Use the one that answers 200. If both do, use the one with the higher number in the `reign` header. Remember the highest number seen, also after a restart, and never go back to a server with a lower one.
 4. Send the same request again with the same `Idempotency-Key`. If neither server answers, ask again every second. A request that adds something and has no such key must not be repeated without asking the person.
 
-A sign-in stays valid, because sign-ins are copied too. The number grows whenever the other server takes over, and also when everything is set up anew from a backup.
+During failover a sign-in stays valid because sign-ins are copied too. The reign grows when the other server takes over. Restoring a dump does not itself raise the reign. It comes from the PostgreSQL cluster creation time and timeline. Follow the [restore checks](deploy.md#restoring) before reconnecting any shops. The web worker compares reigns during discovery in one running instance. A restart clears that memory, and a direct response from its usual address skips discovery. Never rely on the worker to fence an old server.
 
 ## What it needs
 
