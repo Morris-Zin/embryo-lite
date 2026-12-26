@@ -921,15 +921,18 @@ Payments are found by themselves when, on one day and for one method, there are 
 
 ## Setup
 
-These are for the owner, except `GET /shops`.
+These are for the owner, except `GET /shops` and the vouchers' heading.
 
 | Route | Body |
 |---|---|
-| `GET /shops`, `POST /shops`, `PUT /shops/{id}` | `code`, `name`, `history_days`, `default_price_level`, `scan_asks_qty`, `sell_without_stock`, `takes_all_payments`, `uses_customer_prices`, `cash_difference_cents`, `opening_cash_cents`, `sells_offline`. Only the owner gets the two amounts |
+| `GET /shops`, `POST /shops`, `PUT /shops/{id}` | `code`, `name`, `history_days`, `default_price_level`, `scan_asks_qty`, `sell_without_stock`, `takes_all_payments`, `uses_customer_prices`, `cash_difference_cents`, `opening_cash_cents`, `sells_offline`, `slip`. Only the owner gets the two amounts |
+| `PUT /shops/{id}/slip` | `name`, `address`, `phones`, `footer`, `version`. Also for staff with `can_change_slip`, in the shop they signed in to |
 | `GET /staff`, `POST /staff` | `username`, `password`, `shop_ids`, and the rights below |
-| `PUT /staff` | `user_id`, `shop_ids`, `active`, `version`, and all the rights. `can_see_ledger` stays as it is when it is left out |
+| `PUT /staff` | `user_id`, `shop_ids`, `active`, `version`, and all the rights. `can_see_ledger` and `can_change_slip` stay as they are when they are left out |
 
-`scan_asks_qty` tells the till what a scan does: `true` asks for the quantity, `false` adds one at once. New shops start with `true`, and so does `sell_without_stock`. `takes_all_payments` and `uses_customer_prices` start with `false`. `PUT` needs `version` and every field up to `uses_customer_prices`. The two amounts are explained in [Counting the drawer](#counting-the-drawer) and start with `0`. `sells_offline` starts with `false`, see [Selling while the server cannot be reached](#selling-while-the-server-cannot-be-reached). Left out of a `PUT`, these three stay as they are.
+`scan_asks_qty` tells the till what a scan does: `true` asks for the quantity, `false` adds one at once. New shops start with `true`, and so does `sell_without_stock`. `takes_all_payments` and `uses_customer_prices` start with `false`. `PUT` needs `version` and every field up to `uses_customer_prices`. The two amounts are explained in [Counting the drawer](#counting-the-drawer) and start with `0`. `sells_offline` starts with `false`, see [Selling while the server cannot be reached](#selling-while-the-server-cannot-be-reached). Left out of a `PUT`, these three stay as they are, and so does `slip`.
+
+`slip` is what the vouchers of a shop say about it: `name`, `address`, `phones` and `footer`, all empty at first. Apps print the shop's `name` when `slip.name` is empty. Only `name` is a single line. At most 100, 300, 200 and 300 characters, or the code is `text_too_long`. Other control characters are `invalid_text`, because printers can take them for commands. The `version` is the one of the shop, from `GET /shops`. A voucher printed again shows the heading of today, not the one it was first printed with.
 
 `history_days` is how many business days of vouchers staff can see. `1` means today only, and `4` means today and the three days before. A shop's `code` starts its voucher numbers and cannot change after the first one.
 
@@ -952,6 +955,7 @@ These are for the owner, except `GET /shops`.
 | `can_see_costs` | Off | What goods cost |
 | `can_see_other_shops_stock` | On | Stock in every shop |
 | `can_see_ledger` | Off | The stock ledger of every product in their shop, with what others sold and at which price |
+| `can_change_slip` | Off | The name, address, phone numbers and footer on the vouchers of their shop. Customers may pay to a number they read there |
 | `can_see_totals` | Off | Today's report of their shop |
 | `can_see_profit` | Off | The profit and debts reports of their shop |
 | `can_check_broken` | Off | Seeing the broken goods of every shop and deciding about them |

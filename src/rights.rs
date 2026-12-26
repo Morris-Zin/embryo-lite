@@ -48,6 +48,8 @@ rights! {
     SeeOtherShopsStock "can_see_other_shops_stock" true,
     /// See everything that moved the stock of a product in their shop, whoever did it.
     SeeLedger "can_see_ledger" false,
+    /// Change the name, address and phone numbers on the vouchers of their shop.
+    ChangeSlip "can_change_slip" false,
     /// Today's report.
     SeeTotals "can_see_totals" false,
     /// The profit and debts reports of their own shop.
@@ -77,7 +79,7 @@ rights! {
 }
 
 /// Apps that do not know these yet leave them out when they change an account.
-const NEWER: [Right; 1] = [Right::SeeLedger];
+const NEWER: [Right; 2] = [Right::SeeLedger, Right::ChangeSlip];
 
 /// The rights as database columns, in a fixed order.
 pub static COLUMNS: LazyLock<String> = LazyLock::new(|| names().collect::<Vec<_>>().join(", "));

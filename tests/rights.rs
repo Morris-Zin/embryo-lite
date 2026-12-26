@@ -684,6 +684,13 @@ fn routes(world: &World) -> Vec<Line> {
         ("GET", "/shops", SignedIn, "", null.clone()),
         ("POST", "/shops", Owner, "", shop),
         ("PUT", "/shops/{id}", Owner, "/shops/3", shop_change),
+        (
+            "PUT",
+            "/shops/{id}/slip",
+            Staff(&["can_change_slip"]),
+            "/shops/2/slip",
+            json!({ "name": "Shop B", "address": "", "phones": "", "footer": "", "version": 1 }),
+        ),
         ("GET", "/staff", Owner, "", null.clone()),
         ("POST", "/staff", Owner, "", staff),
         ("PUT", "/staff", Owner, "", staff_change),
@@ -2219,6 +2226,7 @@ const WITHOUT_KEY: &[(&str, &str, &str)] = &[
     ("PUT", "/products/{id}/prices", SAME),
     ("PUT", "/shops/{id}", VERSION),
     ("PUT", "/shops/{id}/hours", SAME),
+    ("PUT", "/shops/{id}/slip", VERSION),
     ("PUT", "/short-names/{id}", VERSION),
     ("PUT", "/staff", VERSION),
 ];
