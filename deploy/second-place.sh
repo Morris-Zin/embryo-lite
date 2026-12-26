@@ -58,6 +58,8 @@ C
   # The names stay readable, so that the bucket can delete old databases and keep the photos.
   echo 'EMBRYO_COPY_TO=offsite:'"$folder" > /etc/embryo/backup.env
   rm "$hand"
+  echo "NOW keep what 'show' prints in a safe place that is not this server. Without it nobody can"
+  echo "read the copies once this server is lost."
   if ! systemctl start embryo-backup.service; then
     journalctl -u embryo-backup -n 20 -o cat
     echo "everything is set, but the first copy failed, see above. Repair the cause, then run:" >&2
@@ -66,8 +68,6 @@ C
     exit 1
   fi
   journalctl -u embryo-backup -n 5 -o cat
-  echo "NOW keep what 'show' prints in a safe place that is not this server. Without it nobody can"
-  echo "read the copies once this server is lost."
   ;;
 show) cat "$conf" ;;
 *)

@@ -122,7 +122,7 @@ empty)
   rm -f /var/lib/embryo/copies
   new_database
   cd / && rm -r "$work"
-  echo "empty again. Now create-owner, then: systemctl start embryo-lite"
+  echo "empty again. Now create-owner, then: systemctl start embryo-lite embryo-backup.timer"
   ;;
 *)
   sed -n '2,11p' "$here/run.sh"
