@@ -91,6 +91,8 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `already_entered` | The arrival belongs to another purchase | `purchase_id` |
 | `already_sold` | The order became another sale meanwhile | `sale_id`, the newest one, and `seen_sales` |
 | `sale_of_another_order` | A sale is only for one order | `order_id` |
+| `already_matched` | A payment or a line of the bank is in another match already. Undo that one first | |
+| `shop_code_in_use` | Vouchers of the shop carry its code, so it cannot change any more | |
 
 ## Asking several questions in one trip
 

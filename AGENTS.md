@@ -47,7 +47,7 @@ If many tests fail at once with `Connection refused`, the database stopped or `E
 | Change | Also | Noticed by |
 |---|---|---|
 | A route | A line in `tests/rights.rs`, and one in [the API guide](docs/api.md) | That test |
-| An error code, or a field of a route | [The API guide](docs/api.md) | Nobody yet |
+| An error code that staff can meet, or a field of a route | [The API guide](docs/api.md) | `tests/rights.rs`, if the code is a 409 |
 | A new kind of voucher or edit | An entry in `changes()` in `tests/common/lab.rs`, so that it is cut off and overlapped | `tests/rights.rs`, if the route is new |
 | A rule for money or goods | `tests/model.rs`, written from the rule by an agent that does not read `src/` | That test, if the rule already exists there |
 
