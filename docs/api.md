@@ -18,7 +18,7 @@ Requests and replies are JSON. Amounts are whole cents (`150000` is 1,500 kyat).
 
 ## Errors
 
-Every error is `{"error": "<code>", "detail": ...}`. Show your own text for each code. A rejected request changes nothing. After a 500 or 503, or no answer at all, nobody knows: send it again with the same `Idempotency-Key`. That posts it, or returns the answer of the one that was saved.
+Every error is `{"error": "<code>", "detail": ...}`. Show your own text for each code. A rejected first submission changes nothing. A refusal on a retry can follow a successful save. After a 500 or 503, or no answer at all, nobody knows: send it again with the same `Idempotency-Key`. That posts it once or checks the saved result against current access.
 
 | Status | Meaning |
 |---|---|
@@ -122,7 +122,13 @@ Routes marked **key** need an `Idempotency-Key` header of 8 to 100 characters.
 2. If no reply arrives, send the same request with the same key until one does.
 3. Never make a new key for a voucher whose outcome is unknown.
 
-A refused request does not use up its key. A key that was used for different content, or in another shop, is refused with `idempotency_key_reused`. Staff who changed shops before a reply came must sign in to the first shop again to resend.
+A refused first submission does not use up its key. A key that was used for different content, or in another shop, is refused with `idempotency_key_reused`. Staff who changed shops before a reply came must sign in to the first shop again to resend.
+
+On a retry of a supplier return, refund, supplier payment, customer or sale receipt, transfer count or correction, the server may refuse to show a saved answer. If `detail.already_saved` is exactly `true`, tell staff “Saved earlier. You can no longer view the details.” Stop resending and keep the key for reconciliation. This confirms the original save only. It says nothing about the current balance or whether someone later undid the voucher.
+
+Only the original person signed into the same shop can receive this confirmation for a matching request. Older replies and assistant submissions have no such confirmation. After a server downgrade, an older server may answer `idempotency_key_reused` for a matching key saved by a newer server. A customer receipt saved before the server recorded which shops contributed to the balance can be withheld if that customer has sales elsewhere and the shop now collects only its own debts.
+
+**After a lost answer, a refusal without `detail.already_saved: true` means the outcome is unknown.** No status code alone proves the voucher was unsaved. Keep the original key and request. If access prevents a retry, have someone with access check the records before taking further action.
 
 `POST /sales?show=true` and `POST /purchases?show=true` add `voucher` to the answer: the saved voucher as `GET /sales/{id}` or `GET /purchases/{id}` gives it, read after it was saved. With a key that was sent before, it shows the voucher as it is now. It is left out when this person may not see the voucher or it cannot be read at once, and by older servers. Then ask for it.
 

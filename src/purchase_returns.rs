@@ -30,7 +30,7 @@ use crate::rights::Right;
 use crate::sales::check_lines;
 use crate::stock::{Source, Stock};
 use crate::suppliers::{self, Side};
-use crate::vouchers::{next_number, parse, post_once, still};
+use crate::vouchers::{Sent, next_number, parse, still};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -269,13 +269,16 @@ pub async fn create(
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let input: NewReturn = parse(&body)?;
-    post_once(
+    let sent = Sent::new(&headers, "purchase-return", session.shop().ok(), &body)?;
+    sent.post_with_reply(
         &app,
         session,
-        &headers,
-        "purchase-return",
-        body,
         move |db, session| post(db, session, &input),
+        |_, session, answer| {
+            session.require(Right::Purchase)?;
+            hide_debts(session, answer);
+            Ok(())
+        },
     )
     .await
 }
@@ -366,16 +369,14 @@ fn post(db: &Connection, session: &Session, input: &NewReturn) -> ApiResult<Valu
         .with("lines", lines.len())
         .with("received_cents", (received > 0).then_some(received))
         .save(db, session)?;
-    let mut answer = json!({
+    Ok(json!({
         "id": id,
         "number": number,
         "total_cents": total,
         "received_cents": received,
         "credited_cents": credited,
         "open_cents": total - received - credited,
-    });
-    hide_debts(session, &mut answer);
-    Ok(answer)
+    }))
 }
 
 fn add_line(db: &Connection, id: i64, line: &Line, asked: &NewLine) -> ApiResult<i64> {
@@ -480,7 +481,8 @@ pub async fn receive(
 ) -> ApiResult<Json<Value>> {
     let input: Received = parse(&body)?;
     let route = format!("purchase-return-money/{id}");
-    post_once(&app, session, &headers, &route, body, move |db, session| {
+    let sent = Sent::new(&headers, &route, session.shop().ok(), &body)?;
+    let work = move |db: &Connection, session: &Session| {
         session.require(Right::PaySuppliers)?;
         let supplier = suppliers::supplier_of(db, "purchase_returns", id)?;
         lock::suppliers(db, &[supplier])?;
@@ -520,6 +522,9 @@ pub async fn receive(
             .with("purchase_return", from)
             .save(db, session)?;
         Ok(json!({ "number": number, "open_cents": open - amount }))
+    };
+    sent.post_with_reply(&app, session, work, |_, session, _| {
+        session.require(Right::PaySuppliers)
     })
     .await
 }

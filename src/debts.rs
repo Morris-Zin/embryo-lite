@@ -22,7 +22,7 @@ use crate::links::Holder;
 use crate::money;
 use crate::rights::Right;
 use crate::sales::only_own;
-use crate::vouchers::{next_number, parse, post_once};
+use crate::vouchers::{Sent, next_number, parse};
 
 /// The shops whose vouchers `$2` takes money for.
 const IN_REACH: &str = "(s.shop_id = $2 OR (SELECT takes_all_payments FROM shops WHERE id = $2))";
@@ -261,7 +261,8 @@ pub async fn pay(
     let input: NewReceipt = parse(&body)?;
     let route = format!("customer-receipt/{customer}");
     let lookups = app.lookups.clone();
-    post_once(&app, session, &headers, &route, body, move |db, session| {
+    let sent = Sent::new(&headers, &route, session.shop().ok(), &body)?;
+    let work = move |db: &Connection, session: &Session| {
         session.require(Right::CollectDebts)?;
         lock::customer(db, customer)?;
         lock::keep_links(db)?;
@@ -292,6 +293,8 @@ pub async fn pay(
                 false => error,
             });
         }
+        // Even a payment allocated entirely here can include other shops in the balance.
+        let across_shops = debts.iter().any(|debt| debt.shop != shop);
         let cleared = clear(debts, amount);
         let date = clock::text(clock::today());
         let number = next_number(db, shop, "R")?;
@@ -336,7 +339,32 @@ pub async fn pay(
             .worth(amount)
             .with("sales", numbers)
             .save(db, session)?;
-        Ok(json!({ "id": id, "number": number, "due_cents": due - amount, "sales": paid }))
+        Ok(
+            json!({ "id": id, "number": number, "due_cents": due - amount, "sales": paid,
+                    "_across_shops": across_shops }),
+        )
+    };
+    sent.post_with_reply(&app, session, work, move |db, session, answer| {
+        session.require(Right::CollectDebts)?;
+        let shop = session.shop()?;
+        let across = answer
+            .as_object_mut()
+            .and_then(|a| a.remove("_across_shops"));
+        // For older answers we cannot reconstruct the original outstanding debts.
+        if across != Some(Value::Bool(false))
+            && !db.exists(
+                "SELECT 1 FROM shops WHERE id = $1 AND takes_all_payments",
+                [shop],
+            )?
+            && (across.is_some()
+                || db.exists(
+                    "SELECT 1 FROM sales WHERE customer_id = $1 AND shop_id <> $2",
+                    [customer, shop],
+                )?)
+        {
+            return Err(ApiError::not_found());
+        }
+        Ok(())
     })
     .await
 }
