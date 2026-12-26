@@ -2074,26 +2074,125 @@ async fn an_old_debt_to_a_supplier_is_a_purchase_without_goods() {
     let new_one = t.ok("GET", &new_one, &t.owner, Value::Null).await;
     assert_eq!(new_one["old_debt"], false);
 
-    // Too little was copied. What the supplier has to give meanwhile comes off again.
+    // Too much was copied. What was paid for it stays.
     let correct = format!("{route}/{}/correct", ids[0]);
-    let none = json!({ "due_cents": 0, "seen_due_cents": 2_000 });
-    t.ok("POST", &correct, &t.owner, none.clone()).await;
-    t.refused("POST", &correct, &t.owner, none, "due_changed")
+    let change = |to: i64, seen: i64| json!({ "goods_cents": to, "seen_goods_cents": seen });
+    let paid = t
+        .refused(
+            "POST",
+            &correct,
+            &t.owner,
+            change(899, 3_000),
+            "less_than_paid",
+        )
         .await;
-    let returned = t.ok("POST", "/purchase-returns", &staff, back(5)).await;
-    assert_eq!(returned["open_cents"], 200);
-    let more = json!({ "due_cents": 1_000, "seen_due_cents": 0 });
-    let more = t.ok("POST", &correct, &t.owner, more).await;
-    assert_eq!(more["due_cents"], 800);
-    assert_eq!(dues().await, [800]);
-    // A payment that is undone is owed again, and an old debt is no customer's.
+    assert_eq!(paid["paid_cents"], 900);
+    let less = t.ok("POST", &correct, &t.owner, change(1_000, 3_000)).await;
+    assert_eq!([&less["credited_cents"], &less["due_cents"]], [100, 0]);
+    let now = t
+        .refused(
+            "POST",
+            &correct,
+            &t.owner,
+            change(1_000, 3_000),
+            "due_changed",
+        )
+        .await;
+    assert_eq!(now["seen_goods_cents"], 1_000);
+    assert_eq!(dues().await, [300]);
+    // A payment that is undone is owed again, and an ordinary purchase is no old debt.
     let payments = t.ok("GET", "/supplier-payments", &staff, Value::Null).await;
     let void = format!("/supplier-payments/{}/void", payments[0]["id"]);
     t.ok("POST", &void, &t.owner, why).await;
-    assert_eq!(dues().await, [1_700]);
+    assert_eq!(dues().await, [900, 300]);
     let path = format!("{route}/{}/correct", bought["id"]);
-    let zero = json!({ "due_cents": 0, "seen_due_cents": 0 });
-    t.refused("POST", &path, &t.owner, zero, "not_found").await;
+    t.refused("POST", &path, &t.owner, change(0, 300), "not_found")
+        .await;
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn a_wrong_debt_to_a_supplier_does_not_keep_what_the_supplier_owes() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 1_000 })).await;
+    t.opening(t.retail, pen, 90, 60).await;
+    let here = t.login("owner", "owner-password", Some(t.retail)).await;
+    let supplier = t.party("suppliers", "09222222").await;
+    let back = json!({ "supplier_id": supplier,
+        "lines": [{ "product_id": pen, "qty": 4, "unit_price_cents": 100 }] });
+    let back = t.ok("POST", "/purchase-returns", &here, back).await;
+    let debt = |number: &str, day: &str, due: i64| json!({ "supplier_id": supplier, "number": number, "date": day, "due_cents": due });
+    let route = "/old-supplier-debts";
+    let wrong = json!({ "shop_id": t.retail, "debts": [debt("WRONG", "2024-01-01", 1_000)] });
+    let wrong = t.ok("POST", route, &t.owner, wrong).await["ids"][0].clone();
+    let correct = format!("{route}/{wrong}/correct");
+    let change = |to: i64, seen: i64| json!({ "goods_cents": to, "seen_goods_cents": seen });
+    let books = || {
+        ["due", "open"].map(|what| {
+            t.number(match what {
+                "due" => {
+                    "SELECT SUM(goods_cents - paid_cents - credited_cents)::BIGINT FROM purchases"
+                }
+                _ => "SELECT total_cents - credited_cents FROM purchase_returns",
+            })
+        })
+    };
+    assert_eq!(books(), [600, 0]);
+    // It was only 300, so the supplier still owes 100. Then it turns out not to exist at all.
+    let less = t.ok("POST", &correct, &t.owner, change(300, 1_000)).await;
+    assert_eq!([&less["credited_cents"], &less["due_cents"]], [300, 0]);
+    assert_eq!(books(), [0, 100]);
+    t.ok("POST", &correct, &t.owner, change(0, 300)).await;
+    assert_eq!(books(), [0, 400]);
+    assert_adds_up(&t);
+    // A second click, or somebody who looked before that, adds nothing more.
+    t.ok("POST", &correct, &t.owner, change(350, 0)).await;
+    t.refused("POST", &correct, &t.owner, change(350, 0), "due_changed")
+        .await;
+    assert_eq!(books(), [0, 50]);
+    // A real one that is newer gets what the wrong one had.
+    let real = json!({ "shop_id": t.retail, "debts": [debt("REAL", "2024-01-02", 500)] });
+    t.ok("POST", route, &t.owner, real).await;
+    assert_eq!(books(), [450, 0]);
+    t.ok("POST", &correct, &t.owner, change(0, 350)).await;
+    assert_eq!(books(), [100, 0]);
+    let void = format!("/purchase-returns/{}/void", back["id"]);
+    t.ok("POST", &void, &t.owner, json!({ "reason": "typo" }))
+        .await;
+    assert_eq!(books(), [500, 400]);
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn a_debt_that_was_corrected_and_paid_is_not_corrected_again() {
+    let t = Shops::open().await;
+    let customer = t.party("customers", "09111111").await;
+    let here = t.login("owner", "owner-password", Some(t.retail)).await;
+    let one = json!({ "shop_id": t.retail, "debts": [
+        { "customer_id": customer, "number": "V1", "date": "2024-01-01", "due_cents": 500 }] });
+    let id = t.ok("POST", "/old-debts", &t.owner, one).await["ids"][0].clone();
+    let correct = format!("/old-debts/{id}/correct");
+    let change = |to: i64, seen: i64, total: i64| json!({ "due_cents": to, "seen_due_cents": seen, "seen_total_cents": total });
+    t.ok("POST", &correct, &t.owner, change(0, 500, 500)).await;
+    t.ok("POST", &correct, &t.owner, change(1_000, 0, 0)).await;
+    let pay = json!({ "amount_cents": 1_000, "seen_due_cents": 1_000 });
+    t.ok(
+        "POST",
+        &format!("/customers/{customer}/receipts"),
+        &here,
+        pay,
+    )
+    .await;
+    let now = t
+        .refused(
+            "POST",
+            &correct,
+            &t.owner,
+            change(1_000, 0, 0),
+            "due_changed",
+        )
+        .await;
+    assert_eq!(now["seen_total_cents"], 1_000);
     assert_adds_up(&t);
 }
 
@@ -3092,6 +3191,11 @@ async fn old_debts_to_suppliers_can_be_imported() {
         .await;
     assert_eq!(debts[0]["supplier"], "Mill");
     assert_eq!(debts[0]["due_cents"], 150_000);
+    // Together they may be worth more than one voucher can be.
+    let many = (0..3_000).map(|n| format!("0911111111,Mill,M{n},2026-01-02,3400000\n"));
+    let many = format!("phone,name,number,date,due\n{}", many.collect::<String>());
+    std::fs::write(&file, many).unwrap();
+    assert_eq!(import().await, Ok(3_000));
     assert_adds_up(&t);
 }
 
