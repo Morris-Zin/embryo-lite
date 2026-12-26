@@ -209,6 +209,32 @@ An old debt is then a sale with `"old_debt": true`, no lines, and the number `OL
 
 `GET /old-debts?shop_id=&before_id=` lists them, 100 at a time, the newest first: `id`, `number`, `shop_id`, `shop`, `customer_id`, `customer`, `phone`, `date`, `total_cents`, `paid_cents`, `credited_cents`, `due_cents`, `created_at`, `entered_by`, and `changes` with `created_at`, `changed_by`, `due_before_cents` and `due_cents`. The first change is the entry itself. If an amount was copied wrong, `POST /old-debts/{id}/correct` **key** sets `due_cents`, what is really owed now, with `seen_due_cents`. 0 takes the debt away. Voiding a payment that was made for it before still makes that amount due again. All three are only for the owner.
 
+### Sales from before
+
+What a shop sold with the program it used before can be looked up here. Such vouchers only come in with [a file](#csv-files) on the server, and nobody can change them. Nothing else counts them: no stock, debt, drawer, day or profit, and no other list shows them. The opening stock and the [debts from before](#debts-from-before) already contain what they did.
+
+| Route | Notes |
+|---|---|
+| `GET /old-sales` | Needs `can_see_all_vouchers`, because nobody has old vouchers of their own. `from`, `to`, `shop_id`, `before_id`, `q` and `unpaid` as in [Lists](#lists), and `customer_id`. Without dates it begins with the newest one |
+| `GET /old-sales/{id}` | The same rights. One voucher with its `lines` |
+| `GET /old-sales/totals?by=&from=&to=&shop_id=` | Needs `can_see_profit`. Staff only get their own shop |
+
+Staff see old vouchers only of their own shop and within its `history_days`.
+
+- A voucher has `id`, `shop_id`, `shop`, `number`, `is_return`, `date`, `sold_at` in seconds since 1970 or `null`, `customer_id`, `customer`, `phone`, `goods_cents`, `discount_cents`, `other_cents`, `total_cents`, `was_paid_cents`, `was_due_cents`, `cost_cents`, and `"old_program": true`. Show a clear mark that it is from the program before.
+- `was_paid_cents` and `was_due_cents` are what the old program said when the file was made. Never collect money by them: what is still owed is in the debts from before. `was_due_cents` is below zero where somebody paid too much.
+- `customer` and `phone` are what the voucher said. `customer_id` is there only if both fit exactly one customer. `other_cents` is transport and whatever else was added to the goods, or taken off.
+- A return has `is_return` and amounts above zero, like a sale.
+- A line has `code`, `name`, `qty`, `unit_price_cents`, `amount_cents`, `cost_cents`, and `product_id` if a product has that code. The old program rounded some amounts, so an amount is not always quantity times price.
+- `cost_cents` is what the old program took the goods to cost, for the whole line or voucher, or `null`. It is left out without `can_see_costs`.
+
+`by` is `day`, `month`, `shop` or `customer`. The answer has `to`, `totals` for the whole period, and `rows`:
+
+- Each has `vouchers`, `sales_cents`, `returns`, `returns_cents`, `net_sales_cents`, `other_cents`, `cost_cents`, `gross_profit_cents` and `without_cost`. All after `returns_cents` are sales minus returns. The gross profit leaves out `other_cents`, and vouchers without a cost, which `without_cost` counts. The last three need `can_see_costs`.
+- `day` has `date`, `shop_id` and `shop`, for up to 366 days, otherwise `period_too_long`. `month` has `month`, such as `2026-01`, and the same. The newest come first. A day or month without any voucher has no row.
+- `shop` has `shop_id`, `shop`, `first_date` and `last_date`, so it also tells what there is.
+- `customer` has `customer_id`, `customer`, `phone`, `first_date` and `last_date`, over all the shops asked for. Those who bought the most come first, and only 500 of them, so rows can add up to less than `totals`.
+
 ### Selling below zero
 
 While a shop's `sell_without_stock` is `true`, staff can sell goods that are on the shelf but not in the computer. `stock_here` then goes below zero. When it is `false`, such a sale gives `not_enough_stock`. Everything else that takes stock away is always refused when the shop holds too little.
@@ -1103,6 +1129,7 @@ The first row must hold these exact column names. Columns can be in any order. A
 | stock | `code`, `qty`, `unit_cost` | |
 | sellers | `code`, `supplier`, which is the supplier's name | `phone`, needed only where two suppliers have the same name |
 | debts | `phone`, `name`, `number`, `date`, `due`. Phone and name must both fit the customer | |
+| old-sales | `number`, `kind`, which is `sale` or `return`, `date`, `total`, `paid`, `code`, `qty`, `price`, `amount` | `time`, such as `16:05`, `customer`, `phone`, `discount`, `other`, `name`, `cost` |
 
 `sellers` says who sells goods that were never bought here, see [Prices by supplier](#prices-by-supplier). A row for each product and supplier. The same file can come twice, but it also gives back what somebody took away from a supplier in between.
 
@@ -1111,5 +1138,7 @@ The first row must hold these exact column names. Columns can be in any order. A
 Two customers or two suppliers in a file may have the same phone number if their names differ. The same name and phone a second time, in the file or on the server, is refused with `already_exists`. Spaces and letter case do not make another name.
 
 [Debts from before](#debts-from-before) says what becomes of the rows of `debts`. The dates are like `2026-12-01`.
+
+`old-sales` has a row for each line of a voucher. What belongs to the whole voucher is the same on all its rows, which follow each other: `number`, `kind`, `date`, `time`, `customer`, `phone`, `discount`, `other`, `total` and `paid`. The `amount` of all lines, minus `discount`, plus `other`, must be the `total`. `cost` is for the whole line. `other`, `total`, `paid` and `cost` can be below zero. A customer or a code that is not known here stops nothing, but only those that are here already get linked, so import products and customers first. The file replaces what earlier files said about the same shop on the days that it has, so it can come again after something was corrected in the old program. A day that is not in the file stays as it was. A number that the shop already has on another day is refused. Make one file for each month, because a file goes in whole or not at all. People can go on selling meanwhile.
 
 A spreadsheet can spoil a file when it saves it. A code, barcode or phone such as `8.85E+12` and a text with `??` are refused. A lost 0 at the start of a code cannot be noticed.

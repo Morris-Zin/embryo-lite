@@ -89,6 +89,7 @@ pub struct Ids {
     /// It cleared a sale and a part of the next one.
     pub shared_receipt: i64,
     pub old_debt: i64,
+    pub old_sale: i64,
     pub purchase: i64,
     pub debt_purchase: i64,
     pub supplier_payment: i64,
@@ -201,6 +202,22 @@ impl<'a> Setup<'a> {
     }
 }
 
+/// A voucher of the program that the shop used before, from today. Returns its id.
+pub fn old_sale(db: &Database, shop: i64, amount: i64, cost: i64) -> i64 {
+    db.run(&format!(
+        "INSERT INTO old_sales (shop_id, number, is_return, business_date, customer_id, customer,
+                                phone, search_text, discount_cents, other_cents, total_cents,
+                                paid_cents, cost_cents)
+         VALUES ({shop}, 'BEFORE', false, (now() AT TIME ZONE 'Asia/Yangon')::DATE, 1, 'Someone',
+                 '0912345678', 'someone', 0, 0, {amount}, {amount} - 100, {cost});
+         INSERT INTO old_sale_lines
+         SELECT id, 1, {PEN}, 'PEN', 'Pen', 1, {amount}, {amount}, {cost} FROM old_sales
+         WHERE shop_id = {shop}"
+    ));
+    let id = format!("SELECT id FROM old_sales WHERE shop_id = {shop}");
+    db.query(&id, |row| row.get(0))[0]
+}
+
 impl World {
     pub async fn open() -> Self {
         let db = Database::new();
@@ -278,6 +295,7 @@ impl World {
             { "customer_id": 1, "number": "A-1", "date": "2020-01-02", "due_cents": 1_000 }] });
         let old = setup.ok(first, "POST", "/old-debts", old).await;
         ids.old_debt = old["ids"][0].as_i64().unwrap();
+        ids.old_sale = old_sale(&db, 2, 5_000, 3_000);
         let one = |seen: Option<i64>, price: i64| {
             json!({ "prices": [{ "product_id": CUP, "level": 5, "seen_cents": seen,
                                  "price_cents": price }] })

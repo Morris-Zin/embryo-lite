@@ -1,0 +1,335 @@
+//! Vouchers of the program that a shop used before: what a file brings in, who finds what, and
+//! that nothing else of the system counts them.
+
+mod common;
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use axum::Router;
+use common::Database;
+use common::lab::{Ask, Setup, send};
+use embryo_lite::{App, admin, ops, router};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+const HEAD: &str = "number,kind,date,time,customer,phone,discount,other,total,paid,code,name,qty,price,amount,cost";
+
+struct Shops {
+    app: Router,
+    state: App,
+    db: Database,
+    dir: TempDir,
+    owner: String,
+}
+
+impl Shops {
+    /// Shops A and B, the customer Aye, and the product PEN.
+    async fn open() -> Self {
+        let db = Database::new();
+        let state = App::open(&db.address).unwrap();
+        admin::create_owner(&state, "owner", "long-password")
+            .await
+            .unwrap();
+        let app = router(state.clone());
+        let setup = Setup::new(&app, &db);
+        let owner = setup.login("owner", None).await;
+        for code in ["A", "B"] {
+            let shop = json!({ "code": code, "name": format!("Shop {code}"), "history_days": 4 });
+            setup.ok(&owner, "POST", "/shops", shop).await;
+        }
+        let aye = json!({ "name": "Aye", "phone": "0911111111" });
+        setup.ok(&owner, "POST", "/parties/customers", aye).await;
+        let pen =
+            json!({ "code": "PEN", "name": "Pen", "sale_unit": "pcs", "prices": { "1": 100_000 } });
+        setup.ok(&owner, "POST", "/products", pen).await;
+        Self {
+            app,
+            state,
+            db,
+            dir: tempfile::tempdir().unwrap(),
+            owner,
+        }
+    }
+
+    async fn import(&self, shop: &str, rows: &str) -> Result<usize, String> {
+        let file = self.dir.path().join("old.csv");
+        std::fs::write(&file, format!("{HEAD}\n{rows}\n")).unwrap();
+        ops::import(&self.state, "old-sales", Some(shop), &file).await
+    }
+
+    async fn ask(&self, who: &str, path: &str) -> (u16, Value) {
+        let ask = Ask {
+            name: "old sales",
+            who: 0,
+            method: "GET",
+            path: path.to_owned(),
+            body: Value::Null,
+        };
+        let key = format!("old-sales-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+        let answer = send(&self.app, who, &key, &ask).await;
+        (answer.status, answer.body)
+    }
+
+    async fn get(&self, path: &str) -> Value {
+        let (status, body) = self.ask(&self.owner, path).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        body
+    }
+
+    async fn numbers(&self, who: &str, path: &str) -> Vec<String> {
+        let (status, body) = self.ask(who, path).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        let rows = body.as_array().unwrap().iter();
+        rows.map(|row| row["number"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    async fn staff(&self, name: &str, rights: &[&str]) -> String {
+        let setup = Setup::new(&self.app, &self.db);
+        let mut body = json!({ "username": name, "password": "long-password", "shop_ids": [1] });
+        for right in rights {
+            body[right] = json!(true);
+        }
+        setup.ok(&self.owner, "POST", "/staff", body).await;
+        setup.login(name, None).await
+    }
+
+    fn adds_up(&self) {
+        assert_eq!(ops::check(&self.db.address), Ok(vec![]));
+    }
+
+    fn day(&self, ago: i64) -> String {
+        let sql = format!("SELECT ((now() AT TIME ZONE 'Asia/Yangon')::DATE - {ago})::TEXT");
+        self.db.query(&sql, |row| row.get(0)).remove(0)
+    }
+}
+
+const MONTH: &str = "\
+V1,sale,2026-01-05,09:30,Aye,0911111111,100,2000,3900,3000,PEN,Pen,2,500,1000,600
+V1,sale,2026-01-05,09:30,Aye,0911111111,100,2000,3900,3000,GONE,Old cup,3,333.33,1000,\"1,200.50\"
+V2,sale,2026-01-05,10:00,Passer-by,,,,500,500,pen,Pen,1,500,500,300
+R1,return,2026-01-06,,Aye,0911111111,,,500,500,PEN,Pen,1,500,500,300";
+
+#[tokio::test]
+async fn a_file_brings_in_vouchers_as_they_were() {
+    let t = Shops::open().await;
+    assert_eq!(t.import("A", MONTH).await, Ok(4));
+    let list = t.get("/old-sales").await;
+    let numbers = t.numbers(&t.owner, "/old-sales").await;
+    assert_eq!(numbers, ["R1", "V2", "V1"]);
+    let first = &list[2];
+    assert_eq!(first["customer_id"], 1);
+    assert_eq!(first["goods_cents"], 200_000);
+    assert_eq!(first["other_cents"], 200_000);
+    assert_eq!(first["was_due_cents"], 90_000);
+    assert_eq!(first["cost_cents"], 180_050);
+    // 09:30 in Yangon.
+    assert_eq!(first["sold_at"], 1_767_582_000);
+    assert_eq!(first["shop"], "Shop A");
+    assert_eq!(list[1]["customer_id"], Value::Null);
+    assert_eq!(list[1]["customer"], "Passer-by");
+    let whole = t.get(&format!("/old-sales/{}", first["id"])).await;
+    assert_eq!(
+        whole["lines"],
+        json!([
+            { "product_id": 1, "code": "PEN", "name": "Pen", "qty": 2,
+              "unit_price_cents": 50_000, "amount_cents": 100_000, "cost_cents": 60_000 },
+            { "product_id": null, "code": "GONE", "name": "Old cup", "qty": 3,
+              "unit_price_cents": 33_333, "amount_cents": 100_000, "cost_cents": 120_050 },
+        ])
+    );
+    assert_eq!(t.ask(&t.owner, "/old-sales/99").await.0, 404);
+    t.adds_up();
+}
+
+#[tokio::test]
+async fn a_wrong_file_changes_nothing() {
+    let t = Shops::open().await;
+    t.import("A", MONTH).await.unwrap();
+    let before = t.get("/old-sales").await;
+    let row = |number: &str, date: &str, total: &str| {
+        format!("{number},sale,{date},,,,,,{total},0,PEN,Pen,1,5,5,")
+    };
+    let good = row("V8", "2026-01-05", "5");
+    for (bad, why) in [
+        (row("V9", "2026-01-07", "6"), "do not add up"),
+        (row("V9", "2999-01-07", "5"), "has not come yet"),
+        (row("V9", "7.1.2026", "5"), "the date is not like"),
+        (row("V8", "2026-01-07", "5"), "its lines differ"),
+        (row("", "2026-01-07", "5"), "is not a voucher number"),
+        // It stands on a day that this file does not replace.
+        (row("R1", "2026-01-07", "5"), "R1 of 2026-01-06 is already"),
+        (
+            format!("{}\n{good}", row("V9", "2026-01-07", "5")),
+            "V8 is in the file twice",
+        ),
+        (good.replace("sale", "sold"), "the kind is neither"),
+        (good.replace(",1,5,5,", ",-1,5,5,"), "invalid_quantity"),
+        (
+            row("V9", "2026-01-07", "6").replace(",,6,", "-1,,6,"),
+            "the discount is below zero",
+        ),
+        (good.replace("V8", "9.1E+12"), "spoiled"),
+        (
+            good.replace("V8,sale,2026-01-05,", "V7,sale,2026-01-05,9.30"),
+            "the time is not like",
+        ),
+    ] {
+        let error = t.import("A", &format!("{good}\n{bad}")).await.unwrap_err();
+        assert!(error.contains(why), "{why}: {error}");
+        assert_eq!(t.get("/old-sales").await, before, "{why}");
+    }
+    assert!(t.import("X", MONTH).await.unwrap_err().contains("no shop"));
+}
+
+#[tokio::test]
+async fn a_newer_file_replaces_only_its_days_of_its_shop() {
+    let t = Shops::open().await;
+    t.import("A", MONTH).await.unwrap();
+    // The same numbers in another shop are other vouchers.
+    t.import("B", MONTH).await.unwrap();
+    let corrected = "V2,sale,2026-01-05,10:00,,,,,450,450,PEN,Pen,1,450,450,300";
+    assert_eq!(t.import("A", corrected).await, Ok(1));
+    let of = |shop: i64| format!("/old-sales?shop_id={shop}");
+    assert_eq!(t.numbers(&t.owner, &of(1)).await, ["R1", "V2"]);
+    assert_eq!(t.numbers(&t.owner, &of(2)).await, ["R1", "V2", "V1"]);
+    assert_eq!(t.get(&of(1)).await[1]["total_cents"], 45_000);
+    let lines: Vec<i64> =
+        t.db.query("SELECT COUNT(*) FROM old_sale_lines", |row| row.get(0));
+    assert_eq!(lines, [6]);
+    t.adds_up();
+}
+
+#[tokio::test]
+async fn old_vouchers_are_found_by_day_words_amount_customer_and_page() {
+    let t = Shops::open().await;
+    t.import("A", MONTH).await.unwrap();
+    for (query, found) in [
+        ("from=2026-01-06", &["R1"][..]),
+        ("to=2026-01-05", &["V2", "V1"]),
+        ("q=passer", &["V2"]),
+        ("q=v1", &["V1"]),
+        ("q=3900", &["V1"]),
+        ("q=0911", &["R1", "V1"]),
+        ("customer_id=1", &["R1", "V1"]),
+        ("customer_id=2", &[]),
+        ("unpaid=true", &["V1"]),
+        ("before_id=2", &["V1"]),
+    ] {
+        let numbers = t.numbers(&t.owner, &format!("/old-sales?{query}")).await;
+        assert_eq!(numbers, found, "{query}");
+    }
+}
+
+#[tokio::test]
+async fn totals_add_up_the_same_in_every_way() {
+    let t = Shops::open().await;
+    t.import("A", MONTH).await.unwrap();
+    t.import(
+        "B",
+        "V7,sale,2026-02-01,,Aye,0911111111,,,700,700,PEN,Pen,1,700,700,",
+    )
+    .await
+    .unwrap();
+    let by = async |by: &str| t.get(&format!("/old-sales/totals?by={by}")).await;
+    let shops = by("shop").await;
+    assert_eq!(
+        shops["totals"],
+        json!({ "vouchers": 3, "sales_cents": 510_000, "returns": 1, "returns_cents": 50_000,
+                "net_sales_cents": 460_000, "other_cents": 200_000, "cost_cents": 180_050,
+                "gross_profit_cents": 9_950, "without_cost": 1 })
+    );
+    assert_eq!(shops["rows"][0]["first_date"], "2026-01-05");
+    assert_eq!(shops["rows"][0]["last_date"], "2026-01-06");
+    let months = by("month").await;
+    assert_eq!(months["rows"][0]["month"], "2026-02");
+    let customers = by("customer").await;
+    assert_eq!(customers["rows"][0]["customer"], "Aye");
+    assert_eq!(customers["rows"][0]["customer_id"], 1);
+    assert_eq!(customers["rows"][0]["net_sales_cents"], 410_000);
+    assert_eq!(customers["rows"][1]["customer"], "Passer-by");
+    let days = by("day&from=2026-01-05&to=2026-02-28").await;
+    assert_eq!(days["rows"].as_array().unwrap().len(), 3);
+    for way in [&shops, &months, &customers, &days] {
+        assert_eq!(way["totals"], shops["totals"]);
+        for field in [
+            "net_sales_cents",
+            "cost_cents",
+            "gross_profit_cents",
+            "without_cost",
+        ] {
+            let rows = way["rows"].as_array().unwrap().iter();
+            let sum: i64 = rows.map(|row| row[field].as_i64().unwrap()).sum();
+            assert_eq!(way["totals"][field], sum, "{field}");
+        }
+    }
+    let (status, long) = t.ask(&t.owner, "/old-sales/totals?by=day").await;
+    assert_eq!((status, &long["error"]), (422, &json!("period_too_long")));
+}
+
+#[tokio::test]
+async fn staff_see_old_vouchers_as_far_back_as_others_and_no_costs() {
+    let t = Shops::open().await;
+    let sale = |number: &str, ago: i64| {
+        let day = t.day(ago);
+        format!("{number},sale,{day},,,,,,500,500,PEN,Pen,1,500,500,300")
+    };
+    let rows = [sale("NEW", 3), sale("LATE", 4)].join("\n");
+    t.import("A", &rows).await.unwrap();
+    t.import("B", &rows).await.unwrap();
+    let head = t.staff("head", &["can_see_all_vouchers"]).await;
+    let list = t.ask(&head, "/old-sales").await.1;
+    assert_eq!(t.numbers(&head, "/old-sales").await, ["NEW"]);
+    assert_eq!(list[0].get("cost_cents"), None);
+    assert_eq!(t.ask(&head, "/old-sales?shop_id=2").await.0, 403);
+    // One of them is four days old, and two are of the other shop.
+    let seen = async |id: i64| t.ask(&head, &format!("/old-sales/{id}")).await;
+    let (status, voucher) = seen(1).await;
+    assert_eq!(status, 200);
+    assert_eq!(voucher["lines"][0].get("cost_cents"), None);
+    for id in 2..=4 {
+        assert_eq!(seen(id).await.0, 404);
+    }
+    let clerk = t.staff("clerk", &[]).await;
+    assert_eq!(t.ask(&clerk, "/old-sales").await.0, 403);
+    let manager = t.staff("manager", &["can_see_profit"]).await;
+    let (_, report) = t.ask(&manager, "/old-sales/totals?by=shop").await;
+    assert_eq!(report["totals"]["vouchers"], 2);
+    for name in ["cost_cents", "gross_profit_cents", "without_cost"] {
+        assert_eq!(report["totals"].get(name), None);
+        assert_eq!(report["rows"][0].get(name), None);
+    }
+}
+
+#[tokio::test]
+async fn nothing_else_counts_old_vouchers() {
+    let t = Shops::open().await;
+    let day = t.day(0);
+    let paths = [
+        "/sales?shop_id=1".to_owned(),
+        "/old-debts".to_owned(),
+        "/receipts?shop_id=1".to_owned(),
+        "/reports/today?shop_id=1".to_owned(),
+        format!("/reports/profit?from=2020-01-01&to={day}"),
+        format!("/reports/sales-profit?from=2020-01-01&to={day}"),
+        "/reports/debts".to_owned(),
+        "/products/1/stock".to_owned(),
+        "/products/1/ledger?shop_id=1".to_owned(),
+        "/products/1/recent-sales?all_shops=true".to_owned(),
+        "/customers/1/unpaid?shop_id=1".to_owned(),
+        "/cash-days?shop_id=1".to_owned(),
+    ];
+    let look = async || {
+        let mut seen = Vec::new();
+        for path in &paths {
+            seen.push(t.ask(&t.owner, path).await);
+        }
+        seen
+    };
+    let before = look().await;
+    let sale = format!("V1,sale,{day},,Aye,0911111111,,,500,0,PEN,Pen,1,500,500,300");
+    t.import("A", &sale).await.unwrap();
+    assert_eq!(look().await, before);
+    t.adds_up();
+}

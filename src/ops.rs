@@ -15,6 +15,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::links::{self, Holder};
 use crate::money;
 use crate::old_debts::{self, Debt};
+use crate::old_sales::{self, Line, Voucher};
 use crate::parties::{Kind, Party, normal_phone};
 use crate::products::{self, NewProduct};
 use crate::sellers;
@@ -72,6 +73,30 @@ struct DebtRow {
     due: String,
 }
 
+/// One line of a voucher of the program that was used before. What belongs to the whole voucher
+/// is the same on all its lines, which follow each other.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OldSaleRow {
+    number: String,
+    kind: String,
+    date: String,
+    /// Such as 16:05.
+    time: Option<String>,
+    customer: Option<String>,
+    phone: Option<String>,
+    discount: Option<String>,
+    other: Option<String>,
+    total: String,
+    paid: String,
+    code: String,
+    name: Option<String>,
+    qty: i64,
+    price: String,
+    amount: String,
+    cost: Option<String>,
+}
+
 /// Who sells a product that nobody bought here yet.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -124,7 +149,8 @@ fn kyat(value: &str) -> Result<i64, String> {
 }
 
 /// Imports a CSV file whole or not at all. Returns how many rows were added.
-/// `kind` is `products`, `customers`, `suppliers`, `sellers`, or `stock` or `debts` with a shop code.
+/// `kind` is `products`, `customers`, `suppliers` or `sellers`, or with a shop code `stock`, `debts`
+/// or `old-sales`.
 pub async fn import(
     app: &App,
     kind: &str,
@@ -135,8 +161,11 @@ pub async fn import(
     let (kind, shop) = (kind.to_owned(), shop.map(str::to_owned));
     app.db
         .write(move |db| {
-            // Nobody sells meanwhile, because a file touches many products in any order.
-            lock::change_links(db)?;
+            // Nobody sells meanwhile, because a file touches many products in any order. Old sales
+            // touch none.
+            if kind != "old-sales" {
+                lock::change_links(db)?;
+            }
             // The message travels as the detail, so that a bad file undoes everything.
             import_rows(db, &kind, shop.as_deref(), &bytes)
                 .map_err(|message| ApiError::invalid("import_failed").with(message.into()))
@@ -190,6 +219,25 @@ fn import_rows(
                     Value::Null => error.code.to_owned(),
                     detail => format!("{}: {detail}", error.code),
                 })?;
+            Ok(count)
+        }
+        "old-sales" => {
+            let shop = shop_id(db, kind, shop)?;
+            let mut vouchers: Vec<Voucher> = Vec::new();
+            let count = each(db, bytes, |row: OldSaleRow| {
+                let mut next = old_sale(row)?;
+                match vouchers.last_mut() {
+                    Some(last) if last.number == next.number => {
+                        if !last.is_same(&next) {
+                            return Err(format!("{}: its lines differ", next.number));
+                        }
+                        last.lines.append(&mut next.lines);
+                    }
+                    _ => vouchers.push(next),
+                }
+                Ok(())
+            })?;
+            old_sales::save(db, shop, &vouchers)?;
             Ok(count)
         }
         "sellers" => {
@@ -274,6 +322,60 @@ fn old_debt(db: &Connection, row: &DebtRow) -> Result<Debt, String> {
         }
     };
     result().map_err(|error| format!("{} {name} {}: {}", row.number, row.phone, error.code))
+}
+
+/// An amount that may be below zero.
+fn signed_kyat(value: &str) -> Result<i64, String> {
+    match value.trim().strip_prefix('-') {
+        Some(value) => kyat(value).map(|cents| -cents),
+        None => kyat(value),
+    }
+}
+
+/// A voucher with one line.
+fn old_sale(row: OldSaleRow) -> Result<Voucher, String> {
+    let filled = |value: Option<String>| value.filter(|value| !value.is_empty());
+    let texts = [row.customer, row.phone, row.name].map(Option::unwrap_or_default);
+    let [customer, phone, name] = texts.map(|value| text::clean(&value));
+    unspoiled([&*row.number, &customer, &phone, &row.code, &name])?;
+    let wrong = |what: &str| format!("{}: {what}", row.number);
+    let is_return = match &*row.kind {
+        "sale" => false,
+        "return" => true,
+        _ => return Err(wrong("the kind is neither sale nor return")),
+    };
+    let day = clock::parse(&row.date).ok_or_else(|| wrong("the date is not like 2026-12-01"))?;
+    let sold_at = match filled(row.time) {
+        None => None,
+        Some(time) => {
+            Some(clock::moment(day, &time).ok_or_else(|| wrong("the time is not like 16:05"))?)
+        }
+    };
+    let optional = |value: Option<String>| filled(value).map(|value| signed_kyat(&value));
+    let line = Line {
+        code: text::code(&row.code),
+        name,
+        qty: match row.qty {
+            0 => 0,
+            qty => money::check_qty(qty).map_err(|error| wrong(error.code))?,
+        },
+        price: kyat(&row.price)?,
+        amount: kyat(&row.amount)?,
+        cost: optional(row.cost).transpose()?,
+    };
+    Ok(Voucher {
+        number: text::code(&row.number).to_uppercase(),
+        is_return,
+        date: clock::text(day),
+        sold_at,
+        customer,
+        phone,
+        discount: optional(row.discount).transpose()?.unwrap_or_default(),
+        other: optional(row.other).transpose()?.unwrap_or_default(),
+        total: signed_kyat(&row.total)?,
+        paid: signed_kyat(&row.paid)?,
+        lines: vec![line],
+    })
 }
 
 fn each<T: serde::de::DeserializeOwned>(
@@ -477,6 +579,15 @@ const CHECKS: &[(&str, &str)] = &[
              OR EXISTS (SELECT 1 FROM sale_returns WHERE sale_id = s.id)
              OR total_cents IS DISTINCT FROM (SELECT SUM(due_cents - due_before_cents)
                                               FROM old_debt_changes WHERE sale_id = s.id))",
+    ),
+    (
+        "an old voucher does not match its lines",
+        "SELECT COUNT(*) FROM old_sales v
+             LEFT JOIN (SELECT old_sale_id, SUM(amount_cents) AS amount,
+                               CASE WHEN COUNT(*) = COUNT(cost_cents) THEN SUM(cost_cents) END AS cost
+                        FROM old_sale_lines GROUP BY old_sale_id) l ON l.old_sale_id = v.id
+         WHERE l.amount - v.discount_cents + v.other_cents IS DISTINCT FROM v.total_cents
+            OR l.cost IS DISTINCT FROM v.cost_cents",
     ),
     (
         "sale lines are not quantity times price minus discount",
