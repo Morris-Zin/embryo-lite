@@ -6,6 +6,10 @@ import { execFileSync } from 'node:child_process'
 const server = process.argv[2] ?? 'http://127.0.0.1:8088'
 const database = process.env.EMBRYO_DB
 if (!database || !/@(localhost|127\.0\.0\.1)[:/]/.test(database)) throw new Error('EMBRYO_DB has to be on this machine')
+// Everybody on this machine can read what a program was started with, so psql gets the password apart.
+const address = new URL(database)
+const password = decodeURIComponent(address.password)
+address.password = ''
 const DAYS = 14
 const GOODS = Number(process.env.GOODS ?? 600)
 
@@ -74,7 +78,7 @@ const supplier = (await ask('POST', '/parties/suppliers', owner, { name: 'ကု
 
 /** Moves everything one day into the past, since the server only writes down today. */
 function yesterday() {
-  execFileSync('psql', [database, '-qv', 'ON_ERROR_STOP=1', '-c', `SET session_replication_role = replica;
+  execFileSync('psql', [address.href, '-qv', 'ON_ERROR_STOP=1', '-c', `SET session_replication_role = replica;
     DO $$ DECLARE t text; BEGIN
       FOR t IN SELECT c.table_name FROM information_schema.columns c JOIN information_schema.tables b USING (table_schema, table_name)
                WHERE c.table_schema = 'public' AND c.column_name = 'business_date' AND b.table_type = 'BASE TABLE' LOOP
@@ -82,7 +86,7 @@ function yesterday() {
         EXECUTE format('UPDATE %I SET business_date = business_date - 1001', t);
       END LOOP;
       UPDATE sales SET created_at = created_at - 86400;
-    END $$`], { stdio: ['ignore', 'ignore', 'inherit'] })
+    END $$`], { stdio: ['ignore', 'ignore', 'inherit'], env: password ? { ...process.env, PGPASSWORD: password } : process.env })
 }
 
 for (let day = 0; day < DAYS; day++) {
