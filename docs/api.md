@@ -917,6 +917,8 @@ A book has these counts: `customers` on its list, `to_tell` who were neither tol
 
 A customer in `asked` has `told_at`, `told_by`, `answer`, `qty`, `note`, `answers`, `answered_at`, `answered_by`, and once there is an order its `order_id`, `order_status`, `sales`, and `sent_qty` and `missing_qty` as in the next part. An answer that became an order cannot be changed (`already_an_order`), and neither can the lines of that order. If the order is cancelled, `order_status` is `cancelled`, the wish does not count any more, and a new answer can be given.
 
+`answered_at` is also the place in the line: orders are made in that order, and an app that has too few books offers them the same way. It stays, with `answered_by`, when only the `note` of an `order` changes or its `qty` goes down. A higher `qty`, or `order` after another answer or a cancelled order, goes to the end.
+
 A `qty` is counted in the `unit` of the book's code. So another code changes what the numbers mean: 4 of a single book become 4 packs. That also goes for answers from before the book had a code. An app says so before it saves another `product_id` while `waiting` is above 0.
 
 `sales` has only the number and the date of a voucher. In a book that is shown they stay for everybody who may see `asked`, also when the voucher is older than the days that person may open: whether a customer got the book is what the list is for. Opening such a voucher or order still gives 404.
