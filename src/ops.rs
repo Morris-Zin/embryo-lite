@@ -177,6 +177,25 @@ pub async fn import(
         })
 }
 
+/// Takes out the old sales of a shop from one day to another, such as those of a wrong file.
+pub async fn remove_old_sales(app: &App, shop: &str, from: &str, to: &str) -> Result<u64, String> {
+    for day in [from, to] {
+        clock::parse(day).ok_or_else(|| format!("{day} is not a day like 2026-12-01"))?;
+    }
+    let [shop, from, to] = [shop, from, to].map(str::to_owned);
+    app.db
+        .write(move |db| {
+            let shop = shop_id(db, "old-sales", Some(&shop))
+                .map_err(|message| ApiError::invalid("remove_failed").with(message.into()))?;
+            Ok(old_sales::remove(db, shop, &from, &to)?)
+        })
+        .await
+        .map_err(|error| match error.detail {
+            Value::String(message) => message,
+            _ => error.code.to_owned(),
+        })
+}
+
 fn import_rows(
     db: &Connection,
     kind: &str,
@@ -237,7 +256,8 @@ fn import_rows(
                 }
                 Ok(())
             })?;
-            old_sales::save(db, shop, &vouchers)?;
+            let replaced = old_sales::save(db, shop, &vouchers)?;
+            println!("{} vouchers, instead of {replaced} before", vouchers.len());
             Ok(count)
         }
         "sellers" => {

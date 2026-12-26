@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::App;
 use crate::auth::Session;
 use crate::clock;
-use crate::db::{Connection, params};
+use crate::db::{Connection, lock, params};
 use crate::error::{ApiError, ApiResult};
 use crate::history::{self, Filter, object};
 use crate::parties::normal_phone;
@@ -91,25 +91,23 @@ impl Voucher {
     }
 }
 
-/// Saves all of them or none. They replace what an earlier file said about the same days of the
-/// shop, so a file can come again after something was corrected in the old program.
-pub fn save(db: &Connection, shop: i64, vouchers: &[Voucher]) -> Result<(), String> {
+/// Saves all of them or none. They replace everything of the shop from their first to their last
+/// day, also on days that have no voucher any more, so a file can come again after something was
+/// corrected in the old program. Returns how many were replaced.
+pub fn save(db: &Connection, shop: i64, vouchers: &[Voucher]) -> Result<u64, String> {
     let mut numbers = BTreeSet::new();
-    let mut days = BTreeSet::new();
     for voucher in vouchers {
         voucher.check()?;
         if !numbers.insert(&voucher.number) {
             return Err(format!("{} is in the file twice", voucher.number));
         }
-        days.insert(voucher.date.clone());
     }
-    let days: Vec<String> = days.into_iter().collect();
     let failed = |error: crate::db::Error| error.to_string();
-    db.execute(
-        "DELETE FROM old_sales WHERE shop_id = $1 AND business_date = ANY($2::TEXT[]::DATE[])",
-        params![shop, days],
-    )
-    .map_err(failed)?;
+    let days = || vouchers.iter().map(|voucher| &*voucher.date);
+    let (Some(from), Some(to)) = (days().min(), days().max()) else {
+        return Ok(0);
+    };
+    let replaced = remove(db, shop, from, to).map_err(failed)?;
     let numbers: Vec<String> = numbers.into_iter().cloned().collect();
     let known: Option<String> = db
         .query_opt(
@@ -127,7 +125,16 @@ pub fn save(db: &Connection, shop: i64, vouchers: &[Voucher]) -> Result<(), Stri
     }
     db.execute("ANALYZE old_sales, old_sale_lines", ())
         .map_err(failed)?;
-    Ok(())
+    Ok(replaced)
+}
+
+/// Takes out what files brought in for these days of a shop. Returns how many vouchers.
+pub fn remove(db: &Connection, shop: i64, from: &str, to: &str) -> crate::db::Result<u64> {
+    lock::old_sales(db)?;
+    db.execute(
+        "DELETE FROM old_sales WHERE shop_id = $1 AND business_date BETWEEN $2 AND $3",
+        params![shop, from, to],
+    )
 }
 
 fn insert(db: &Connection, shop: i64, vouchers: &[Voucher]) -> crate::db::Result<()> {
@@ -372,6 +379,11 @@ pub async fn totals(
     Query(asked): Query<Totals>,
 ) -> ApiResult<Json<Value>> {
     session.require(Right::SeeProfit)?;
+    // For single days this is nearly the list of vouchers, so the same people see it.
+    let names_people = asked.by == By::Customer;
+    if names_people {
+        session.require(Right::SeeAllVouchers)?;
+    }
     let shop = report_shop(&session, asked.shop_id)?;
     let from = checked_date(asked.from.as_deref(), clock::FIRST_DAY.into())?;
     let to = checked_date(asked.to.as_deref(), clock::text(clock::today()))?;
@@ -384,6 +396,10 @@ pub async fn totals(
     }
     app.db
         .report(move |db| {
+            let from = match shop {
+                Some(shop) if names_people => from.clone().max(session.earliest_visible(db, shop)?),
+                _ => from.clone(),
+            };
             let source = "FROM old_sales v JOIN shops h ON h.id = v.shop_id
                  CROSS JOIN LATERAL (SELECT CASE WHEN v.is_return THEN -1 ELSE 1 END) d(sign)
                  WHERE ($1::BIGINT IS NULL OR v.shop_id = $1) AND v.business_date BETWEEN $2 AND $3";
@@ -403,7 +419,7 @@ pub async fn totals(
                 db.query_one(&format!("SELECT {SUMS} {source}"), params![shop, from, to], object)?;
             rows.iter_mut().for_each(|row| hide_costs(&session, row));
             hide_costs(&session, &mut all);
-            Ok(Json(json!({ "to": to, "totals": all, "rows": rows })))
+            Ok(Json(json!({ "from": from, "to": to, "totals": all, "rows": rows })))
         })
         .await
 }

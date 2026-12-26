@@ -1157,6 +1157,7 @@ pub mod lock {
     const TABLES: i64 = -3;
     const PARTIES: i64 = -4;
     const BANK: i64 = -5;
+    const OLD_SALES: i64 = -6;
     /// Undoing a purchase of product 7 is this plus 7.
     const UNDOING: i64 = i64::MIN;
 
@@ -1186,6 +1187,11 @@ pub mod lock {
     /// receipt is locked.
     pub fn bank(db: &Connection) -> Result<()> {
         exclusive(db, BANK)
+    }
+
+    /// One file with sales from before at a time, so that two for the same days are not both kept.
+    pub fn old_sales(db: &Connection) -> Result<()> {
+        exclusive(db, OLD_SALES)
     }
 
     /// One change to the photos of a voucher at a time, so that they are counted right.

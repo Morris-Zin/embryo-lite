@@ -159,7 +159,7 @@ async fn a_wrong_file_changes_nothing() {
         (row("V8", "2026-01-07", "5"), "its lines differ"),
         (row("", "2026-01-07", "5"), "is not a voucher number"),
         // It stands on a day that this file does not replace.
-        (row("R1", "2026-01-07", "5"), "R1 of 2026-01-06 is already"),
+        (row("R1", "2026-01-05", "5"), "R1 of 2026-01-06 is already"),
         (
             format!("{}\n{good}", row("V9", "2026-01-07", "5")),
             "V8 is in the file twice",
@@ -181,6 +181,63 @@ async fn a_wrong_file_changes_nothing() {
         assert_eq!(t.get("/old-sales").await, before, "{why}");
     }
     assert!(t.import("X", MONTH).await.unwrap_err().contains("no shop"));
+}
+
+#[tokio::test]
+async fn a_day_that_became_empty_is_replaced_too() {
+    let t = Shops::open().await;
+    let sale = |number: &str, day: u8| {
+        format!("{number},sale,2026-01-0{day},,,,,,500,500,PEN,Pen,1,500,500,300")
+    };
+    let month = [sale("V1", 5), sale("V2", 6), sale("V3", 8)].join("\n");
+    t.import("A", &month).await.unwrap();
+    // V2 moved to the 7th, and nothing is left on the 6th.
+    let moved = [sale("V1", 5), sale("V2", 7), sale("V3", 8)].join("\n");
+    assert_eq!(t.import("A", &moved).await, Ok(3));
+    let numbers = t.numbers(&t.owner, "/old-sales").await;
+    assert_eq!(numbers, ["V3", "V2", "V1"]);
+    let cancelled = [sale("V1", 5), sale("V3", 8)].join("\n");
+    assert_eq!(t.import("A", &cancelled).await, Ok(2));
+    assert_eq!(t.numbers(&t.owner, "/old-sales").await, ["V3", "V1"]);
+    // No file can say that the last day is empty now.
+    let remove = async |shop: &str, from: &str, to: &str| {
+        ops::remove_old_sales(&t.state, shop, from, to).await
+    };
+    assert_eq!(remove("B", "2026-01-01", "2026-01-31").await, Ok(0));
+    assert_eq!(remove("a", "2026-01-06", "2026-01-31").await, Ok(1));
+    assert_eq!(t.numbers(&t.owner, "/old-sales").await, ["V1"]);
+    assert!(remove("X", "2026-01-06", "2026-01-31").await.is_err());
+    assert!(remove("A", "6.1.2026", "2026-01-31").await.is_err());
+    t.adds_up();
+}
+
+#[tokio::test]
+async fn two_files_for_the_same_days_are_not_both_kept() {
+    let t = Shops::open().await;
+    let file = |name: &str| {
+        let path = t.dir.path().join(name);
+        let rows: Vec<String> = (0..50)
+            .map(|n| format!("{name}{n},sale,2026-01-05,,,,,,500,500,PEN,Pen,1,500,500,300"))
+            .collect();
+        std::fs::write(&path, format!("{HEAD}\n{}\n", rows.join("\n"))).unwrap();
+        path
+    };
+    let (one, two) = (file("X"), file("Y"));
+    for _ in 0..4 {
+        let (first, second) = tokio::join!(
+            ops::import(&t.state, "old-sales", Some("A"), &one),
+            ops::import(&t.state, "old-sales", Some("A"), &two),
+        );
+        assert_eq!((first, second), (Ok(50), Ok(50)));
+        let totals = t.get("/old-sales/totals?by=shop").await;
+        assert_eq!(totals["totals"]["vouchers"], 50);
+    }
+    // The same file twice at once goes in once.
+    let (first, second) = tokio::join!(
+        ops::import(&t.state, "old-sales", Some("A"), &one),
+        ops::import(&t.state, "old-sales", Some("A"), &one),
+    );
+    assert_eq!((first, second), (Ok(50), Ok(50)));
 }
 
 #[tokio::test]
@@ -296,6 +353,14 @@ async fn staff_see_old_vouchers_as_far_back_as_others_and_no_costs() {
     let manager = t.staff("manager", &["can_see_profit"]).await;
     let (_, report) = t.ask(&manager, "/old-sales/totals?by=shop").await;
     assert_eq!(report["totals"]["vouchers"], 2);
+    // Who bought is known only to those who also see the vouchers, and as far back.
+    let by_customer = "/old-sales/totals?by=customer&from=2026-01-01";
+    assert_eq!(t.ask(&manager, by_customer).await.0, 403);
+    let both = ["can_see_profit", "can_see_all_vouchers"];
+    let deputy = t.staff("deputy", &both).await;
+    let (_, buyers) = t.ask(&deputy, by_customer).await;
+    assert_eq!(buyers["totals"]["vouchers"], 1);
+    assert_eq!(buyers["from"], t.day(3));
     for name in ["cost_cents", "gross_profit_cents", "without_cost"] {
         assert_eq!(report["totals"].get(name), None);
         assert_eq!(report["rows"][0].get(name), None);

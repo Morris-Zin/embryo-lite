@@ -217,7 +217,7 @@ What a shop sold with the program it used before can be looked up here. Such vou
 |---|---|
 | `GET /old-sales` | Needs `can_see_all_vouchers`, because nobody has old vouchers of their own. `from`, `to`, `shop_id`, `before_id`, `q` and `unpaid` as in [Lists](#lists), and `customer_id`. Without dates it begins with the newest one |
 | `GET /old-sales/{id}` | The same rights. One voucher with its `lines` |
-| `GET /old-sales/totals?by=&from=&to=&shop_id=` | Needs `can_see_profit`. Staff only get their own shop |
+| `GET /old-sales/totals?by=&from=&to=&shop_id=` | Needs `can_see_profit`. Staff only get their own shop. `by=customer` also needs `can_see_all_vouchers`, and staff get it only within `history_days` |
 
 Staff see old vouchers only of their own shop and within its `history_days`.
 
@@ -228,7 +228,7 @@ Staff see old vouchers only of their own shop and within its `history_days`.
 - A line has `code`, `name`, `qty`, `unit_price_cents`, `amount_cents`, `cost_cents`, and `product_id` if a product has that code. The old program rounded some amounts, so an amount is not always quantity times price.
 - `cost_cents` is what the old program took the goods to cost, for the whole line or voucher, or `null`. It is left out without `can_see_costs`.
 
-`by` is `day`, `month`, `shop` or `customer`. The answer has `to`, `totals` for the whole period, and `rows`:
+`by` is `day`, `month`, `shop` or `customer`. The answer has `from`, `to`, `totals` for the whole period, and `rows`:
 
 - Each has `vouchers`, `sales_cents`, `returns`, `returns_cents`, `net_sales_cents`, `other_cents`, `cost_cents`, `gross_profit_cents` and `without_cost`. All after `returns_cents` are sales minus returns. The gross profit leaves out `other_cents`, and vouchers without a cost, which `without_cost` counts. The last three need `can_see_costs`.
 - `day` has `date`, `shop_id` and `shop`, for up to 366 days, otherwise `period_too_long`. `month` has `month`, such as `2026-01`, and the same. The newest come first. A day or month without any voucher has no row.
@@ -1139,6 +1139,6 @@ Two customers or two suppliers in a file may have the same phone number if their
 
 [Debts from before](#debts-from-before) says what becomes of the rows of `debts`. The dates are like `2026-12-01`.
 
-`old-sales` has a row for each line of a voucher. What belongs to the whole voucher is the same on all its rows, which follow each other: `number`, `kind`, `date`, `time`, `customer`, `phone`, `discount`, `other`, `total` and `paid`. The `amount` of all lines, minus `discount`, plus `other`, must be the `total`. `cost` is for the whole line. `other`, `total`, `paid` and `cost` can be below zero. A customer or a code that is not known here stops nothing, but only those that are here already get linked, so import products and customers first. The file replaces what earlier files said about the same shop on the days that it has, so it can come again after something was corrected in the old program. A day that is not in the file stays as it was. A number that the shop already has on another day is refused. Make one file for each month, because a file goes in whole or not at all. People can go on selling meanwhile.
+`old-sales` has a row for each line of a voucher. What belongs to the whole voucher is the same on all its rows, which follow each other: `number`, `kind`, `date`, `time`, `customer`, `phone`, `discount`, `other`, `total` and `paid`. The `amount` of all lines, minus `discount`, plus `other`, must be the `total`. `cost` is for the whole line. `other`, `total`, `paid` and `cost` can be below zero. A customer or a code that is not known here stops nothing, but only those that are here already get linked, so import products and customers first. The file replaces everything of the shop from its first to its last day, so it can come again after something was corrected in the old program. A file must therefore have all vouchers of those days. The command says how many vouchers it replaced. What a file cannot reach, such as a last day that has become empty, or a file for the wrong shop, `remove-old-sales` takes out. A number that the shop already has on a day before or after the file is refused. Make one file for each month, because a file goes in whole or not at all. People can go on selling meanwhile.
 
 A spreadsheet can spoil a file when it saves it. A code, barcode or phone such as `8.85E+12` and a text with `??` are refused. A lost 0 at the start of a code cannot be noticed.

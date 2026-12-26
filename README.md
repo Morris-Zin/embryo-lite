@@ -29,6 +29,7 @@ The server listens on `127.0.0.1:8088`. Change that with `EMBRYO_BIND`. `EMBRYO_
 | `import stock <shop code> <file.csv>` | Adds opening stock for one shop |
 | `import debts <shop code> <file.csv>` | Adds what customers already owed one shop, a row for each unpaid voucher |
 | `import old-sales <shop code> <file.csv>` | Adds what one shop sold with the program it used before, only for looking up |
+| `remove-old-sales <shop code> <from> <to>` | Takes out what files brought in for these days of a shop, such as after a file for the wrong shop |
 | `check` | Recalculates every total from the vouchers and reports differences |
 | `save-photos <folder>` | Writes the photos that the folder does not have yet, for a backup |
 | `restore-photos <folder>` | Puts photos that the database lost back from that folder, and names those that are missing or damaged there |
