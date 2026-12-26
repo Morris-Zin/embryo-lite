@@ -188,8 +188,25 @@ impl Sent {
         reply: impl Fn(&Connection, &Session, &mut Value) -> ApiResult<()> + Send + 'static,
     ) -> ApiResult<Json<Value>> {
         app.write_as(session, move |db, session| {
-            let mut answer = self.once(db, || work(db, session))?;
-            reply(db, &session.again(db)?, &mut answer)?;
+            let first = self.ask_first(db)?;
+            let (mut answer, author) = self.finish(
+                db,
+                first,
+                session.agent.is_none().then_some(session.user_id),
+                || work(db, session),
+            )?;
+            let current = session.again(db)?;
+            if let Err(error) = reply(db, &current, &mut answer) {
+                // A first attempt can still roll back. Only acknowledge a committed
+                // repeat to its original user, still signed into the same shop.
+                if current.agent.is_none()
+                    && author == Some(current.user_id)
+                    && matches!(error.code, "forbidden" | "not_found")
+                {
+                    return Err(error.with(json!({"already_saved": true})));
+                }
+                return Err(error);
+            }
             Ok(Json(answer))
         })
         .await
@@ -221,24 +238,46 @@ impl Sent {
         first: Asked<()>,
         work: impl FnOnce() -> ApiResult<Value>,
     ) -> ApiResult<Value> {
+        self.finish(db, first, None, work).map(|(answer, _)| answer)
+    }
+
+    /// Only a committed repeat can return an author. Keep this information
+    /// with the request fingerprint, outside the public answer. Older servers
+    /// refuse a tagged key instead of returning an unchecked answer.
+    fn finish(
+        &self,
+        db: &Connection,
+        first: Asked<()>,
+        author: Option<i64>,
+        work: impl FnOnce() -> ApiResult<Value>,
+    ) -> ApiResult<(Value, Option<i64>)> {
         if first.all()?.is_empty() {
             let (seen, response): (String, String) = db.query_one(
                 "SELECT fingerprint, response FROM requests WHERE key = $1",
                 [&self.key],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            if seen != self.fingerprint {
+            let (fingerprint, posted_by) = match seen.split_once(':') {
+                Some((hash, user)) => (hash, Some(user.parse().map_err(ApiError::internal)?)),
+                None => (seen.as_str(), None),
+            };
+            if fingerprint != self.fingerprint {
                 return Err(ApiError::conflict("idempotency_key_reused"));
             }
             activity::nothing_new(db);
-            return serde_json::from_str(&response).map_err(ApiError::internal);
+            let answer = serde_json::from_str(&response).map_err(ApiError::internal)?;
+            return Ok((answer, posted_by));
         }
         let response = work()?;
+        let fingerprint = match author {
+            Some(user) => format!("{}:{user}", self.fingerprint),
+            None => self.fingerprint.clone(),
+        };
         db.later(
-            "UPDATE requests SET response = $2 WHERE key = $1",
-            params![self.key, response.to_string()],
+            "UPDATE requests SET response = $2, fingerprint = $3 WHERE key = $1",
+            params![self.key, response.to_string(), fingerprint],
         )?;
-        Ok(response)
+        Ok((response, None))
     }
 }
 
