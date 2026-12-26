@@ -26,6 +26,9 @@ use crate::text;
 const NUMBER: usize = 40;
 /// A longer list of days would take a slow line for too long.
 const MOST_DAYS: i64 = 366;
+/// Days of one file. It replaces everything between its first and its last day, so one wrong
+/// date must not reach far.
+const FILE_DAYS: i64 = 31;
 /// Vouchers saved with one question.
 const AT_ONCE: usize = 1_000;
 
@@ -107,6 +110,12 @@ pub fn save(db: &Connection, shop: i64, vouchers: &[Voucher]) -> Result<u64, Str
     let (Some(from), Some(to)) = (days().min(), days().max()) else {
         return Ok(0);
     };
+    let long = clock::parse(from).zip(clock::parse(to));
+    if long.is_none_or(|(from, to)| (to - from).whole_days() >= FILE_DAYS) {
+        return Err(format!(
+            "the file goes from {from} to {to}, and {FILE_DAYS} days are the most"
+        ));
+    }
     let replaced = remove(db, shop, from, to).map_err(failed)?;
     let numbers: Vec<String> = numbers.into_iter().cloned().collect();
     let known: Option<String> = db

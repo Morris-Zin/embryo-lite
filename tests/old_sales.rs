@@ -158,6 +158,10 @@ async fn a_wrong_file_changes_nothing() {
         (row("V9", "7.1.2026", "5"), "the date is not like"),
         (row("V8", "2026-01-07", "5"), "its lines differ"),
         (row("", "2026-01-07", "5"), "is not a voucher number"),
+        (
+            row("V9", "2025-12-05", "5"),
+            "from 2025-12-05 to 2026-01-05, and 31 days",
+        ),
         // It stands on a day that this file does not replace.
         (row("R1", "2026-01-05", "5"), "R1 of 2026-01-06 is already"),
         (
