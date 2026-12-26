@@ -337,7 +337,7 @@ impl Session {
     }
 
     /// The same session with the rights it has now.
-    fn again(&self, db: &Connection) -> ApiResult<Self> {
+    pub(crate) fn again(&self, db: &Connection) -> ApiResult<Self> {
         match self.agent {
             Some(_) => Self::of_agent(db, self.token_hash.clone()).map(|(session, _)| session),
             None => Self::load(db, self.token_hash.clone()),

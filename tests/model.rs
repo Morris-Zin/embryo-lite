@@ -3477,14 +3477,16 @@ impl Model {
         if staff {
             return Err(vec!["forbidden"]);
         }
-        let found = self.purchases.get_mut(index).filter(|p| p.old.is_some());
-        let purchase = found.ok_or(vec!["not_found"])?;
-        let (before, paid, credited) = (purchase.goods, purchase.paid(), purchase.credited);
         // Where a negative amount is told among these is not said.
         let mut broken = Vec::new();
         if goods < 0 {
             broken.push("invalid_amount");
         }
+        let Some(purchase) = self.purchases.get_mut(index).filter(|p| p.old.is_some()) else {
+            broken.push("not_found");
+            return Err(broken);
+        };
+        let (before, paid, credited) = (purchase.goods, purchase.paid(), purchase.credited);
         if saw != before {
             broken.push("due_changed");
         } else if goods < paid {
@@ -7744,7 +7746,7 @@ impl Server {
         model: &mut Model,
         rng: &mut Rng,
         key: String,
-        posted: &[(Call, Value)],
+        posted: &[(Call, Value, bool)],
         seen: &mut Seen,
     ) {
         if !rng.chance(8) {
@@ -7777,13 +7779,13 @@ impl Server {
         model.without_voucher[shop] = on;
         self.check_switches(model).await;
         // What was saved while it was on is still answered when it is sent again.
-        let by_switch = posted.iter().rev().find(|(call, _)| {
+        let by_switch = posted.iter().rev().find(|(call, _, _)| {
             let Sender::Helper(h) = call.sender else {
                 return false;
             };
             call.shop == shop && !model.may_take_loose(shop, &HELPERS[h])
         });
-        if let Some((call, answer)) = by_switch {
+        if let Some((call, answer, _)) = by_switch {
             let again = self.post(call).await;
             assert_eq!(again, (200, answer.clone()), "saved return sent again");
             seen.insert(("return sent again after the switch went off", true));
@@ -8820,7 +8822,7 @@ async fn run(seed: u64, seen: &mut Seen) {
     model.allowed = std::array::from_fn(|_| rng.pick(&DIFFERENCES));
     let server = Server::open(&model).await;
     model.today.clone_from(&server.today);
-    let mut posted: Vec<(Call, Value)> = Vec::new();
+    let mut posted: Vec<(Call, Value, bool)> = Vec::new();
     let mut trace = Trace {
         seed,
         step: 0,
@@ -8829,7 +8831,7 @@ async fn run(seed: u64, seen: &mut Seen) {
     for step in 0..STEPS {
         trace.step = step;
         if !posted.is_empty() && rng.chance(8) {
-            let (call, answer) = posted[rng.index(posted.len())].clone();
+            let (call, answer, cross_shop) = posted[rng.index(posted.len())].clone();
             let (shop, op) = model.generate(&mut rng);
             let mut other = server.call(&model, shop, &op, call.key.clone());
             let same =
@@ -8873,14 +8875,20 @@ async fn run(seed: u64, seen: &mut Seen) {
                 trace.doing = format!("retry of {} {}", call.path, call.body);
                 other = call;
                 let (status, again) = server.post(&other).await;
-                assert_eq!(status, 200);
-                if other.path.starts_with("/cash-counts") {
+                if cross_shop && !model.takes_all[other.shop] {
+                    assert_eq!(status, 404);
+                    assert_eq!(
+                        again,
+                        json!({"error":"not_found","detail":{"already_saved":true}})
+                    );
+                } else if other.path.starts_with("/cash-counts") {
+                    assert_eq!(status, 200);
                     // Answers with the day as it is now. The full check compares that day.
                     for field in ["shop_id", "date"] {
                         assert_eq!(again[field], answer[field]);
                     }
                 } else {
-                    assert_eq!(again, answer);
+                    assert_eq!((status, again), (200, answer));
                 }
                 seen.insert(("retry", true));
                 if other.path.starts_with("/old-debts") {
@@ -8937,7 +8945,7 @@ async fn perform(
     op: Op,
     key: String,
     recheck: bool,
-    posted: &mut Vec<(Call, Value)>,
+    posted: &mut Vec<(Call, Value, bool)>,
     seen: &mut Seen,
 ) {
     let mut call = server.call(model, shop, &op, key);
@@ -9112,6 +9120,16 @@ async fn perform(
                 server.name_products(&mut fields);
             }
             assert_subset(&fields, &body);
+            // Remember whose balance the answer reveals before the payment clears it.
+            // A customer receipt includes the whole balance, including debts left unpaid.
+            let cross_shop = match &op {
+                Op::Receipt(i, ..) => model.sales[*i].shop != shop,
+                Op::CustomerPays(who, ..) => model
+                    .debts(shop, *who)
+                    .iter()
+                    .any(|&i| model.sales[i].shop != shop),
+                _ => false,
+            };
             *model = next;
             model.watch_drawers();
             server.learn_ids(model, &op, &body).await;
@@ -9287,7 +9305,7 @@ async fn perform(
             }
             seen.extend(model.noted.iter().map(|&name| (name, true)));
             if op.takes_key() {
-                posted.push((call, body));
+                posted.push((call, body, cross_shop));
             }
         }
         Err(codes) => {

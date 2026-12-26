@@ -1012,7 +1012,8 @@ pub async fn pay(
     let input: NewReceipt = parse(&body)?;
     let route = format!("receipt/{id}");
     let lookups = app.lookups.clone();
-    post_once(&app, session, &headers, &route, body, move |db, session| {
+    let sent = Sent::new(&headers, &route, session.shop().ok(), &body)?;
+    let work = move |db: &Connection, session: &Session| {
         session.require(Right::CollectDebts)?;
         lock_buyer(db, id)?;
         lock::keep_links(db)?;
@@ -1052,6 +1053,10 @@ pub async fn pay(
             .with("sales", vec![sale.number.as_str()])
             .save(db, session)?;
         Ok(json!({ "number": number, "due_cents": sale.due() - amount }))
+    };
+    sent.post_with_reply(&app, session, work, move |db, session, _| {
+        session.require(Right::CollectDebts)?;
+        Sale::payable(db, session, id).map(|_| ())
     })
     .await
 }
