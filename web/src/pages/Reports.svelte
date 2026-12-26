@@ -7,7 +7,7 @@
 
   const me = session.me
   const reports = [
-    { id: 'profit', name: 'ဆိုင်အလိုက် အမြတ်' },
+    { id: 'profit', name: 'အရှုံးအမြတ်' },
     ...(me?.can_see_all_vouchers && me.can_see_costs ? [{ id: 'vouchers', name: 'ကုန်ရောင်းပြေစာများနှင့် အကြမ်းအမြတ်' }] : []),
     { id: 'debts', name: 'ရရန်ကျန်သူများ စာရင်း' },
   ]
