@@ -8,6 +8,8 @@
 //! What comes back is taken off this sale itself and not off the customer's oldest debt, as with
 //! other returns: the customer never got these goods, or never wanted them.
 
+use std::sync::LazyLock;
+
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
@@ -21,6 +23,7 @@ use crate::clock;
 use crate::db::{Connection, lock, params};
 use crate::error::{ApiError, ApiResult};
 use crate::history::object;
+use crate::links;
 use crate::parties::optional;
 use crate::rights::Right;
 use crate::sales::{self, LinkedLine, MAX_LINES, Mended, NewSale, Refund, When};
@@ -30,6 +33,9 @@ use crate::vouchers::{hold_numbers, parse, post_once};
 
 /// Days in which goods that nobody found are worth counting.
 const NOT_FOUND_DAYS: i64 = 30;
+/// Days, with the first one, in which an answer can be read at least, however short the history of
+/// the shop is. Somebody may have to hand back money, and does not work every day.
+const ANSWER_DAYS: i64 = 3;
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -84,16 +90,53 @@ struct Added {
     sale: NewSale,
     /// Whether the price of each line was on the list, or on the first sale, when they asked.
     listed: Vec<bool>,
+    /// How many pieces the code of each line held.
+    units: Vec<i64>,
 }
 
-/// The prices of the sale, which stay good for the same goods.
-fn agreed(db: &Connection, sale: i64) -> ApiResult<Vec<(i64, i64)>> {
-    Ok(db.query(
-        "SELECT DISTINCT product_id, unit_price_cents FROM sale_lines
-         WHERE sale_id = $1 AND NOT foc",
-        [sale],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?)
+/// What the new sale may repeat of the first one, although it is not on the list. That is only for
+/// goods that come off it and for the same customer, or one special price would open the list for
+/// everybody.
+fn repeated(db: &Connection, sale: i64, less: &[(i64, i64)], more: &NewSale) -> ApiResult<When> {
+    let (lines, taken): (Vec<i64>, Vec<i64>) = less.iter().copied().unzip();
+    let off: Vec<(i64, i64, bool, i64, Option<i64>)> = db.query(
+        "SELECT l.product_id, l.unit_price_cents, l.foc, SUM(b.qty)::BIGINT, s.customer_id
+         FROM UNNEST($2::BIGINT[], $3::BIGINT[]) AS b(line, qty)
+             JOIN sale_lines l ON l.id = b.line JOIN sales s ON s.id = l.sale_id
+         WHERE l.sale_id = $1 GROUP BY 1, 2, 3, 5",
+        params![sale, lines, taken],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        },
+    )?;
+    let asked = |product: i64, price: Option<i64>| {
+        let lines = more.lines.iter().filter(|line| {
+            line.product_id == product
+                && price.is_none_or(|price| !line.foc && line.unit_price_cents == Some(price))
+        });
+        lines.map(|line| line.qty).fold(0, i64::saturating_add)
+    };
+    let agreed = off
+        .iter()
+        .filter(|(product, price, foc, qty, customer)| {
+            !foc && *customer == more.customer_id && asked(*product, Some(*price)) <= *qty
+        })
+        .map(|(product, price, ..)| (*product, *price));
+    let had = off.iter().map(|(product, ..)| *product).filter(|product| {
+        let same = off.iter().filter(|(it, ..)| it == product);
+        asked(*product, None) <= same.map(|(_, _, _, qty, _)| qty).sum()
+    });
+    Ok(When {
+        agreed: agreed.collect(),
+        had: had.collect(),
+        ..When::now()
+    })
 }
 
 pub async fn ask(
@@ -119,10 +162,12 @@ pub async fn ask(
                 return Err(ApiError::invalid("reason_required"));
             }
             lock::keep_links(db)?;
+            // A correction that is just being approved changes what can still come off.
+            lock::row(db, "sales", wish.sale_id)?;
             let sale = sales::to_mend(db, session, wish.sale_id)?;
             check_less(db, wish.sale_id, &wish.less)?;
             let added = match wish.more.take() {
-                Some(more) => Some(check_more(db, session, &sale, wish.sale_id, more)?),
+                Some(more) => Some(check_more(db, session, &sale, &wish, more)?),
                 None if wish.less.is_empty() => return Err(ApiError::invalid("nothing_to_change")),
                 None => None,
             };
@@ -144,16 +189,21 @@ pub async fn ask(
             ],
             |row| row.get(0),
         )?;
-            let id = id.ok_or_else(|| ApiError::conflict("already_asked"))?;
+            let Some(id) = id else {
+                return Err(already_asked(db, wish.sale_id)?);
+            };
             let column = |of: fn(&Less) -> i64| wish.less.iter().map(of).collect::<Vec<i64>>();
             db.execute(
                 "INSERT INTO correction_lines (correction_id, sale_line_id, qty, seen_returned_qty)
-             SELECT $1, * FROM UNNEST($2::BIGINT[], $3::BIGINT[], $4::BIGINT[])",
+                 SELECT $1, l.id, COALESCE(b.qty, 0), l.returned_qty
+                 FROM sale_lines l
+                     LEFT JOIN UNNEST($3::BIGINT[], $4::BIGINT[]) AS b(line, qty) ON b.line = l.id
+                 WHERE l.sale_id = $2",
                 params![
                     id,
+                    wish.sale_id,
                     column(|it| it.sale_line_id),
-                    column(|it| it.qty),
-                    column(|it| it.seen_returned_qty)
+                    column(|it| it.qty)
                 ],
             )?;
             Did::new("correction_asked")
@@ -167,6 +217,17 @@ pub async fn ask(
         },
     )
     .await
+}
+
+/// Says who, because whoever may see the sale can talk to them.
+fn already_asked(db: &Connection, sale: i64) -> ApiResult<ApiError> {
+    let who: Option<String> = db.query_opt(
+        "SELECT u.username FROM corrections c JOIN users u ON u.id = c.user_id
+         WHERE c.sale_id = $1 AND c.status = 'open'",
+        [sale],
+        |row| row.get(0),
+    )?;
+    Ok(ApiError::conflict("already_asked").with(json!({ "asked_by": who })))
 }
 
 fn text_of(note: &Option<String>) -> String {
@@ -211,7 +272,9 @@ fn check_less(db: &Connection, sale: i64, less: &[Less]) -> ApiResult<()> {
 fn check_method(db: &Connection, method: Option<i64>) -> ApiResult<()> {
     let known = "SELECT 1 FROM payment_methods WHERE id = $1 AND active AND NOT box";
     match method {
-        Some(id) if !db.exists(known, [id])? => Err(ApiError::invalid("unknown_reference")),
+        Some(id) if !db.exists(known, [id])? => {
+            Err(ApiError::invalid("unknown_reference").with(json!({ "method_id": id })))
+        }
         _ => Ok(()),
     }
 }
@@ -221,14 +284,18 @@ fn check_more(
     db: &Connection,
     session: &Session,
     sale: &Mended,
-    sale_id: i64,
+    wish: &Wish,
     mut more: NewSale,
 ) -> ApiResult<String> {
     // These belong to a sale that is made at once.
     if more.parked_id.is_some() || more.order_id.is_some() || !more.photos.is_empty() {
         return Err(ApiError::invalid("invalid_request"));
     }
-    optional(more.remark.as_deref(), 500)?;
+    // JSON can hold what a text in the database cannot.
+    if more.remark.as_deref().is_some_and(|it| it.contains('\0')) {
+        return Err(ApiError::invalid("invalid_text"));
+    }
+    more.remark = optional(more.remark.as_deref(), 500)?;
     if let Some(customer) = more.customer_id
         && !db.exists("SELECT 1 FROM customers WHERE id = $1", [customer])?
     {
@@ -237,14 +304,79 @@ fn check_more(
     for part in &more.payments {
         check_method(db, part.method_id)?;
     }
-    let when = When {
-        agreed: agreed(db, sale_id)?,
-        ..When::now()
-    };
+    let less: Vec<(i64, i64)> = (wish.less.iter())
+        .map(|line| (line.sale_line_id, line.qty))
+        .collect();
+    let when = repeated(db, wish.sale_id, &less, &more)?;
     let there = session.allowing(session.user_id, sale.shop);
     let listed = sales::settle_prices(db, &there, &mut more, &when)?;
-    let added = Added { sale: more, listed };
+    let units = units_of(db, &more)?;
+    let added = Added {
+        sale: more,
+        listed,
+        units,
+    };
     serde_json::to_string(&added).map_err(ApiError::internal)
+}
+
+/// How many pieces the code of each line holds now.
+fn units_of(db: &Connection, sale: &NewSale) -> ApiResult<Vec<i64>> {
+    let products: Vec<i64> = sale.lines.iter().map(|line| line.product_id).collect();
+    let codes = links::codes(db, &products)?;
+    let units = products.iter().map(|id| codes.get(id));
+    Ok(units.map(|it| it.map_or(1, |it| it.holder.units)).collect())
+}
+
+/// What may be on the new sale although the list has something else by now.
+fn terms(db: &Connection, asked: &Asked, less: &[LinkedLine], added: &Added) -> ApiResult<When> {
+    let less: Vec<(i64, i64)> = (less.iter())
+        .map(|line| (line.sale_line_id, line.qty))
+        .collect();
+    let mut when = repeated(db, asked.sale_id, &less, &added.sale)?;
+    // These were settled when they asked. Free goods say nothing about a price.
+    when.agreed = (added.sale.lines.iter().zip(&added.listed))
+        .filter(|(line, listed)| **listed && !line.foc)
+        .filter_map(|(line, _)| Some((line.product_id, line.unit_price_cents?)))
+        .collect();
+    Ok(when)
+}
+
+/// Refuses what was changed so much since they asked that nobody can approve it any more.
+/// `refund` is the money that would go back.
+fn still_possible(
+    db: &Connection,
+    asked: &Asked,
+    less: &[LinkedLine],
+    refund: i64,
+) -> ApiResult<()> {
+    if refund != 0 {
+        check_method(db, asked.refund_method)?;
+    }
+    let Some(added) = &asked.added else {
+        return Ok(());
+    };
+    for part in &added.sale.payments {
+        check_method(db, part.method_id)?;
+    }
+    let had = terms(db, asked, less, added)?.had;
+    let products: Vec<i64> = (added.sale.lines.iter())
+        .map(|line| line.product_id)
+        .collect();
+    let codes = links::codes(db, &products)?;
+    for (product, units) in products.iter().zip(&added.units) {
+        let code = codes
+            .get(product)
+            .ok_or_else(|| ApiError::unknown_product(*product))?;
+        let detail = json!({ "product_id": product });
+        if !code.active && !had.contains(product) {
+            return Err(ApiError::invalid("product_off_sale").with(detail));
+        }
+        // The price was for the pieces that were in it.
+        if code.holder.units != *units {
+            return Err(ApiError::conflict("pack_changed").with(detail));
+        }
+    }
+    Ok(())
 }
 
 /// One that was asked for.
@@ -319,7 +451,7 @@ fn to_answer(db: &Connection, session: &Session, id: i64) -> ApiResult<Asked> {
 fn less_of(db: &Connection, id: i64) -> ApiResult<Vec<LinkedLine>> {
     Ok(db.query(
         "SELECT sale_line_id, qty, seen_returned_qty FROM correction_lines
-         WHERE correction_id = $1 ORDER BY sale_line_id",
+         WHERE correction_id = $1 AND qty > 0 ORDER BY sale_line_id",
         [id],
         |row| {
             Ok(LinkedLine {
@@ -353,15 +485,8 @@ pub async fn approve(
     post_once(&app, session, &headers, &route, body, move |db, session| {
         let asked = to_answer(db, session, id)?;
         sales::lock_buyer(db, asked.sale_id)?;
+        let order = lock_order(db, asked.sale_id)?;
         lock::keep_links(db)?;
-        let order: Option<i64> = db.query_opt(
-            "SELECT order_id FROM order_sales WHERE sale_id = $1",
-            [asked.sale_id],
-            |row| row.get(0),
-        )?;
-        if let Some(order) = order {
-            lock::row(db, "orders", order)?;
-        }
         lock::row(db, "corrections", id)?;
         lock::row(db, "sales", asked.sale_id)?;
         // Somebody may have answered it while this waited.
@@ -370,6 +495,7 @@ pub async fn approve(
         let sale = sales::mended(db, asked.sale_id)?;
         check_recent(session, &sale.date)?;
         let less = less_of(db, id)?;
+        still_possible(db, &asked, &less, input.seen_refund_cents)?;
         lock_goods(db, &asked)?;
         hold_numbers(db, sale.shop, &["R", "RT", "S"])?;
         let poster = session.allowing(asked.asker, sale.shop).with(&[
@@ -388,7 +514,8 @@ pub async fn approve(
         let (mut back, mut sold) = (Value::Null, Value::Null);
         if !less.is_empty() {
             let refund = Refund {
-                method: asked.refund_method,
+                // One that is not used any more does not matter where no money goes back.
+                method: asked.refund_method.filter(|_| input.seen_refund_cents != 0),
                 seen: Some(input.seen_refund_cents),
                 only_this_sale: true,
                 allowed: true,
@@ -405,32 +532,23 @@ pub async fn approve(
             return Err(ApiError::conflict("refund_changed").with(now));
         }
         if let Some(added) = &asked.added {
-            let mut good = agreed(db, asked.sale_id)?;
-            let lines = added.sale.lines.iter().zip(&added.listed);
-            good.extend(
-                lines
-                    .filter(|(_, listed)| **listed)
-                    .filter_map(|(line, _)| {
-                        line.unit_price_cents.map(|price| (line.product_id, price))
-                    }),
-            );
-            let when = When {
-                agreed: good,
-                ..When::now()
-            };
+            let when = terms(db, &asked, &less, added)?;
             let (answer, part) = sales::sell(db, &poster, &added.sale, &when)?;
             did = did
                 .also(&part)
                 .with("sold_cents", answer["total_cents"].clone())
                 .with("new_number", answer["number"].clone());
-            if let (Some(order), Some(new)) = (order, answer["id"].as_i64())
-                && added.sale.customer_id == sale.customer
+            if let (Some((order, buyer)), Some(new)) = (order, answer["id"].as_i64())
+                && (buyer.is_none() || buyer == added.sale.customer_id)
             {
                 sent::join(db, order, new)?;
             }
             sold = answer;
         }
-        answered(db, session, id, "approved", "", (&back["id"], &sold["id"]))?;
+        answered(db, session, id, "approved", "", (&back, &sold))?;
+        if asked.reason == Reason::NotFound.name() {
+            write_not_found(db, id, sale.shop)?;
+        }
         did.with("asked_by", name_of(db, asked.asker)?)
             .save(db, session)?;
         Ok(json!({
@@ -445,6 +563,53 @@ pub async fn approve(
         }))
     })
     .await
+}
+
+/// The order that the sale belongs to with its customer, so that nobody changes it meanwhile.
+fn lock_order(db: &Connection, sale: i64) -> ApiResult<Option<(i64, Option<i64>)>> {
+    let find = || {
+        db.query_opt(
+            "SELECT o.id, o.customer_id FROM order_sales j JOIN orders o ON o.id = j.order_id
+             WHERE j.sale_id = $1",
+            [sale],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+    };
+    let mut found: Option<(i64, Option<i64>)> = find()?;
+    while let Some((order, _)) = found {
+        lock::row(db, "orders", order)?;
+        // Somebody may have taken the sale off the order while this waited.
+        found = find()?;
+        if found.is_none_or(|(now, _)| now == order) {
+            break;
+        }
+    }
+    Ok(found)
+}
+
+/// Puts what nobody found on the list of goods to count.
+fn write_not_found(db: &Connection, id: i64, shop: i64) -> ApiResult<()> {
+    db.execute(
+        "INSERT INTO not_found_goods (correction_id, shop_id, product_id, stock_product_id, qty,
+                                      business_date, created_at)
+         SELECT $1, $2, l.product_id, COALESCE(l.stock_product_id, l.product_id), b.qty, $3, $4
+         FROM correction_lines b JOIN sale_lines l ON l.id = b.sale_line_id
+         WHERE b.correction_id = $1 AND b.qty > 0 ORDER BY l.id",
+        params![id, shop, clock::text(clock::today()), clock::now()],
+    )?;
+    Ok(())
+}
+
+/// Somebody counted the stock of these products, so nobody has to look for them any more. The
+/// stock must be locked.
+pub fn counted(db: &Connection, shop: i64, products: &[i64]) -> ApiResult<()> {
+    db.execute(
+        "UPDATE not_found_goods n SET counted = TRUE FROM products p
+         WHERE p.id = n.stock_product_id AND n.shop_id = $1 AND NOT n.counted
+           AND COALESCE(p.base_product_id, p.id) = ANY($2)",
+        params![shop, products],
+    )?;
+    Ok(())
 }
 
 /// The stock of everything that comes back and is sold, before the number of either voucher.
@@ -480,7 +645,7 @@ fn answered(
 ) -> ApiResult<()> {
     db.execute(
         "UPDATE corrections SET status = $2, answered_by = $3, answered_at = $4, answer = $5,
-                                return_id = $6, new_sale_id = $7
+                                return_id = $6, new_sale_id = $7, paid_cents = $8, answered_on = $9
          WHERE id = $1",
         params![
             id,
@@ -488,8 +653,10 @@ fn answered(
             session.user_id,
             clock::now(),
             answer,
-            back.as_i64(),
-            sold.as_i64()
+            back["id"].as_i64(),
+            sold["id"].as_i64(),
+            sold["paid_cents"].as_i64().unwrap_or(0),
+            clock::text(clock::today())
         ],
     )?;
     Ok(())
@@ -583,35 +750,39 @@ pub struct Filter {
     before_id: Option<i64>,
 }
 
-/// Which requests somebody sees: `$2` answers them in the shops where they work, and `$3` is the
-/// owner. Others see their own in the shop where they are signed in, which is `$4`. Those that
-/// were answered are shown as long as other vouchers.
-const SEEN: &str = "($3 OR (
-        CASE WHEN $2 THEN s.shop_id IN (SELECT shop_id FROM user_shops WHERE user_id = $1)
-             ELSE c.user_id = $1 AND s.shop_id = $4 END
-        AND (c.status = 'open' OR c.business_date > $5::TEXT::DATE - h.history_days::INT)))";
+/// Which requests somebody sees: the owner, `$3`, all of them. Others see those of the shops where
+/// they work, all if they answer them, `$2`, and otherwise their own. Once answered, they are
+/// shown as long as other vouchers, counted from the answer.
+static SEEN: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "($3 OR (
+            s.shop_id IN (SELECT shop_id FROM user_shops WHERE user_id = $1)
+            AND ($2 OR c.user_id = $1)
+            AND (c.status = 'open' OR c.answered_on
+                     > $4::TEXT::DATE - GREATEST(h.history_days, {ANSWER_DAYS})::INT)))"
+    )
+});
 
-const SELECT: &str = "SELECT c.id, c.sale_id, s.number AS sale_number, s.business_date AS sale_date,
+const SELECT: &str =
+    "SELECT c.id, c.sale_id, s.number AS sale_number, s.business_date AS sale_date,
         s.shop_id, h.name AS shop, s.customer_id, p.name AS customer, c.created_at AS asked_at,
         u.username AS asked_by, c.user_id = $1 AS mine, c.reason, c.note, c.status,
         a.username AS answered_by, c.answered_at, c.answer,
         c.return_id, r.number AS return_number, c.new_sale_id, n.number AS new_sale_number,
         COALESCE(r.total_cents, 0) AS returned_cents, COALESCE(r.refund_cents, 0) AS refund_cents,
         COALESCE(n.total_cents, 0) AS sold_cents,
-        (SELECT COALESCE(SUM(x.amount_cents), 0)::BIGINT FROM receipts x
-         WHERE x.sale_id = n.id AND x.business_date = n.business_date AND NOT x.voided) AS paid_cents
+        c.paid_cents
     FROM corrections c JOIN sales s ON s.id = c.sale_id JOIN shops h ON h.id = s.shop_id
         JOIN users u ON u.id = c.user_id LEFT JOIN customers p ON p.id = s.customer_id
         LEFT JOIN users a ON a.id = c.answered_by LEFT JOIN sale_returns r ON r.id = c.return_id
         LEFT JOIN sales n ON n.id = c.new_sale_id";
 
 /// Who asks for a list, as `SEEN` needs it.
-fn asker(session: &Session) -> (i64, bool, bool, Option<i64>, String) {
+fn asker(session: &Session) -> (i64, bool, bool, String) {
     (
         session.user_id,
         session.may(Right::FixRecentVouchers),
         session.is_owner(),
-        session.shop().ok(),
         clock::text(clock::today()),
     )
 }
@@ -631,18 +802,18 @@ pub async fn list(
     require_part(&session)?;
     app.db
         .read(move |db| {
-            let (me, answers, owner, shop, today) = asker(&session);
+            let (me, answers, owner, today) = asker(&session);
             let rows: Vec<Value> = db.query(
                 &format!(
-                    "{SELECT} WHERE {SEEN} AND c.id < $6 AND ($7::BIGINT IS NULL OR s.shop_id = $7)
-                       AND ($8::BIGINT IS NULL OR c.sale_id = $8) AND (NOT $9 OR c.status = 'open')
-                     ORDER BY c.id DESC LIMIT 100"
+                    "{SELECT} WHERE {} AND c.id < $5 AND ($6::BIGINT IS NULL OR s.shop_id = $6)
+                       AND ($7::BIGINT IS NULL OR c.sale_id = $7) AND (NOT $8 OR c.status = 'open')
+                     ORDER BY c.id DESC LIMIT 100",
+                    *SEEN
                 ),
                 params![
                     me,
                     answers,
                     owner,
-                    shop,
                     today,
                     filter.before_id.unwrap_or(i64::MAX),
                     filter.shop_id,
@@ -665,11 +836,11 @@ pub async fn show(
     require_part(&session)?;
     app.db
         .read(move |db| {
-            let (me, answers, owner, shop, today) = asker(&session);
+            let (me, answers, owner, today) = asker(&session);
             let mut shown: Value = db
                 .query_opt(
-                    &format!("{SELECT} WHERE {SEEN} AND c.id = $6"),
-                    params![me, answers, owner, shop, today, id],
+                    &format!("{SELECT} WHERE {} AND c.id = $5", *SEEN),
+                    params![me, answers, owner, today, id],
                     object,
                 )?
                 .ok_or_else(ApiError::not_found)?;
@@ -678,16 +849,20 @@ pub async fn show(
                 "SELECT l.id AS sale_line_id, l.product_id, p.code, p.name, p.sale_unit AS unit,
                         l.unit_price_cents, l.foc, l.discount_cents,
                         l.amount_cents + l.voucher_discount_cents AS amount_cents, l.qty AS sold_qty,
-                        l.qty - COALESCE(b.seen_returned_qty, l.returned_qty) AS qty,
-                        l.qty - COALESCE(b.seen_returned_qty, l.returned_qty) - COALESCE(b.qty, 0)
-                            AS new_qty
+                        l.qty - b.seen_returned_qty AS qty,
+                        l.qty - b.seen_returned_qty - b.qty AS new_qty
                  FROM sale_lines l JOIN products p ON p.id = l.product_id
-                 LEFT JOIN correction_lines b ON b.sale_line_id = l.id AND b.correction_id = $1
-                 WHERE l.sale_id = $2 ORDER BY l.id",
-                [id, asked.sale_id],
+                     JOIN correction_lines b ON b.sale_line_id = l.id
+                 WHERE b.correction_id = $1 ORDER BY l.id",
+                [id],
                 object,
             )?;
             shown["lines"] = json!(lines);
+            shown["sale_discount_cents"] = db.query_one(
+                "SELECT discount_cents FROM sales WHERE id = $1",
+                [asked.sale_id],
+                |row| Ok(json!(row.get::<i64>(0)?)),
+            )?;
             shown["more"] = more(db, asked.added.as_ref())?;
             shown["refund_method_id"] = json!(asked.refund_method);
             if asked.status == "open" && answers_for(db, &session, asked.shop)? {
@@ -699,7 +874,7 @@ pub async fn show(
 }
 
 fn more(db: &Connection, added: Option<&Added>) -> ApiResult<Value> {
-    let Some(Added { sale, listed }) = added else {
+    let Some(Added { sale, listed, .. }) = added else {
         return Ok(Value::Null);
     };
     let mut lines = Vec::with_capacity(sale.lines.len());
@@ -744,8 +919,8 @@ fn more(db: &Connection, added: Option<&Added>) -> ApiResult<Value> {
 fn now(db: &Connection, session: &Session, id: i64, asked: &Asked) -> ApiResult<Value> {
     let sale = sales::mended(db, asked.sale_id)?;
     let less = less_of(db, id)?;
-    let refund = match less.is_empty() {
-        true => Some(0),
+    let back = match less.is_empty() {
+        true => Some((0, 0)),
         false => sales::would_refund(db, asked.sale_id, &less)?,
     };
     let added = asked.added.as_ref();
@@ -758,16 +933,30 @@ fn now(db: &Connection, session: &Session, id: i64, asked: &Asked) -> ApiResult<
         .into_iter()
         .find(|(needed, right)| *needed && !session.may(*right))
         .map(|(_, right)| right.name());
+    let mut detail = Value::Null;
     let problem = if check_recent(session, &sale.date).is_err() {
         Some("too_late")
-    } else if refund.is_none() {
+    } else if back.is_none() {
         Some("returned_changed")
     } else if missing.is_some() {
         Some("forbidden")
     } else {
-        None
+        let refund = back.map_or(0, |(_, refund)| refund);
+        match still_possible(db, asked, &less, refund) {
+            Ok(()) => None,
+            Err(error) if error.status.is_server_error() => return Err(error),
+            Err(error) => {
+                detail = error.detail;
+                Some(error.code)
+            }
+        }
     };
-    Ok(json!({ "refund_cents": refund, "problem": problem, "right": missing }))
+    Ok(json!({
+        "returned_cents": back.map(|(total, _)| total),
+        "refund_cents": back.map(|(_, refund)| refund),
+        "problem": problem, "right": missing,
+        "product_id": detail["product_id"], "method_id": detail["method_id"],
+    }))
 }
 
 /// Goods that a sale could not find although the computer had them, until somebody counts them.
@@ -782,30 +971,14 @@ pub async fn not_found(
         .read(move |db| {
             let shop = session.shop_or_all(filter.shop_id)?;
             let rows: Vec<Value> = db.query(
-                "WITH missing AS (
-                     SELECT s.shop_id, COALESCE(g.base_product_id, g.id) AS holder, l.product_id,
-                            b.qty, c.answered_at
-                     FROM corrections c JOIN correction_lines b ON b.correction_id = c.id
-                     JOIN sale_lines l ON l.id = b.sale_line_id JOIN sales s ON s.id = c.sale_id
-                     JOIN products g ON g.id = COALESCE(l.stock_product_id, l.product_id)
-                     WHERE c.reason = 'not_found' AND c.status = 'approved'
-                       AND c.business_date >= $1 AND ($2::BIGINT IS NULL OR s.shop_id = $2)
-                 )
-                 SELECT m.shop_id, h.name AS shop, p.id AS product_id, p.code, p.name,
-                        p.sale_unit AS unit, SUM(m.qty) AS qty, COUNT(*) AS times,
-                        MAX(m.answered_at) AS last_at
-                 FROM missing m JOIN products p ON p.id = m.product_id
-                 JOIN shops h ON h.id = m.shop_id
-                 WHERE NOT EXISTS (
-                         SELECT 1 FROM stock_check_lines k JOIN stock_checks t ON t.id = k.check_id
-                         WHERE k.shop_id = m.shop_id AND t.created_at >= m.answered_at
-                           AND k.product_id = m.holder)
-                   AND NOT EXISTS (
-                         SELECT 1 FROM stock_adjustments t JOIN products q ON q.id = t.product_id
-                         WHERE t.shop_id = m.shop_id AND t.created_at >= m.answered_at
-                           AND t.business_date >= $1 AND t.reason = 'count'
-                           AND COALESCE(q.base_product_id, q.id) = m.holder)
-                 GROUP BY m.shop_id, h.name, p.id ORDER BY last_at DESC, p.id LIMIT 500",
+                "SELECT n.shop_id, h.name AS shop, p.id AS product_id, p.code, p.name,
+                        p.sale_unit AS unit, SUM(n.qty)::BIGINT AS qty, COUNT(*) AS times,
+                        MAX(n.created_at) AS last_at
+                 FROM not_found_goods n JOIN products p ON p.id = n.product_id
+                     JOIN shops h ON h.id = n.shop_id
+                 WHERE NOT n.counted AND n.business_date >= $1
+                   AND ($2::BIGINT IS NULL OR n.shop_id = $2)
+                 GROUP BY n.shop_id, h.name, p.id ORDER BY last_at DESC, p.id LIMIT 500",
                 params![clock::window_start(NOT_FOUND_DAYS), shop],
                 object,
             )?;

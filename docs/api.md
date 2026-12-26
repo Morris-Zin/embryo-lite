@@ -47,7 +47,8 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `product_off_sale` | | `product_id` |
 | `credit_needs_customer` | Money is due but no customer is named | |
 | `paid_more_than_due` | Also for payments to suppliers | `due_cents`, unless it is someone else's sale |
-| `already_asked` | Another correction of this sale waits for an answer | |
+| `already_asked` | Another correction of this sale waits for an answer | `asked_by` |
+| `pack_changed` | A code holds another number of pieces than when somebody asked for the correction. Refuse it and ask again | `product_id` |
 | `returned_more_than_sold` | | `sale_line_id`, `returnable`, unless it is someone else's sale |
 | `cost_unknown` | A return without its sale, or a corrected product, of goods that never had a cost | `product_id` |
 | `possible_duplicate` | The phone number is on file | The matching records |
@@ -277,7 +278,7 @@ Whoever made a sale can say what it should have been and why, and somebody with 
 | Route | Notes |
 |---|---|
 | `POST /corrections` **key** | Needs `can_sell`, and the sale must be one that the caller can see. `sale_id`, `reason`, `note`, `less`, `refund_method_id` and `more`. Returns `id`. A sale has one open correction at a time (`already_asked`) |
-| `GET /corrections?open=true&shop_id=&sale_id=&before_id=` | Up to 100, newest first. Who can answer sees those of every shop where they work, wherever they signed in. Others see their own |
+| `GET /corrections?open=true&shop_id=&sale_id=&before_id=` | Up to 100, newest first. Who can answer sees those of every shop where they work, wherever they signed in. Others see their own from the shops where they work |
 | `GET /corrections/{id}` | One, with the sale before and after |
 | `POST /corrections/{id}/approve` **key** | Needs `can_fix_recent_vouchers`. `seen_refund_cents`. Makes the change |
 | `POST /corrections/{id}/refuse` **key** | Needs `can_fix_recent_vouchers`. `reason` |
@@ -294,14 +295,15 @@ Whoever made a sale can say what it should have been and why, and somebody with 
 - `reason` is `changed_mind`, `not_found`, `typed_wrong` or `other`, which needs a `note`.
 - `less` is what comes off the lines of the sale. `more` is what is sold instead or on top: a sale as `POST /sales` takes it, without `parked_id`, `order_id` and `photos`. At least one of the two is needed (`nothing_to_change`). For another price, take the goods off and add them with the new one. For another customer, take everything off and add it for the right one.
 - The sale itself stays as it was printed. Approving posts a return for `less` and a new sale for `more`, both or none, with today's date and in the name of the person who asked. So the drawer and the day of the sale stay as they were, and today's change.
-- What comes back is taken off this sale's own debt, on any day. What was paid already goes back in money, as `refund_cents`. The customer's other debts stay as they are.
+- What comes back is taken off this sale's own debt, on any day. What was paid already goes back in money, as `refund_cents`, by `refund_method_id`. Left out, that is cash, however the sale was paid. The customer's other debts stay as they are.
 - Staff can approve corrections of sales from today and the three days before. Older ones are for the owner (`too_late`). Whoever may approve can also approve what they asked for themselves. The history names both people.
-- A price that the list had when they asked stays good until it is answered, and so do the prices of the sale for the same goods. Another price can be asked for, but only somebody with `can_type_prices` can approve it, and a discount or free goods need `can_discount`.
-- A correction has `sale_number`, `sale_date`, `shop`, `customer`, `asked_by`, `asked_at`, `mine`, `reason`, `note`, `status` (`open`, `approved`, `refused` or `withdrawn`), `answered_by`, `answered_at` and `answer`. Once approved it has the `return_number` and `new_sale_number` with their ids, `returned_cents`, `refund_cents` to hand back, `sold_cents`, and `paid_cents` to take from the customer.
-- `GET /corrections/{id}` adds `lines`, every line of the sale with its `qty` when they asked and its `new_qty`, and `more` with its lines, prices and amounts. While it is open, people who can answer also get `now`: the `refund_cents` that would go back, and the `problem` if it cannot be approved by them: `too_late`, `returned_changed`, or `forbidden` with the missing `right`. The stock is only looked at when it is approved.
-- If the sale belongs to an order, the new sale joins it when it is for the same customer. Goods that were not found or typed wrong then count as not sent, so they are on the customer's [list of what is missing](#what-was-not-sent).
+- A price that the list had when they asked stays good until it is answered. So does another price of the sale, for the same customer and for no more goods than come off at that price. Any other price can be asked for, but only somebody with `can_type_prices` can approve it, and a discount or free goods need `can_discount`. `listed` of a line in `more` says whether its price needs that right.
+- A correction has `sale_number`, `sale_date`, `shop`, `customer`, `asked_by`, `asked_at`, `mine`, `reason`, `note`, `status` (`open`, `approved`, `refused` or `withdrawn`), `answered_by`, `answered_at` and `answer`. Once approved it has the `return_number` and `new_sale_number` with their ids, `returned_cents`, `refund_cents` to hand back, `sold_cents`, and `paid_cents` to take from the customer at once. What they pay later does not change it. An answer can be read as long as other vouchers, counted from the day it was given, and for at least three days.
+- `GET /corrections/{id}` adds `lines`, every line of the sale with its `qty` when they asked and its `new_qty`, `sale_discount_cents`, which is not taken off the lines, and `more` with its lines, prices and amounts. While it is open, people who can answer also get `now`: `returned_cents`, what the goods that come off are worth after the discount, the `refund_cents` that would go back in money, and the `problem` if they cannot approve it. That is `too_late`, `returned_changed`, `forbidden` with the missing `right`, `pack_changed` or `product_off_sale` with the `product_id`, or `unknown_reference` with the `method_id` of a way of paying that is not used any more. The stock is only looked at when it is approved.
+- Goods that went off sale since can still be sold again to correct their number or price, but not more than come off.
+- If the sale belongs to an order, the new sale joins it when it is for the customer of the order, or the order names none. Goods that were not found or typed wrong then count as not sent, so they are on the customer's [list of what is missing](#what-was-not-sent).
 
-Goods that were not found go back into the stock of the computer, where they were not. `GET /not-found-goods` lists them for 30 days, until somebody counts them or corrects their stock: `shop_id`, `shop`, `product_id`, `code`, `name`, `unit`, `qty`, `times` and `last_at`.
+Goods that were not found go back into the stock of the computer, where they were not. `GET /not-found-goods` lists them for 30 days from the approval, until somebody counts them or corrects their stock with the reason `count`: `shop_id`, `shop`, `product_id`, `code`, `name`, `unit`, `qty`, `times` and `last_at`.
 
 ## Returns
 
@@ -1065,7 +1067,7 @@ These are for the owner, except `GET /shops` and the vouchers' heading.
 | `can_see_profit` | Off | The profit and debts reports of their shop |
 | `can_check_broken` | Off | Seeing the broken goods of every shop and deciding about them |
 | `can_pay_suppliers` | Off | Seeing what their shop owes suppliers and the other way round, paying it, and taking money for returned goods |
-| `can_fix_recent_vouchers` | Off | Replacing or voiding anyone's vouchers in their shop from today and the three days before. To find them in the lists they also need `can_see_all_vouchers` and `can_see_costs` |
+| `can_fix_recent_vouchers` | Off | Replacing or voiding anyone's vouchers in their shop from today and the three days before. Approving and refusing [corrections of sales](#corrections-of-a-sale), in every shop where they work. To find them in the lists they also need `can_see_all_vouchers` and `can_see_costs` |
 | `can_close_day` | On | Counting the drawer at the end of the day |
 | `can_move_cash` | Off | Writing down cash that went to or came from outside the shop, and seeing it |
 | `can_manage_people` | Off | Seeing who works in their shop and when, answering who asks to leave, and correcting it |

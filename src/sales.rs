@@ -191,6 +191,9 @@ pub struct When {
     /// Products and prices of a voucher that this one mends. They may be asked again, although
     /// the list has others by now.
     pub agreed: Vec<(i64, i64)>,
+    /// Products that the customer of that voucher has already. They are sold again with other
+    /// terms, also when they went off sale since.
+    pub had: Vec<i64>,
 }
 
 impl When {
@@ -200,6 +203,7 @@ impl When {
             at: clock::now(),
             over: false,
             agreed: Vec::new(),
+            had: Vec::new(),
         }
     }
 }
@@ -388,7 +392,12 @@ fn post(
     stock.save()?;
     // Free goods and prices typed below the list are a discount too.
     let full: i64 = (priced.iter())
-        .map(|line| line.list_price.unwrap_or(0).max(line.unit_price))
+        .map(
+            |line| match when.agreed.contains(&(line.product, line.unit_price)) {
+                true => line.unit_price,
+                false => line.list_price.unwrap_or(0).max(line.unit_price),
+            },
+        )
         .zip(&priced)
         .map(|(price, line)| price.saturating_mul(line.qty))
         .fold(0, i64::saturating_add);
@@ -530,7 +539,7 @@ fn price(
 ) -> ApiResult<Priced> {
     let product = line.product_id;
     let qty = money::check_qty(line.qty)?;
-    if !code.active && !when.over {
+    if !code.active && !when.over && !when.had.contains(&product) {
         return Err(ApiError::invalid("product_off_sale").with(json!({ "product_id": product })));
     }
     let at = |level: i64| prices.and_then(|prices| prices.get(&level)).copied();
@@ -835,7 +844,6 @@ pub struct Mended {
     pub number: String,
     pub shop: i64,
     pub date: String,
-    pub customer: Option<i64>,
 }
 
 /// A sale that the caller may see and that has goods.
@@ -846,23 +854,26 @@ pub fn to_mend(db: &Connection, session: &Session, id: i64) -> ApiResult<Mended>
 
 pub fn mended(db: &Connection, id: i64) -> ApiResult<Mended> {
     Ok(db.query_one(
-        "SELECT number, shop_id, business_date, customer_id FROM sales WHERE id = $1",
+        "SELECT number, shop_id, business_date FROM sales WHERE id = $1",
         [id],
         |row| {
             Ok(Mended {
                 number: row.get(0)?,
                 shop: row.get(1)?,
                 date: row.get(2)?,
-                customer: row.get(3)?,
             })
         },
     )?)
 }
 
-/// How much money would go back for these goods now if they mend this sale, as
-/// `post_linked_return` works it out.
+/// What these goods would be worth now if they mend this sale, and how much of it would go back
+/// in money, as `post_linked_return` works it out.
 /// `None` when some of them came back since somebody looked.
-pub fn would_refund(db: &Connection, sale_id: i64, lines: &[LinkedLine]) -> ApiResult<Option<i64>> {
+pub fn would_refund(
+    db: &Connection,
+    sale_id: i64,
+    lines: &[LinkedLine],
+) -> ApiResult<Option<(i64, i64)>> {
     let sql = format!("{} WHERE s.id = $1", Sale::SELECT);
     let sale = db.query_one(&sql, [sale_id], Sale::from_row)?;
     let mut total = 0;
@@ -880,7 +891,8 @@ pub fn would_refund(db: &Connection, sale_id: i64, lines: &[LinkedLine]) -> ApiR
         }
         total += worth(amount, returned + line.qty, sold, given);
     }
-    Ok(Some(Credit::split(vec![sale.debt()], total).refund))
+    let refund = Credit::split(vec![sale.debt()], total).refund;
+    Ok(Some((total, refund)))
 }
 
 /// Refuses a sale that the caller may not see, or that has no goods that could be sent.

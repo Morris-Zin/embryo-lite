@@ -3,6 +3,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::iter;
 
+use crate::corrections;
 use crate::db::{Connection, Param, lock, params};
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -682,6 +683,9 @@ pub fn post_adjustment(db: &Connection, session: &Session, input: &Adjustment) -
     correct(&mut stock, source, holder, line)?;
     stock.save()?;
     stock_checks::overtake(db, Some(source.shop), &[holder.id])?;
+    if matches!(input.reason, Reason::Count) {
+        corrections::counted(db, source.shop, &[holder.id])?;
+    }
     let held = stock.on_hand(source.shop, holder.id);
     Ok(json!({ "on_hand": held.div_euclid(holder.units) }))
 }
@@ -750,6 +754,9 @@ fn post_adjustments(db: &Connection, session: &Session, input: &Adjustments) -> 
     }
     stock.save()?;
     stock_checks::overtake(db, Some(source.shop), &held)?;
+    if matches!(input.reason, Reason::Count) {
+        corrections::counted(db, source.shop, &held)?;
+    }
     let lines = products.iter().zip(&holders).map(|(product, holder)| {
         let held = stock.on_hand(source.shop, holder.id);
         json!({ "product_id": product, "on_hand": held.div_euclid(holder.units) })
