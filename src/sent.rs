@@ -85,8 +85,9 @@ pub fn totals(db: &Connection, orders: &[i64]) -> ApiResult<HashMap<i64, Value>>
 /// What these orders still take out of the stock of `holder`, in the units it is held in. A pack
 /// counts with the pieces it holds today, because the stock goes down by those. A rest that the
 /// customer does not want is not taken any more. What they bought in other sales since the first
-/// one comes off the rest, with the pieces that went then. Only a code of the order itself always
-/// counts as the same. What they only ordered again does not come off until it is sold.
+/// one comes off the rest of the goods that went then, with the pieces that went. Only a code of the
+/// order itself always counts as the same. What they only ordered again does not come off until it
+/// is sold.
 pub fn still_to_take(db: &Connection, orders: &[i64], holder: i64) -> ApiResult<i64> {
     Ok(db.query_one(
         &format!(
@@ -99,13 +100,13 @@ pub fn still_to_take(db: &Connection, orders: &[i64], holder: i64) -> ApiResult<
              SELECT COALESCE(SUM(GREATEST(0, f.pieces - COALESCE(b.pieces, 0))), 0)::BIGINT
              FROM short f JOIN orders o ON o.id = f.order_id
              CROSS JOIN LATERAL (
-                 SELECT SUM(l.qty * CASE
-                            WHEN COALESCE(p.base_product_id, p.id) <> $2 THEN l.units
-                            WHEN COALESCE(l.stock_product_id, l.product_id) <> $2
-                                OR EXISTS (SELECT 1 FROM wanted w WHERE w.order_id = o.id
-                                               AND w.product_id = l.product_id)
-                                THEN p.base_units
-                            ELSE l.units END) AS pieces
+                 SELECT SUM(CASE
+                            WHEN EXISTS (SELECT 1 FROM wanted w WHERE w.order_id = o.id
+                                             AND w.product_id = l.product_id)
+                                THEN CASE WHEN COALESCE(p.base_product_id, p.id) = $2
+                                          THEN l.qty * p.base_units END
+                            WHEN COALESCE(l.stock_product_id, l.product_id) = $2
+                                THEN l.qty * l.units END) AS pieces
                  FROM sales v JOIN sale_lines l ON l.sale_id = v.id
                  JOIN products p ON p.id = l.product_id
                  WHERE v.customer_id = o.customer_id AND v.shop_id = o.shop_id

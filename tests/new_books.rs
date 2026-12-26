@@ -769,3 +769,48 @@ async fn no_wish_changes_its_unit_unseen() {
     // Sent again, it is the answer that is there.
     shop.ok(&shop.clerk, "POST", &answer(1), wants).await;
 }
+
+/// A pack that went counts for the goods that were in it, and not also for those it is linked to
+/// later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pack_that_went_counts_for_its_goods_of_that_day_only() {
+    let shop = Shop::open().await;
+    let product = async |code: &str, price: i64| {
+        let body =
+            json!({ "code": code, "name": code, "sale_unit": "pcs", "prices": { "1": price } });
+        id(&shop.ok(&shop.owner, "POST", "/products", body).await)
+    };
+    let (other, pack) = (product("B2", 100).await, product("B6", 900).await);
+    let link = async |base: i64| {
+        let link = json!({ "base_product_id": base, "units": 6 });
+        let path = format!("/products/{pack}/link");
+        shop.ok(&shop.owner, "PUT", &path, link).await;
+    };
+    link(1).await;
+    let mut books = Vec::new();
+    for product in [1, other] {
+        let bought = json!({ "shop_id": 1, "product_id": product, "reason": "opening",
+                             "qty_change": 50, "unit_cost_cents": 50, "seen_qty": 0 });
+        shop.ok(&shop.owner, "POST", "/stock-adjustments", bought)
+            .await;
+        let book = shop.book(Some(product)).await;
+        shop.says(&book, 1, json!(10), 0).await;
+        let wishes = json!({ "product_id": product,
+                             "customers": [{ "customer_id": 1, "qty": 10 }] });
+        let make = format!("{book}/orders");
+        let made = shop.ok(&shop.clerk, "POST", &make, wishes).await;
+        let sale = json!({ "customer_id": 1, "order_id": made["orders"][0]["order_id"],
+                           "paid_cents": 400, "lines": [{ "product_id": product, "qty": 4 }] });
+        shop.ok(&shop.clerk, "POST", "/sales", sale).await;
+        books.push(book);
+    }
+    let sale = json!({ "customer_id": 1, "paid_cents": 900,
+                       "lines": [{ "product_id": pack, "qty": 1 }] });
+    shop.ok(&shop.clerk, "POST", "/sales", sale).await;
+    // Of the first all ten went. Of the other six are still to go.
+    for base in [1, other] {
+        link(base).await;
+        assert_eq!(shop.count(&books[0], "free_qty").await, 40);
+        assert_eq!(shop.count(&books[1], "free_qty").await, 40);
+    }
+}
