@@ -19,7 +19,16 @@ key)
 set)
   account="${2:?account}" bucket="${3:?bucket}" folder="${4:?folder}" token="${5:?token id}"
   [ ! -f "$conf" ] || { echo "$conf is there already, and its passwords open the older copies" >&2; exit 1; }
-  DEBIAN_FRONTEND=noninteractive apt-get -yq -o DPkg::Lock::Timeout=600 install rclone > /dev/null
+  # The one of Ubuntu 24.04, 1.60, asks R2 something it does not know after each upload, and
+  # calls a copy that arrived a failure.
+  version=v1.76.1 sum=4518e2fe43af85d241153f03e85e0fc16f52d89c07425fc500cfa23b8b59d108
+  if [ "$(rclone version 2> /dev/null | head -1)" != "rclone $version" ]; then
+    package=$(mktemp --suffix .deb)
+    curl -fsSL -o "$package" "https://downloads.rclone.org/$version/rclone-$version-linux-amd64.deb"
+    echo "$sum  $package" | sha256sum --check --quiet
+    dpkg -i "$package" > /dev/null
+    rm "$package"
+  fi
   # R2 takes the SHA-256 of a token as its secret key.
   secret=$(tr -d ' \r\n' | base64 -d |
     openssl pkeyutl -decrypt -inkey "$hand" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 |
