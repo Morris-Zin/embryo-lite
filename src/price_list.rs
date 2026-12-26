@@ -928,6 +928,7 @@ pub async fn copies(State(app): State<App>, session: Session) -> ApiResult<Json<
                         && sellers::may_see(&session).is_err()
                     {
                         about.remove("supplier");
+                        about.remove("supplier_id");
                     }
                     row["change"] = change;
                 }

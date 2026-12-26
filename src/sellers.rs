@@ -191,44 +191,62 @@ pub async fn say(
 const FAMILY: &str = "SELECT p.id FROM products p WHERE COALESCE(p.base_product_id, p.id) IN
     (SELECT COALESCE(w.base_product_id, w.id) FROM products w WHERE w.id = ANY($1))";
 
-/// Returns for how many of the products this was new. Comes after `lock::product_list`.
+/// Returns for how many of the products this was not said yet. Comes after
+/// `lock::product_list`.
 pub fn set(db: &Connection, supplier: i64, products: &[i64], sells: bool) -> ApiResult<usize> {
-    let other: Vec<i64> = db.query(
-        "SELECT p.id FROM products p
-         WHERE p.id = ANY($1) AND $3 <> EXISTS
-             (SELECT 1 FROM sold_by b WHERE b.supplier_id = $2
-              AND b.holder_id = COALESCE(p.base_product_id, p.id))",
-        params![products, supplier, sells],
+    // A "yes" is kept even where a purchase says the same, because that may be undone.
+    let new = match sells {
+        true => {
+            "NOT EXISTS (SELECT 1 FROM said_sellers s WHERE s.product_id = p.id
+                         AND s.supplier_id = $2 AND s.no_until IS NULL)"
+        }
+        false => {
+            "EXISTS (SELECT 1 FROM sold_by b WHERE b.supplier_id = $2
+                     AND b.holder_id = COALESCE(p.base_product_id, p.id))"
+        }
+    };
+    let new: Vec<i64> = db.query(
+        &format!("SELECT p.id FROM products p WHERE p.id = ANY($1) AND {new}"),
+        params![products, supplier],
         |row| row.get(0),
     )?;
-    if other.is_empty() {
+    if new.is_empty() {
         return Ok(0);
     }
     db.execute(
         &format!("DELETE FROM said_sellers WHERE supplier_id = $2 AND product_id IN ({FAMILY})"),
-        params![other, supplier],
+        params![new, supplier],
     )?;
-    if sells {
-        // Where only a "no" was in the way, the purchases tell it again.
-        db.execute(
-            "INSERT INTO said_sellers (product_id, supplier_id)
-             SELECT p.id, $2 FROM products p
-             WHERE p.id = ANY($1) AND NOT EXISTS
-                 (SELECT 1 FROM sold_by b WHERE b.supplier_id = $2
-                  AND b.holder_id = COALESCE(p.base_product_id, p.id))",
-            params![other, supplier],
-        )?;
-    } else {
-        // For every code, so that it stays so when they are taken apart.
-        db.execute(
-            &format!(
-                "INSERT INTO said_sellers (product_id, supplier_id, no_until)
-                 SELECT f.id, $2, m.newest FROM ({FAMILY}) f,
-                        (SELECT MAX(id) AS newest FROM purchases WHERE supplier_id = $2) m
-                 WHERE m.newest IS NOT NULL"
-            ),
-            params![other, supplier],
-        )?;
-    }
-    Ok(other.len())
+    // For every linked code, so that it stays so when they are taken apart.
+    db.execute(
+        &format!(
+            "INSERT INTO said_sellers (product_id, supplier_id, no_until)
+             SELECT f.id, $2, CASE WHEN NOT $3 THEN m.newest END FROM ({FAMILY}) f,
+                    (SELECT MAX(id) AS newest FROM purchases WHERE supplier_id = $2) m
+             WHERE $3 OR m.newest IS NOT NULL"
+        ),
+        params![new, supplier, sells],
+    )?;
+    Ok(new.len())
+}
+
+/// A correction is not a new purchase: what the supplier no longer sells stays so, if the
+/// purchase it replaces had those goods already.
+pub fn purchase_replaced(db: &Connection, old: i64, new: i64) -> ApiResult<()> {
+    db.execute(
+        "UPDATE said_sellers s SET no_until = $2
+         FROM purchases v, purchases w, products p
+         WHERE v.id = $1 AND w.id = $2 AND v.supplier_id = w.supplier_id
+           AND s.supplier_id = v.supplier_id AND s.no_until >= $1 AND p.id = s.product_id
+           AND COALESCE(p.base_product_id, p.id) IN
+               (SELECT COALESCE(o.base_product_id, o.id)
+                FROM purchase_lines l JOIN products o ON o.id = l.product_id
+                WHERE l.purchase_id = $1)
+           AND NOT EXISTS
+               (SELECT 1 FROM purchases n JOIN purchase_lines l ON l.purchase_id = n.id
+                WHERE l.product_id = s.product_id AND n.supplier_id = s.supplier_id
+                  AND n.id > s.no_until AND n.id NOT IN ($1, $2) AND NOT n.voided)",
+        [old, new],
+    )?;
+    Ok(())
 }

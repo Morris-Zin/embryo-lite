@@ -475,8 +475,9 @@ Who sells a product:
 
 - The purchases of all shops tell it, except undone ones. Codes that are linked always have the same suppliers.
 - For goods that were never bought here, `POST /price-list/sellers` with `"sells": true` says it, or [a file](#csv-files).
-- `"sells": false` takes the products away from the supplier, for example when they no longer have them. It counts until the next purchase from them, also a corrected one, because that shows that they do. Whoever says it last is right, so it asks for nothing that the person saw.
-- The answer has `changed`, the number of products for which this was new.
+- `"sells": false` takes the products away from the supplier, for example when they no longer have them. It counts until the next purchase from them. The correction of an older purchase that had these goods already is not a new one. Whoever says it last is right, so it asks for nothing that the person saw.
+- What is said counts for all linked codes, also after they are taken apart. A "yes" stays when the purchase that said the same is undone.
+- The answer has `changed`, the number of products for which this was not said yet.
 
 ### A copy in the shop
 
@@ -1060,7 +1061,7 @@ The first row must hold these exact column names. Columns can be in any order. A
 | sellers | `code`, `supplier`, which is the supplier's name | `phone`, needed only where two suppliers have the same name |
 | debts | `phone`, `name`, `number`, `date`, `due`. Phone and name must both fit the customer | |
 
-`sellers` says who sells goods that were never bought here, see [Prices by supplier](#prices-by-supplier). A row for each product and supplier. What is known already changes nothing, so the same file can come twice.
+`sellers` says who sells goods that were never bought here, see [Prices by supplier](#prices-by-supplier). A row for each product and supplier. The same file can come twice, but it also gives back what somebody took away from a supplier in between.
 
 `stock` is refused with `already_has_stock` for a product that ever got opening stock in that shop, even if it is sold out. Linking a code that has stock, or was sold below zero, counts too. Such goods can be added by hand with `POST /stock-adjustments`.
 

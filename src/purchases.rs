@@ -23,6 +23,7 @@ use crate::photos::{self, Kind};
 use crate::products::{self, Prices};
 use crate::rights::Right;
 use crate::sales::{check_lines, line_amount, share_discount};
+use crate::sellers;
 use crate::stock::{Source, Stock};
 use crate::suppliers;
 use crate::voids::{self, PurchaseUndo};
@@ -460,6 +461,7 @@ fn post_purchase(db: &Connection, session: &Session, input: &NewPurchase) -> Api
     )?;
     if let Some(replaced) = input.replaces_id {
         arrivals::purchase_replaced(db, replaced, id)?;
+        sellers::purchase_replaced(db, replaced, id)?;
         photos::replaced(db, Kind::Purchase, replaced, id)?;
     }
     photos::attach(db, session, Kind::Purchase, id, &input.photos)?;

@@ -646,7 +646,7 @@ async fn chosen_products_change_only_as_far_as_the_supplier_sells_them() {
 #[tokio::test]
 async fn a_supplier_can_be_said_by_hand() {
     let shop = Shop::with_suppliers().await;
-    assert_eq!(shop.say(2, &[TAPE, BOOK], true).await, 1, "the book was");
+    assert_eq!(shop.say(2, &[TAPE, BOOK], true).await, 2);
     assert_eq!(shop.say(2, &[TAPE, BOOK], true).await, 0);
     assert_eq!(shop.sold("supplier_id=2").await, [BOOK, TAPE]);
     assert_eq!(shop.sold("sold_by=nobody").await, [0_i64; 0]);
@@ -739,7 +739,9 @@ async fn only_who_buys_learns_the_name_of_a_supplier() {
     let (status, kept) = shop.ask(&clerk, "GET", COPIES, Value::Null).await;
     assert_eq!(status, 200);
     assert_eq!(kept[0]["change"]["percent_hundredths"], 500);
-    assert_eq!(kept[0]["change"]["supplier"], Value::Null, "{kept}");
+    for told in ["supplier", "supplier_id"] {
+        assert_eq!(kept[0]["change"].get(told), None, "{kept}");
+    }
     let (status, list) = shop.ask(&clerk, "GET", "/price-list", Value::Null).await;
     assert_eq!(
         (status, &list["products"][0]["suppliers"]),
@@ -802,4 +804,61 @@ async fn both_codes_belong_to_the_supplier_once_they_are_linked() {
         [PEN, DOZEN, BOOK]
     );
     assert_eq!(shop.sold("supplier_id=2&sold_by=one").await, [0_i64; 0]);
+}
+
+#[tokio::test]
+async fn what_was_said_by_hand_outlives_the_purchase_that_said_the_same() {
+    let shop = Shop::with_suppliers().await;
+    let undo = async |purchase: i64| {
+        let path = format!("/purchases/{purchase}/void");
+        shop.ok("POST", &path, json!({ "reason": "Typed twice" }))
+            .await;
+    };
+    let wrong = shop.buy(1, &[TAPE]).await;
+    shop.say(1, &[TAPE], true).await;
+    undo(wrong).await;
+    assert_eq!(shop.sold("supplier_id=1").await, [PEN, DOZEN, BOOK, TAPE]);
+
+    shop.say(1, &[BOOK], false).await;
+    let again = shop.buy(1, &[BOOK]).await;
+    shop.say(1, &[BOOK], true).await;
+    undo(again).await;
+    assert_eq!(shop.sold("supplier_id=1").await, [PEN, DOZEN, BOOK, TAPE]);
+
+    // Said for the dozen only, and it stays with both.
+    shop.say(2, &[DOZEN], true).await;
+    shop.ok("PUT", &format!("/products/{DOZEN}/link"), Value::Null)
+        .await;
+    assert_eq!(shop.sold("supplier_id=2").await, [PEN, DOZEN, BOOK]);
+}
+
+#[tokio::test]
+async fn a_correction_of_an_old_purchase_brings_nothing_back() {
+    let shop = Shop::with_suppliers().await;
+    let correct = async |old: i64, products: &[i64]| {
+        let lines: Vec<Value> = (products.iter())
+            .map(|id| json!({ "product_id": id, "qty": 1, "unit_price_cents": 40_000 }))
+            .collect();
+        let right = json!({ "supplier_id": 1, "replaces_id": old, "reason": "Other price",
+                            "lines": lines });
+        let made = shop.ok("POST", "/purchases", right).await;
+        made["id"].as_i64().unwrap()
+    };
+    let old = shop.buy(1, &[PEN, TAPE]).await;
+    shop.say(1, &[TAPE, BOOK], false).await;
+    let old = correct(old, &[PEN, TAPE]).await;
+    assert_eq!(shop.sold("supplier_id=1").await, [PEN, DOZEN]);
+    // And once more. Goods that were not in it before are news.
+    let old = correct(old, &[PEN, TAPE, BOOK]).await;
+    assert_eq!(shop.sold("supplier_id=1").await, [PEN, DOZEN, BOOK]);
+
+    // The dozen instead of the pen is the same goods.
+    shop.say(1, &[PEN], false).await;
+    let old = correct(old, &[DOZEN, TAPE, BOOK]).await;
+    assert_eq!(shop.sold("supplier_id=1").await, [BOOK]);
+
+    // A real purchase since then still counts after the older one is corrected.
+    shop.buy(1, &[TAPE]).await;
+    correct(old, &[PEN, TAPE]).await;
+    assert_eq!(shop.sold("supplier_id=1").await, [TAPE]);
 }
