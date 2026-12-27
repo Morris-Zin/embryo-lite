@@ -1065,13 +1065,14 @@ pub async fn list(
                 Some("s.paid_cents + s.credited_cents < s.total_cents"),
                 With::Customer("s.customer_id"),
             )?;
+            let most = filter.most();
             let sql = format!(
                 "{} WHERE s.shop_id = $1 AND s.business_date >= $2
                    AND (s.business_date, s.id) < ($3, $4) AND ($7::BIGINT IS NULL OR s.user_id = $7) AND {asked}
-                 ORDER BY s.business_date DESC, s.id DESC LIMIT 100",
+                 ORDER BY s.business_date DESC, s.id DESC LIMIT {most}",
                 Sale::SELECT
             );
-            history::newest(shops, |shop| {
+            history::newest(shops, most, |shop| {
                 let from = from.clone().max(session.earliest_visible(db, shop)?);
                 let own = only_own(&session);
                 Ok(db.query(&sql, params![shop, from, day, before, filter.typed(), filter.party(), own], |row| {

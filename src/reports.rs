@@ -351,7 +351,7 @@ pub async fn sales_profit(
             };
             let to = checked_date(filter.to.as_deref(), today)?;
             let t = Totals::between(db, shop, &from, &to)?;
-            let most = filter.limit.unwrap_or(PAGE).clamp(1, LONG_PAGE);
+            let most = filter.most() as i64;
             let vouchers = earnings(db, shop, &from, &to, filter.before_id, most)?;
             let totals = json!({
                     "vouchers": t.vouchers,
@@ -377,11 +377,6 @@ pub async fn sales_profit(
         })
         .await
 }
-
-const PAGE: i64 = 100;
-/// For a report on paper, which needs all of them. Longer answers would take a slow line, and
-/// the memory of a small server, for too long at once.
-const LONG_PAGE: i64 = 1000;
 
 // A printed page can have thousands of lines. Serialize them directly, without
 // allocating a JSON map and copies of the field names for each one.

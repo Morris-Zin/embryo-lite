@@ -5688,6 +5688,54 @@ async fn long_pages_of_what_vouchers_earned_hold_the_same_as_short_ones() {
 }
 
 #[tokio::test]
+async fn long_pages_of_vouchers_hold_the_same_as_short_ones() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 200, "2": 200 })).await;
+    for shop in [t.retail, t.wholesale] {
+        t.opening(shop, pen, 100, 100).await;
+        let seller = t.login("owner", "owner-password", Some(shop)).await;
+        for _ in 0..55 {
+            let one = json!([{ "product_id": pen, "qty": 1 }]);
+            let sale = json!({ "lines": one, "paid_cents": 200 });
+            t.ok("POST", "/sales", &seller, sale).await;
+        }
+    }
+    let list = async |path: &str| {
+        let rows = t.ok("GET", path, &t.owner, Value::Null).await;
+        rows.as_array().unwrap().clone()
+    };
+    let mut all = list("/sales").await;
+    assert_eq!(all.len(), 100);
+    all.extend(list(&format!("/sales?before_id={}", all[99]["id"])).await);
+    assert_eq!(all.len(), 110);
+    assert_eq!(list("/sales?limit=1000").await, all);
+    assert_eq!(list("/sales?limit=999999").await, all);
+    let after = format!("/sales?limit=7&before_id={}", all[102]["id"]);
+    assert_eq!(list(&after).await, all[103..]);
+    let one_shop = list(&format!("/sales?limit=1000&shop_id={}", t.retail)).await;
+    assert_eq!(one_shop.len(), 55);
+
+    let seller = t.login("owner", "owner-password", Some(t.retail)).await;
+    for amount in 1..=3 {
+        let spent = json!({ "category": "Rent", "amount_cents": amount * 100 });
+        let spent = t.ok("POST", "/expenses", &seller, spent).await;
+        let void = format!("/expenses/{}/void", spent["id"]);
+        t.ok("POST", &void, &t.owner, json!({ "reason": "typo" }))
+            .await;
+        let out = json!({ "direction": "in", "amount_cents": amount * 100 });
+        t.ok("POST", "/cash-moves", &seller, out).await;
+        let send = json!({ "to_shop_id": t.wholesale, "lines": [{ "product_id": pen, "qty": 1 }] });
+        t.ok("POST", "/transfers", &seller, send).await;
+    }
+    for path in ["/expenses", "/voids", "/cash-moves", "/transfers"] {
+        let all = list(path).await;
+        assert_eq!(all.len(), 3, "{path}");
+        assert_eq!(list(&format!("{path}?limit=2")).await, all[..2], "{path}");
+        assert_eq!(list(&format!("{path}?limit=1000")).await, all, "{path}");
+    }
+}
+
+#[tokio::test]
 async fn vouchers_are_listed_for_one_customer_supplier_or_other_shop() {
     let t = Shops::open().await;
     let pen = t.product("PEN", json!({ "1": 100 })).await;
