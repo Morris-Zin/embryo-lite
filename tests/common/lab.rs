@@ -1553,6 +1553,12 @@ impl World {
                 "/arrivals".into(),
                 json!({ "supplier_id": 1, "photos": [WAITING_PHOTO] }),
             ),
+            post(
+                "goods from another shop",
+                b,
+                "/arrivals".into(),
+                json!({ "between_shops": true, "badge": "the card of person 2" }),
+            ),
             Ask {
                 name: "take the first photo off a product",
                 who: b,
