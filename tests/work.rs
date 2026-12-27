@@ -1082,6 +1082,106 @@ async fn goods_owed_to_a_customer_are_listed_until_they_are_delivered() {
     assert_eq!(rows[1]["status"], "done");
     assert_eq!(rows[1]["receipt_back"], true);
     assert_eq!(rows[1]["delivered_by"], "till-a");
+    assert_eq!(
+        t.get("/owed-goods?delivered=true", &t.till_a).await,
+        json!([rows[1]])
+    );
+}
+
+#[tokio::test]
+async fn delivered_goods_follow_delivery_time_across_pages_and_midnight() {
+    let t = Shops::open().await;
+    let customer = t.party("customers", "Customer").await;
+    let goods = json!({"customer_id":customer,"note":"Chair"});
+    let old = id(&t.post("/owed-goods", &t.till_a, goods.clone()).await);
+    // One page delivered in the same second, just before midnight in Yangon.
+    let today = midnight(0);
+    t.db.run(&format!(
+        "UPDATE owed_goods SET business_date = business_date - 40, created_at = created_at - 40*86400;
+         INSERT INTO owed_goods (shop_id,business_date,created_at,user_id,customer_id,note,delivered_at,delivered_by)
+         SELECT shop_id,business_date+1,created_at+86400,user_id,customer_id,note,{today}-1,user_id
+         FROM owed_goods CROSS JOIN generate_series(1,100)"
+    ));
+    let pending = id(&t.post("/owed-goods", &t.till_a, goods.clone()).await);
+    let other = id(&t.post("/owed-goods", &t.till_b, goods).await);
+    for (item, who) in [(other, &t.till_b), (old, &t.till_a)] {
+        t.post(
+            &format!("/owed-goods/{item}/deliver"),
+            who,
+            json!({"photo":null}),
+        )
+        .await;
+    }
+    t.db.run(&format!(
+        "UPDATE owed_goods SET delivered_at = {today} WHERE id IN ({old},{other})"
+    ));
+    let deliveries = "/owed-goods?delivered=true";
+    let rows = t.get(deliveries, &t.till_a).await;
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(id(&rows[0]), old);
+    let yesterday: String =
+        t.db.query(
+            "SELECT (business_date - 1)::TEXT FROM owed_goods WHERE delivered_at IS NULL",
+            |row| row.get(0),
+        )
+        .pop()
+        .unwrap();
+    let both = format!("{deliveries}&from={yesterday}");
+    let ids = |rows: &Value| rows.as_array().unwrap().iter().map(id).collect::<Vec<_>>();
+    let tied: Vec<i64> = t.db.query(
+        &format!("SELECT id FROM owed_goods WHERE delivered_at = {today}-1 ORDER BY id DESC"),
+        |row| row.get(0),
+    );
+    assert_eq!(tied.len(), 100);
+    // This till starts with only today's history, even with an earlier from.
+    assert_eq!(t.get(&both, &t.till_a).await, rows);
+    t.db.run(&format!(
+        "UPDATE shops SET history_days = 2 WHERE id = {}",
+        t.a
+    ));
+    let previous = t.get(&format!("{both}&to={yesterday}"), &t.till_a).await;
+    assert_eq!(ids(&previous), tied);
+    let first = t.get(&both, &t.till_a).await;
+    let mut found = ids(&first);
+    assert_eq!(found.len(), 100);
+    assert_eq!(found[0], old);
+    let cursor = found[99];
+    t.ok(
+        "PUT",
+        &format!("/owed-goods/{cursor}"),
+        &t.till_a,
+        json!({"note":"Chair","photo":null,"receipt_back":true}),
+    )
+    .await;
+    let next = format!("{both}&before_id={cursor}");
+    let last = t.get(&next, &t.till_a).await;
+    found.extend(ids(&last));
+    assert_eq!(&found[1..], tied);
+    assert_eq!(
+        t.get(&format!("{next}&shop_id={}", t.a), &t.owner).await,
+        last
+    );
+    for bad in [other, pending] {
+        assert_eq!(
+            t.get(&format!("{both}&before_id={bad}"), &t.till_a).await,
+            json!([])
+        );
+    }
+    t.refused(
+        "GET",
+        &format!("{deliveries}&open=true"),
+        &t.till_a,
+        Value::Null,
+        "invalid_request",
+    )
+    .await;
+    for path in [
+        "/owed-goods",
+        "/owed-goods?delivered=false",
+        "/owed-goods?open=true",
+    ] {
+        assert_eq!(ids(&t.get(path, &t.till_a).await), [pending]);
+    }
 }
 
 /// The first second of 6 January 2026 in the shops.
