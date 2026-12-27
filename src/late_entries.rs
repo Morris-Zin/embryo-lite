@@ -33,12 +33,15 @@ pub struct Late {
     shop_id: i64,
 }
 
+/// Only a shop's phone keeps entries while the line is down. Nobody else may say that
+/// something happened earlier, or staff could put an expense on a day that is over.
+///
 /// A phone can lose the reply while online, then add its clock reading
 /// on retry. Only the entry itself belongs in the request fingerprint.
 /// Validate the claimed shop even on replay. The session shop stays in the key.
 pub fn business(mut body: Value, late: Option<&Late>, session: &Session) -> ApiResult<Value> {
     if let Some(late) = late
-        && late.shop_id != session.shop()?
+        && (!session.phone || late.shop_id != session.shop()?)
     {
         return Err(ApiError::forbidden());
     }

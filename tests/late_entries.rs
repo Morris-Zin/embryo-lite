@@ -1,7 +1,7 @@
 //! A phone may have missed the answer as well as the first attempt.
 mod common;
 use common::Database;
-use common::lab::{Ask, Setup, id, send};
+use common::lab::{Ask, CLERK, OWNER_IN, PHONE, Setup, World, id, send};
 use embryo_lite::{App, admin, router};
 use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -49,16 +49,9 @@ async fn two_phones_and_a_lost_answer() {
             json!({"name":"Customer","phone":"0912345678"}),
         )
         .await);
-    setup
-        .ok(
-            &owner,
-            "POST",
-            "/staff",
-            json!({"username":"clerk","password":"long-password","shop_ids":[shop]}),
-        )
-        .await;
-    let first = setup.login("clerk", Some(shop)).await;
-    let second = setup.login("clerk", Some(shop)).await;
+    let first = setup.phone(&owner, shop, "door").await;
+    let second = first.clone();
+    let office = setup.login("owner", Some(shop)).await;
     let at = now() - 86400;
     let late = json!({"at":at,"clock_sure":true,"shop_id":shop});
     for (path, table, mut body) in [
@@ -112,7 +105,7 @@ async fn two_phones_and_a_lost_answer() {
         );
         let rows = setup
             .ok(
-                &first,
+                &office,
                 "GET",
                 &format!("{path}?from={0}&to={0}", date[0]),
                 Value::Null,
@@ -191,15 +184,7 @@ async fn counting_and_answering_share_a_day() {
         )
         .await);
     let office = setup.login("owner", Some(shop)).await;
-    setup
-        .ok(
-            &owner,
-            "POST",
-            "/staff",
-            json!({"username":"clerk","password":"long-password","shop_ids":[shop]}),
-        )
-        .await;
-    let clerk = setup.login("clerk", Some(shop)).await;
+    let phone = setup.phone(&owner, shop, "door").await;
     let at = now() - 86400;
     let date = db
         .query(
@@ -224,7 +209,7 @@ async fn counting_and_answering_share_a_day() {
         )
         .await;
     assert_eq!(counted["status"], "closed");
-    let waiting = send(&app, &clerk, "before", &expense(false)).await;
+    let waiting = send(&app, &phone, "before", &expense(false)).await;
     assert_eq!(waiting.body["waiting"], true, "{waiting:?}");
     let path = format!("/late-entries/{}/answer", waiting.body["late_entry_id"]);
     let accept = |count: Value| post(&path, json!({"version":1,"allow":true,"count_id":count}));
@@ -233,17 +218,17 @@ async fn counting_and_answering_share_a_day() {
         send(&app, &owner, "stale", &accept(Value::Null)).await.body["error"],
         "day_changed"
     );
-    let after = send(&app, &clerk, "after", &expense(true)).await;
+    let after = send(&app, &phone, "after", &expense(true)).await;
     assert_eq!(after.body["waiting"], true);
     let no = format!("/late-entries/{}/answer", after.body["late_entry_id"]);
     let reject = post(&no, json!({"version":1,"allow":false,"reason":"Duplicate"}));
-    assert_eq!(send(&app, &clerk, "no", &reject).await.status, 403);
+    assert_eq!(send(&app, &phone, "no", &reject).await.status, 403);
     let refused = send(&app, &owner, "no", &reject).await;
     assert!(refused.worked());
     assert_eq!(refused, send(&app, &owner, "no", &reject).await);
     let arrival = setup
         .ok(
-            &clerk,
+            &phone,
             "POST",
             "/arrivals",
             json!({"supplier_name":"Source","late":late(false)}),
@@ -252,7 +237,7 @@ async fn counting_and_answering_share_a_day() {
     assert!(arrival["id"].is_number());
     let review = setup.ok(&owner, "GET", "/late-entries", Value::Null).await;
     assert_eq!(review[0]["count_id"], count);
-    assert_eq!(review[0]["entered_by"], "clerk");
+    assert_eq!(review[0]["entered_by"], "door");
     let day = format!("/cash-day?date={date}");
     assert_eq!(
         setup.ok(&office, "GET", &day, Value::Null).await["status"],
@@ -271,7 +256,7 @@ async fn counting_and_answering_share_a_day() {
     assert!(saved.worked(), "{saved:?}");
     assert_eq!(other.body["error"], "changed_since");
     assert_eq!(saved, send(&app, &owner, key, &yes).await);
-    assert_eq!(waiting, send(&app, &clerk, "before", &expense(false)).await);
+    assert_eq!(waiting, send(&app, &phone, "before", &expense(false)).await);
     let changed = setup.ok(&office, "GET", &day, Value::Null).await;
     assert_eq!(changed["status"], "changed");
     assert_eq!(db.query("SELECT count(*) FROM activity WHERE kind='late_entry_answer' AND 'late_expense'=ANY(unusual)",|r|r.get::<_,i64>(0)),[1]);
@@ -287,7 +272,7 @@ async fn counting_and_answering_share_a_day() {
             "SELECT username FROM expenses JOIN users ON users.id=expenses.user_id",
             |r| r.get::<_, String>(0)
         ),
-        ["clerk"]
+        ["door"]
     );
     assert_eq!(
         db.query("SELECT sum(expenses_cents)::bigint FROM day_totals", |r| {
@@ -308,13 +293,13 @@ async fn counting_and_answering_share_a_day() {
     let mut wrong = expense(false);
     wrong.body["late"]["at"] = json!(ahead);
     wrong.body["photos"] = json!([71]);
-    let failed = send(&app, &clerk, "correct-clock", &wrong).await;
+    let failed = send(&app, &phone, "correct-clock", &wrong).await;
     assert_eq!(failed.body["error"], "unknown_photo");
     db.run(
         "INSERT INTO photos (id,shop_id,user_id,created_at,width,height,bytes,hash)
-            SELECT 71,1,id,1,10,8,1,'synthetic' FROM users WHERE username='clerk'",
+            SELECT 71,1,id,1,10,8,1,'synthetic' FROM users WHERE username='door'",
     );
-    let waiting = send(&app, &clerk, "correct-clock", &wrong).await;
+    let waiting = send(&app, &phone, "correct-clock", &wrong).await;
     let entry = waiting.body["late_entry_id"].as_i64().unwrap();
     let path = format!("/late-entries/{entry}/answer");
     let mut approve = post(
@@ -347,7 +332,7 @@ async fn counting_and_answering_share_a_day() {
         let p = format!("entry-{n}");
         let (a, b) = tokio::join!(
             send(&app, &office, &k, &count),
-            send(&app, &clerk, &p, &entry)
+            send(&app, &phone, &p, &entry)
         );
         assert!(a.worked() && b.worked(), "{a:?} {b:?}");
         let expected = if b.body["waiting"] == true { 0 } else { -500 };
@@ -391,20 +376,21 @@ async fn a_lost_online_reply_and_a_clock_that_started_again() {
         .await);
     setup.ok(&owner,"POST","/staff",json!({"username":"clerk","password":"long-password","shop_ids":[shop],"can_close_day":true})).await;
     let clerk = setup.login("clerk", Some(shop)).await;
+    let phone = setup.phone(&owner, shop, "door").await;
     let late = json!({"at":0,"clock_sure":false,"shop_id":shop});
     let mut tea = post("/expenses", json!({"category":"Tea","amount_cents":110}));
-    let saved = send(&app, &clerk, "online", &tea).await;
+    let saved = send(&app, &phone, "online", &tea).await;
     assert!(saved.worked());
     tea.body["late"] = late.clone();
-    assert_eq!(saved, send(&app, &clerk, "online", &tea).await);
+    assert_eq!(saved, send(&app, &phone, "online", &tea).await);
     tea.body["amount_cents"] = json!(111);
     assert_eq!(
-        send(&app, &clerk, "online", &tea).await.body["error"],
+        send(&app, &phone, "online", &tea).await.body["error"],
         "idempotency_key_reused"
     );
     tea.body["amount_cents"] = json!(110);
     tea.body["late"]["shop_id"] = json!(shop + 1);
-    assert_eq!(send(&app, &clerk, "online", &tea).await.status, 403);
+    assert_eq!(send(&app, &phone, "online", &tea).await.status, 403);
     assert_eq!(
         db.query("SELECT count(*) FROM expenses", |r| r.get::<_, i64>(0)),
         [1]
@@ -418,7 +404,7 @@ async fn a_lost_online_reply_and_a_clock_that_started_again() {
         .await);
     tea.body["method_id"] = json!(method);
     tea.body["late"] = late.clone();
-    let waiting = send(&app, &clerk, "offline", &tea).await;
+    let waiting = send(&app, &phone, "offline", &tea).await;
     assert_eq!(waiting.body["waiting"], true);
     let screen = setup.ok(&clerk, "GET", "/cash-day", Value::Null).await;
     assert_eq!(screen["has_waiting_expenses"], true);
@@ -432,7 +418,7 @@ async fn a_lost_online_reply_and_a_clock_that_started_again() {
         "/expenses",
         json!({"category":"Tea","amount_cents":70,"late":late}),
     );
-    let proposal = send(&app, &clerk, "cash-wait", &cash).await;
+    let proposal = send(&app, &phone, "cash-wait", &cash).await;
     assert!(proposal.worked());
     for who in [&clerk, &setup.login("owner", Some(shop)).await] {
         let blocked = send(
@@ -517,15 +503,15 @@ async fn a_lost_online_reply_and_a_clock_that_started_again() {
         json!({"method_id":987654,"category":"Tea","amount_cents":120,"late":sure}),
     );
     assert_eq!(
-        send(&app, &clerk, "missing-method", &disabled).await.body["error"],
+        send(&app, &phone, "missing-method", &disabled).await.body["error"],
         "unknown_reference"
     );
     disabled.body["method_id"] = json!(method);
-    let pending = send(&app, &clerk, "disabled-late", &disabled).await;
+    let pending = send(&app, &phone, "disabled-late", &disabled).await;
     assert_eq!(pending.body["waiting"], true);
     assert_eq!(
         pending,
-        send(&app, &clerk, "disabled-late", &disabled).await
+        send(&app, &phone, "disabled-late", &disabled).await
     );
     assert_eq!(
         db.query("SELECT COUNT(*) FROM expenses", |r| r.get::<_, i64>(0)),
@@ -558,7 +544,7 @@ async fn a_lost_online_reply_and_a_clock_that_started_again() {
             json!({"customer_id":customer,"note":"Chair","late":{"shop_id":shop,"clock_sure":false,"at":i64::MAX}}),
         ),
     ] {
-        let row = setup.ok(&clerk, "POST", path, body.clone()).await;
+        let row = setup.ok(&phone, "POST", path, body.clone()).await;
         let history = setup
             .ok(&clerk, "GET", &format!("{path}?open=true"), Value::Null)
             .await;
@@ -575,5 +561,38 @@ async fn a_lost_online_reply_and_a_clock_that_started_again() {
                 |r| r.get::<_, String>(0)
             )[0]
         );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_phone_may_say_that_it_was_earlier() {
+    let world = World::open().await;
+    world.close();
+    let copy = world.copy();
+    let late = json!({"at":now() - 86400,"clock_sure":true,"shop_id":2});
+    let entries = [
+        ("/expenses", json!({"category":"Tea","amount_cents":300})),
+        ("/arrivals", json!({"supplier_name":"Source"})),
+        ("/owed-goods", json!({"customer_id":1,"note":"Two chairs"})),
+    ];
+    let before = copy.content();
+    for (path, body) in &entries {
+        for who in [OWNER_IN[1], CLERK] {
+            for sure in [true, false] {
+                let mut ask = post(path, body.clone());
+                ask.who = who;
+                ask.body["late"] = late.clone();
+                ask.body["late"]["clock_sure"] = json!(sure);
+                let answer = copy.send(&format!("{path}-{who}-{sure}"), &ask).await;
+                assert_eq!(answer.status, 403, "{path} by {who}: {answer:?}");
+            }
+        }
+    }
+    assert_eq!(before, copy.content());
+    for (path, body) in entries {
+        let mut ask = post(path, body);
+        ask.who = PHONE;
+        ask.body["late"] = late.clone();
+        assert!(copy.send(path, &ask).await.worked(), "{path}");
     }
 }

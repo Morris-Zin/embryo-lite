@@ -3,7 +3,8 @@
 mod common;
 
 use common::lab::{
-    Answer, Ask, CLERK, CLERK_OFFLINE, CUP, Copy, OWNER_OFFLINE_IN_C, PEN, PEN_BOX, World, send,
+    Answer, Ask, CLERK, CLERK_OFFLINE, CUP, Copy, OWNER_OFFLINE_IN_C, PEN, PEN_BOX, PHONE, World,
+    send,
 };
 use embryo_lite::{App, router};
 use serde_json::{Value, json};
@@ -39,6 +40,8 @@ async fn every_change_leaves_one_line_of_the_right_account() {
     world.close();
     let owner = 1;
     let clerk = 2;
+    // After the one in A.
+    let phone = 4;
     let mut wrong = Vec::new();
     for ask in &changes {
         let shops = world.copy();
@@ -48,6 +51,7 @@ async fn every_change_leaves_one_line_of_the_right_account() {
         let left = lines(&shops, before);
         let user = match ask.who {
             CLERK | CLERK_OFFLINE => clerk,
+            PHONE => phone,
             _ => owner,
         };
         match &left[..] {
