@@ -1309,7 +1309,7 @@ A courier, a small program beside the server, carries everything over. Its key o
 
 A change that belongs to the other side is refused with `other_side`, and nothing is saved. That also happens after a start of the server, until the courier has been there. An entry with a key that the other program knew already is not saved twice: the answer has `known`, with the number of the record here or, for something finished, its `old_record_id`. What comes in with `embryo-lite import` never goes back.
 
-A record names the customer or supplier as they are now. When the name or phone of one changes, their goods that are still owed, or that arrived and are not entered as a purchase, go over again from the shops that write them down here. Such a change is never refused because of a side.
+A record names the customer or supplier as they are now. When the name or phone of one changes, their goods that are still owed, or that arrived and are not entered as a purchase, go over again from the shops that write them down here, also while that side is `closing`. While it is `there`, nothing goes over, and not later either. Such a change is never refused because of a side.
 
 ## AI assistants
 

@@ -134,9 +134,12 @@ fn told_again(
         &format!("SELECT 1 FROM {party_table} WHERE id = $1 FOR UPDATE"),
         [party],
     )?;
-    // Whoever changes the side waits for this, as for anything else that is being saved.
+    // Whoever changes the side waits for this, as for anything else that is being saved. While a
+    // side closes, what waits still goes over. If this server lacks some of the work, it could
+    // bring an old state of it.
     let shops: Vec<i64> = db.query(
-        "SELECT shop_id FROM sides WHERE kind = $1 AND side = 'here' ORDER BY shop_id FOR SHARE",
+        "SELECT shop_id FROM sides WHERE kind = $1 AND side <> 'there' AND NOT lacks
+         ORDER BY shop_id FOR SHARE",
         [work],
         |row| row.get(0),
     )?;
@@ -374,6 +377,12 @@ pub async fn stop(
     session.require_owner()?;
     app.write_as(session, move |db, session| {
         session.require_owner()?;
+        // The line in the history needs the shop too, and a payment that is being noted has it
+        // before it asks for the side. So everybody takes the shop first.
+        db.exists(
+            "SELECT 1 FROM shops WHERE id = $1 FOR KEY SHARE",
+            [input.shop_id],
+        )?;
         let changed = db.execute(
             "UPDATE sides SET side = 'closing', turn = $3 WHERE shop_id = $1 AND kind = $2
                  AND turn < $3",
