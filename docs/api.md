@@ -86,7 +86,7 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `invalid_link`, `link_too_deep` | A code linked to itself, or to or from another packing code | |
 | `linked_since` | A transfer counted or corrected under a code that became a packing code after it was sent. Send a new transfer instead | `product_id` |
 | `goods_on_the_way` | A code to be linked is in an unfinished transfer | `product_id` |
-| `group_in_use` | A group that is deleted still has products or subgroups, a subgroup still has products | `products`, `subgroups` |
+| `group_in_use` | A group that is deleted still has products or subgroups, a subgroup still has products | `products`, and `subgroups` for a group |
 | `all_fields_required` | A change left fields out | `missing` |
 | `changed_since` | Someone else changed the record after it was read | `version` |
 | `stock_changed`, `due_changed`, `returned_changed`, `refund_changed`, `moved_since` | The stock, the debt or the goods are no longer as the person saw them, see [Saying what the person saw](#saying-what-the-person-saw) | What to send next |
@@ -505,7 +505,7 @@ Sending the same photo again gives the same `id`, so it needs no `Idempotency-Ke
 | `POST /stock-adjustments` **key** | Owner. `shop_id`, `product_id`, `reason`, `qty_change`, `unit_cost_cents`, `seen_qty`, `note`. For many products at once, see [below](#correcting-many-products-at-once) |
 | `GET /stock-adjustments` | Owner. What was corrected by hand, with `code`, `name`, `unit`, `entered_by`, `created_at` and `note`. Without `shop_id` in every shop. See [Lists](#lists) |
 
-A product with a `group` or `subgroup` that is not in the list yet adds it, whoever saves the product. So a form that was open while a colleague renamed or deleted the group brings the old name back. Look at the list before saving. Capital letters, spaces and Burmese digits make no other group: the product gets the name that is in the list.
+A product with a `group` or `subgroup` that is not in the list yet adds it, whoever saves the product. A subgroup is added only together with a group. So a form that was open while a colleague renamed or deleted the group brings the old name back. Look at the list before saving. Capital letters, spaces and Burmese digits make no other group: the product gets the name that is in the list.
 
 A product has the fields above plus `id`, `prices` such as `{"1": 50000}`, and `stock_here` for the caller's shop.
 

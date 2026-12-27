@@ -5908,9 +5908,13 @@ async fn groups_are_made_renamed_and_deleted() {
     let new = json!({ "code": "3", "name": "Writing", "remark": "all", "version": 1 });
     let renamed = t.ok("PUT", &path, &trusted, new.clone()).await;
     assert_eq!(renamed["group"], "3 - Writing");
+    let version = |product: &Value| product["version"].as_i64().unwrap();
+    let after_group = version(&shown("P1").await);
+    assert!(after_group > version(&window));
     let path_blue = format!("/product-subgroups/{}", blue["id"]);
     let new_blue = json!({ "name": "BLUE", "version": 1 });
     t.ok("PUT", &path_blue, &trusted, new_blue).await;
+    assert!(version(&shown("P1").await) > after_group);
     assert_eq!(sorted("P1").await, ["3 - Writing", "BLUE"]);
     assert_eq!(sorted("P2").await, ["3 - Writing", "Red pens"]);
     assert_eq!(shown("C1").await, untouched);
