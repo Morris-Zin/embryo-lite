@@ -134,9 +134,12 @@ fn told_again(
         &format!("SELECT 1 FROM {party_table} WHERE id = $1 FOR UPDATE"),
         [party],
     )?;
-    // Whoever changes the side waits for this, as for anything else that is being saved.
+    // Whoever changes the side waits for this, as for anything else that is being saved. While a
+    // side closes, what waits still goes over. If this server lacks some of the work, it could
+    // bring an old state of it.
     let shops: Vec<i64> = db.query(
-        "SELECT shop_id FROM sides WHERE kind = $1 AND side = 'here' ORDER BY shop_id FOR SHARE",
+        "SELECT shop_id FROM sides WHERE kind = $1 AND side <> 'there' AND NOT lacks
+         ORDER BY shop_id FOR SHARE",
         [work],
         |row| row.get(0),
     )?;

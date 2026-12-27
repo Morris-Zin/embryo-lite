@@ -1100,10 +1100,24 @@ async fn goods_still_owed_go_over_again_with_the_new_phone_and_name() {
     assert_eq!(shops.outbox().await[0]["record"]["customer"], "Other Name");
     shops.take(&shops.outbox().await).await;
 
-    // Nothing of this is refused or told once the other side writes it down.
+    // While the side closes, it still goes over.
     shops.say("closing", 2).await;
+    let answer = put(path, version(), "Other Name", "09666", "").await;
+    assert_eq!(answer.status, 200, "{answer:?}");
+    assert_eq!(shops.outbox().await[0]["record"]["phone"], "09666");
+    shops.take(&shops.outbox().await).await;
+
+    // Nothing of this is refused or told once the other side writes it down.
     shops.say("there", 2).await;
     let answer = put(path, version(), "Other Name", "09888", "").await;
+    assert_eq!(answer.status, 200, "{answer:?}");
+    assert_eq!(shops.outbox().await, Vec::<Value>::new());
+
+    // Nor after a restored backup, because what is here can be old.
+    let lacks = json!([{ "shop_id": 2, "kind": "owed_goods", "side": "here", "turn": 3,
+                         "lacks": true }]);
+    assert_eq!(shops.put_sides(lacks).await.status, 200);
+    let answer = put(path, version(), "Other Name", "09999", "").await;
     assert_eq!(answer.status, 200, "{answer:?}");
     assert_eq!(shops.outbox().await, Vec::<Value>::new());
 }
