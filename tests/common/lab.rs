@@ -131,6 +131,7 @@ pub struct Ids {
     pub statement: i64,
     pub free_lines: [i64; 2],
     pub found: i64,
+    pub noted_payment: i64,
     pub order: i64,
     pub packed: i64,
     /// Customer 1 wants two of it, and customer 2 was not asked yet.
@@ -363,6 +364,13 @@ impl World {
         ));
         Self::groups(&setup, &tokens, &mut ids).await;
         let first = tokens[OWNER_IN[0]].as_str();
+        // A has not made a sale. One proof to undo and one waiting photo for a new proof.
+        db.run("INSERT INTO photos (id, shop_id, user_id, created_at, width, height, bytes, hash)
+                SELECT n, 1, 1, 0, 1, 1, 1, n FROM UNNEST(ARRAY[74, 75]) n;
+                INSERT INTO photo_files SELECT id, '\\x00', '\\x00' FROM photos WHERE id IN (74, 75)");
+        let proof = json!({ "paid_at": seconds(), "method_id": 2, "amount_cents": 901,
+                            "reference": "P-1", "photo_id": 74 });
+        ids.noted_payment = id(&setup.ok(first, "POST", "/noted-payments", proof).await);
         let old = json!({ "shop_id": 2, "debts": [
             { "customer_id": 1, "number": "A-1", "date": "2020-01-02", "due_cents": 1_000 }] });
         let old = setup.ok(first, "POST", "/old-debts", old).await;
@@ -417,7 +425,7 @@ impl World {
                 json!({"code":"PAD","name":"Pad","sale_unit":"pcs","prices":{"1":100}}),
             )
             .await);
-        // C sells four pads.
+        // A remains free of sales for the noted-payment tests. C sells four pads.
         t.ok(c, "POST", "/stock-adjustments",
              json!({"shop_id":3,"product_id":product,"reason":"opening","qty_change":4,"unit_cost_cents":50})).await;
         let customer = id(&t
@@ -811,6 +819,19 @@ impl World {
                 c,
                 format!("/payment-groups/{}/release", ids.broken_group),
                 json!({"version":3,"source_revision":1,"target_revision":2,"reason":"reviewed"}),
+            ),
+            post(
+                "note a payment without a sale",
+                a,
+                "/noted-payments".into(),
+                json!({"paid_at": self.made, "method_id": 2, "amount_cents": 902,
+                       "reference": "P-2", "photo_id": 75}),
+            ),
+            post(
+                "void a noted payment",
+                a,
+                format!("/noted-payments/{}/void", ids.noted_payment),
+                json!({ "reason": "typed wrong", "version": 1 }),
             ),
             post(
                 "raise many prices",
@@ -1785,6 +1806,7 @@ const TIMES: &[&str] = &[
     "told_at",
     "taken_back_at",
     "undone_at",
+    "voided_at",
     "recorded_at",
     "seen_at",
     "started_at",

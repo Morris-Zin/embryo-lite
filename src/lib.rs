@@ -30,6 +30,7 @@ mod links;
 mod money;
 mod moves;
 mod new_books;
+mod noted_payments;
 mod offline;
 mod old_debts;
 mod old_records;
@@ -652,6 +653,12 @@ fn checking_the_shelves() -> Router<App> {
 /// Finding electronic payments in the bank's statements.
 fn checking_the_bank() -> Router<App> {
     Router::new()
+        .route(
+            "/noted-payments",
+            get(noted_payments::list).post(noted_payments::record),
+        )
+        .route("/noted-payments/{id}", get(noted_payments::show))
+        .route("/noted-payments/{id}/void", post(noted_payments::void))
         .route(
             "/bank-accounts",
             get(bank::accounts).post(bank::add_account),

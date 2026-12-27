@@ -542,3 +542,255 @@ async fn same_amounts_are_ambiguous_and_held_parts_are_never_matched() {
         [3001, 2499, 6999]
     );
 }
+
+impl Pair {
+    // The third shop has stock but has not begun selling.
+    async fn note(&self, amount: i64) {
+        self.db.run(
+            "INSERT INTO photos (id,shop_id,user_id,created_at,width,height,bytes,hash)
+            VALUES (88,3,1,EXTRACT(EPOCH FROM now())::bigint,1,1,1,'image');
+            INSERT INTO photo_files VALUES (88,'x','x')",
+        );
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let result = self
+            .ok(
+                2,
+                "/noted-payments",
+                "note",
+                json!({"method_id":2,"amount_cents":amount,
+            "paid_at":at,"reference":"bank-1","photo_id":88,"sender":"Sender"}),
+            )
+            .await;
+        assert_eq!(result["id"], 1);
+        self.books();
+    }
+    async fn find(&self, key: &str) -> Value {
+        self.ok(0, "/bank-matches/find", key, json!({})).await["found"].clone()
+    }
+    async fn void_note(&self) {
+        self.ok(
+            2,
+            "/noted-payments/1/void",
+            "void-note",
+            json!({"version":1,"reason":"entered twice"}),
+        )
+        .await;
+        self.books();
+    }
+}
+
+#[tokio::test]
+async fn note_and_group_compete_for_one_line() {
+    let t = Pair::new().await;
+    t.start().await;
+    t.ok(1, ANSWER, "link", link()).await;
+    t.note(10000).await;
+    assert_eq!(t.bank(&[10000, 9999]).await["found"], 0);
+    let day = t.get("/bank-days?method_id=2").await;
+    assert_eq!(day[0]["not_in_bank"], 2);
+    assert_eq!(day[0]["not_in_bank_cents"], 20000);
+    let note = t.get("/bank-day?method_id=2&shop_id=3").await;
+    assert_eq!(note["noted_payments"][0]["noted_payment_id"], 1);
+    assert_eq!(note["payments"], json!([]));
+    let path = "/bank-matches";
+    let wrong = json!({"noted_payment_id":1,"line_id":2});
+    assert_eq!(t.run(0, path, "manual", wrong).await.status, 422);
+    let body = json!({"noted_payment_id":1,"line_id":1});
+    let mixed = json!({"noted_payment_id":1,"line_id":1,"receipt_ids":[1]});
+    assert_eq!(t.run(0, path, "mixed", mixed).await.status, 422);
+    let result = t.ok(0, path, "manual", body.clone()).await;
+    assert_eq!(result, t.ok(0, path, "manual", body.clone()).await);
+    assert_eq!(t.run(0, path, "more", body).await.status, 409);
+    assert_eq!(t.find("while-taken").await, 0);
+    let history = t.get("/bank-matches").await;
+    assert_eq!(history[0]["noted_payment_id"], 1);
+    assert_eq!(history[0]["paid_cents"], 10000);
+    assert!(history[0]["group_id"].is_null());
+    assert_eq!(t.get(GROUP).await["match_id"], Value::Null);
+    t.books();
+    t.void_note().await;
+    assert_eq!(
+        t.get("/bank-matches").await[0]["undone_reason"],
+        "entered twice"
+    );
+    assert_eq!(t.find("now-free").await, 1);
+    let history = t.get("/bank-matches").await;
+    assert_eq!(history[0]["group_id"], 1);
+    assert_eq!(history[1]["noted_payment_id"], 1);
+    t.books();
+}
+
+#[tokio::test]
+async fn note_can_be_found_then_undone_without_moving_money() {
+    let t = Pair::new().await;
+    t.note(1500).await;
+    assert_eq!(t.bank(&[1500]).await["found"], 1);
+    assert_eq!(t.find("again").await, 0);
+    let row = t.get("/bank-day?method_id=2").await;
+    assert_eq!(row["noted_payments"][0]["match"], "exact");
+    assert_eq!(row["only_in_bank"], json!([]));
+    assert_eq!(
+        t.get("/bank-days?method_id=2").await[0]["found_cents"],
+        1500
+    );
+    assert_eq!(t.get("/cash-day?shop_id=3").await["expected_cents"], 0);
+    t.books();
+    t.ok(
+        0,
+        "/bank-matches/1/undo",
+        "undo-note",
+        json!({"reason":"check"}),
+    )
+    .await;
+    assert_eq!(t.find("after-undo").await, 0);
+    t.ok(
+        0,
+        "/bank-matches",
+        "keep",
+        json!({"noted_payment_id":1,"line_id":1}),
+    )
+    .await;
+    t.ok(
+        0,
+        "/bank-statements/1/undo",
+        "statement",
+        json!({"reason":"wrong file"}),
+    )
+    .await;
+    let row = t.get("/bank-day?method_id=2").await;
+    assert!(row["noted_payments"][0]["match_id"].is_null());
+    assert_eq!(row["only_in_bank"], json!([]));
+    t.books();
+}
+
+#[tokio::test]
+async fn later_note_reopens_automatic_pair_but_does_not_claim_a_receipt() {
+    let t = Pair::new().await;
+    assert_eq!(t.bank(&[4001]).await["found"], 1);
+    t.note(4001).await;
+    assert_eq!(t.find("reconsider").await, 0);
+    assert_eq!(t.get("/bank-days?method_id=2").await[0]["only_in_bank"], 1);
+    assert_eq!(
+        t.get("/bank-matches").await[0]["undone_reason"],
+        "looked_again"
+    );
+    let (a, b) = tokio::join!(
+        t.run(
+            0,
+            "/bank-matches",
+            "note-hand",
+            json!({"noted_payment_id":1,"line_id":1})
+        ),
+        t.run(
+            0,
+            "/bank-matches",
+            "receipt-hand",
+            json!({"receipt_ids":[1],"line_ids":[1]})
+        )
+    );
+    let mut codes = [a.status, b.status];
+    codes.sort();
+    assert_eq!(codes, [200, 409], "{a:?} {b:?}");
+    t.books();
+    t.void_note().await;
+    if a.worked() {
+        assert_eq!(t.find("ordinary").await, 1);
+    }
+    let day = t.get("/bank-days?method_id=2").await;
+    assert_eq!(day[0]["found_cents"], 4001);
+    t.books();
+}
+
+#[tokio::test]
+async fn a_colleague_voids_a_matched_note_once_or_keeps_the_match_on_failure() {
+    let t = Pair::new().await;
+    t.note(1500).await;
+    assert_eq!(t.bank(&[1500]).await["found"], 1);
+    let staff = Setup::new(&t.app, &t.db);
+    staff.ok(&t.tokens[2],"POST","/staff",json!({"username":"colleague","password":"long-password","shop_ids":[3],"can_collect_debts":true})).await;
+    let colleague = staff.login("colleague", None).await;
+    let mut void = Ask {
+        name: "void note",
+        who: 2,
+        method: "POST",
+        path: "/noted-payments/1/void".into(),
+        body: json!({"version":2,"reason":"misread amount"}),
+    };
+    assert_eq!(send(&t.app, &colleague, "void", &void).await.status, 409);
+    let day = "/bank-day?method_id=2&shop_id=3";
+    let before = t.get(day).await;
+    assert_eq!(before["noted_payments"][0]["match"], "exact");
+    assert_eq!(before["only_in_bank"], json!([]));
+    assert_eq!(
+        t.run(2, "/noted-payments/1", "view", Value::Null)
+            .await
+            .body["version"],
+        1
+    );
+    void.body["version"] = json!(1);
+    // Fail the UPDATE after unmatching and then retry the very same key.
+    t.db.run("ALTER TABLE noted_payments ADD CONSTRAINT test_cut CHECK(NOT voided)");
+    assert!(!send(&t.app, &colleague, "void", &void).await.worked());
+    assert_eq!(before, t.get(day).await);
+    t.books();
+    t.db.run("ALTER TABLE noted_payments DROP CONSTRAINT test_cut");
+    let ok = send(&t.app, &colleague, "void", &void).await;
+    assert!(ok.worked(), "{ok:?}");
+    assert_eq!(ok, send(&t.app, &colleague, "void", &void).await);
+    let after = t.get(day).await;
+    assert_eq!(after["noted_payments"], json!([]));
+    assert_eq!(after["only_in_bank"][0]["amount_cents"], 1500);
+    assert_eq!(
+        t.db.query("SELECT count(*) FROM bank_match_items WHERE active", |r| {
+            r.get::<_, i64>(0)
+        }),
+        [0]
+    );
+    assert_eq!(
+        t.db.query(
+            "SELECT count(*) FROM noted_payments WHERE voided AND voided_by<>user_id AND version=2",
+            |r| r.get::<_, i64>(0)
+        ),
+        [1]
+    );
+    assert_eq!(
+        t.get("/bank-matches").await[0]["undone_reason"],
+        "misread amount"
+    );
+    t.books();
+}
+
+#[tokio::test]
+async fn equal_counts_use_both_id_spaces_and_one_undo_does_not_free_the_other_line() {
+    let t = Pair::new().await;
+    t.note(4001).await;
+    assert_eq!(t.bank(&[4001, 4001]).await["found"], 2);
+    let history = t.get("/bank-matches").await;
+    assert_eq!(history.as_array().unwrap().len(), 2);
+    assert_eq!(
+        history
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["noted_payment_id"] == 1)
+            .count(),
+        1
+    );
+    assert_eq!(
+        t.get("/bank-days?method_id=2").await[0]["found_cents"],
+        8002
+    );
+    t.books();
+    t.db.run("UPDATE bank_match_items SET active=false WHERE noted_payment_id=1");
+    assert!(!ops::check(&t.db.address).unwrap().is_empty());
+    t.db.run("UPDATE bank_match_items SET active=true WHERE noted_payment_id=1");
+    t.void_note().await;
+    assert_eq!(t.find("left").await, 0);
+    let day = t.get("/bank-days?method_id=2").await;
+    assert_eq!(day[0]["found_cents"], 4001);
+    assert_eq!(day[0]["only_in_bank_cents"], 4001);
+    t.books();
+}

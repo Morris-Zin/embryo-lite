@@ -26,7 +26,7 @@ use crate::parties::{optional, required};
 use crate::rights::Right;
 use crate::sales::checked_date;
 use crate::text;
-use crate::vouchers::{Edit, Replaced, parse, post_once, require_all};
+use crate::vouchers::{Edit, Replaced, Sent, parse, post_once, require_all};
 
 const MOST_DAYS: i64 = 62;
 /// Payments and lines in one match.
@@ -452,10 +452,10 @@ fn find(db: &Connection, from: &str, to: &str) -> ApiResult<usize> {
     let groups: Vec<(Vec<i64>, Vec<i64>)> = db.query(
         "WITH paid AS (
              SELECT r.method_id, r.business_date, r.amount_cents, ARRAY_AGG(r.id ORDER BY r.id) AS ids
-             FROM bank_payments r JOIN payment_methods m ON m.id = r.method_id AND NOT m.cash
+             FROM bank_candidates r JOIN payment_methods m ON m.id = r.method_id AND NOT m.cash
              WHERE r.eligible AND r.shop_id = ANY(ARRAY(SELECT id FROM shops))
                AND r.business_date BETWEEN $1 AND $2 AND NOT r.voided
-               AND NOT EXISTS (SELECT 1 FROM bank_match_items i WHERE i.receipt_id = r.id AND i.active)
+               AND r.match_id IS NULL
              GROUP BY 1, 2, 3
          ), came AS (
              SELECT l.method_id, l.business_date, l.amount_cents, ARRAY_AGG(l.id ORDER BY l.id) AS ids
@@ -470,8 +470,8 @@ fn find(db: &Connection, from: &str, to: &str) -> ApiResult<usize> {
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let apart: Vec<(i64, i64)> = db.query(
-        "SELECT COALESCE(g.source_receipt_id, p.receipt_id), l.line_id FROM bank_matches m
-         JOIN bank_match_items p ON p.match_id = m.id AND p.receipt_id IS NOT NULL
+        "SELECT COALESCE(g.source_receipt_id,p.receipt_id,-p.noted_payment_id), l.line_id FROM bank_matches m
+         JOIN bank_match_items p ON p.match_id = m.id AND p.line_id IS NULL
          JOIN bank_match_items l ON l.match_id = m.id AND l.line_id IS NOT NULL
          LEFT JOIN payment_group_holds h ON h.receipt_id=p.receipt_id
          LEFT JOIN payment_groups g ON g.id=h.group_id AND g.state='linked'
@@ -481,7 +481,7 @@ fn find(db: &Connection, from: &str, to: &str) -> ApiResult<usize> {
     )?;
     let apart = Apart::new(apart);
     let all: Vec<i64> = groups.iter().flat_map(|group| group.0.clone()).collect();
-    let held: HashSet<i64> = hold(db, &all)?.iter().map(|payment| payment.id).collect();
+    let held = hold_candidates(db, &all)?;
     let (mut receipts, mut lines) = (Vec::new(), Vec::new());
     for (paid, came) in groups {
         if paid.iter().all(|id| held.contains(id)) && !apart.any(&paid, &came) {
@@ -502,12 +502,11 @@ fn look_again(db: &Connection, from: &str, to: &str) -> ApiResult<HashSet<i64>> 
         "SELECT id, match_id FROM (
              SELECT r.id, b.id AS match_id, b.kind,
                     BOOL_OR(NOT r.voided AND b.id IS NULL AND r.id <> ALL(ARRAY(
-                        SELECT u.receipt_id FROM bank_matches n JOIN bank_match_items u ON u.match_id = n.id
-                        WHERE n.undone_by IS NOT NULL AND u.receipt_id IS NOT NULL)))
+                        SELECT COALESCE(u.receipt_id,-u.noted_payment_id) FROM bank_matches n JOIN bank_match_items u ON u.match_id = n.id
+                        WHERE n.undone_by IS NOT NULL AND u.line_id IS NULL)))
                     OVER (PARTITION BY r.method_id, r.business_date, r.amount_cents) AS has_new
-             FROM bank_payments r JOIN payment_methods m ON m.id = r.method_id AND NOT m.cash
-             LEFT JOIN bank_match_items i ON i.receipt_id = r.id AND i.active
-             LEFT JOIN bank_matches b ON b.id = i.match_id
+             FROM bank_candidates r JOIN payment_methods m ON m.id = r.method_id AND NOT m.cash
+             LEFT JOIN bank_matches b ON b.id = r.match_id
              WHERE r.eligible AND r.shop_id = ANY(ARRAY(SELECT id FROM shops)) AND r.business_date BETWEEN $1 AND $2
          ) paid
          WHERE has_new AND kind = 'exact'",
@@ -516,9 +515,29 @@ fn look_again(db: &Connection, from: &str, to: &str) -> ApiResult<HashSet<i64>> 
     )?;
     let (receipts, matches): (Vec<i64>, Vec<i64>) = old.into_iter().unzip();
     // Whoever undoes a payment locks it before its match.
-    hold(db, &receipts)?;
+    hold_candidates(db, &receipts)?;
     end_matches(db, None, &matches, "looked_again")?;
     Ok(receipts.into_iter().collect())
+}
+
+fn hold_candidates(db: &Connection, ids: &[i64]) -> ApiResult<HashSet<i64>> {
+    let mut held: HashSet<i64> = hold(db, ids)?.into_iter().map(|p| p.id).collect();
+    let notes = ids
+        .iter()
+        .copied()
+        .filter(|id| *id < 0)
+        .map(|id| -id)
+        .collect::<Vec<_>>();
+    if !notes.is_empty() {
+        let found: Vec<i64> = db.query(
+            "SELECT -id FROM noted_payments WHERE id=ANY($1)
+            AND NOT voided ORDER BY id FOR SHARE",
+            params![notes],
+            |r| r.get(0),
+        )?;
+        held.extend(found);
+    }
+    Ok(held)
 }
 
 /// Every payment gets a line of its own, so undoing one leaves the others found.
@@ -530,10 +549,11 @@ fn save_pairs(db: &Connection, receipts: &[i64], lines: &[i64]) -> ApiResult<()>
         |row| row.get(0),
     )?;
     db.execute(
-        "INSERT INTO bank_match_items (match_id, receipt_id, line_id)
-         SELECT id, receipt, NULL::BIGINT FROM UNNEST($1::BIGINT[], $2::BIGINT[]) t(id, receipt)
-         UNION ALL SELECT id, NULL, line FROM UNNEST($1::BIGINT[], $3::BIGINT[]) t(id, line)
-         UNION ALL SELECT t.id,g.target_receipt_id,NULL FROM UNNEST($1::BIGINT[], $2::BIGINT[]) t(id,receipt)
+        "INSERT INTO bank_match_items (match_id, receipt_id, noted_payment_id, line_id)
+         SELECT id, CASE WHEN receipt>0 THEN receipt END, CASE WHEN receipt<0 THEN -receipt END, NULL::BIGINT
+         FROM UNNEST($1::BIGINT[], $2::BIGINT[]) t(id, receipt)
+         UNION ALL SELECT id, NULL, NULL, line FROM UNNEST($1::BIGINT[], $3::BIGINT[]) t(id, line)
+         UNION ALL SELECT t.id,g.target_receipt_id,NULL,NULL FROM UNNEST($1::BIGINT[], $2::BIGINT[]) t(id,receipt)
              JOIN payment_group_holds h ON h.receipt_id=t.receipt
              JOIN payment_groups g ON g.id=h.group_id AND g.state='linked'",
         params![ids, receipts, lines],
@@ -620,6 +640,58 @@ struct NewMatch {
     reason: Option<String>,
 }
 
+/// A void keeps the evidence and frees the whole match in its own transaction.
+pub(crate) fn unmatch_noted(db: &Connection, id: i64, reason: &str) -> ApiResult<()> {
+    let found: Option<i64> = db.query_opt(
+        "SELECT match_id FROM bank_match_items WHERE active AND noted_payment_id=$1",
+        [id],
+        |row| row.get(0),
+    )?;
+    if let Some(m) = found {
+        end_matches(db, None, &[m], reason)?;
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoteMatch {
+    noted_payment_id: i64,
+    line_id: i64,
+}
+
+fn match_note(db: &Connection, s: &Session, a: &NoteMatch) -> ApiResult<Value> {
+    s.require_owner()?;
+    lock::bank(db)?;
+    let note = a.noted_payment_id;
+    let line = a.line_id;
+    if !db.exists(
+        "SELECT 1 FROM noted_payments n JOIN bank_money l ON l.id=$2
+        AND l.amount_cents=n.amount_cents AND l.method_id=n.method_id
+        WHERE n.id=$1 AND NOT n.voided FOR SHARE OF n",
+        [note, line],
+    )? {
+        return Err(ApiError::invalid("unknown_reference"));
+    }
+    if db.exists(
+        "SELECT 1 FROM bank_match_items WHERE active AND (noted_payment_id=$1 OR line_id=$2)",
+        [note, line],
+    )? {
+        return Err(ApiError::conflict("already_matched"));
+    }
+    let id = save_match(db, "by_hand", Some(s.user_id), None, &[], &[line])?;
+    db.execute(
+        "INSERT INTO bank_match_items(match_id,noted_payment_id) VALUES($1,$2)",
+        [id, note],
+    )?;
+    Did::new("bank_match")
+        .of(id)
+        .with("noted_payment_id", note)
+        .with("lines", 1)
+        .save(db, s)?;
+    Ok(json!({"id":id,"difference_cents":0}))
+}
+
 /// The owner says what belongs together. If the amounts differ, or one side is missing, they
 /// say why.
 pub async fn match_by_hand(
@@ -628,6 +700,21 @@ pub async fn match_by_hand(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
+    if body.get("noted_payment_id").is_some() {
+        if session.agent.is_some() {
+            return Err(ApiError::forbidden());
+        }
+        let note: NoteMatch = parse(&body)?;
+        let sent = Sent::new(&headers, "bank-match/note", session.shop().ok(), &body)?;
+        return sent
+            .post_with_reply(
+                &app,
+                session,
+                move |db, s| match_note(db, s, &note),
+                |_, s, _| s.require_owner(),
+            )
+            .await;
+    }
     let mut input: NewMatch = parse(&body)?;
     for ids in [&mut input.receipt_ids, &mut input.line_ids] {
         ids.sort_unstable();
@@ -844,9 +931,8 @@ pub async fn days(
                             AS only_in_bank_cents
                  FROM (
                      SELECT r.business_date AS day, true AS paid, r.amount_cents, m.kind
-                     FROM bank_payments r
-                     LEFT JOIN bank_match_items i ON i.receipt_id = r.id AND i.active
-                     LEFT JOIN bank_matches m ON m.id = i.match_id
+                     FROM bank_candidates r
+                     LEFT JOIN bank_matches m ON m.id = r.match_id
                      WHERE r.shop_id = ANY(ARRAY(SELECT id FROM shops)) AND r.method_id = $1
                        AND r.business_date BETWEEN $2 AND $3 AND NOT r.voided
                      UNION ALL
@@ -907,6 +993,16 @@ pub async fn day(
                 params![method, date, when.shop_id],
                 object,
             )?;
+            let notes:Vec<Value>=db.query(
+                "SELECT n.id AS noted_payment_id,n.shop_id,n.amount_cents,n.paid_at,n.reference,
+                        i.match_id, m.kind AS match
+                 FROM noted_payments n
+                 LEFT JOIN bank_match_items i ON i.noted_payment_id=n.id AND i.active
+                 LEFT JOIN bank_matches m ON m.id=i.match_id
+                 WHERE n.method_id=$1 AND n.business_date=$2 AND NOT n.voided
+                   AND ($3::BIGINT IS NULL OR n.shop_id=$3)
+                 ORDER BY i.match_id IS NOT NULL,n.amount_cents DESC,n.id",
+                params![method,date,when.shop_id],object)?;
             let lines: Vec<Value> = db.query(
                 "SELECT l.id, l.account, l.at, l.amount_cents, l.sender, l.reference
                  FROM bank_money l
@@ -921,6 +1017,7 @@ pub async fn day(
                 "date": date,
                 "covered": Coverage::load(db, method, day, day)?.whole(day),
                 "payments": payments,
+                "noted_payments": notes,
                 "only_in_bank": lines,
             })))
         })
@@ -985,15 +1082,17 @@ pub async fn matches(
         .read(move |db| {
             let rows: Vec<Value> = db.query(
                 "SELECT m.id, m.group_id, m.kind, m.reason, u.username AS matched_by, m.created_at,
-                        m.undone_at, d.username AS undone_by, m.undone_reason, t.payments,
+                        m.undone_at, d.username AS undone_by, m.undone_reason, t.payments, t.noted_payment_id,
                         COALESCE(m.group_paid_cents,t.paid_cents) AS paid_cents, t.lines, t.came_cents
                  FROM (SELECT * FROM bank_matches WHERE id < $1 ORDER BY id DESC LIMIT 100) m
                  LEFT JOIN users u ON u.id = m.user_id LEFT JOIN users d ON d.id = m.undone_by
                  CROSS JOIN LATERAL (
                      SELECT STRING_AGG(r.number, ', ' ORDER BY r.id) AS payments,
-                            COALESCE(SUM(r.amount_cents), 0) AS paid_cents,
+                            MAX(i.noted_payment_id) AS noted_payment_id,
+                            COALESCE(SUM(COALESCE(r.amount_cents,n.amount_cents)), 0) AS paid_cents,
                             COUNT(l.id) AS lines, COALESCE(SUM(l.amount_cents), 0) AS came_cents
                      FROM bank_match_items i LEFT JOIN receipts r ON r.id = i.receipt_id
+                     LEFT JOIN noted_payments n ON n.id=i.noted_payment_id
                      LEFT JOIN bank_lines l ON l.id = i.line_id WHERE i.match_id = m.id
                  ) t
                  ORDER BY m.id DESC",

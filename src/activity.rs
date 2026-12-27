@@ -91,6 +91,8 @@ pub const KINDS: &[&str] = &[
     "payment_method",
     "payment_method_change",
     "payment_group",
+    "noted_payment",
+    "noted_payment_void",
     "bank_account",
     "bank_account_change",
     "bank_statement",

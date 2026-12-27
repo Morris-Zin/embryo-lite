@@ -453,7 +453,7 @@ An app makes a photo smaller before it sends it, for example to 1600 pixels on t
 | `DELETE /photos/{id}?for=expense&of=12` | Takes it off. Staff can do that on the day they added it, the owner always. The owner still sees it in the list of that voucher, with `removed_at` and `removed_by`. Sent again it is back, and says who brought it |
 | `PUT /products/{id}/photos/{photo}/first` | Needs `can_change_prices`. The photo that stands for the product |
 
-These take `photos`, a list of up to 20 numbers, and save it together with everything else: `POST /sales`, `/sales/{id}/receipts`, `/purchases`, `/purchases/{id}/payments`, `/expenses`, `/arrivals`, `/owed-goods`, `/orders`, `/new-books` and `/stock-checks`. A purchase that replaces another keeps its photos. One photo can be named on several vouchers by the person who sent it. Until a photo is used, a colleague in the same shop who has its number can name it too. `unknown_photo` means that it is gone or somebody else's.
+These take `photos`, a list of up to 20 numbers, and save it together with everything else: `POST /sales`, `/sales/{id}/receipts`, `/purchases`, `/purchases/{id}/payments`, `/expenses`, `/arrivals`, `/owed-goods`, `/orders`, `/new-books` and `/stock-checks`. A purchase that replaces another keeps its photos. One photo can be named on several vouchers by the person who sent it, except a photo kept for a `noted_payment`. Until a photo is used, a colleague in the same shop who has its number can name it too. `unknown_photo` means that it is gone or somebody else's.
 
 Every request needs the usual sign-in, also for the picture itself: a number alone opens nothing. A person sees a photo if they may see one of the things it belongs to.
 
@@ -1160,9 +1160,30 @@ Success gives `id`, `version` and `state` as saved for that action. Retry a lost
 
 A linked group counts once on the source day in `GET /bank-days`. Day detail keeps both components with `group_id`, `group_state`, `group_version` and `group_cents`. For an explanation, actual received cents exclude the `difference_cents`. Suggestions for a group are exact whole amounts. Held receipts cannot match individually, even by hand. Undoing a bank match does not withdraw a group.
 
+## Electronic payment proofs
+
+A shop that still sells elsewhere can keep evidence of an electronic payment. A proof leaves sales, receipts, debts, profit, stock, cash and the drawer unchanged. The owner can read every shop. Staff need `can_collect_debts` and see their own shop within its history window. Assistants have no access to these routes.
+
+| Request | What it does |
+|---|---|
+| `POST /noted-payments` **key** | In the selected shop, record `paid_at` in Unix seconds, `method_id` and `amount_cents`. Optional `reference`, `photo_id`, `sender`, `customer_name`, `note` and `reviewed`. Returns `id`. |
+| `GET /noted-payments?shop_id=&from=&to=&before_id=` | Up to 100 proofs, greatest id first, including voids. Defaults to today and the selected shop, or all shops for an owner signed in without a shop. |
+| `GET /noted-payments/{id}` | One proof with its `id`, `version`, `shop_id`, `shop`, `date`, `method`, `user_id`, `entered_by`, `created_at`, `voided`, `voided_by`, `voided_at`, `void_reason` and the recorded fields. The list shows the same fields. |
+| `POST /noted-payments/{id}/void` **key** | The owner or a signer in that shop for a payment from today. Give the `version` seen and a nonempty `reason`. A stale version gives `changed_since`. Only the same person can retry the key. Returns `id`. A second void with a new key gives `already_voided`. |
+
+The business day comes from `paid_at` in shop time. For staff it must be today. A phone that kept the entry while the line was down can send it later, within the days that the shop's history shows, and the owner can note any day. Use a positive time up to five minutes ahead of the server (`invalid_time`), a positive amount within the usual limit and an active electronic payment method (`electronic_method_required`). Use a waiting photo uploaded in this shop or reuse a photo from a voided entry still visible in the shop. A live payment keeps its photo (`photo_already_noted`). Both entries keep the photo after a correction. Read it with `GET /photos?for=noted_payment&of=` and the proof id.
+
+Repeated use of a nonempty reference on that method in any shop gives `reference_already_noted`. The same method, amount and day in another shop gives `amount_already_noted`. Both warnings include `detail.earlier`, the five newest matching amounts in other shops. It shows only `shop` (name), `amount_cents`, `note` and `paid_at` to help check whether a customer showed the same proof twice. Voided entries never count. Only after checking the payment, send `reviewed: true` to confirm it. To correct a payment, void it and enter it again.
+
+A shop's first sale here with any goods still out sets the cutoff. From that sale's day onward, `shop_already_selling` stops new proofs, including late entries and reviewed payments. A partial return still counts, even if only free goods remain. Once all goods on a sale come back, that sale no longer counts. Old debts carried forward do not count.
+
 ## Finding electronic payments at the bank
 
 Compares receipts with bank statements. It never changes a voucher or a total. All routes need `can_check_bank`, and only the owner matches by hand or undoes a match.
+
+A noted payment competes for a free bank line in the same automatic matching pass as ordinary receipts and two-shop groups. Matching uses the same business day, method, amount and equal-count rule. Each payment appears once. The owner can also send `{"noted_payment_id":1,"line_id":2}` with a key to `POST /bank-matches` for one free exact amount and method. This body cannot contain receipt IDs, other lines or a reason for a different amount. An already matched item gives `already_matched`. Voiding the note or undoing the statement frees the match in the same transaction. An explicit owner undo prevents that pairing from returning automatically.
+
+`GET /bank-days` counts live noted amounts with the other electronic payments. `GET /bank-day` keeps `noted_payments` separate from the receipt rows, each with its `noted_payment_id`, shop, paid time, amount, reference, match ID and kind. Match history includes `noted_payment_id` and the original paid amount. None of this creates a receipt or changes a sale, debt, counted drawer or stock.
 
 | Route | Notes |
 |---|---|
@@ -1207,7 +1228,7 @@ These are for the owner, except `GET /shops` and the vouchers' heading.
 | `can_sell` | On | Selling |
 | `can_discount` | On | Discounts and free goods when selling |
 | `can_take_returns` | On | Returns of a sale from the shop's history |
-| `can_collect_debts` | On | Seeing what a customer owes, and taking money for it |
+| `can_collect_debts` | On | Seeing what a customer owes, taking money for it and noting electronic payment proofs |
 | `can_add_customers` | On | Adding and changing customers |
 | `can_purchase` | On | Entering purchases and returns to suppliers, and seeing, adding and changing suppliers |
 | `can_correct_purchases` | On | Replacing their own purchase on the same day |
@@ -1247,12 +1268,12 @@ A phone that lies in a shop asks for no password every morning. It is an account
 | Route | Notes |
 |---|---|
 | `GET /phones?shop_id=` | Needs `can_manage_people`, as the next three do, in the caller's shop. The owner sees every shop. `id`, `name`, `shop_id`, `shop`, `added_by`, `added_at`, `seen_at` to the hour, `status`, `code_waits` and what it may do. `status` is `new` before it began, `on`, `unused` after 30 days in which it saved nothing, or `off`. The `name` is saved in small letters. One that is switched off gets its number behind the name, and the name is free again |
-| `POST /phones` | `name`, `shop_id`, and what it may do: `can_record_attendance`, `can_receive_goods`, `can_enter_expenses` and `can_add_customers`, all on when left out. Nobody can give a phone a right they do not have. Answers with its `id` and the `code` that it begins with |
+| `POST /phones` | `name`, `shop_id`, and what it may do: `can_record_attendance`, `can_receive_goods`, `can_enter_expenses`, `can_add_customers` and `can_collect_debts` (on a phone only [electronic payment proofs](#electronic-payment-proofs)), all on when left out. Nobody can give a phone a right they do not have. Answers with its `id` and the `code` that it begins with |
 | `POST /phones/{id}/code` | A new `code`, for a phone that lost its key or for another in its place. The one that has the key now works until the code is used |
 | `POST /phones/{id}/end` | Switches it off for good. What it was saving is saved before this answers, or refused |
 | `POST /phones/enroll` | Not signed in. `code`, and a `key` that the phone makes itself: 64 random hexadecimal digits. Answers with `id`, `name` and `shop_id`, and with the same when the phone asks again. A phone may keep its key when it gets the place of another, and leaves its own. A code works once and for ten minutes, or the code is `unknown_code` |
 
-From then on it sends `Authorization: Phone <key>` instead of `Bearer`. Everything else is `forbidden` but these: `/me`, `/attendance/look`, `/scan`, `/late` and `/today`, arrivals and owed goods except which purchase they were entered as, expenses, `GET /payment-methods`, finding customers, 30 at most, and adding them, sending and showing a photo, and `GET /photos` for an arrival, owed goods or an expense that it may see. It keeps its key when it is refused with 401, and shows that somebody has to let it begin again. An entry keeps its `Idempotency-Key` under a new key. Another place is another account, so a phone sends what still waits before it takes one, or an entry could be saved twice. It finds customers only with `can_add_customers` or `can_receive_goods`. With `can_enter_expenses` it sees all expenses of its shop from today, not only its own, and may take back those that it entered itself. Without it, it sees none.
+From then on it sends `Authorization: Phone <key>` instead of `Bearer`. Everything else is `forbidden` but these: `/me`, `/attendance/look`, `/scan`, `/late` and `/today`, arrivals and owed goods except which purchase they were entered as, expenses, electronic payment proofs, `GET /payment-methods`, finding customers, 30 at most, and adding them, sending and showing a photo, and `GET /photos` for an arrival, owed goods, an expense or a payment that it may see. It keeps its key when it is refused with 401, and shows that somebody has to let it begin again. An entry keeps its `Idempotency-Key` under a new key. Another place is another account, so a phone sends what still waits before it takes one, or an entry could be saved twice. It finds customers only with `can_add_customers` or `can_receive_goods`. With `can_enter_expenses` it sees all expenses of its shop from today, not only its own, and may take back those that it entered itself. Without it, it sees none. With `can_collect_debts` the same goes for electronic payment proofs, and it never sees what a customer owes.
 
 ## AI assistants
 
