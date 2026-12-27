@@ -1141,6 +1141,25 @@ What is sold after the count does not matter, because only the difference is cor
 
 Only the owner sees the `answer` to a line. `GET /products/{id}/stock` suggests a `unit_cost_cents`.
 
+## One electronic payment for two shops
+
+Record each shop’s real receipt in that shop. The following actions group the two receipts for the bank. They never post money, pay down debt, move goods or change the cash count. Use a signed-in person with `can_collect_debts` and the correct shop selected for local actions. Assistants and shop phones cannot act. The owner can read all shops. Ordinary receipt visibility and history limits apply in each shop. `GET /receipts` includes `method_id` and `revision`.
+
+| Route | What to send or expect |
+|---|---|
+| `GET /payment-groups?before_id=&waiting=` | Up to 100, newest first. Defaults to waiting requests, refusals for the source, and broken groups. Pass `waiting=false` to include history. |
+| `GET /payment-groups/{id}` | State, version, both shop IDs, method, source day, total and shares, source revision and the visible local receipt. Owner also sees both receipts, match ID and the events in version order. |
+| `POST /payment-groups` **key** | Source sends `source_receipt_id`, `source_revision`, `source_cents`, `target_shop_id` and `total_cents`. The other shop’s share is total less source, both positive. Only a free live electronic receipt qualifies. |
+| `POST /payment-groups/{id}/ask` **key** | Same fields plus current group `version`. Source may refresh an edited request or ask again after refusal, including another target. |
+| `POST /payment-groups/{id}/answer` **key** | Target only. Send `version`, `source_revision` and either `decision=link` with `target_receipt_id`, `target_revision` and exact `target_cents` of the same method, or `decision=refuse` with a nonempty `reason`. |
+| `POST /payment-groups/{id}/withdraw` **key** | Source sends `version`, `source_revision`. Release the asked or refused receipt. No reason needed. |
+| `POST /payment-groups/{id}/match` **key** | Owner sends `version`, `source_revision`, `target_revision` if linked, `total_cents` and one free `line_id` of that amount and method. For a refusal, also send a `reason`. This explains the difference without paying the remainder. |
+| `POST /payment-groups/{id}/release` **key** | Owner reviews a broken group. Send `version`, current `source_revision`, current `target_revision` if there was a target receipt, and `reason`. This releases holds only. A new group needs a new request. |
+
+Success gives `id`, `version` and `state` as saved for that action. Retry a lost answer as the same person and shop with the same body and key. A 409 `payment_group_changed` means the payment, request, availability or match no longer fits. Read again before making a new decision. An edited open request with `needs_refresh` needs a fresh ask. Refusal leaves the rest open. A voided pending source leaves the waiting lists. Correcting either linked receipt immediately breaks the group and reopens any bank match. History stays.
+
+A linked group counts once on the source day in `GET /bank-days`. Day detail keeps both components with `group_id`, `group_state`, `group_version` and `group_cents`. For an explanation, actual received cents exclude the `difference_cents`. Suggestions for a group are exact whole amounts. Held receipts cannot match individually, even by hand. Undoing a bank match does not withdraw a group.
+
 ## Finding electronic payments at the bank
 
 Compares receipts with bank statements. It never changes a voucher or a total. All routes need `can_check_bank`, and only the owner matches by hand or undoes a match.

@@ -38,6 +38,7 @@ pub mod ops;
 mod orders;
 mod parked;
 mod parties;
+mod payment_groups;
 mod people;
 mod phones;
 pub mod photo_copies;
@@ -185,7 +186,7 @@ impl App {
 
 /// What an app can rely on. Goes up by one with every change of a request or an answer that a newer
 /// app needs. An app only updates itself once the server in use offers what it needs.
-pub const API: u32 = 21;
+pub const API: u32 = 22;
 /// Apps that were written for less than this are refused. While shops use the app, they must go on
 /// working, so raise this only when none of them runs such an app any more.
 pub const OLDEST: u32 = 3;
@@ -418,6 +419,25 @@ fn selling() -> Router<App> {
             post(offline::missing_seen),
         )
         .route("/receipts", get(history::receipts))
+        .route(
+            "/payment-groups",
+            get(payment_groups::list).post(payment_groups::ask),
+        )
+        .route("/payment-groups/{id}", get(payment_groups::show))
+        .route("/payment-groups/{id}/ask", post(payment_groups::again))
+        .route("/payment-groups/{id}/answer", post(payment_groups::answer))
+        .route(
+            "/payment-groups/{id}/withdraw",
+            post(payment_groups::withdraw),
+        )
+        .route(
+            "/payment-groups/{id}/release",
+            post(payment_groups::release),
+        )
+        .route(
+            "/payment-groups/{id}/match",
+            post(payment_groups::bank_match),
+        )
         .route("/receipts/{id}/void", post(voids::receipt))
         .route("/returns", get(history::returns).post(sales::give_back))
         .route("/returns/{id}", get(history::show_return))

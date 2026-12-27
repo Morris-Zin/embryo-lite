@@ -90,6 +90,7 @@ pub const KINDS: &[&str] = &[
     "cash_accept",
     "payment_method",
     "payment_method_change",
+    "payment_group",
     "bank_account",
     "bank_account_change",
     "bank_statement",

@@ -297,6 +297,8 @@ async fn void(
             }
         }
         if let Kind::Receipt = kind {
+            lock::bank(db)?;
+            db.execute("SELECT set_config('payment_group.actor',$1,true), set_config('payment_group.reason',$2,true)",params![session.user_id.to_string(),reason])?;
             debts::lock_payer(db, id)?;
         }
         lock::row(db, kind.table(), id)?;
