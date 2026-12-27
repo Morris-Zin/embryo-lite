@@ -737,8 +737,11 @@ pub struct Keys {
 }
 
 /// Which of these entries the other program has too. One without a row in the outbox came from
-/// there. Until then the phone that sent them keeps
-/// them: should this server be lost, it sends them to the other side.
+/// there. Until then the phone that sent them keeps them: should this server be lost, it sends them
+/// to the other side.
+///
+/// And what became of those that this server wrote down, for a phone that lost the answer or waits
+/// for the owner.
 pub async fn copied(
     State(app): State<App>,
     session: Session,
@@ -762,7 +765,36 @@ pub async fn copied(
                 params![input.keys, shop],
                 |row| row.get(0),
             )?;
-            Ok(Json(json!({ "copied": keys })))
+            // An accepted expense has a second record under the same name. The first one tells more.
+            // Only what the caller wrote down: the key alone must not open a colleague's.
+            let saved: Vec<Value> = db.query(
+                "SELECT DISTINCT ON (c.outside_id) c.outside_id AS key, c.kind, c.id, w.status
+                 FROM carried c CROSS JOIN LATERAL (
+                     SELECT user_id, shop_id, NULL AS status FROM arrivals
+                         WHERE c.kind = 'arrival' AND id = c.id
+                     UNION ALL SELECT user_id, shop_id, NULL FROM owed_goods
+                         WHERE c.kind = 'owed' AND id = c.id
+                     UNION ALL SELECT user_id, shop_id, NULL FROM expenses
+                         WHERE c.kind = 'expense' AND id = c.id
+                     UNION ALL SELECT user_id, shop_id, NULL FROM noted_payments
+                         WHERE c.kind = 'payment' AND id = c.id
+                     UNION ALL SELECT user_id, shop_id, kind FROM attendance_events
+                         WHERE c.kind = 'scan' AND id = c.id
+                     UNION ALL SELECT user_id, shop_id,
+                             CASE WHEN accepted THEN 'accepted' WHEN NOT accepted THEN 'refused'
+                                  ELSE 'waiting' END FROM late_scans
+                         WHERE c.kind = 'late_scan' AND id = c.id
+                     UNION ALL SELECT user_id, shop_id,
+                             CASE WHEN answered_at IS NULL THEN 'waiting' WHEN reason IS NULL
+                                  THEN 'accepted' ELSE 'refused' END FROM late_entries
+                         WHERE c.kind = 'late_expense' AND id = c.id
+                 ) w
+                 WHERE c.outside_id = ANY($1) AND c.made_here AND w.shop_id = $2 AND w.user_id = $3
+                 ORDER BY c.outside_id, c.kind = 'late_expense' DESC",
+                params![input.keys, shop, session.user_id],
+                object,
+            )?;
+            Ok(Json(json!({ "copied": keys, "saved": saved })))
         })
         .await
 }
