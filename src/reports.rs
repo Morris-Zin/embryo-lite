@@ -14,7 +14,7 @@ use crate::auth::{Caller, Session};
 use crate::cash;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
-use crate::history::{Filter, object, start};
+use crate::history::{Filter, Mixed, object, start};
 use crate::money;
 use crate::parties::{optional, required};
 use crate::photos::{self, Kind};
@@ -350,24 +350,17 @@ pub async fn sales_profit(
                 None => from,
             };
             let to = checked_date(filter.to.as_deref(), today)?;
-            let t = Totals::between(db, shop, &from, &to)?;
-            let most = filter.most() as i64;
-            let vouchers = earnings(db, shop, &from, &to, filter.before_id, most)?;
-            let totals = json!({
-                    "vouchers": t.vouchers,
-                    "pieces": t.sold_qty,
-                    "subtotal_cents": t.sales + t.discounts,
-                    "discount_cents": t.discounts,
-                    "total_cents": t.sales,
-                    "paid_cents": t.paid,
-                    "due_cents": t.due,
-                    "cost_cents": t.sold_cost,
-                    "gross_profit_cents": t.sales - t.sold_cost,
-                    "returns_cents": t.returns,
-                    "returned_cost_cents": t.returned_cost,
-                    "gross_profit_after_returns_cents":
-                        t.sales - t.sold_cost - t.returns + t.returned_cost,
-            });
+            let most = filter.most();
+            let vouchers = earnings(db, shop, &from, &to, &filter, most)?;
+            let mut t = Earned::between(db, shop, &from, &to)?;
+            if filter.with_old {
+                t.add(&Earned::before(db, shop, &from, &to)?);
+            }
+            // The days are not added up for each customer.
+            let totals = match filter.party() {
+                Some(_) => Value::Null,
+                None => t.shown(filter.with_old),
+            };
             Ok(Json(SalesProfit {
                 from,
                 to,
@@ -391,7 +384,8 @@ pub struct SalesProfit {
 
 #[derive(Serialize)]
 struct EarnedVoucher {
-    cost_cents: i64,
+    /// Empty if the program from before had none for one of the lines.
+    cost_cents: Option<i64>,
     created_at: i64,
     credited_cents: i64,
     customer: Option<String>,
@@ -399,10 +393,16 @@ struct EarnedVoucher {
     discount_cents: i64,
     due_cents: i64,
     entered_by: String,
-    gross_profit_cents: i64,
+    gross_profit_cents: Option<i64>,
     id: i64,
     lines: Vec<EarnedLine>,
     number: String,
+    /// It was sold with the program from before.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    old_program: bool,
+    /// Transport and whatever else the program from before added to the goods.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    other_cents: Option<i64>,
     paid_cents: i64,
     remark: Option<String>,
     returned_cents: i64,
@@ -418,14 +418,14 @@ struct EarnedVoucher {
 struct EarnedLine {
     amount_cents: i64,
     code: String,
-    cost_cents: i64,
+    cost_cents: Option<i64>,
     discount_cents: i64,
     foc: bool,
-    gross_profit_cents: i64,
+    gross_profit_cents: Option<i64>,
     id: i64,
     name: String,
     price_level: Option<i64>,
-    product_id: i64,
+    product_id: Option<i64>,
     qty: i64,
     sale_id: i64,
     unit: String,
@@ -433,19 +433,202 @@ struct EarnedLine {
     voucher_discount_cents: i64,
 }
 
-/// The newest `most` vouchers before the one with the id `before`.
+/// What the sales of some days earned, added up.
+#[derive(Default)]
+struct Earned {
+    vouchers: i64,
+    pieces: i64,
+    subtotal: i64,
+    discount: i64,
+    other: i64,
+    total: i64,
+    paid: i64,
+    due: i64,
+    cost: i64,
+    gross: i64,
+    returns: i64,
+    returned_cost: i64,
+    returned_gross: i64,
+    without_cost: i64,
+}
+
+impl Earned {
+    /// With this system.
+    fn between(db: &Connection, shop: Option<i64>, from: &str, to: &str) -> ApiResult<Self> {
+        let t = Totals::between(db, shop, from, to)?;
+        Ok(Self {
+            vouchers: t.vouchers,
+            pieces: t.sold_qty,
+            subtotal: t.sales + t.discounts,
+            discount: t.discounts,
+            other: 0,
+            total: t.sales,
+            paid: t.paid,
+            due: t.due,
+            cost: t.sold_cost,
+            gross: t.sales - t.sold_cost,
+            returns: t.returns,
+            returned_cost: t.returned_cost,
+            returned_gross: t.returns - t.returned_cost,
+            without_cost: 0,
+        })
+    }
+
+    /// With the program from before. Nothing is known to have been earned with a voucher that has
+    /// goods without a cost.
+    fn before(db: &Connection, shop: Option<i64>, from: &str, to: &str) -> ApiResult<Self> {
+        let of = "($1::BIGINT IS NULL OR v.shop_id = $1) AND v.business_date BETWEEN $2 AND $3";
+        let pieces = db.query_one(
+            &format!(
+                "SELECT COALESCE(SUM(l.qty), 0) FROM old_sales v
+                 JOIN old_sale_lines l ON l.old_sale_id = v.id WHERE {of} AND NOT v.is_return"
+            ),
+            params![shop, from, to],
+            |row| row.get(0),
+        )?;
+        let sum = |what: &str, back: &str| {
+            format!("COALESCE(SUM({what}) FILTER (WHERE {back} v.is_return), 0)")
+        };
+        let sold = |what: &str| sum(what, "NOT");
+        let returned = |what: &str| sum(what, "");
+        let gross = "v.total_cents - v.other_cents - v.cost_cents";
+        let sums = [
+            sold("1"),
+            sold("v.total_cents + v.discount_cents - v.other_cents"),
+            sold("v.discount_cents"),
+            sold("v.other_cents"),
+            sold("v.total_cents"),
+            sold("v.paid_cents"),
+            sold("v.cost_cents"),
+            sold(gross),
+            returned("v.total_cents"),
+            returned("v.cost_cents"),
+            returned(gross),
+            "COUNT(*) FILTER (WHERE v.cost_cents IS NULL)".to_owned(),
+        ]
+        .join(", ");
+        Ok(db.query_one(
+            &format!("SELECT {sums} FROM old_sales v WHERE {of}"),
+            params![shop, from, to],
+            |row| {
+                let (total, paid): (i64, i64) = (row.get(4)?, row.get(5)?);
+                Ok(Self {
+                    vouchers: row.get(0)?,
+                    pieces,
+                    subtotal: row.get(1)?,
+                    discount: row.get(2)?,
+                    other: row.get(3)?,
+                    total,
+                    paid,
+                    due: total - paid,
+                    cost: row.get(6)?,
+                    gross: row.get(7)?,
+                    returns: row.get(8)?,
+                    returned_cost: row.get(9)?,
+                    returned_gross: row.get(10)?,
+                    without_cost: row.get(11)?,
+                })
+            },
+        )?)
+    }
+
+    fn add(&mut self, more: &Self) {
+        self.vouchers += more.vouchers;
+        self.pieces += more.pieces;
+        self.subtotal += more.subtotal;
+        self.discount += more.discount;
+        self.other += more.other;
+        self.total += more.total;
+        self.paid += more.paid;
+        self.due += more.due;
+        self.cost += more.cost;
+        self.gross += more.gross;
+        self.returns += more.returns;
+        self.returned_cost += more.returned_cost;
+        self.returned_gross += more.returned_gross;
+        self.without_cost += more.without_cost;
+    }
+
+    fn shown(&self, with_old: bool) -> Value {
+        let mut shown = json!({
+            "vouchers": self.vouchers,
+            "pieces": self.pieces,
+            "subtotal_cents": self.subtotal,
+            "discount_cents": self.discount,
+            "total_cents": self.total,
+            "paid_cents": self.paid,
+            "due_cents": self.due,
+            "cost_cents": self.cost,
+            "gross_profit_cents": self.gross,
+            "returns_cents": self.returns,
+            "returned_cost_cents": self.returned_cost,
+            "gross_profit_after_returns_cents": self.gross - self.returned_gross,
+        });
+        if with_old {
+            shown["other_cents"] = json!(self.other);
+            shown["without_cost"] = json!(self.without_cost);
+        }
+        shown
+    }
+}
+
+/// The newest `most` vouchers after which nothing was shown yet.
 fn earnings(
     db: &Connection,
     shop: Option<i64>,
     from: &str,
     to: &str,
-    before: Option<i64>,
-    most: i64,
+    filter: &Filter,
+    most: usize,
 ) -> ApiResult<Vec<EarnedVoucher>> {
-    let (day, before) = start(db, "sales", to.to_owned(), before)?;
-    // The newest of each shop first, because that needs no sorting.
-    let mut vouchers = db.query(
-        "SELECT v.id, v.number, v.business_date AS date, v.created_at, v.shop_id, v.shop,
+    let mixed = if filter.with_old {
+        Mixed::start(db, ("sales", "old_sales"), to.to_owned(), filter)?
+    } else {
+        let (day, new) = start(db, "sales", to.to_owned(), filter.before_id)?;
+        Mixed { day, new, old: 0 }
+    };
+    let of = Of {
+        shop,
+        from,
+        day: &mixed.day,
+        customer: filter.party(),
+        most: most as i64,
+    };
+    let mut vouchers = of.sold(db, mixed.new)?;
+    if filter.with_old {
+        vouchers.extend(of.sold_before(db, mixed.old)?);
+        // Stable, and each of the two came in its order.
+        vouchers.sort_by(|a, b| (&b.date, a.old_program).cmp(&(&a.date, b.old_program)));
+        vouchers.truncate(most);
+    }
+    add_goods(db, &mut vouchers)?;
+    add_old_goods(db, &mut vouchers)?;
+    Ok(vouchers)
+}
+
+/// Which vouchers.
+struct Of<'a> {
+    shop: Option<i64>,
+    from: &'a str,
+    day: &'a str,
+    customer: Option<i64>,
+    most: i64,
+}
+
+impl Of<'_> {
+    /// Known when the question is written, so that everybody's are read straight from the index.
+    fn customers(&self) -> &'static str {
+        match self.customer {
+            Some(_) => "customer_id = $6",
+            None => "$6::BIGINT IS NULL",
+        }
+    }
+
+    fn sold(&self, db: &Connection, before: i64) -> ApiResult<Vec<EarnedVoucher>> {
+        // The newest of each shop first, because that needs no sorting.
+        Ok(db.query(
+            &format!(
+                "SELECT v.id, v.number, v.business_date AS date, v.created_at, v.shop_id, v.shop,
                 c.name AS customer, u.username AS entered_by, v.remark,
                 v.total_cents + v.discount_cents AS subtotal_cents, v.discount_cents, v.total_cents,
                 v.returned_cents, v.paid_cents, v.credited_cents,
@@ -454,45 +637,122 @@ fn earnings(
          FROM (SELECT s.*, h.name AS shop FROM shops h CROSS JOIN LATERAL (
                    SELECT * FROM sales
                    WHERE shop_id = h.id AND business_date >= $2 AND NOT old_debt
-                     AND (business_date, id) < ($3, $4)
+                     AND (business_date, id) < ($3, $4) AND {}
                    ORDER BY business_date DESC, id DESC LIMIT $5) s
                WHERE $1::BIGINT IS NULL OR h.id = $1
                ORDER BY s.business_date DESC, s.id DESC LIMIT $5) v
          JOIN users u ON u.id = v.user_id LEFT JOIN customers c ON c.id = v.customer_id
              LEFT JOIN people w ON w.id = v.salesperson_id
          ORDER BY v.business_date DESC, v.id DESC",
-        params![shop, from, day, before, most],
-        |row| {
-            Ok(EarnedVoucher {
-                id: row.get(0)?,
-                number: row.get(1)?,
-                date: row.get(2)?,
-                created_at: row.get(3)?,
-                shop_id: row.get(4)?,
-                shop: row.get(5)?,
-                customer: row.get(6)?,
-                entered_by: row.get(7)?,
-                remark: row.get(8)?,
-                subtotal_cents: row.get(9)?,
-                discount_cents: row.get(10)?,
-                total_cents: row.get(11)?,
-                returned_cents: row.get(12)?,
-                paid_cents: row.get(13)?,
-                credited_cents: row.get(14)?,
-                due_cents: row.get(15)?,
-                salesperson_id: row.get(16)?,
-                salesperson: row.get(17)?,
-                cost_cents: 0,
-                gross_profit_cents: 0,
-                lines: Vec::new(),
-            })
-        },
-    )?;
-    if vouchers.is_empty() {
-        return Ok(vouchers);
+                self.customers()
+            ),
+            params![
+                self.shop,
+                self.from,
+                self.day,
+                before,
+                self.most,
+                self.customer
+            ],
+            |row| {
+                Ok(EarnedVoucher {
+                    id: row.get(0)?,
+                    number: row.get(1)?,
+                    date: row.get(2)?,
+                    created_at: row.get(3)?,
+                    shop_id: row.get(4)?,
+                    shop: row.get(5)?,
+                    customer: row.get(6)?,
+                    entered_by: row.get(7)?,
+                    remark: row.get(8)?,
+                    subtotal_cents: row.get(9)?,
+                    discount_cents: row.get(10)?,
+                    total_cents: row.get(11)?,
+                    returned_cents: row.get(12)?,
+                    paid_cents: row.get(13)?,
+                    credited_cents: row.get(14)?,
+                    due_cents: row.get(15)?,
+                    salesperson_id: row.get(16)?,
+                    salesperson: row.get(17)?,
+                    old_program: false,
+                    other_cents: None,
+                    cost_cents: Some(0),
+                    gross_profit_cents: Some(0),
+                    lines: Vec::new(),
+                })
+            },
+        )?)
     }
-    let ids: Vec<_> = vouchers.iter().map(|v| v.id).collect();
-    let mut by_sale: HashMap<_, _> = vouchers.iter_mut().map(|v| (v.id, v)).collect();
+
+    /// Who made them, and what of them came back later, is not known. What was paid is what the
+    /// old program said when its file was made.
+    fn sold_before(&self, db: &Connection, before: i64) -> ApiResult<Vec<EarnedVoucher>> {
+        Ok(db.query(
+            &format!(
+                "SELECT v.id, v.number, v.business_date,
+                COALESCE(v.sold_at, EXTRACT(EPOCH FROM v.business_date::TIMESTAMP
+                                                AT TIME ZONE 'Asia/Yangon')::BIGINT),
+                v.shop_id, v.shop, NULLIF(v.customer, ''),
+                v.total_cents + v.discount_cents - v.other_cents, v.discount_cents, v.other_cents,
+                v.total_cents, v.paid_cents, v.cost_cents,
+                v.total_cents - v.other_cents - v.cost_cents
+         FROM (SELECT s.*, h.name AS shop FROM shops h CROSS JOIN LATERAL (
+                   SELECT * FROM old_sales
+                   WHERE shop_id = h.id AND business_date >= $2 AND NOT is_return
+                     AND (business_date, id) < ($3, $4) AND {}
+                   ORDER BY business_date DESC, id DESC LIMIT $5) s
+               WHERE $1::BIGINT IS NULL OR h.id = $1
+               ORDER BY s.business_date DESC, s.id DESC LIMIT $5) v
+         ORDER BY v.business_date DESC, v.id DESC",
+                self.customers()
+            ),
+            params![
+                self.shop,
+                self.from,
+                self.day,
+                before,
+                self.most,
+                self.customer
+            ],
+            |row| {
+                let (total, paid): (i64, i64) = (row.get(10)?, row.get(11)?);
+                Ok(EarnedVoucher {
+                    id: row.get(0)?,
+                    number: row.get(1)?,
+                    date: row.get(2)?,
+                    created_at: row.get(3)?,
+                    shop_id: row.get(4)?,
+                    shop: row.get(5)?,
+                    customer: row.get(6)?,
+                    entered_by: String::new(),
+                    remark: None,
+                    subtotal_cents: row.get(7)?,
+                    discount_cents: row.get(8)?,
+                    other_cents: Some(row.get(9)?),
+                    total_cents: total,
+                    returned_cents: 0,
+                    paid_cents: paid,
+                    credited_cents: 0,
+                    due_cents: total - paid,
+                    salesperson_id: None,
+                    salesperson: None,
+                    old_program: true,
+                    cost_cents: row.get(12)?,
+                    gross_profit_cents: row.get(13)?,
+                    lines: Vec::new(),
+                })
+            },
+        )?)
+    }
+}
+
+fn add_goods(db: &Connection, vouchers: &mut [EarnedVoucher]) -> ApiResult<()> {
+    let new = vouchers.iter_mut().filter(|v| !v.old_program);
+    let mut by_sale: HashMap<_, _> = new.map(|v| (v.id, v)).collect();
+    if by_sale.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<i64> = by_sale.keys().copied().collect();
     // Append in line order even when lines from concurrent sales interleave.
     db.query(
         "SELECT l.sale_id, l.id, l.product_id, p.code, p.name, p.sale_unit AS unit, l.qty, l.foc,
@@ -503,10 +763,11 @@ fn earnings(
          WHERE l.sale_id = ANY($1) ORDER BY l.id",
         [ids],
         |row| {
+            let (cost, gross): (i64, i64) = (row.get(13)?, row.get(14)?);
             let line = EarnedLine {
                 sale_id: row.get(0)?,
                 id: row.get(1)?,
-                product_id: row.get(2)?,
+                product_id: Some(row.get(2)?),
                 code: row.get(3)?,
                 name: row.get(4)?,
                 unit: row.get(5)?,
@@ -517,19 +778,76 @@ fn earnings(
                 discount_cents: row.get(10)?,
                 voucher_discount_cents: row.get(11)?,
                 amount_cents: row.get(12)?,
-                cost_cents: row.get(13)?,
-                gross_profit_cents: row.get(14)?,
+                cost_cents: Some(cost),
+                gross_profit_cents: Some(gross),
             };
             let voucher = by_sale
                 .get_mut(&line.sale_id)
                 .ok_or(crate::db::Error::NoRow)?;
-            voucher.cost_cents += line.cost_cents;
-            voucher.gross_profit_cents += line.gross_profit_cents;
+            voucher.cost_cents = voucher.cost_cents.map(|sum| sum + cost);
+            voucher.gross_profit_cents = voucher.gross_profit_cents.map(|sum| sum + gross);
             voucher.lines.push(line);
             Ok(())
         },
     )?;
-    Ok(vouchers)
+    Ok(())
+}
+
+fn add_old_goods(db: &Connection, vouchers: &mut [EarnedVoucher]) -> ApiResult<()> {
+    let old = vouchers.iter_mut().filter(|v| v.old_program);
+    let mut by_sale: HashMap<_, _> = old.map(|v| (v.id, v)).collect();
+    if by_sale.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<i64> = by_sale.keys().copied().collect();
+    db.query(
+        "SELECT l.old_sale_id, l.place, l.product_id, l.code, l.name, COALESCE(p.sale_unit, ''),
+                l.qty, l.unit_price_cents, l.amount_cents, l.cost_cents
+         FROM old_sale_lines l LEFT JOIN products p ON p.id = l.product_id
+         WHERE l.old_sale_id = ANY($1) ORDER BY l.old_sale_id, l.place",
+        [ids],
+        |row| {
+            let line = EarnedLine {
+                sale_id: row.get(0)?,
+                id: row.get(1)?,
+                product_id: row.get(2)?,
+                code: row.get(3)?,
+                name: row.get(4)?,
+                unit: row.get(5)?,
+                qty: row.get(6)?,
+                foc: false,
+                price_level: None,
+                unit_price_cents: row.get(7)?,
+                discount_cents: 0,
+                voucher_discount_cents: 0,
+                amount_cents: row.get(8)?,
+                cost_cents: row.get(9)?,
+                gross_profit_cents: None,
+            };
+            let voucher = by_sale
+                .get_mut(&line.sale_id)
+                .ok_or(crate::db::Error::NoRow)?;
+            voucher.lines.push(line);
+            Ok(())
+        },
+    )?;
+    for voucher in by_sale.into_values() {
+        // The old program took the discount off the voucher. Each line gets its share, as here.
+        let amounts: Vec<i64> = voucher.lines.iter().map(|line| line.amount_cents).collect();
+        let shares = if amounts.iter().all(|cents| *cents >= 0) {
+            money::allocate_kyat(voucher.discount_cents, &amounts)
+        } else {
+            vec![0; amounts.len()]
+        };
+        // Where it cannot be shared, the first line has it.
+        let left = voucher.discount_cents - shares.iter().sum::<i64>();
+        for (index, (line, share)) in voucher.lines.iter_mut().zip(shares).enumerate() {
+            line.voucher_discount_cents = share + if index == 0 { left } else { 0 };
+            let earned = line.amount_cents - line.voucher_discount_cents;
+            line.gross_profit_cents = line.cost_cents.map(|cost| earned - cost);
+        }
+    }
+    Ok(())
 }
 
 /// Who owes how much, to which shop, and since when.

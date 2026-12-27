@@ -1,7 +1,7 @@
 //! What the shops sold and bought with the program they used before. These vouchers are only for
-//! looking up. No stock, cost, debt, day or profit of this system counts them, because the opening
-//! stock and the debts from before already contain what they did. So nothing else may read
-//! these tables.
+//! looking up. No stock, cost, debt or day of this system counts them, because the opening stock and
+//! the debts from before already contain what they did. A list or a report may show them beside
+//! the vouchers of this system, but only if it is asked `with_old`.
 
 use std::collections::BTreeSet;
 
@@ -379,17 +379,7 @@ async fn listed(app: &App, session: Session, side: Side, filter: Filter) -> ApiR
             // They all lie in the past, so without dates it starts with the last ones.
             let from = checked_date(filter.from.as_deref(), clock::FIRST_DAY.into())?;
             let to = checked_date(filter.to.as_deref(), clock::text(clock::today()))?;
-            // A file that came again gave its vouchers new ids, and nobody knows any more where the
-            // last page ended.
-            if let Some(before) = filter.before_id
-                && !db.query_one(
-                    &format!("SELECT EXISTS (SELECT 1 FROM {vouchers} WHERE id = $1)"),
-                    [before],
-                    |row| row.get(0),
-                )?
-            {
-                return Err(ApiError::conflict("changed_since"));
-            }
+            history::still_there(db, vouchers, filter.before_id)?;
             let (day, before) = history::start(db, vouchers, to, filter.before_id)?;
             let asked = filter.condition(
                 &["v.number", "v.search_text", "v.phone"],

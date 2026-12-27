@@ -437,6 +437,133 @@ async fn nothing_else_counts_old_vouchers() {
     t.adds_up();
 }
 
+/// The report on what sales earned can have both, by date, and every page goes on where the last
+/// one ended.
+#[tokio::test]
+async fn old_and_new_sales_stand_in_one_report() {
+    let t = Shops::open().await;
+    let (today, before) = (t.day(0), t.day(1));
+    let rows = format!(
+        "V1,sale,{before},09:30,Aye,0911111111,100,2000,3900,3000,PEN,Pen,2,500,1000,600
+V1,sale,{before},09:30,Aye,0911111111,100,2000,3900,3000,GONE,Old cup,3,333.33,1000,700
+V2,sale,{today},,,,,,500,500,PEN,Pen,1,500,500,
+R1,return,{today},,Aye,0911111111,,50,550,550,PEN,Pen,1,500,500,300"
+    );
+    t.import("A", &rows).await.unwrap();
+    let other = format!("W1,sale,{before},10:00,,,,,500,500,PEN,Pen,1,500,500,200");
+    t.import("B", &other).await.unwrap();
+    let setup = Setup::new(&t.app, &t.db);
+    let inside = setup.login("owner", Some(1)).await;
+    let opening = json!({ "shop_id": 1, "product_id": 1, "reason": "opening", "qty_change": 10,
+                          "unit_cost_cents": 40_000 });
+    setup
+        .ok(&inside, "POST", "/stock-adjustments", opening)
+        .await;
+    let mut new = Vec::new();
+    for customer in [json!(1), Value::Null] {
+        let sale = json!({ "customer_id": customer, "lines": [{ "product_id": 1, "qty": 1 }],
+                           "paid_cents": 100_000 });
+        let sold = setup.ok(&inside, "POST", "/sales", sale).await;
+        new.insert(0, sold["number"].as_str().unwrap().to_owned());
+    }
+    let named = |report: &Value| -> Vec<String> {
+        let rows = report["vouchers"].as_array().unwrap().iter();
+        rows.map(|row| row["number"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let path = format!("/reports/sales-profit?from={before}&to={today}");
+    let only_new = t.get(&path).await;
+    assert_eq!(named(&only_new), new);
+
+    let path = format!("{path}&with_old=true");
+    let both = t.get(&path).await;
+    let mut all = new.clone();
+    all.extend(["V2", "W1", "V1"].map(String::from));
+    assert_eq!(named(&both), all);
+    let totals = json!({
+        "vouchers": 5, "pieces": 9, "subtotal_cents": 500_000, "discount_cents": 10_000,
+        "other_cents": 200_000, "total_cents": 690_000, "paid_cents": 600_000,
+        "due_cents": 90_000, "cost_cents": 230_000, "gross_profit_cents": 210_000,
+        "returns_cents": 55_000, "returned_cost_cents": 30_000,
+        "gross_profit_after_returns_cents": 190_000, "without_cost": 1,
+    });
+    assert_eq!(both["totals"], totals);
+    let one = &both["vouchers"][4];
+    let shown = [
+        "old_program",
+        "customer",
+        "subtotal_cents",
+        "discount_cents",
+        "other_cents",
+        "total_cents",
+        "paid_cents",
+        "due_cents",
+        "cost_cents",
+        "gross_profit_cents",
+        "entered_by",
+        "shop",
+    ];
+    assert_eq!(
+        json!(shown.map(|name| &one[name])),
+        json!([
+            true, "Aye", 200_000, 10_000, 200_000, 390_000, 300_000, 90_000, 130_000, 60_000, "",
+            "Shop A"
+        ])
+    );
+    // The discount is shared, so that the lines add up to the voucher.
+    let of_line = |name: &str| json!([one["lines"][0][name], one["lines"][1][name]]);
+    assert_eq!(of_line("gross_profit_cents"), json!([35_000, 25_000]));
+    assert_eq!(of_line("product_id"), json!([1, null]));
+    assert_eq!(of_line("unit"), json!(["pcs", ""]));
+    // Without a cost nobody knows what was earned.
+    let unknown = &both["vouchers"][2];
+    assert_eq!(unknown["gross_profit_cents"], Value::Null);
+    assert_eq!(unknown["lines"][0]["gross_profit_cents"], Value::Null);
+
+    for most in 1..=5 {
+        let mut found: Vec<String> = Vec::new();
+        let mut next = String::new();
+        loop {
+            let page = t.get(&format!("{path}&limit={most}{next}")).await;
+            assert_eq!(page["totals"], totals);
+            let Some(last) = page["vouchers"].as_array().unwrap().last() else {
+                break;
+            };
+            let old = last["old_program"] == true;
+            next = format!("&before_id={}&before_old={old}", last["id"]);
+            found.extend(named(&page));
+        }
+        assert_eq!(found, all, "{most} at once");
+    }
+    let of_aye = t.get(&format!("{path}&customer_id=1")).await;
+    assert_eq!(named(&of_aye), [new[1].as_str(), "V1"]);
+    assert_eq!(of_aye["totals"], Value::Null);
+    let of_shop = t.get(&format!("{path}&shop_id=2")).await;
+    assert_eq!(named(&of_shop), ["W1"]);
+    let gone = format!("{path}&before_old=true&before_id=999");
+    assert_eq!(t.ask(&t.owner, &gone).await.0, 409);
+
+    // Staff see their own shop, as far back as other vouchers.
+    let rights = ["can_see_profit", "can_see_all_vouchers", "can_see_costs"];
+    let clerk = t.staff("clerk", &rights).await;
+    let older = format!("V0,sale,{},,,,,,500,500,PEN,Pen,1,500,500,300", t.day(9));
+    t.import("A", &older).await.unwrap();
+    let (_, mine) = t
+        .ask(
+            &clerk,
+            "/reports/sales-profit?from=2020-01-01&with_old=true",
+        )
+        .await;
+    assert_eq!(
+        named(&mine),
+        [&new[..], &["V2".into(), "V1".into()]].concat()
+    );
+    assert_eq!(mine["totals"]["vouchers"], 4);
+    let hidden = t.staff("hidden", &rights[..2]).await;
+    assert_eq!(t.ask(&hidden, &path).await.0, 403);
+    t.adds_up();
+}
+
 const BOUGHT: &str = "\
 P1,purchase,2026-01-05,09:30:15,Maker,0922222222,100,2000,3900,3000,PEN,Pen,2,500,1000,1500,Came late
 P1,purchase,2026-01-05,09:30:15,Maker,0922222222,100,2000,3900,3000,GONE,Old cup,4,250,1000,2500,Came late

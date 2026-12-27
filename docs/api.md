@@ -239,7 +239,7 @@ Such a debt is then a purchase with `"old_debt": true`, no lines and no transpor
 
 ### Sales from before
 
-What a shop sold with the program it used before can be looked up here. Such vouchers only come in with [a file](#csv-files) on the server, and nobody can change them. Nothing else counts them: no stock, debt, drawer, day or profit, and no other list shows them. The opening stock and the [debts from before](#debts-from-before) already contain what they did.
+What a shop sold with the program it used before can be looked up here. Such vouchers only come in with [a file](#csv-files) on the server, and nobody can change them. Nothing else counts them: no stock, debt, drawer or day, and no other list or report shows them unless it is asked `with_old=true`. The opening stock and the [debts from before](#debts-from-before) already contain what they did.
 
 | Route | Notes |
 |---|---|
@@ -877,9 +877,21 @@ to the expense on approval.
 | `POST /expenses/{id}/void` **key** | `{"reason"}` |
 | `GET /reports/today` | Needs `can_see_totals`. Sales, returns, money received and money due for one shop. `paid_to_suppliers_cents` and `received_from_suppliers_cents` are left out without `can_see_costs` or `can_pay_suppliers`, and so is `freight_paid_cents` |
 | `GET /reports/profit?from=&to=&shop_id=` | Needs `can_see_profit`. Profit per shop. Staff only get their own |
-| `GET /reports/sales-profit?from=&to=&shop_id=&before_id=&limit=` | What each sale voucher earned. Needs `can_see_profit`, `can_see_all_vouchers` and `can_see_costs`. Staff only get their own shop, within its `history_days` |
+| `GET /reports/sales-profit?from=&to=&shop_id=&customer_id=&before_id=&limit=&with_old=` | What each sale voucher earned. Needs `can_see_profit`, `can_see_all_vouchers` and `can_see_costs`. Staff only get their own shop, within its `history_days`. See [Old and new sales together](#old-and-new-sales-together) |
 | `GET /reports/supplier-debts` | Needs `can_pay_suppliers`. What each shop owes each supplier, as `due_cents`, and what the supplier owes for returned goods, as `open_cents`. Staff only get their own shop |
 | `GET /reports/debts` | Needs `can_see_profit`. Who owes what, to which shop. Staff only get their own |
+
+### Old and new sales together
+
+`GET /reports/sales-profit?with_old=true` also has the [sales from before](#sales-from-before), in one list by date, the newest first. On one day the old ones come last.
+
+- An old voucher has `"old_program": true` and `other_cents`. Its `id` is that of `GET /old-sales/{id}`, and a sale of this system can have the same one. If the last voucher of a page is an old one, send `before_old=true` with its `before_id`. If a newer file replaced it, the answer is 409 `changed_since`: start again.
+- `entered_by` is empty, `remark` is `null`, and `created_at` is the start of its day if no time is known. `paid_cents` and `due_cents` are what the old program said when its file was made, so never collect money by them.
+- `cost_cents` and `gross_profit_cents` are `null` if the old program had no cost for some of the goods, on the voucher and on such a line. The gross profit leaves out `other_cents`. A line's `product_id` can be `null`, and its `unit` empty.
+- `totals` are of both. They also have `other_cents`, and `without_cost`, which counts the old vouchers and returns that no cost and no profit has. Old returns are in the same three amounts as others: `returns_cents`, `returned_cost_cents` and `gross_profit_after_returns_cents`.
+- If a shop sells in both programs on the same days, both are counted.
+
+With `customer_id` only that customer's vouchers are listed, and `totals` is `null`: add up the list.
 
 Today's report has `vouchers`, `sales_cents`, `returns_cents`, `net_sales_cents`, `received_cents`, `refunded_cents`, `net_received_cents`, `due_from_today_cents` and `expenses_cents`. `paid_to_suppliers_cents` is money that went to suppliers, and `received_from_suppliers_cents` money they gave back for returned goods. `freight_paid_cents` is money paid for transport, on the day it was paid. None of these four is part of `net_received_cents`. What the drawer should hold is in [Counting the drawer](#counting-the-drawer).
 
