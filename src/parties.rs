@@ -580,7 +580,11 @@ pub async fn create(
         input.details.save(db, session, kind, id)?;
         let did = match kind {
             Kind::Customers => Did::new("customer"),
-            Kind::Suppliers => Did::new("supplier"),
+            // Where their money goes, so that the owner sees who wrote it first.
+            Kind::Suppliers => {
+                let account = input.details.bank_account.clone().flatten();
+                Did::new("supplier").with("bank_account", optional(account.as_deref(), 500)?)
+            }
         };
         did.of(id).numbered(&party.name).save(db, session)?;
         Ok(Json(json!({ "id": id })))

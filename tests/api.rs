@@ -6822,8 +6822,15 @@ async fn customers_have_a_gate_and_suppliers_a_bank_account() {
     for part in ["Bank 1, 12 34", "Bank 2, 56 78"] {
         assert!(line.contains(part), "{line}");
     }
-    let new = json!({ "name": "Other maker", "phone": "09333333", "bank_account": "Bank 3" });
+    let new = json!({ "name": "Other maker", "phone": "09333333", "bank_account": " Bank 3 " });
     t.ok("POST", "/parties/suppliers", &staff, new).await;
+    let none = json!({ "name": "Third maker", "phone": "09444444", "bank_account": "" });
+    t.ok("POST", "/parties/suppliers", &staff, none).await;
+    let seen = t
+        .ok("GET", "/activity?kind=supplier", &t.owner, Value::Null)
+        .await;
+    assert_eq!(seen[0]["detail"].get("bank_account"), None);
+    assert_eq!(seen[1]["detail"]["bank_account"], "Bank 3");
 }
 
 #[tokio::test]
