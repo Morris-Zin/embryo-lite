@@ -378,17 +378,21 @@ impl Before {
         self.side.names().vouchers
     }
 
-    /// The condition that a voucher of this system is not the debt of one that is shown.
-    pub const fn not_shown(self) -> &'static str {
-        match (self.side, self.returns) {
-            (_, true) => "true",
+    /// The condition that a voucher of this system is not the debt of one that is in this list,
+    /// which goes from `$2` to `$8`. The day of a debt is typed, so it can be another one.
+    pub const fn not_shown(older: Option<Self>) -> &'static str {
+        let Some(older) = older else {
+            return "$8::DATE IS NOT NULL";
+        };
+        match (older.side, older.returns) {
+            (_, true) => "$8::DATE IS NOT NULL",
             (Side::Sales, false) => {
                 "NOT (s.old_debt AND EXISTS (SELECT 1 FROM old_sales b WHERE b.shop_id = s.shop_id
-                     AND b.number = SUBSTR(s.number, 5) AND NOT b.is_return))"
+                     AND b.business_date BETWEEN $2 AND $8 AND b.number = SUBSTR(s.number, 5) AND NOT b.is_return))"
             }
             (Side::Purchases, false) => {
                 "NOT (v.old_debt AND EXISTS (SELECT 1 FROM old_purchases b WHERE b.shop_id = v.shop_id
-                     AND b.number = SUBSTR(v.number, 5) AND NOT b.is_return))"
+                     AND b.business_date BETWEEN $2 AND $8 AND b.number = SUBSTR(v.number, 5) AND NOT b.is_return))"
             }
         }
     }
@@ -406,6 +410,11 @@ impl Before {
     pub fn due(self) -> String {
         let owed = self.side.names().owed;
         format!("COALESCE(d.{owed} - d.paid_cents - d.credited_cents, 0)")
+    }
+
+    /// What was paid. The owner can say that more is owed than the voucher was for.
+    pub fn paid(self) -> String {
+        format!("GREATEST(v.total_cents - {}, 0)", self.due())
     }
 
     /// The ids of a shop's vouchers with such a debt.
@@ -429,7 +438,7 @@ impl Before {
     }
 
     fn select(self) -> String {
-        let due = self.due();
+        let (due, paid) = (self.due(), self.paid());
         // What was not paid for a return was taken off a debt.
         let credited = "GREATEST(v.total_cents - v.paid_cents, 0)";
         let party = match self.side {
@@ -448,7 +457,7 @@ impl Before {
             (Side::Sales, false) => format!(
                 "NULLIF(v.phone, '') AS customer_phone, NULL AS remark, NULL AS sold_by,
                  {goods} AS subtotal_cents, v.discount_cents, v.other_cents, v.total_cents,
-                 0 AS returned_cents, v.total_cents - {due} AS paid_cents, 0 AS credited_cents,
+                 0 AS returned_cents, {paid} AS paid_cents, 0 AS credited_cents,
                  {due} AS due_cents, d.id AS debt_id, false AS old_debt, NULL AS offline_number,
                  NULL AS steps, NULL AS salesperson, NULL AS salesperson_id"
             ),
@@ -458,7 +467,7 @@ impl Before {
             (Side::Purchases, false) => format!(
                 "{goods} AS subtotal_cents, v.discount_cents,
                  v.total_cents - v.other_cents AS goods_cents, v.other_cents AS freight_cents,
-                 NULL AS freight_method, v.total_cents - {due} AS paid_cents, 0 AS credited_cents,
+                 NULL AS freight_method, {paid} AS paid_cents, 0 AS credited_cents,
                  {due} AS due_cents, d.id AS debt_id, false AS old_debt"
             ),
             (Side::Purchases, true) => format!(
@@ -500,9 +509,10 @@ impl Before {
             }
         };
         // Somebody can have another name or phone since then, and is still found by it. A receipt
-        // has the number of the debt.
+        // has the number of the debt, and the list of debts what was owed at first.
         let debt = format!(
-            "(STRPOS(LOWER(REPLACE(d.number, ' ', '')), $5) > 0 OR d.{party_id} IN (SELECT c.id FROM {parties} c
+            "(STRPOS(LOWER(REPLACE(d.number, ' ', '')), $5) > 0
+                 OR (d.{owed} % 100 = 0 AND (d.{owed} / 100)::TEXT = $5) OR d.{party_id} IN (SELECT c.id FROM {parties} c
                  WHERE STRPOS(LOWER(REPLACE(c.search_text, ' ', '')), $5) > 0
                     OR STRPOS(LOWER(REPLACE(c.phone, ' ', '')), $5) > 0))"
         );

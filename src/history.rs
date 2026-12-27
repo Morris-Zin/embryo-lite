@@ -396,8 +396,8 @@ pub async fn list(
             let from = checked_date(filter.from.as_deref(), today.clone())?;
             let to = checked_date(filter.to.as_deref(), today)?;
             let older = kind.old.and_then(|(side, returns)| Before::beside(side, returns, &session, &filter));
-            let mixed = Mixed::start(db, kind.table, older, to, &filter)?;
-            let once = older.map_or("true", Before::not_shown);
+            let mixed = Mixed::start(db, kind.table, older, to.clone(), &filter)?;
+            let once = Before::not_shown(older);
             let select = kind.select;
             let asked = filter.condition(kind.searched, kind.total, kind.owed, kind.with)?;
             let most = filter.most();
@@ -414,7 +414,7 @@ pub async fn list(
                     from = from.max(clock::text(clock::today()));
                     own = None;
                 }
-                let mut rows = db.query(&sql, params![shop, from, mixed.day, mixed.new, filter.typed(), filter.party(), own], object)?;
+                let mut rows = db.query(&sql, params![shop, from, mixed.day, mixed.new, filter.typed(), filter.party(), own, to], object)?;
                 if let Some(older) = older {
                     rows.extend(older.list(db, shop, &from, &mixed, &filter)?);
                 }

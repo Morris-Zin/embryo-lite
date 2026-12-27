@@ -731,6 +731,67 @@ R1,return,{today},10:00,Aye,0911111111,,50,550,300,PEN,Pen,1,500,500,300"
     t.adds_up();
 }
 
+/// The day of a debt is typed, so it can be another one than that of the old voucher. Whichever
+/// days are asked for, the debt is there, and never twice.
+#[tokio::test]
+async fn a_debt_on_another_day_than_its_voucher_is_not_lost() {
+    let t = Shops::open().await;
+    let days = |rows: [(&str, i64); 2], kind: &str, who: &str| {
+        rows.map(|(number, ago)| {
+            let day = t.day(ago);
+            format!("{number},{kind},{day},,{who},,,500,0,PEN,Pen,1,500,500,")
+        })
+    };
+    let sold = days([("EARLY", 6), ("LATE", 2)], "sale", "Aye,0911111111");
+    t.import("A", &sold.join("\n")).await.unwrap();
+    let bought = days([("EARLY", 6), ("LATE", 2)], "purchase", "Maker,0922222222");
+    let bought = bought.map(|row| row + ",");
+    t.import_bought("A", &bought.join("\n")).await.unwrap();
+    let setup = Setup::new(&t.app, &t.db);
+    for (route, whose) in [
+        ("/old-debts", "customer_id"),
+        ("/old-supplier-debts", "supplier_id"),
+    ] {
+        let debt = |number: &str, ago| {
+            // More than the voucher was for, as nobody checks what is typed.
+            json!({ whose: 1, "number": number, "date": t.day(ago), "due_cents": 70_000 })
+        };
+        let debts = json!({ "shop_id": 1, "debts": [debt("EARLY", 1), debt("LATE", 8)] });
+        setup.ok(&t.owner, "POST", route, debts).await;
+    }
+    for list in ["sales", "purchases"] {
+        for (from, to, found) in [
+            (9, 0, &["LATE", "EARLY"][..]),
+            (3, 0, &["OLD EARLY", "LATE"]),
+            (9, 4, &["EARLY", "OLD LATE"]),
+            (1, 1, &["OLD EARLY"]),
+            (8, 7, &["OLD LATE"]),
+            (5, 3, &[]),
+        ] {
+            let path = format!(
+                "/{list}?from={}&to={}&with_old=true",
+                t.day(from),
+                t.day(to)
+            );
+            pages(&t, &path, found).await;
+            pages(&t, &format!("{path}&unpaid=true"), found).await;
+            pages(&t, &format!("{path}&q=700"), found).await;
+        }
+        let path = format!("/{list}?from={}&with_old=true", t.day(9));
+        for row in t.get(&path).await.as_array().unwrap() {
+            assert_eq!(
+                json!([row["paid_cents"], row["due_cents"]]),
+                json!([0, 70_000])
+            );
+        }
+    }
+    // Staff see four days of vouchers, so of the first one only the debt.
+    let clerk = t.staff("clerk", &["can_see_all_vouchers"]).await;
+    let far = "/sales?from=2020-01-01&with_old=true";
+    assert_eq!(t.numbers(&clerk, far).await, ["OLD EARLY", "LATE"]);
+    t.adds_up();
+}
+
 /// The same for what was bought.
 #[tokio::test]
 async fn old_and_new_purchases_stand_in_one_list() {

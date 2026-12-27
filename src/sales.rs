@@ -1060,7 +1060,7 @@ pub async fn list(
             let from = checked_date(filter.from.as_deref(), today.clone())?;
             let to = checked_date(filter.to.as_deref(), today)?;
             let older = Before::beside(Side::Sales, false, &session, &filter);
-            let mixed = Mixed::start(db, "sales", older, to, &filter)?;
+            let mixed = Mixed::start(db, "sales", older, to.clone(), &filter)?;
             let asked = filter.condition(
                 &["s.number", "o.number", "c.search_text", "c.phone", "s.remark"],
                 Some("s.total_cents"),
@@ -1068,7 +1068,7 @@ pub async fn list(
                 With::Customer("s.customer_id = $6"),
             )?;
             let most = filter.most();
-            let once = older.map_or("true", Before::not_shown);
+            let once = Before::not_shown(older);
             let sql = format!(
                 "{} WHERE s.shop_id = $1 AND s.business_date >= $2 AND {once}
                    AND (s.business_date, s.id) < ($3, $4) AND ($7::BIGINT IS NULL OR s.user_id = $7) AND {asked}
@@ -1078,7 +1078,7 @@ pub async fn list(
             history::newest(shops, most, |shop| {
                 let from = from.clone().max(session.earliest_visible(db, shop)?);
                 let own = only_own(&session);
-                let mut rows = db.query(&sql, params![shop, from, mixed.day, mixed.new, filter.typed(), filter.party(), own], |row| {
+                let mut rows = db.query(&sql, params![shop, from, mixed.day, mixed.new, filter.typed(), filter.party(), own, to], |row| {
                     Sale::from_row(row).map(|sale| sale.json(&session))
                 })?;
                 if let Some(older) = older {
