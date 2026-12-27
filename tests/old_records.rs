@@ -103,7 +103,7 @@ impl Shops {
 }
 
 const OLD: &str = r#"
-ledger_expense,1,A,2026-01-05,09:30:15,1500,Tea,,With milk??,"{""number"":""EX-77""}",
+ledger_expense,1,A,2026-01-05,09:30:15,1500,Tea,,With milk??,"{""number"":""EX-77"", ""kind_id"": ""9f4-1500""}",
 ledger_expense,2,A,2026-02-06,,200,Ice,,,,false
 ledger_expense,3,A,2026-02-07,,900,Wrong,,,,true
 ledger_expense,4,B,2026-02-07,,50.50,Tea,,,,false
@@ -121,10 +121,12 @@ async fn records_come_in_once_and_follow_a_newer_file() {
                         "date": "2026-01-05", "happened_at": 1_767_582_015,
                         "amount_cents": 150_000, "title": "Tea", "status": "",
                         "note": "With milk??", "deleted": false, "old_program": true,
-                        "details": { "number": "EX-77" } });
+                        "details": { "number": "EX-77", "kind_id": "9f4-1500" } });
     assert_eq!(list, json!([whole]));
     assert_eq!(t.get(&format!("/old-records/{id}")).await, whole);
     assert_eq!(t.titles(&t.owner, "/old-records?q=1500").await, ["Tea"]);
+    // Nobody knows such an id, so it must not be what a number is found by.
+    assert_eq!(t.get("/old-records?q=9f4").await, json!([]));
 
     let before = t.everything();
     assert_eq!(t.import(OLD).await, Ok(7));

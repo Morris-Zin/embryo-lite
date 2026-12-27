@@ -168,6 +168,8 @@ pub struct Record {
 impl Record {
     fn searched(&self) -> String {
         let details = self.details.as_object().into_iter().flatten();
+        // Somebody who looks for a number or a few letters must not find them in an id.
+        let details = details.filter(|(name, _)| !name.ends_with("_id"));
         let details = details.filter_map(|(_, value)| value.as_str());
         text::search_text(
             [&*self.title, &self.status, &self.note]

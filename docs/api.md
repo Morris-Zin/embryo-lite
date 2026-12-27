@@ -273,13 +273,13 @@ What else the shops wrote down in a program they used before, and that has no go
 
 | Route | Notes |
 |---|---|
-| `GET /old-records` | Needs `can_see_all_vouchers`, because nobody has old records of their own. `kind`, `from`, `to`, `shop_id`, `before_id` and `q`, which looks through all texts of a record or is its amount in kyat. The newest hundred. 409 `changed_since` as with sales from before |
+| `GET /old-records` | Needs `can_see_all_vouchers`, because nobody has old records of their own. `kind`, `from`, `to`, `shop_id`, `before_id` and `q`, which looks through all texts of a record, but not through details whose name ends in `_id`, or is its amount in kyat. The newest hundred. 409 `changed_since` as with sales from before |
 | `GET /old-records/{id}` | The same rights. One record |
 | `GET /old-records/totals?by=&kind=&from=&to=&shop_id=` | Needs `can_see_profit` too. A row for each `kind` and shop, with `by=month` for each kind, shop and `month`, such as `2026-01`, or with `by=title` for each kind and `title` over all the shops asked for. Each has `records`, `amount_cents`, `first_date` and `last_date`. Nothing deleted is in it |
 
 Staff only get their own shop, within its `history_days`, and nothing that was deleted. An owner also gets what belongs to no single shop, with `shop_id` `null`.
 
-A record has `id`, `kind`, `shop_id`, `shop`, `date`, `happened_at` in seconds since 1970 or `null`, `amount_cents` or `null`, `title`, `status`, `note`, `details`, which are names with texts, `deleted`, and `"old_program": true`. Show a clear mark that it is from the program before. An amount below zero is money that went out.
+A record has `id`, `kind`, `shop_id`, `shop`, `date`, `happened_at` in seconds since 1970 or `null`, `amount_cents` or `null`, `title`, `status`, `note`, `details`, which are names with texts, `deleted`, and `"old_program": true`. Show a clear mark that it is from the program before. The amount is what was spent, taken out or moved, or below zero if that much came back.
 
 | `kind` | Also needs |
 |---|---|
