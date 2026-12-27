@@ -23,12 +23,12 @@ use crate::rights::Right;
 use crate::sales::checked_date;
 use crate::vouchers::{Edit, Replaced, next_number, parse, post_once};
 
-/// How often staff may count a day before the owner has to look at it. With more tries they
-/// could find out what the drawer should hold.
-const TRIES: i64 = 2;
+/// How often staff may count a day before the owner has to look at it. Every try tells them a
+/// little about what the drawer should hold, and the owner sees them all.
+const TRIES: i64 = 5;
 /// How many wrong counts a day can have in all. A voucher that changes the day's cash gives
 /// new tries, and staff can enter one whenever they like.
-const WRONG_COUNTS: i64 = 4;
+const WRONG_COUNTS: i64 = 10;
 
 /// The way money was paid: the one that was named, or cash. For use inside a statement.
 /// Gives nothing, which a statement then refuses, for one that is unknown or switched off,

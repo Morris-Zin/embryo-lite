@@ -41,7 +41,8 @@ const MOST_ORDERS: usize = 500;
 const MOST_QTY: i64 = 1_000_000;
 const MOST_OPEN: usize = 1_000;
 
-fn require_look(session: &Session) -> ApiResult<()> {
+/// To see a book, to enter one and to change it.
+pub fn require_any(session: &Session) -> ApiResult<()> {
     match session.may(SEEN_WITH[1]) {
         true => Ok(()),
         false => session.require(SEEN_WITH[0]),
@@ -98,7 +99,7 @@ pub async fn create(
         "new-book",
         body,
         move |db, session| {
-            session.require(Right::ChangePrices)?;
+            require_any(session)?;
             let shop = session.readable_shop(book.shop_id)?;
             let id = db.insert(
                 "INSERT INTO new_books (shop_id, business_date, created_at, user_id, name, about,
@@ -187,7 +188,7 @@ pub async fn list(
     session: Session,
     Query(filter): Query<Filter>,
 ) -> ApiResult<Json<Value>> {
-    require_look(&session)?;
+    require_any(&session)?;
     if filter.open && filter.before_id.is_some() {
         return Err(ApiError::invalid("invalid_request"));
     }
@@ -219,7 +220,7 @@ pub async fn show(
     session: Session,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
-    require_look(&session)?;
+    require_any(&session)?;
     app.db
         .read(move |db| {
             let sql = format!("SELECT {} WHERE b.id = $1", shown());
@@ -344,7 +345,7 @@ pub async fn update(
         return Err(ApiError::invalid("invalid_request"));
     }
     app.write_as(session, move |db, session| {
-        session.require(Right::ChangePrices)?;
+        require_any(session)?;
         let shop = lock_open(db, session, id)?;
         let replaced = Replaced::lock(db, "new_books", id, seen)?;
         let was = code(db, id)?;
