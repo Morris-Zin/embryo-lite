@@ -252,7 +252,14 @@ pub struct Search {
     /// Only customers who owe something, or suppliers who are owed something. The most first.
     #[serde(default)]
     owing: bool,
+    /// How many to send at most. Without it a page: 30, or 100 of those who owe something.
+    limit: Option<i64>,
 }
+
+const PAGE: i64 = 30;
+const OWING_PAGE: i64 = 100;
+/// For a page that lists everybody.
+const LONG_PAGE: i64 = 5_000;
 
 /// Digits only, in Latin numerals, with the +95 country code written as a leading 0.
 pub fn normal_phone(value: &str) -> String {
@@ -323,6 +330,7 @@ impl Party {
             kind,
             "phone = $1 AND id <> $2",
             "name, id",
+            PAGE,
             params![self.phone, own_id],
         )?;
         if matches.is_empty() {
@@ -378,10 +386,11 @@ fn find(
     kind: Kind,
     clause: &str,
     order: &str,
+    most: i64,
     args: impl Params,
 ) -> ApiResult<Vec<Value>> {
     let sql = format!(
-        "SELECT {} FROM {} WHERE {clause} ORDER BY {order} LIMIT 30",
+        "SELECT {} FROM {} WHERE {clause} ORDER BY {order} LIMIT {most}",
         kind.fields(),
         kind.table()
     );
@@ -399,6 +408,7 @@ fn find_with_debts(
     kind: Kind,
     clause: &str,
     order: Option<&str>,
+    most: i64,
     mut args: Vec<String>,
 ) -> ApiResult<Vec<Value>> {
     let mut shops = "true".to_owned();
@@ -426,12 +436,12 @@ fn find_with_debts(
             "SELECT {fields}, due_cents FROM {table}
              JOIN (SELECT {party} AS party, SUM({due}) AS due_cents FROM {vouchers}
                    WHERE {open} AND {shops} GROUP BY {party}) owed ON owed.party = id
-             WHERE {clause} ORDER BY due_cents DESC, id LIMIT 100"
+             WHERE {clause} ORDER BY due_cents DESC, id LIMIT {most}"
         ),
         Some(order) => format!(
             "SELECT {fields}, (SELECT COALESCE(SUM({due}), 0) FROM {vouchers}
                                WHERE {party} = found.id AND {open} AND {shops}) AS due_cents
-             FROM (SELECT * FROM {table} WHERE {clause} ORDER BY {order} LIMIT 30) found
+             FROM (SELECT * FROM {table} WHERE {clause} ORDER BY {order} LIMIT {most}) found
              ORDER BY {order}"
         ),
     };
@@ -450,6 +460,8 @@ pub async fn search(
     }
     app.db
         .read(move |db| {
+            let page = if query.owing { OWING_PAGE } else { PAGE };
+            let most = query.limit.unwrap_or(page).clamp(1, LONG_PAGE);
             let phone = normal_phone(&query.q);
             // "Shop 5" is a name. Searching phones for "5" would bury the right customer.
             let (mut clause, mut args) = text::contains_all(&query.q);
@@ -464,10 +476,10 @@ pub async fn search(
             if query.owing {
                 session.require(kind.debts_right())?;
                 let shop = session.shop().ok();
-                let rows = find_with_debts(db, shop, kind, &clause, None, args)?;
+                let rows = find_with_debts(db, shop, kind, &clause, None, most, args)?;
                 return Ok(Json(json!(rows)));
             }
-            // Enter takes the first one, and only 30 come. So the very name that was typed is
+            // Enter takes the first one, and often only 30 come. So the very name that was typed is
             // on top, and names that begin with it are next.
             args.push(text::search_text([&*query.q]));
             let typed = args.len();
@@ -477,9 +489,9 @@ pub async fn search(
             let rows = match session.may(kind.debts_right()) {
                 true => {
                     let shop = session.shop().ok();
-                    find_with_debts(db, shop, kind, &clause, Some(&order), args)?
+                    find_with_debts(db, shop, kind, &clause, Some(&order), most, args)?
                 }
-                false => find(db, kind, &clause, &order, args)?,
+                false => find(db, kind, &clause, &order, most, args)?,
             };
             Ok(Json(json!(rows)))
         })

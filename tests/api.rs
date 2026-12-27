@@ -1,5 +1,6 @@
 mod common;
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::Router;
@@ -3248,6 +3249,48 @@ async fn the_name_that_was_typed_comes_first() {
         let all = t.ok("GET", "/parties/customers?q=", who, Value::Null).await;
         assert_eq!(all[1]["name"], "Customer 1");
     }
+}
+
+#[tokio::test]
+async fn a_page_can_ask_for_everybody() {
+    let t = Shops::open().await;
+    for kind in ["customers", "suppliers"] {
+        for number in 0..35 {
+            let one = json!({ "name": format!("Mya {number}"), "phone": format!("09{number:07}") });
+            t.ok("POST", &format!("/parties/{kind}"), &t.owner, one)
+                .await;
+        }
+    }
+    let owed = |customer: i64| json!({ "customer_id": customer, "number": customer.to_string(), "date": "2024-05-01", "due_cents": 100 * customer });
+    let debts: Vec<Value> = (1..=3).map(owed).collect();
+    let debts = json!({ "shop_id": t.retail, "debts": debts });
+    t.ok("POST", "/old-debts", &t.owner, debts).await;
+
+    let staff = t.staff("a", &[t.retail], false).await;
+    let ids = async |who: &str, path: &str| -> Vec<i64> {
+        let found = t.ok("GET", path, who, Value::Null).await;
+        let found = found.as_array().unwrap().iter();
+        found.map(|one| one["id"].as_i64().unwrap()).collect()
+    };
+    // The owner's list has what each of them owes, and staff's has not: two questions.
+    for (who, kind) in [
+        (&t.owner, "customers"),
+        (&staff, "customers"),
+        (&t.owner, "suppliers"),
+    ] {
+        let path = format!("/parties/{kind}?q=");
+        let page = ids(who, &path).await;
+        assert_eq!(page.len(), 30);
+        let all = ids(who, &format!("{path}&limit=5000")).await;
+        assert_eq!(all[..30], page);
+        assert_eq!(all.iter().collect::<HashSet<_>>().len(), 35);
+        assert_eq!(ids(who, &format!("{path}&limit=99999999")).await, all);
+        assert_eq!(ids(who, &format!("{path}&limit=2")).await, page[..2]);
+        assert_eq!(ids(who, &format!("{path}&limit=-1")).await, page[..1]);
+    }
+    let owing = "/parties/customers?owing=true";
+    assert_eq!(ids(&t.owner, owing).await, [3, 2, 1]);
+    assert_eq!(ids(&t.owner, &format!("{owing}&limit=2")).await, [3, 2]);
 }
 
 #[tokio::test]

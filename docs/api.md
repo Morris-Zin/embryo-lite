@@ -599,7 +599,7 @@ Who sells a product:
 
 | Route | Body |
 |---|---|
-| `GET /parties/customers?q=` | Searches names, or phones when `q` has no letters. With `can_see_profit` each has `due_cents`, and `owing=true` lists up to 100 who owe something, the most first |
+| `GET /parties/customers?q=` | Searches names, or phones when `q` has no letters. With `can_see_profit` each has `due_cents`, and `owing=true` lists up to 100 who owe something, the most first. `limit`, up to 5,000, asks for another number, with and without `owing` |
 | `POST /parties/customers` | `name`, `phone`, `address`, `allow_duplicate`, and any of the fields below |
 | `PUT /parties/customers/{id}` | `name`, `phone`, `address` and `version`, all given. Any of the fields below: one that is left out stays as it is, and `null` empties it |
 
@@ -619,7 +619,7 @@ To warn before a sale, add its `due_cents` to the one in `GET /customers/{id}/du
 
 `due_cents` is what is still owed to the caller's shop, or to every shop for an owner signed in without one. A shop with `takes_all_payments` also sees only its own here, and finds one customer's debts in all shops with `GET /customers/{id}/unpaid`. For suppliers it needs `can_pay_suppliers`.
 
-Use `/parties/suppliers` for suppliers. Suppliers need `can_purchase`, and adding or changing customers needs `can_add_customers`. Searches return up to 30: first the very name that was typed, then names that begin with it, then the others by name. A phone number already on file returns `possible_duplicate` with the matches. Send `"allow_duplicate": true` only after staff have looked at them. A `PUT` that keeps the name and the phone never gets it.
+Use `/parties/suppliers` for suppliers. Suppliers need `can_purchase`, and adding or changing customers needs `can_add_customers`. Searches return up to 30, or up to `limit`: first the very name that was typed, then names that begin with it, then the others by name. A phone number already on file returns `possible_duplicate` with the matches. Send `"allow_duplicate": true` only after staff have looked at them. A `PUT` that keeps the name and the phone never gets it.
 
 ## Purchases and transport costs
 
