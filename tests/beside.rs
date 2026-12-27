@@ -876,35 +876,40 @@ async fn what_came_from_the_other_side_is_not_written_down_twice() {
 /// Many save while the owner goes back. Each entry is either saved, and goes over, or refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_is_saved_after_the_side_closed() {
+    const SAVERS: usize = 32;
     let shops = Arc::new(Shops::followed().await);
     let mut saving = tokio::task::JoinSet::new();
-    for one in 0..60 {
+    for one in 0..SAVERS {
         let shops = shops.clone();
+        // Goes on until it is refused, so that the side closes in the middle however slow this is.
         saving.spawn(async move {
-            tokio::time::sleep(Duration::from_millis(one * 4)).await;
-            let key = format!("many-{one}");
-            shops
-                .ask(&shops.clerk, &key, "POST", "/arrivals", arrival())
-                .await
-                .status
+            for saved in 0.. {
+                let key = format!("many-{one}-{saved}");
+                let answer = shops.ask(&shops.clerk, &key, "POST", "/arrivals", arrival());
+                match answer.await.status {
+                    200 => {}
+                    409 => return saved,
+                    other => panic!("{other}"),
+                }
+            }
+            unreachable!()
         });
     }
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    while shops.count("SELECT COUNT(*) FROM arrivals") < 20 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let stop = json!({ "shop_id": 2, "kind": "arrivals", "turn": 2 });
     shops.ok(&shops.owner, "", "/sides/stop", stop).await;
     let when_closed = shops.count("SELECT COUNT(*) FROM arrivals");
-    let answers = saving.join_all().await;
-    let saved = answers.iter().filter(|status| **status == 200).count();
-    assert_eq!(
-        answers.iter().filter(|status| **status == 409).count(),
-        60 - saved
-    );
+    let refused = tokio::time::timeout(Duration::from_secs(60), saving.join_all()).await;
+    let refused = refused.expect("a side that has closed still saves");
+    assert_eq!(refused.len(), SAVERS);
+    let saved: usize = refused.iter().sum();
     assert_eq!(shops.count("SELECT COUNT(*) FROM arrivals"), saved as i64);
     assert_eq!(
         when_closed, saved as i64,
         "one was saved after the side had closed"
     );
-    assert!(saved > 0 && saved < 60, "{saved}");
     let mut gone = 0;
     loop {
         let some = shops.outbox().await;
