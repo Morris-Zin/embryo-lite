@@ -5,6 +5,7 @@ mod arrivals;
 mod assorted;
 mod auth;
 mod bank;
+mod beside;
 mod broken;
 mod carried;
 mod cash;
@@ -112,6 +113,8 @@ pub struct App {
     assistants: Arc<Semaphore>,
     /// Where the internet finds this server. Without it, no assistant can sign in.
     address: Option<Arc<str>>,
+    /// The hash of the key that the courier has. See `beside`.
+    courier: Option<Arc<str>>,
     /// One long order is matched at a time, so that a scan never waits for them.
     order_turn: Arc<Semaphore>,
     photos_arriving: Arc<Semaphore>,
@@ -143,6 +146,17 @@ impl App {
     pub fn found_at(mut self, address: &str) -> Self {
         self.address = Some(address.trim_end_matches('/').into());
         self
+    }
+
+    /// Lets a courier in whose key has this SHA-256. See `beside`.
+    pub fn with_courier(mut self, key_hash: &str) -> Self {
+        self.courier = Some(key_hash.trim().to_lowercase().into());
+        self
+    }
+
+    /// Call it when the server starts, before anybody can ask.
+    pub async fn begin(&self) -> Result<(), String> {
+        beside::unsure(self).await
     }
 
     /// Names a folder that only this server's user can read, for what the next start goes on with.
@@ -177,6 +191,7 @@ impl App {
             decoy_hash: decoy.into(),
             assistants: Arc::new(Semaphore::new(agents::AT_ONCE)),
             address: None,
+            courier: None,
             order_turn: Arc::new(Semaphore::new(1)),
             photos_arriving: Arc::new(Semaphore::new(photos::ARRIVING)),
             photos_from: photos::Senders::default(),
@@ -187,7 +202,7 @@ impl App {
 
 /// What an app can rely on. Goes up by one with every change of a request or an answer that a newer
 /// app needs. An app only updates itself once the server in use offers what it needs.
-pub const API: u32 = 26;
+pub const API: u32 = 27;
 /// Apps that were written for less than this are refused. While shops use the app, they must go on
 /// working, so raise this only when none of them runs such an app any more.
 pub const OLDEST: u32 = 3;
@@ -225,6 +240,7 @@ pub fn router(app: App) -> Router {
     let others = assistants
         .merge(sign_in)
         .merge(together)
+        .merge(courier())
         .layer(from_fn(serve::body_in_time))
         .with_state(app);
     shops.merge(others).layer(map_response(error::always_json))
@@ -306,6 +322,11 @@ fn accounts() -> Router<App> {
             "/login",
             post(auth::login).layer(DefaultBodyLimit::max(4 * 1024)),
         )
+        .route("/sides", get(beside::sides).put(beside::set_sides))
+        .route("/sides/stop", post(beside::stop))
+        .route("/sides/heard", post(beside::heard))
+        .route("/outbox/again", post(beside::again))
+        .route("/copied", post(beside::copied))
         .route("/phones", get(phones::list).post(phones::add))
         .route("/phones/{id}/code", post(phones::new_code))
         .route("/phones/{id}/end", post(phones::end))
@@ -327,6 +348,15 @@ fn accounts() -> Router<App> {
                 .post(admin::create_staff)
                 .put(admin::update_staff),
         )
+}
+
+/// Only for the courier, so nobody asks these together with others.
+fn courier() -> Router<App> {
+    Router::new()
+        .route("/outbox", get(beside::outbox))
+        .route("/outbox/told", post(beside::told))
+        .route("/outbox/photos/{id}", get(beside::photo))
+        .layer(DefaultBodyLimit::max(64 * 1024))
 }
 
 /// What the owner lets AI assistants do.

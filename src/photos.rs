@@ -1115,10 +1115,24 @@ pub async fn small(
 }
 
 async fn picture(app: App, session: Session, id: i64, size: &'static str) -> ApiResult<Response> {
+    stored(app, id, size, move |db| may_look(db, &session, id)).await
+}
+
+/// Whole, for the program that carries everything over.
+pub async fn for_courier(app: App, id: i64) -> ApiResult<Response> {
+    stored(app, id, "whole", |_| Ok(())).await
+}
+
+async fn stored(
+    app: App,
+    id: i64,
+    size: &'static str,
+    allowed: impl Fn(&Connection) -> ApiResult<()> + Send + 'static,
+) -> ApiResult<Response> {
     let bytes = app
         .db
         .photo(move |db| {
-            may_look(db, &session, id)?;
+            allowed(db)?;
             db.query_opt(
                 &format!("SELECT {size} FROM photo_files WHERE photo_id = $1"),
                 [id],

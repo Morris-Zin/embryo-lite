@@ -55,8 +55,10 @@ pub async fn record(
     app.write_as(session, move |db, session| {
         may_note(session)?;
         let shop = session.shop()?;
-        sent.once(db, || input.save(db, session, shop, &sent.key))
-            .map(Json)
+        sent.once_beside(db, "noted_payment", || {
+            input.save(db, session, shop, &sent.key)
+        })
+        .map(Json)
     })
     .await
 }

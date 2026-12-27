@@ -15,6 +15,7 @@ use tokio::time::timeout;
 use crate::App;
 use crate::activity::{self, Did};
 use crate::auth::Session;
+use crate::beside;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::rights::Right;
@@ -127,8 +128,10 @@ where
     F: Fn(&Connection, &Session) -> ApiResult<Value> + Send + 'static,
 {
     let sent = Sent::new(headers, route, session.shop().ok(), &body)?;
+    let route = route.to_owned();
     app.write_as(session, move |db, session| {
-        sent.once(db, || work(db, session)).map(axum::Json)
+        sent.once_beside(db, &route, || work(db, session))
+            .map(axum::Json)
     })
     .await
 }
@@ -231,6 +234,24 @@ impl Sent {
         work: impl FnOnce() -> ApiResult<Value>,
     ) -> ApiResult<Value> {
         self.if_first(db, self.ask_first(db)?, work)
+    }
+
+    /// The same for what the program beside this one may have, or will get.
+    pub fn once_beside(
+        &self,
+        db: &Connection,
+        route: &str,
+        work: impl FnOnce() -> ApiResult<Value>,
+    ) -> ApiResult<Value> {
+        self.once(db, || {
+            if let Some(known) = beside::known(db, route, &self.key)? {
+                activity::nothing_new(db);
+                return Ok(known);
+            }
+            let answer = work()?;
+            beside::made(db, route, &self.key, &answer)?;
+            Ok(answer)
+        })
     }
 
     /// Asks whether this is the first time. Added first, so that the same voucher sent twice at

@@ -108,6 +108,8 @@ impl From<db::Error> for ApiError {
     fn from(error: db::Error) -> Self {
         if let Some(field) = error.repeated_field() {
             Self::conflict("already_exists").with(json!({ "field": field }))
+        } else if error.is_other_side() {
+            Self::conflict("other_side")
         } else if error.is_missing_reference() {
             Self::invalid("unknown_reference")
         } else if error.is_clash() {
