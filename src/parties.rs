@@ -70,7 +70,7 @@ impl Kind {
         }
     }
 
-    /// What it takes to change how much may be owed, and where to pay a supplier.
+    /// What it takes to change how much may be owed, and for how long.
     fn credit_right(self) -> Right {
         match self {
             Self::Customers => Right::ChangePrices,
@@ -122,7 +122,7 @@ impl Details {
         for (column, asked, max, right) in [
             ("gate", &self.gate, 200, anyone),
             ("gate_address", &self.gate_address, 500, anyone),
-            ("bank_account", &self.bank_account, 500, credit),
+            ("bank_account", &self.bank_account, 500, anyone),
         ] {
             let Some(asked) = asked else { continue };
             let value = optional(asked.as_deref(), max)?;
@@ -580,7 +580,11 @@ pub async fn create(
         input.details.save(db, session, kind, id)?;
         let did = match kind {
             Kind::Customers => Did::new("customer"),
-            Kind::Suppliers => Did::new("supplier"),
+            // Where their money goes, so that the owner sees who wrote it first.
+            Kind::Suppliers => {
+                let account = input.details.bank_account.clone().flatten();
+                Did::new("supplier").with("bank_account", optional(account.as_deref(), 500)?)
+            }
         };
         did.of(id).numbered(&party.name).save(db, session)?;
         Ok(Json(json!({ "id": id })))

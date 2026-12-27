@@ -740,7 +740,7 @@ fn order_routes() -> Vec<Line> {
         (
             "POST",
             "/new-books",
-            Staff(&["can_change_prices"]),
+            AnyOf(&["can_handle_orders", "can_change_prices"]),
             "",
             json!({ "name": "Grade 7" }),
         ),
@@ -754,7 +754,7 @@ fn order_routes() -> Vec<Line> {
         (
             "PUT",
             "/new-books/{id}",
-            Staff(&["can_change_prices"]),
+            AnyOf(&["can_handle_orders", "can_change_prices"]),
             "/new-books/1",
             json!({ "name": "Grade 5", "about": "", "message": "", "price_cents": null, "expected_on": null, "product_id": PEN }),
         ),
@@ -911,7 +911,7 @@ fn routes(world: &World) -> Vec<Line> {
         (
             "PUT",
             "/password",
-            SignedIn,
+            Owner,
             "",
             json!({ "current_password": "wrong", "password": "x" }),
         ),

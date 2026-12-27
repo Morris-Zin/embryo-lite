@@ -9,7 +9,7 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::Request;
 use common::Database;
-use common::lab::{Ask, CLERK, PEN, World, send};
+use common::lab::{Ask, CLERK, OWNER_IN, PEN, World, send};
 use embryo_lite::{App, router};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -33,6 +33,11 @@ impl Trial {
         let world = World::open().await;
         let app = router(App::open(&world.db.address).unwrap().found_at(HERE));
         Self { world, app }
+    }
+
+    fn clerk(&self) -> i64 {
+        let sql = "SELECT id FROM users WHERE username = 'clerk'";
+        self.world.db.query(sql, |row| row.get(0))[0]
     }
 
     async fn app(&self, who: usize, method: &'static str, path: &str, body: Value) -> (u16, Value) {
@@ -546,8 +551,8 @@ async fn it_ends_at_once_with_the_permission() {
     let (_, token) = trial
         .exchange(&trial.code("clerk").await, VERIFIER, APP)
         .await;
-    let change = json!({ "current_password": "long-password", "password": "another-password" });
-    let (status, _) = trial.app(CLERK, "PUT", "/password", change).await;
+    let change = json!({ "user_id": trial.clerk(), "password": "another-password" });
+    let (status, _) = trial.app(OWNER_IN[0], "PUT", "/password", change).await;
     assert!(status < 300);
     assert!(!trial.opens(&token).await);
     assert_eq!(trial.refresh(&token).await.0, 400);
@@ -593,13 +598,13 @@ async fn a_new_password_also_ends_a_token_given_out_at_that_moment() {
         held.commit().unwrap();
     });
     is_ready.recv().unwrap();
-    let change = json!({ "current_password": "long-password", "password": "another-password" });
+    let change = json!({ "user_id": trial.clerk(), "password": "another-password" });
     let pause = |ms| tokio::time::sleep(std::time::Duration::from_millis(ms));
     let (new, changed, ()) = tokio::join!(
         trial.refresh(&token),
         async {
             pause(500).await;
-            trial.app(CLERK, "PUT", "/password", change).await
+            trial.app(OWNER_IN[0], "PUT", "/password", change).await
         },
         async {
             pause(1500).await;

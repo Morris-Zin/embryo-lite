@@ -392,7 +392,7 @@ impl Kind {
             Self::NotedPayment => return Err(ApiError::forbidden()),
             Self::Product => session.require(Right::ChangePrices)?,
             Self::Person => session.require(Right::ManagePeople)?,
-            Self::NewBook => session.require(Right::ChangePrices)?,
+            Self::NewBook => new_books::require_any(session)?,
             // Nobody changes what the program before said.
             Self::OldRecord => return Err(ApiError::not_found()),
             // Whoever scans may not see the list of who came when, but the camera belongs to

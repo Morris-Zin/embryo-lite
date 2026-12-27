@@ -14,12 +14,14 @@ use embryo_lite::{App, admin, ops, router};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-/// What only one of these seeds reaches, and the fixed steps do not: 2020 makes an added payment
-/// like the newest, 3026 joins a corrected sale for another customer to its order, and 3052
-/// corrects many products of which several have changed. Only 147 and 187 leave out a count that is
-/// needed, only 1001 and 3007 cap a return at what is left of its line, and only 3010 and 3052
-/// keep the method of transport. A new kind of operation changes what each seed reaches.
-const SEEDS: [u64; 23] = [
+/// What only one of these seeds reaches, and the fixed steps do not: 13 lowers an old supplier debt
+/// below what was paid and counts higher after miscounted units were taken back, 147 finds goods
+/// the receiver has none of, 1001 tells old goods before less than paid, 2020 makes an added
+/// payment like the newest, 3010 joins a corrected sale for another customer to its order, 4000
+/// takes goods back without a voucher by someone who only takes returns, and sends one again after
+/// the switch went off, and 4003 corrects many products of which several have changed. A new kind
+/// of operation, or another rule, changes what each seed reaches.
+const SEEDS: [u64; 25] = [
     6,
     13,
     42,
@@ -43,6 +45,8 @@ const SEEDS: [u64; 23] = [
     3026,
     3052,
     5018,
+    4000,
+    4003,
 ];
 const STEPS: usize = 500;
 const FULL_CHECK_EVERY: usize = 80;
@@ -74,6 +78,9 @@ const TODAY: u32 = 0;
 /// What a shop may keep in its drawer, and how far a count may be off.
 const OPENINGS: [i64; 4] = [0, 1_009, 99_991, 3_000_000];
 const DIFFERENCES: [i64; 4] = [0, 1, 500, 10_007];
+/// Counts since the cash last changed, and wrong ones in the whole day, before the owner must look.
+const TRIES: usize = 5;
+const WRONG_IN_ALL: usize = 10;
 /// The days of debts from before, of customers and to suppliers. Few, so that several fall on one
 /// day.
 const OLD_DATES: [&str; 3] = ["2020-02-29", "2023-06-15", "2023-06-16"];
@@ -1640,15 +1647,16 @@ impl Model {
         self.counts[shop].iter().filter(|t| !t.matches()).count()
     }
 
-    /// Two counts since the cash last changed, and four wrong ones in the whole day.
+    /// What is left of the counts since the cash last changed, or of the wrong ones in the whole
+    /// day if that is less.
     fn tries_left(&self, shop: usize) -> usize {
         let now = self.expected(shop);
         let recent = self.counts[shop].iter().rev();
         let recent = recent.take_while(|t| t.expected == now).count();
         let wrong = self.wrong_counts(shop);
-        2usize
+        TRIES
             .saturating_sub(recent)
-            .min(4usize.saturating_sub(wrong))
+            .min(WRONG_IN_ALL.saturating_sub(wrong))
     }
 
     /// The day's status. The cash counts as changed while it differs from what the drawer should
@@ -1717,7 +1725,7 @@ impl Model {
                     self.noted.insert("day closed at the accepted amount");
                 }
             }
-            if self.wrong_counts(shop) >= 4
+            if self.wrong_counts(shop) >= WRONG_IN_ALL
                 && last.expected != self.expected(shop)
                 && self.day_status(shop) == "for_owner"
             {
@@ -1738,7 +1746,14 @@ impl Model {
             "closed" => return Err(vec!["already_closed"]),
             "for_owner" if staff => return Err(vec!["waiting_for_owner"]),
             "for_owner" => {
-                self.noted.insert("owner counting after two wrong counts");
+                let now = self.expected(shop);
+                let recent = self.counts[shop].iter().rev();
+                let recent = recent.take_while(|t| t.expected == now).count();
+                self.noted.insert(if recent >= TRIES {
+                    "owner counting after five wrong counts"
+                } else {
+                    "owner counting after ten wrong counts in all"
+                });
             }
             "changed" => {
                 self.noted.insert("counted again after a change");
@@ -10046,7 +10061,8 @@ fn a_corrected_debt_to_a_supplier_gives_back_what_returns_took_off() {
 }
 
 /// Fixed steps for the drawer: cash that changes and changes back after a right count, after a
-/// wrong one and after two, and tries against a new amount.
+/// wrong one and after five, a fifth count that is right, tries against a new amount, and a tenth
+/// wrong count in all that is the first against its amount.
 fn drawer_steps(start: i64) -> Vec<(usize, Op)> {
     // For shop 1, which allows no difference and holds `start` when these begin.
     let right = |more: i64| Op::Drawer(true, start + more);
@@ -10067,9 +10083,20 @@ fn drawer_steps(start: i64) -> Vec<(usize, Op)> {
         give(97),
         Op::VoidMove(3),
         wrong(10_108),
+        wrong(10_108),
+        wrong(10_108),
         right(10_108),
         give(1_009),
         wrong(11_117),
+        wrong(11_117),
+        wrong(11_117),
+        wrong(11_117),
+        wrong(11_117),
+        right(11_117),
+        // Other cash gives new tries, and the cash of before takes them away again.
+        give(97),
+        Op::VoidMove(5),
+        right(11_117),
         Op::VoidMove(4),
         accept(),
         wrong(10_108),
@@ -10081,9 +10108,18 @@ fn drawer_steps(start: i64) -> Vec<(usize, Op)> {
         Op::Accept(Seeing::OtherAmount),
         Op::Accept(Seeing::OlderCount),
         accept(),
+        give(11),
+        // The tenth wrong count in all. From here no change of the cash gives new tries.
+        wrong(10_622),
+        right(10_622),
+        give(13),
+        right(10_635),
+        Op::Drawer(false, start + 10_635 + 7),
+        right(10_635),
+        Op::Drawer(false, start + 10_635),
         Op::CashAmounts(Some(start), None),
         Op::CashAmounts(None, Some(1)),
-        Op::VoidMove(5),
+        Op::VoidMove(6),
     ]
     .into_iter()
     .map(|op| (1, op))
@@ -11298,7 +11334,8 @@ fn the_server_agrees_with_the_reference_model() {
         "drawer changed after a count",
         "drawer back at the amount that was counted",
         "counted again after a change",
-        "owner counting after two wrong counts",
+        "owner counting after five wrong counts",
+        "owner counting after ten wrong counts in all",
         "day accepted by the owner",
         "changed day accepted",
         "accepted day opened again",

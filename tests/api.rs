@@ -1233,15 +1233,20 @@ async fn only_the_owner_can_void_and_only_while_goods_remain() {
 async fn a_new_password_signs_the_person_out() {
     let t = Shops::open().await;
     let staff = t.staff("a", &[t.retail], false).await;
-    let wrong = json!({ "current_password": "nope", "password": "another-password" });
-    t.refused("PUT", "/password", &staff, wrong, "wrong_login")
-        .await;
+    let staff_id = t.number("SELECT id FROM users WHERE username = 'a'");
     let owner_id = t.number("SELECT id FROM users WHERE role = 'owner'");
-    let steal = json!({ "user_id": owner_id, "password": "another-password" });
-    t.refused("PUT", "/password", &staff, steal, "forbidden")
-        .await;
-    let right = json!({ "current_password": "staff-password", "password": "another-password" });
-    t.ok("PUT", "/password", &staff, right).await;
+    // Several people can share a sign-in, so not even its own password is theirs to change.
+    for change in [
+        json!({ "current_password": "staff-password", "password": "another-password" }),
+        json!({ "user_id": staff_id, "current_password": "staff-password", "password": "another-password" }),
+        json!({ "user_id": owner_id, "password": "another-password" }),
+    ] {
+        t.refused("PUT", "/password", &staff, change, "forbidden")
+            .await;
+    }
+    t.ok("GET", "/me", &staff, Value::Null).await;
+    let new = json!({ "user_id": staff_id, "password": "another-password" });
+    t.ok("PUT", "/password", &t.owner, new).await;
     t.refused("GET", "/me", &staff, Value::Null, "unauthorized")
         .await;
     let again = t.login("a", "another-password", None).await;
@@ -1249,6 +1254,13 @@ async fn a_new_password_signs_the_person_out() {
         t.ok("GET", "/me", &again, Value::Null).await["shop_id"],
         t.retail
     );
+    let wrong = json!({ "current_password": "nope", "password": "another-password" });
+    t.refused("PUT", "/password", &t.owner, wrong, "wrong_login")
+        .await;
+    let right = json!({ "current_password": "owner-password", "password": "another-password" });
+    t.ok("PUT", "/password", &t.owner, right).await;
+    t.refused("GET", "/me", &t.owner, Value::Null, "unauthorized")
+        .await;
 }
 
 #[tokio::test]
@@ -6078,16 +6090,24 @@ async fn staff_count_the_drawer_without_learning_what_it_should_hold() {
         .ok("POST", "/cash-counts", &staff, count(right - 501))
         .await;
     assert_eq!(first["status"], "count_again");
-    assert_eq!(first["tries_left"], 1);
+    assert_eq!(first["tries_left"], 4);
     assert_eq!(first["counts"][0]["result"], "short");
     for hidden in ["expected_cents", "difference_cents", "methods"] {
         assert!(!first.to_string().contains(hidden), "{first}");
     }
-    let second = t
+    for left in [3, 2, 1] {
+        let next = t
+            .ok("POST", "/cash-counts", &staff, count(right - 501))
+            .await;
+        assert_eq!(next["status"], "count_again");
+        assert_eq!(next["tries_left"], left);
+    }
+    let last = t
         .ok("POST", "/cash-counts", &staff, count(right + 501))
         .await;
-    assert_eq!(second["status"], "for_owner");
-    assert_eq!(second["counts"][1]["result"], "over");
+    assert_eq!(last["status"], "for_owner");
+    assert_eq!(last["tries_left"], 0);
+    assert_eq!(last["counts"][4]["result"], "over");
     t.refused(
         "POST",
         "/cash-counts",
@@ -6100,7 +6120,7 @@ async fn staff_count_the_drawer_without_learning_what_it_should_hold() {
     let day = format!("/cash-day?shop_id={}", t.retail);
     let seen = t.ok("GET", &day, &t.owner, Value::Null).await;
     assert_eq!(seen["expected_cents"], right);
-    assert_eq!(seen["counts"][1]["difference_cents"], 501);
+    assert_eq!(seen["counts"][4]["difference_cents"], 501);
     let cash = &seen["methods"][0];
     for (field, amount) in [
         ("received_cents", 55_000),
@@ -6118,7 +6138,7 @@ async fn staff_count_the_drawer_without_learning_what_it_should_hold() {
     );
 
     let accept = json!({ "shop_id": t.retail, "date": seen["date"], "reason": "Found in the bag",
-                         "count_id": seen["counts"][1]["id"], "expected_cents": right });
+                         "count_id": seen["counts"][4]["id"], "expected_cents": right });
     let mut unseen = accept.clone();
     unseen["count_id"] = seen["counts"][0]["id"].clone();
     t.refused(
@@ -6177,7 +6197,7 @@ async fn staff_count_the_drawer_without_learning_what_it_should_hold() {
         .ok("POST", "/cash-counts", &staff, count(right + 3_000 - 500))
         .await;
     assert_eq!(again["status"], "closed");
-    assert_eq!(again["counts"][2]["result"], "match");
+    assert_eq!(again["counts"][5]["result"], "match");
 
     // So does a customer's payment that never came. Going back brings back the closed day.
     let receipts = t.ok("GET", "/receipts", &staff, Value::Null).await;
@@ -6306,7 +6326,10 @@ async fn changing_the_days_cash_does_not_let_staff_guess_what_the_drawer_holds()
     t.ok("POST", "/cash-moves", &owner, change).await;
     let count = |amount: i64| json!({ "counted_cents": amount });
     let mut day = Value::Null;
-    for tries in [[50_000, 75_000], [60_000, 65_000]] {
+    for tries in [
+        [50_000, 75_000, 62_000, 68_000, 65_000],
+        [60_000, 61_000, 63_000, 64_000, 66_000],
+    ] {
         for amount in tries {
             day = t.ok("POST", "/cash-counts", &staff, count(amount)).await;
         }
@@ -6330,7 +6353,7 @@ async fn changing_the_days_cash_does_not_let_staff_guess_what_the_drawer_holds()
         .await
         .1;
     assert_eq!(counted["status"], "closed");
-    assert_eq!(counted["counts"][4]["difference_cents"], 0);
+    assert_eq!(counted["counts"][10]["difference_cents"], 0);
     let copied = t
         .send("POST", "/cash-counts", &staff, key, count(99_998))
         .await
@@ -6338,7 +6361,7 @@ async fn changing_the_days_cash_does_not_let_staff_guess_what_the_drawer_holds()
     assert_eq!(copied["status"], "closed");
     assert!(!copied.to_string().contains("99998"), "{copied}");
     assert!(!copied.to_string().contains("expected_cents"), "{copied}");
-    assert_eq!(copied["counts"][4]["result"], Value::Null);
+    assert_eq!(copied["counts"][10]["result"], Value::Null);
 }
 
 #[tokio::test]
@@ -6777,6 +6800,37 @@ async fn customers_have_a_gate_and_suppliers_a_bank_account() {
     assert_eq!(found[0]["bank_account"], "Bank 1, 12 34");
     assert_eq!(found[0]["credit_limit_cents"], 900_000);
     assert_eq!(found[0]["credit_days"], 30);
+    // Whoever may change a supplier may write down where to pay them, and the owner sees who did.
+    let path = format!("/parties/suppliers/{}", found[0]["id"]);
+    let bank = json!({ "name": "Maker", "phone": "09222222", "address": "",
+                       "bank_account": "Bank 2, 56 78", "credit_limit_cents": 900_000 });
+    t.ok("PUT", &path, &staff, bank.clone()).await;
+    let mut limit = bank;
+    limit["credit_limit_cents"] = json!(1);
+    let refused = t.refused("PUT", &path, &staff, limit, "forbidden").await;
+    assert_eq!(refused["right"], "can_pay_suppliers");
+    let seen = t
+        .ok(
+            "GET",
+            "/activity?kind=supplier_change",
+            &t.owner,
+            Value::Null,
+        )
+        .await;
+    assert_eq!(seen.as_array().unwrap().len(), 1);
+    let line = seen[0].to_string();
+    for part in ["Bank 1, 12 34", "Bank 2, 56 78"] {
+        assert!(line.contains(part), "{line}");
+    }
+    let new = json!({ "name": "Other maker", "phone": "09333333", "bank_account": " Bank 3 " });
+    t.ok("POST", "/parties/suppliers", &staff, new).await;
+    let none = json!({ "name": "Third maker", "phone": "09444444", "bank_account": "" });
+    t.ok("POST", "/parties/suppliers", &staff, none).await;
+    let seen = t
+        .ok("GET", "/activity?kind=supplier", &t.owner, Value::Null)
+        .await;
+    assert_eq!(seen[0]["detail"].get("bank_account"), None);
+    assert_eq!(seen[1]["detail"]["bank_account"], "Bank 3");
 }
 
 #[tokio::test]
