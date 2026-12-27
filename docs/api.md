@@ -1018,8 +1018,9 @@ These routes need `can_receive_goods` and move no stock. Everyone in a shop sees
 For owed goods send exactly one of `customer_id` and `customer_name`. Names ignore case, extra spaces and invisible marks. Burmese and Latin digits count alike. With `sale_id` the buyer must match that sale.
 
 - Without a phone, a name picks the one customer known here by a sale, debt, order or owed goods. With `customer_phone`, only a unique match of both name and phone is picked, even across shops.
-- If the name exists but nobody can be picked, 409 `which_customer` lists the matches. `here` says whether this shop knows each one. Retry with the same key and the chosen `customer_id` instead of the name. If none is known here and this is someone different, keep the name and send `new_customer: true`. If someone has since become known here or the same phone already matches, choose again.
-- A name with no matches creates a customer together with the goods. Both kinds of creation need `can_add_customers`. Without a phone the number is empty. Adding customers through `/parties/customers` still requires a phone.
+- If the name exists but nobody can be picked, or only the phone is on file under another name, 409 `which_customer` lists the matches. `here` says whether this shop knows each one. Retry with the same key and the chosen `customer_id` instead of the name.
+- If it is none of them, keep the name and send `new_customer: true`. That works with a phone that nobody of this name has. Without a phone it works only while this shop knows nobody of this name, because two such entries could not be told apart. Then ask for a phone, or for something that sets the name apart, such as the street, and send that in `customer_name`. With neither, a second person of that name can only be added through `/parties/customers`, with a phone. If someone has since become known here, choose again.
+- A name with no matches creates a customer together with the goods. Both kinds of creation need `can_add_customers`. The entry in the owner's history says so: its `detail` has the name as `new_customer`. Without a phone the number is empty. Adding customers through `/parties/customers` still requires a phone, and changing one who has none does not. A phone that is on file cannot be emptied (`phone_required`).
 
 | Route | Notes |
 |---|---|
@@ -1307,6 +1308,8 @@ A courier, a small program beside the server, carries everything over. Its key o
 | `POST /copied` | `keys` of entries, up to 100. Answers with those that the other program has too. Until then the phone that sent them keeps them |
 
 A change that belongs to the other side is refused with `other_side`, and nothing is saved. That also happens after a start of the server, until the courier has been there. An entry with a key that the other program knew already is not saved twice: the answer has `known`, with the number of the record here or, for something finished, its `old_record_id`. What comes in with `embryo-lite import` never goes back.
+
+A record names the customer or supplier as they are now. When the name or phone of one changes, their goods that are still owed, or that arrived and are not entered as a purchase, go over again from the shops that write them down here. Such a change is never refused because of a side.
 
 ## AI assistants
 

@@ -443,12 +443,12 @@ impl NewOwed {
             )?.ok_or_else(|| ApiError::invalid("unknown_reference"))?),
             None => None,
         };
-        let customer = match (self.customer_id, self.customer_name.as_deref()) {
+        let (customer, is_new) = match (self.customer_id, self.customer_name.as_deref()) {
             (Some(id), None) => {
                 if sold_to.is_some_and(|buyer| buyer != id) {
                     return Err(ApiError::invalid("unknown_reference"));
                 }
-                id
+                (id, false)
             }
             (None, Some(name)) => crate::parties::owed_customer(
                 db,
@@ -485,6 +485,10 @@ impl NewOwed {
             .of(id)
             .about(Name::Customer(customer))
             .with("note", self.note.as_str())
+            .with(
+                "new_customer",
+                self.customer_name.as_deref().filter(|_| is_new),
+            )
             .save(db, session)?;
         Ok(json!({ "id": id }))
     }

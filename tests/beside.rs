@@ -1047,3 +1047,106 @@ async fn goods_from_another_shop_go_over_with_who_brought_them() {
         (&Value::Null, &Value::Null)
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn goods_still_owed_go_over_again_with_the_new_phone_and_name() {
+    let shops = Shops::followed().await;
+    let clerk = &shops.clerk;
+    let put = async |path: &str, version: i64, name: &str, phone: &str, address: &str| {
+        let body = json!({ "name": name, "phone": phone, "address": address, "version": version });
+        shops.ask(&shops.owner, "", "PUT", path, body).await
+    };
+    let owe = async |key: &str| {
+        let goods = json!({ "customer_name": "Name Only", "note": "1 box" });
+        shops.ok(clerk, key, "/owed-goods", goods).await["id"].clone()
+    };
+    let (open, done, gone) = (owe("o1").await, owe("o2").await, owe("o3").await);
+    let ended = [
+        (format!("/owed-goods/{done}/deliver"), json!({})),
+        (
+            format!("/owed-goods/{gone}/cancel"),
+            json!({ "reason": "typed wrong" }),
+        ),
+    ];
+    for (path, body) in ended {
+        shops.ok(clerk, "", &path, body).await;
+    }
+    let first = shops.outbox().await;
+    assert!(first.iter().all(|one| one["record"]["phone"] == ""));
+    shops.take(&first).await;
+
+    // The address alone does not go over, and can be changed without a phone.
+    let path = "/parties/customers/2";
+    let version = || shops.count("SELECT version FROM customers WHERE id = 2");
+    let answer = put(path, version(), "Name Only", "", "Main street").await;
+    assert_eq!(answer.status, 200, "{answer:?}");
+    assert_eq!(shops.outbox().await, Vec::<Value>::new());
+
+    let answer = put(path, version(), "Name Only", "09777", "Main street").await;
+    assert_eq!(answer.status, 200, "{answer:?}");
+    assert!(!shops.copied("o1").await);
+    let again = shops.outbox().await;
+    assert_eq!(again.len(), 1, "{again:?}");
+    assert_eq!(again[0]["here"], open);
+    assert_eq!(again[0]["record"]["phone"], "09777");
+    assert_eq!(again[0]["record"]["id"], "lab-key-o1");
+    shops.take(&again).await;
+
+    // Once there is a phone it stays.
+    let answer = put(path, version(), "Name Only", " ", "Main street").await;
+    assert_eq!(answer.body["error"], "phone_required", "{answer:?}");
+    let answer = put(path, version(), "Other Name", "09777", "Main street").await;
+    assert_eq!(answer.status, 200, "{answer:?}");
+    assert_eq!(shops.outbox().await[0]["record"]["customer"], "Other Name");
+    shops.take(&shops.outbox().await).await;
+
+    // Nothing of this is refused or told once the other side writes it down.
+    shops.say("closing", 2).await;
+    shops.say("there", 2).await;
+    let answer = put(path, version(), "Other Name", "09888", "").await;
+    assert_eq!(answer.status, 200, "{answer:?}");
+    assert_eq!(shops.outbox().await, Vec::<Value>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn goods_that_arrived_go_over_again_with_the_new_name_of_the_supplier() {
+    let shops = Shops::followed().await;
+    let supplier = json!({ "name": "Print House", "phone": "0922222222" });
+    let supplier = (shops.ok(&shops.owner, "", "/parties/suppliers", supplier)).await;
+    let id = supplier["id"].clone();
+    let goods = json!({ "supplier_id": id, "note": "2 boxes" });
+    shops.ok(&shops.clerk, "a", "/arrivals", goods).await;
+    shops.take(&shops.outbox().await).await;
+    let version = shops.count("SELECT version FROM suppliers");
+    let body = json!({ "name": "Paper House", "phone": "0922222222", "address": "",
+                       "version": version });
+    let path = format!("/parties/suppliers/{id}");
+    let answer = shops.ask(&shops.owner, "", "PUT", &path, body).await;
+    assert_eq!(answer.status, 200, "{answer:?}");
+    let again = shops.outbox().await;
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0]["record"]["supplier"], "Paper House");
+}
+
+/// The goods are saved but not finished yet when the phone changes, so the change waits for them.
+#[tokio::test(flavor = "multi_thread")]
+async fn goods_that_are_being_saved_do_not_miss_the_new_phone() {
+    let shops = Shops::followed().await;
+    let body = json!({ "name": "Aye", "phone": "0933333333", "address": "",
+                       "version": shops.count("SELECT version FROM customers") });
+    shops.db.run(
+        "BEGIN; INSERT INTO owed_goods (shop_id, business_date, created_at, user_id, customer_id, note)
+                VALUES (2, (now() AT TIME ZONE 'Asia/Yangon')::DATE, 1, 1, 1, '1 box')",
+    );
+    let change = shops.ask(&shops.owner, "", "PUT", "/parties/customers/1", body);
+    let finish = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        shops.db.run("COMMIT");
+    };
+    let (answer, ()) = tokio::join!(change, finish);
+    assert_eq!(answer.status, 200, "{answer:?}");
+    let seen = shops.outbox().await;
+    assert_eq!(seen[0]["record"]["phone"], "0933333333");
+    // The insert drew the first number. The change has to tell it once more.
+    assert!(seen[0]["seq"].as_i64() > Some(1), "{seen:?}");
+}
