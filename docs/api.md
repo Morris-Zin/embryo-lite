@@ -814,7 +814,8 @@ A live list asks for the newest page again every few seconds and shows the lines
 
 On `POST /expenses`, `POST /arrivals` and `POST /owed-goods`, include
 `"late": {"shop_id": 2, "at": 1780000000, "clock_sure": true}` when sending
-an entry after reconnecting. Use the same key and body on every retry, even after
+an entry after reconnecting. Only a phone that stays signed in may send `late`. Everyone
+else gets `forbidden`, the owner too. Use the same key and body on every retry, even after
 the time limit. Adding or removing the clock details on retry returns the original reply.
 Changing the business details still gives `idempotency_key_reused`. Sign in to the same shop with the usual rights. The phone sets
 `clock_sure` only if it checked its clock against the server and the clock has

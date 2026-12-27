@@ -77,6 +77,8 @@ pub const CLERK: usize = 3;
 /// Not people who are signed in: what they were given to sell with while the server is away.
 pub const CLERK_OFFLINE: usize = 4;
 pub const OWNER_OFFLINE_IN_C: usize = 5;
+/// Lies in B, and may do what a phone can be given.
+pub const PHONE: usize = 6;
 
 /// The numbers that vouchers got while the shops were set up.
 #[derive(Clone, Debug, Default)]
@@ -212,6 +214,16 @@ impl<'a> Setup<'a> {
         let answer = self.ok("", "POST", "/login", body).await;
         answer["token"].as_str().unwrap().to_owned()
     }
+
+    /// Adds a phone to the shop, starts it, and gives what it sends.
+    pub async fn phone(&self, owner: &str, shop: i64, name: &str) -> String {
+        let body = json!({ "name": name, "shop_id": shop });
+        let code = self.ok(owner, "POST", "/phones", body).await["code"].clone();
+        let key = format!("{:064x}", self.next.fetch_add(1, Ordering::Relaxed));
+        let body = json!({ "code": code, "key": key });
+        self.ok("", "POST", "/phones/enroll", body).await;
+        format!("Phone {key}")
+    }
 }
 
 /// Files that only bring in what can be looked up.
@@ -326,6 +338,7 @@ impl World {
                 .await;
             tokens.push(pass["token"].as_str().unwrap().to_owned());
         }
+        tokens.push(setup.phone(&tokens[OWNER_IN[1]], 2, "Phone in B").await);
         // Neither the time nor the price is right.
         let odd = json!({ "place": 9, "sold_at": 5, "paid_cents": 700, "lines": [
             { "product_id": CUP, "qty": 1, "price_level": 1, "unit_price_cents": 700 }] });
@@ -502,8 +515,9 @@ impl World {
         }
         let count = json!({ "counted_cents": 1 });
         let day = setup.ok(b, "POST", "/cash-counts", count).await;
+        let phone = setup.phone(a, 1, "Phone in A").await;
         let waiting = setup
-            .ok(a, "POST", "/expenses", delayed_expense(1, seconds()))
+            .ok(&phone, "POST", "/expenses", delayed_expense(1, seconds()))
             .await;
         ids.waiting_expense = waiting["late_entry_id"].as_i64().unwrap();
         ids.count = id(day["counts"].as_array().unwrap().last().unwrap());
@@ -1003,7 +1017,7 @@ impl World {
             ),
             post(
                 "send an expense with an uncertain clock",
-                b,
+                PHONE,
                 "/expenses".into(),
                 delayed_expense(2, self.made),
             ),
