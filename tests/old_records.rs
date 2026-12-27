@@ -335,3 +335,75 @@ async fn nothing_else_counts_records() {
     assert_eq!(look().await, before);
     t.adds_up();
 }
+
+/// The figures are worked out by hand: goods without transport, returns taken off, and goods
+/// without a cost in the sales but in no profit.
+#[tokio::test]
+async fn the_profit_report_counts_the_old_program_only_when_asked() {
+    let t = Shops::open().await;
+    let day = t.day(3);
+    let head = "number,kind,date,time,customer,phone,discount,other,total,paid,\
+                code,name,qty,price,amount,cost";
+    let sold = [
+        format!("V1,sale,{day},,,,100,50,950,950,PEN,Pen,1,1000,1000,500"),
+        format!("V2,sale,{day},,,,,,300,0,CUP,Cup,1,300,300,"),
+        format!("R1,return,{day},,,,,,200,200,PEN,Pen,1,200,200,100"),
+    ];
+    let file = t.dir.path().join("sold.csv");
+    std::fs::write(&file, format!("{head}\n{}\n", sold.join("\n"))).unwrap();
+    ops::import(&t.state, "old-sales", Some("A"), &file)
+        .await
+        .unwrap();
+    let spent = [
+        format!("ledger_expense,1,A,{day},,50,Tea,,,,"),
+        format!("ledger_expense,2,A,{day},,70,Taken back,,,,true"),
+        format!("ledger_expense,3,A,{},,90,Another day,,,,", t.day(9)),
+        format!("ledger_withdrawal,1,A,{day},,900,Drawn,,,,"),
+    ];
+    t.import(&spent.join("\n")).await.unwrap();
+    let setup = Setup::new(&t.app, &t.db);
+    let inside = setup.login("owner", Some(1)).await;
+    let tea = json!({ "category": "Tea", "note": "", "amount_cents": 2_000, "method_id": 1 });
+    setup.ok(&inside, "POST", "/expenses", tea).await;
+
+    let path = format!("/reports/profit?from={day}&to={}", t.day(0));
+    let plain = t.get(&path).await;
+    assert_eq!(plain["shops"][0]["net_sales_cents"], 0);
+    assert_eq!(plain["shops"][0]["expenses_cents"], 2_000);
+    assert_eq!(plain["shops"][0].get("without_cost_cents"), None);
+
+    let both = t.get(&format!("{path}&with_old=true")).await;
+    let shop = &both["shops"][0];
+    let fields = [
+        "net_sales_cents",
+        "cost_of_goods_cents",
+        "without_cost_cents",
+        "gross_profit_cents",
+        "expenses_cents",
+        "net_profit_cents",
+        "net_received_cents",
+        "paid_to_suppliers_cents",
+    ];
+    assert_eq!(
+        json!(fields.map(|name| &shop[name])),
+        json!([100_000, 40_000, 30_000, 30_000, 7_000, 23_000, null, null])
+    );
+    // The other shop has nothing from before, so all of it is known.
+    let mut other = both["shops"][1].clone();
+    assert_eq!(other["without_cost_cents"].take(), 0);
+    other.as_object_mut().unwrap().remove("without_cost_cents");
+    assert_eq!(other, plain["shops"][1]);
+
+    let one = t.get(&format!("{path}&with_old=true&shop_id=2")).await;
+    assert_eq!(one["shops"].as_array().unwrap().len(), 1);
+    assert_eq!(one["shops"][0]["net_sales_cents"], 0);
+
+    // Whoever may not see old vouchers doesn't learn of them here.
+    let clerk = t.staff("clerk", &["can_see_profit"]).await;
+    let (_, seen) = t.ask(&clerk, &format!("{path}&with_old=true")).await;
+    assert_eq!(seen["shops"][0], plain["shops"][0]);
+    let all = ["can_see_profit", "can_see_all_vouchers"];
+    let deputy = t.staff("deputy", &all).await;
+    let (_, seen) = t.ask(&deputy, &format!("{path}&with_old=true")).await;
+    assert_eq!(seen["shops"], json!([shop]));
+}

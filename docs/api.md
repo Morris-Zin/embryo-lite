@@ -876,7 +876,7 @@ to the expense on approval.
 | `GET /expenses/categories` | Needs `can_enter_expenses`. The names used before, the most used first |
 | `POST /expenses/{id}/void` **key** | `{"reason"}` |
 | `GET /reports/today` | Needs `can_see_totals`. Sales, returns, money received and money due for one shop. `paid_to_suppliers_cents` and `received_from_suppliers_cents` are left out without `can_see_costs` or `can_pay_suppliers`, and so is `freight_paid_cents` |
-| `GET /reports/profit?from=&to=&shop_id=` | Needs `can_see_profit`. Profit per shop. Staff only get their own |
+| `GET /reports/profit?from=&to=&shop_id=&with_old=` | Needs `can_see_profit`. Profit per shop. Staff only get their own |
 | `GET /reports/sales-profit?from=&to=&shop_id=&customer_id=&before_id=&limit=&with_old=` | What each sale voucher earned. Needs `can_see_profit`, `can_see_all_vouchers` and `can_see_costs`. Staff only get their own shop, within its `history_days`. See [Old and new sales together](#old-and-new-sales-together) |
 | `GET /reports/supplier-debts` | Needs `can_pay_suppliers`. What each shop owes each supplier, as `due_cents`, and what the supplier owes for returned goods, as `open_cents`. Staff only get their own shop |
 | `GET /reports/debts` | Needs `can_see_profit`. Who owes what, to which shop. Staff only get their own |
@@ -911,6 +911,13 @@ The profit report has one row per shop in `shops`:
 | `paid_to_suppliers_cents` | Money that went to suppliers. It is not a cost: the goods are |
 | `received_from_suppliers_cents` | Money that suppliers gave back for returned goods |
 | `freight_paid_cents` | Money paid for transport. It is already in the cost of the goods, once they are sold |
+
+From `api` 37 on, `GET /reports/profit?with_old=true` also counts the [sales from before](#sales-from-before) and the expenses of kind `ledger_expense` that came in with [a file](#csv-files). Older servers leave them out without a word, and so does this one for whoever has no `can_see_all_vouchers`.
+
+- `net_sales_cents` has the goods of the old vouchers, without their `other_cents`, minus old returns.
+- `without_cost_cents` is the part of it that nobody knows the cost of. It is in no cost and no profit, so the gross profit is the sales minus the cost minus this.
+- The four fields about money received and paid are `null` for a shop that has something from before in the period: the old program did not say on which day the money came.
+- If a shop sells in both programs on the same days, both are counted.
 
 The report of sale vouchers has `totals` for the whole period and `vouchers`, the newest 100 of them, or up to 1,000 with `limit`. For the next page, send the last one's `id` as `before_id`.
 
