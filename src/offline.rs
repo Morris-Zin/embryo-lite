@@ -212,7 +212,7 @@ impl Slip<'_> {
                 .lines
                 .iter()
                 .any(|line| line.foc || line.discount_cents != 0);
-        let allowed = self.pass.active
+        let allowed = self.pass.active_here
             && session.may(Right::Sell)
             && (session.may(Right::Discount) || !discounted);
         self.compare(db, id, !allowed, other)?;

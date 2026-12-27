@@ -457,6 +457,38 @@ async fn a_sale_that_changed_after_the_first_attempt_is_written_down_too() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_sale_queued_before_a_change_of_shop_is_kept_for_review() {
+    let t = Lab::open().await;
+    let pass = t.pass(CLERK).await;
+    t.record(&pass, pens(1, 1)).await;
+    assert!(kinds(&t.newest().await).is_empty());
+
+    t.world.db.run(
+        "UPDATE user_shops SET shop_id = 1
+        WHERE user_id = (SELECT id FROM users WHERE username = 'clerk') AND shop_id = 2",
+    );
+    let saved = t.record(&pass, pens(2, 1)).await;
+    let review = t.newest().await;
+    assert_eq!(review["shop_id"], 2);
+    assert_eq!(review["sale_id"], saved["id"]);
+    assert_eq!(kinds(&review), ["not_allowed"]);
+
+    // Restoring membership affects the next receipt and keeps the earlier review.
+    t.world.db.run(
+        "UPDATE user_shops SET shop_id = 2
+        WHERE user_id = (SELECT id FROM users WHERE username = 'clerk') AND shop_id = 1",
+    );
+    assert_eq!(kinds(&t.newest().await), ["not_allowed"]);
+    t.record(&pass, pens(3, 1)).await;
+    assert!(kinds(&t.newest().await).is_empty());
+
+    // Owners have no shop assignments.
+    t.record(&t.pass(OWNER_IN[1]).await, pens(1, 1)).await;
+    assert!(kinds(&t.newest().await).is_empty());
+    t.books_are_right();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_owner_hears_of_late_missing_and_repacked_sales() {
     let t = Lab::open().await;
     let owner = OWNER_IN[0];
