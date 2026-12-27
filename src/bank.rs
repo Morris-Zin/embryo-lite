@@ -452,8 +452,8 @@ fn find(db: &Connection, from: &str, to: &str) -> ApiResult<usize> {
     let groups: Vec<(Vec<i64>, Vec<i64>)> = db.query(
         "WITH paid AS (
              SELECT r.method_id, r.business_date, r.amount_cents, ARRAY_AGG(r.id ORDER BY r.id) AS ids
-             FROM receipts r JOIN payment_methods m ON m.id = r.method_id AND NOT m.cash
-             WHERE r.shop_id = ANY(ARRAY(SELECT id FROM shops))
+             FROM bank_payments r JOIN payment_methods m ON m.id = r.method_id AND NOT m.cash
+             WHERE r.eligible AND r.shop_id = ANY(ARRAY(SELECT id FROM shops))
                AND r.business_date BETWEEN $1 AND $2 AND NOT r.voided
                AND NOT EXISTS (SELECT 1 FROM bank_match_items i WHERE i.receipt_id = r.id AND i.active)
              GROUP BY 1, 2, 3
@@ -470,9 +470,11 @@ fn find(db: &Connection, from: &str, to: &str) -> ApiResult<usize> {
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let apart: Vec<(i64, i64)> = db.query(
-        "SELECT p.receipt_id, l.line_id FROM bank_matches m
+        "SELECT COALESCE(g.source_receipt_id, p.receipt_id), l.line_id FROM bank_matches m
          JOIN bank_match_items p ON p.match_id = m.id AND p.receipt_id IS NOT NULL
          JOIN bank_match_items l ON l.match_id = m.id AND l.line_id IS NOT NULL
+         LEFT JOIN payment_group_holds h ON h.receipt_id=p.receipt_id
+         LEFT JOIN payment_groups g ON g.id=h.group_id AND g.state='linked'
          WHERE m.undone_by IS NOT NULL",
         (),
         |row| Ok((row.get(0)?, row.get(1)?)),
@@ -503,10 +505,10 @@ fn look_again(db: &Connection, from: &str, to: &str) -> ApiResult<HashSet<i64>> 
                         SELECT u.receipt_id FROM bank_matches n JOIN bank_match_items u ON u.match_id = n.id
                         WHERE n.undone_by IS NOT NULL AND u.receipt_id IS NOT NULL)))
                     OVER (PARTITION BY r.method_id, r.business_date, r.amount_cents) AS has_new
-             FROM receipts r JOIN payment_methods m ON m.id = r.method_id AND NOT m.cash
+             FROM bank_payments r JOIN payment_methods m ON m.id = r.method_id AND NOT m.cash
              LEFT JOIN bank_match_items i ON i.receipt_id = r.id AND i.active
              LEFT JOIN bank_matches b ON b.id = i.match_id
-             WHERE r.shop_id = ANY(ARRAY(SELECT id FROM shops)) AND r.business_date BETWEEN $1 AND $2
+             WHERE r.eligible AND r.shop_id = ANY(ARRAY(SELECT id FROM shops)) AND r.business_date BETWEEN $1 AND $2
          ) paid
          WHERE has_new AND kind = 'exact'",
         [from, to],
@@ -530,8 +532,17 @@ fn save_pairs(db: &Connection, receipts: &[i64], lines: &[i64]) -> ApiResult<()>
     db.execute(
         "INSERT INTO bank_match_items (match_id, receipt_id, line_id)
          SELECT id, receipt, NULL::BIGINT FROM UNNEST($1::BIGINT[], $2::BIGINT[]) t(id, receipt)
-         UNION ALL SELECT id, NULL, line FROM UNNEST($1::BIGINT[], $3::BIGINT[]) t(id, line)",
+         UNION ALL SELECT id, NULL, line FROM UNNEST($1::BIGINT[], $3::BIGINT[]) t(id, line)
+         UNION ALL SELECT t.id,g.target_receipt_id,NULL FROM UNNEST($1::BIGINT[], $2::BIGINT[]) t(id,receipt)
+             JOIN payment_group_holds h ON h.receipt_id=t.receipt
+             JOIN payment_groups g ON g.id=h.group_id AND g.state='linked'",
         params![ids, receipts, lines],
+    )?;
+    db.execute(
+        "UPDATE bank_matches m SET group_id=h.group_id
+        FROM UNNEST($1::BIGINT[], $2::BIGINT[]) t(id,receipt)
+        JOIN payment_group_holds h ON h.receipt_id=t.receipt WHERE m.id=t.id",
+        params![ids, receipts],
     )?;
     Ok(())
 }
@@ -579,7 +590,7 @@ fn hold(db: &Connection, receipts: &[i64]) -> ApiResult<Vec<Payment>> {
     )?)
 }
 
-fn save_match(
+pub(crate) fn save_match(
     db: &Connection,
     kind: &str,
     user: Option<i64>,
@@ -636,6 +647,12 @@ pub async fn match_by_hand(
         move |db, session| {
             session.require_owner()?;
             lock::bank(db)?;
+            if db.exists(
+                "SELECT 1 FROM payment_group_holds WHERE receipt_id=ANY($1)",
+                params![input.receipt_ids],
+            )? {
+                return Err(ApiError::conflict("payment_group_changed"));
+            }
             let payments = hold(db, &input.receipt_ids)?;
             let lines: Vec<Payment> = db.query(
                 "SELECT id, amount_cents, method_id FROM bank_money WHERE id = ANY($1)",
@@ -827,7 +844,7 @@ pub async fn days(
                             AS only_in_bank_cents
                  FROM (
                      SELECT r.business_date AS day, true AS paid, r.amount_cents, m.kind
-                     FROM receipts r
+                     FROM bank_payments r
                      LEFT JOIN bank_match_items i ON i.receipt_id = r.id AND i.active
                      LEFT JOIN bank_matches m ON m.id = i.match_id
                      WHERE r.shop_id = ANY(ARRAY(SELECT id FROM shops)) AND r.method_id = $1
@@ -871,8 +888,12 @@ pub async fn day(
                                   FROM receipt_shares p JOIN sales o ON o.id = p.sale_id
                                   WHERE p.receipt_id = r.id)) AS sale,
                         c.name AS customer, r.amount_cents, u.username AS entered_by,
-                        i.match_id, m.kind AS match, m.reason
+                        i.match_id, m.kind AS match, m.reason, g.id AS group_id, g.state AS group_state,
+                        g.version AS group_version, g.total_cents AS group_cents,
+                        CASE WHEN g.state='explained' THEN g.total_cents-g.source_cents END AS difference_cents
                  FROM receipts r JOIN shops s ON s.id = r.shop_id
+                 LEFT JOIN payment_group_holds h ON h.receipt_id=r.id
+                 LEFT JOIN payment_groups g ON g.id=h.group_id
                  LEFT JOIN sales v ON v.id = r.sale_id
                  LEFT JOIN customers c ON c.id = COALESCE(r.customer_id, v.customer_id)
                  JOIN users u ON u.id = r.user_id
@@ -880,7 +901,8 @@ pub async fn day(
                  LEFT JOIN bank_matches m ON m.id = i.match_id
                  WHERE r.shop_id = ANY(ARRAY(SELECT id FROM shops
                                              WHERE $3::BIGINT IS NULL OR id = $3))
-                   AND r.method_id = $1 AND r.business_date = $2 AND NOT r.voided
+                   AND r.method_id = $1 AND NOT r.voided
+                   AND (CASE WHEN g.state='linked' THEN g.business_date ELSE r.business_date END) = $2
                  ORDER BY i.match_id IS NOT NULL, r.amount_cents DESC, r.id",
                 params![method, date, when.shop_id],
                 object,
@@ -915,11 +937,15 @@ pub async fn likely(
     session.require(Right::CheckBank)?;
     app.db
         .read(move |db| {
-            let Some((day, method, amount)): Option<(String, i64, i64)> = db.query_opt(
-                "SELECT business_date, method_id, amount_cents FROM receipts
-                 WHERE id = $1 AND NOT voided",
+            let Some((day, method, amount, grouped)): Option<(String, i64, i64,bool)> = db.query_opt(
+                "SELECT COALESCE(g.business_date,r.business_date),r.method_id,
+                        COALESCE(g.total_cents,r.amount_cents),g.id IS NOT NULL
+                 FROM receipts r LEFT JOIN payment_group_holds h ON h.receipt_id=r.id
+                 LEFT JOIN payment_groups g ON g.id=h.group_id
+                 WHERE r.id=$1 AND NOT r.voided AND (g.id IS NULL OR
+                    (g.state IN ('asked','refused','linked') AND NOT g.needs_refresh AND g.match_id IS NULL))",
                 [receipt],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?,row.get(3)?)),
             )?
             else {
                 return Ok(Json(json!([])));
@@ -930,12 +956,12 @@ pub async fn likely(
                  FROM bank_money l
                  WHERE l.method_id = $2
                    AND l.business_date BETWEEN $1::DATE - 3 AND $1::DATE + 3
-                   AND ABS(l.amount_cents - $3) <= GREATEST(50000, $3 / 100)
+                   AND ABS(l.amount_cents - $3) <= CASE WHEN $4 THEN 0 ELSE GREATEST(50000, $3 / 100) END
                    AND NOT EXISTS (SELECT 1 FROM bank_match_items i
                                    WHERE i.line_id = l.id AND i.active)
                  ORDER BY ABS(l.amount_cents - $3), ABS(l.business_date - $1::DATE), l.id
                  LIMIT 20",
-                params![day, method, amount],
+                params![day, method, amount, grouped],
                 object,
             )?;
             Ok(Json(json!(rows)))
@@ -958,9 +984,9 @@ pub async fn matches(
     app.db
         .read(move |db| {
             let rows: Vec<Value> = db.query(
-                "SELECT m.id, m.kind, m.reason, u.username AS matched_by, m.created_at,
+                "SELECT m.id, m.group_id, m.kind, m.reason, u.username AS matched_by, m.created_at,
                         m.undone_at, d.username AS undone_by, m.undone_reason, t.payments,
-                        t.paid_cents, t.lines, t.came_cents
+                        COALESCE(m.group_paid_cents,t.paid_cents) AS paid_cents, t.lines, t.came_cents
                  FROM (SELECT * FROM bank_matches WHERE id < $1 ORDER BY id DESC LIMIT 100) m
                  LEFT JOIN users u ON u.id = m.user_id LEFT JOIN users d ON d.id = m.undone_by
                  CROSS JOIN LATERAL (

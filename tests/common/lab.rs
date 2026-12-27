@@ -92,6 +92,12 @@ pub struct Ids {
     pub receipt: i64,
     /// It cleared a sale and a part of the next one.
     pub shared_receipt: i64,
+    group_free: i64,
+    group_source: i64,
+    group_target: i64,
+    requested: i64,
+    refused_group: i64,
+    broken_group: i64,
     pub old_debt: i64,
     pub old_record: i64,
     /// See `before`.
@@ -355,6 +361,7 @@ impl World {
              SELECT id, 'product', {PEN}, CURRENT_DATE, 0, 1 FROM photos WHERE NOT waiting ORDER BY id;
              UPDATE products SET photo_url = 'photos/72' WHERE id = {PEN}"
         ));
+        Self::groups(&setup, &tokens, &mut ids).await;
         let first = tokens[OWNER_IN[0]].as_str();
         let old = json!({ "shop_id": 2, "debts": [
             { "customer_id": 1, "number": "A-1", "date": "2020-01-02", "due_cents": 1_000 }] });
@@ -397,6 +404,86 @@ impl World {
             bring_back,
             made: seconds(),
         }
+    }
+
+    // Separate product and customer so the original stock counts and debts stay current.
+    async fn groups(t: &Setup<'_>, tokens: &[String], ids: &mut Ids) {
+        let (c, b) = (&tokens[2], &tokens[1]);
+        let product = id(&t
+            .ok(
+                c,
+                "POST",
+                "/products",
+                json!({"code":"PAD","name":"Pad","sale_unit":"pcs","prices":{"1":100}}),
+            )
+            .await);
+        // C sells four pads.
+        t.ok(c, "POST", "/stock-adjustments",
+             json!({"shop_id":3,"product_id":product,"reason":"opening","qty_change":4,"unit_cost_cents":50})).await;
+        let customer = id(&t
+            .ok(
+                c,
+                "POST",
+                "/parties/customers",
+                json!({"name":"Payer","phone":"123456789"}),
+            )
+            .await);
+        let pay = async |who: &str, amount: i64| {
+            let sale = t
+                .ok(
+                    who,
+                    "POST",
+                    "/sales",
+                    json!({"customer_id":customer,
+                "lines":[{"product_id":product,"qty":1}],"due_cents":100-amount,
+                "payments":[{"method_id":2,"amount_cents":amount}]}),
+                )
+                .await;
+            t.db.query(
+                &format!("SELECT id FROM receipts WHERE sale_id={}", id(&sale)),
+                |r| r.get::<_, i64>(0),
+            )[0]
+        };
+        let group = async |source: i64| {
+            id(&t
+                .ok(
+                    c,
+                    "POST",
+                    "/payment-groups",
+                    json!({"source_receipt_id":source,"source_revision":1,
+                "source_cents":20,"total_cents":42,"target_shop_id":2}),
+                )
+                .await)
+        };
+        ids.group_free = pay(c, 20).await;
+        ids.group_source = pay(c, 20).await;
+        ids.group_target = pay(b, 22).await;
+        ids.requested = group(ids.group_source).await;
+        ids.refused_group = group(pay(c, 20).await).await;
+        t.ok(
+            b,
+            "POST",
+            &format!("/payment-groups/{}/answer", ids.refused_group),
+            json!({"decision":"refuse","reason":"not ours","version":1,"source_revision":1}),
+        )
+        .await;
+        ids.broken_group = group(pay(c, 20).await).await;
+        let other = pay(b, 22).await;
+        t.ok(
+            b,
+            "POST",
+            &format!("/payment-groups/{}/answer", ids.broken_group),
+            json!({"decision":"link","version":1,"source_revision":1,"target_receipt_id":other,
+                    "target_revision":1,"target_cents":22}),
+        )
+        .await;
+        t.ok(
+            b,
+            "POST",
+            &format!("/receipts/{other}/void"),
+            json!({"reason":"wrong shop"}),
+        )
+        .await;
     }
 
     /// A little of everything, for others to change.
@@ -683,6 +770,48 @@ impl World {
                   "unit_price_cents": price }] })
         };
         vec![
+            post(
+                "ask to group two payments",
+                c,
+                "/payment-groups".into(),
+                json!({"source_receipt_id":ids.group_free,"source_revision":1,"source_cents":20,"total_cents":42,"target_shop_id":2}),
+            ),
+            post(
+                "refresh a payment request",
+                c,
+                format!("/payment-groups/{}/ask", ids.requested),
+                json!({"source_receipt_id":ids.group_source,"version":1,"source_revision":1,"source_cents":20,"total_cents":43,"target_shop_id":2}),
+            ),
+            post(
+                "link a payment",
+                b,
+                format!("/payment-groups/{}/answer", ids.requested),
+                json!({"decision":"link","version":1,"source_revision":1,"target_receipt_id":ids.group_target,"target_revision":1,"target_cents":22}),
+            ),
+            post(
+                "refuse a payment",
+                b,
+                format!("/payment-groups/{}/answer", ids.requested),
+                json!({"decision":"refuse","version":1,"source_revision":1,"reason":"not ours"}),
+            ),
+            post(
+                "withdraw a payment request",
+                c,
+                format!("/payment-groups/{}/withdraw", ids.requested),
+                json!({"version":1,"source_revision":1}),
+            ),
+            post(
+                "explain a refused payment",
+                c,
+                format!("/payment-groups/{}/match", ids.refused_group),
+                json!({"version":2,"source_revision":1,"total_cents":42,"line_id":ids.free_lines[0],"reason":"rest left open"}),
+            ),
+            post(
+                "release a broken group",
+                c,
+                format!("/payment-groups/{}/release", ids.broken_group),
+                json!({"version":3,"source_revision":1,"target_revision":2,"reason":"reviewed"}),
+            ),
             post(
                 "raise many prices",
                 a,

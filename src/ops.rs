@@ -837,6 +837,51 @@ const CHECKS: &[(&str, &str)] = &[
                                l.qty, CASE WHEN l.voided_on IS NOT NULL THEN l.qty END, l.cost_cents)",
     ),
     (
+        "payment group membership or history disagrees with its receipts",
+        "SELECT COUNT(*) FROM payment_groups g
+         JOIN receipts a ON a.id=g.source_receipt_id
+         LEFT JOIN receipts b ON b.id=g.target_receipt_id
+         LEFT JOIN payment_group_holds ha ON ha.receipt_id=a.id AND ha.group_id=g.id
+         LEFT JOIN payment_group_holds hb ON hb.receipt_id=b.id AND hb.group_id=g.id
+         WHERE (ha.receipt_id IS NOT NULL) <>
+                  (g.state IN ('asked','refused','linked','explained','broken') AND NOT a.voided)
+            OR (hb.receipt_id IS NOT NULL) <>
+                  (g.state IN ('linked','broken') AND b.id IS NOT NULL AND NOT b.voided)
+            OR (g.state IN ('asked','refused','linked','explained')
+                AND (a.voided OR a.shop_id<>g.source_shop_id OR (NOT g.needs_refresh AND
+                     (a.revision,a.method_id,a.amount_cents,a.business_date) IS DISTINCT FROM
+                     (g.source_revision,g.method_id,g.source_cents,g.business_date))))
+            OR (g.state='linked' AND (b.voided OR g.needs_refresh OR
+                (b.shop_id,b.revision,b.method_id,b.amount_cents) IS DISTINCT FROM
+                (g.target_shop_id,g.target_revision,g.method_id,g.total_cents-g.source_cents)))
+            OR (SELECT COUNT(*) FROM payment_group_events WHERE group_id=g.id)<>g.version
+            OR NOT EXISTS (SELECT 1 FROM payment_group_events e WHERE e.group_id=g.id
+               AND e.version=g.version AND e.match_id IS NOT DISTINCT FROM g.match_id
+               AND e.snapshot::JSONB=(to_jsonb(g) - 'id' - 'match_id'))",
+    ),
+    (
+        "a payment group has a partial, missing or duplicate bank match",
+        "SELECT COUNT(*) FROM (
+           SELECT h.group_id FROM payment_group_holds h JOIN payment_groups g ON g.id=h.group_id
+           LEFT JOIN bank_match_items i ON i.receipt_id=h.receipt_id AND i.active
+           WHERE i.match_id IS DISTINCT FROM g.match_id OR
+                 h.receipt_id IS DISTINCT FROM g.source_receipt_id AND
+                 h.receipt_id IS DISTINCT FROM g.target_receipt_id
+           UNION ALL
+           SELECT g.id FROM payment_groups g
+           LEFT JOIN bank_matches m ON m.group_id=g.id AND m.undone_at IS NULL
+           WHERE m.id IS DISTINCT FROM g.match_id
+              OR (g.state='explained') <> COALESCE(m.kind='explained',false)
+              OR (m.id IS NOT NULL AND (g.state NOT IN ('linked','explained')
+                OR m.group_paid_cents IS DISTINCT FROM
+                    CASE WHEN g.state='explained' THEN g.source_cents ELSE g.total_cents END
+                OR (SELECT COUNT(*) FROM bank_match_items WHERE active AND match_id=m.id)
+                    <> CASE WHEN g.state='linked' THEN 3 ELSE 2 END
+                OR NOT EXISTS (SELECT 1 FROM bank_match_items i JOIN bank_money l ON l.id=i.line_id
+                    WHERE i.active AND i.match_id=m.id AND l.method_id=g.method_id
+                      AND l.amount_cents=g.total_cents))))",
+    ),
+    (
         "payments and bank lines are matched although their amounts differ",
         "SELECT COUNT(*) FROM (
              SELECT i.match_id FROM bank_match_items i JOIN bank_matches m ON m.id = i.match_id
