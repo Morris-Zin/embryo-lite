@@ -510,6 +510,13 @@ pub async fn count(
             // One count of a shop at a time, or two people would have twice the tries.
             lock::row(db, "shops", shop)?;
             let date = countable(db, session, shop, input.date.as_deref())?;
+            if db.exists(
+                "SELECT 1 FROM late_entries e JOIN payment_methods m ON m.id = e.method_id
+                 WHERE e.shop_id = $1 AND e.business_date = $2 AND e.answered_at IS NULL AND m.cash",
+                params![shop,date],
+            )? {
+                return Err(ApiError::conflict("waiting_for_owner"));
+            }
             let day = Day::load(db, shop, &date)?;
             match day.status() {
                 "closed" => return Err(ApiError::conflict("already_closed")),
@@ -661,7 +668,14 @@ fn show(db: &Connection, session: &Session, shop: i64, date: &str) -> ApiResult<
             }
         }
     }
+    let (waiting, amount): (i64, i64) = db.query_one(
+        "SELECT COUNT(*), COALESCE(SUM(amount_cents), 0) FROM late_entries
+         WHERE shop_id = $1 AND business_date = $2 AND answered_at IS NULL",
+        params![shop, date],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
     let mut shown = json!({
+        "has_waiting_expenses": waiting > 0,
         "shop_id": shop,
         "date": date,
         "status": day.status(),
@@ -669,6 +683,8 @@ fn show(db: &Connection, session: &Session, shop: i64, date: &str) -> ApiResult<
         "counts": counts,
     });
     if session.is_owner() {
+        shown["waiting_expenses"] = json!(waiting);
+        shown["waiting_expenses_cents"] = json!(amount);
         shown["expected_cents"] = json!(day.expected);
         shown["methods"] = json!(by_method(db, shop, date)?);
     }

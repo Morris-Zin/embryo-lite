@@ -326,6 +326,79 @@ async fn a_phone_sees_the_photos_of_what_it_may_see() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_phone_sends_what_it_kept_while_the_line_was_down() {
+    let shops = Shops::open().await;
+    let (id, phone) = shops.phone("Door", '1').await;
+    let now = shops.count("SELECT EXTRACT(EPOCH FROM now())::BIGINT");
+    let send = async |cents: i64, at: i64, sure: bool, shop: i64, photos: &[i64]| {
+        let mut body = spend(cents);
+        body["late"] = json!({ "at": at, "clock_sure": sure, "shop_id": shop });
+        body["photos"] = json!(photos);
+        let key = cents.to_string();
+        shops.ask(&phone, &key, "POST", "/expenses", body).await
+    };
+    let photo = shops.photo(&phone, "", 10).await;
+    let yesterday = send(500, now - 86_400, true, 2, &[photo]).await;
+    assert_eq!(yesterday.status, 200, "{yesterday:?}");
+    let id_of = &yesterday.body["id"];
+    let sql = format!(
+        "SELECT COUNT(*) FROM expenses WHERE id = {id_of} AND user_id = {id}
+             AND business_date = (now() AT TIME ZONE 'Asia/Yangon')::DATE - 1"
+    );
+    assert_eq!(shops.count(&sql), 1);
+    // It sees and takes back only what was spent today, also of its own.
+    let list = shops.get(&phone, "/expenses?from=2020-01-01").await.body;
+    assert_eq!(list, json!([]));
+    let void = format!("/expenses/{id_of}/void");
+    let void = shops
+        .post(&phone, &void, json!({ "reason": "wrong" }))
+        .await;
+    assert_eq!(void.status, 403, "{void:?}");
+
+    // Written down before the phone came to this shop.
+    assert_eq!(send(600, now, true, 1, &[]).await.status, 403);
+    let photo = shops.photo(&phone, "", 20).await;
+    for (cents, at) in [(700, 0), (800, i64::MAX), (900, i64::MIN)] {
+        let photos = if at == 0 { vec![photo] } else { vec![] };
+        let waits = send(cents, at, false, 2, &photos).await;
+        assert_eq!(waits.body["waiting"], true, "{waits:?}");
+        let of = &waits.body["late_entry_id"];
+        for path in [
+            "/late-entries".to_owned(),
+            format!("/photos?for=late_entry&of={of}"),
+        ] {
+            assert_eq!(shops.get(&phone, &path).await.status, 403, "{path}");
+        }
+    }
+    let waiting = shops.get(&shops.owner, "/late-entries").await;
+    assert_eq!(waiting.status, 200, "{waiting:?}");
+    assert_eq!(waiting.body.as_array().unwrap().len(), 3);
+    let day = shops.get(&shops.owner, "/cash-day?shop_id=2").await;
+    assert_eq!(day.body["waiting_expenses_cents"], 2_400, "{day:?}");
+    assert_eq!(shops.get(&shops.owner, "/activity").await.status, 200);
+
+    // Nothing of it is left open once the owner answered, also when the phone is gone.
+    let end = format!("/phones/{id}/end");
+    let ended = shops.post(&shops.manager, &end, Value::Null).await;
+    assert_eq!(ended.status, 200);
+    let today = shops.db.query(
+        "SELECT ((now() AT TIME ZONE 'Asia/Yangon')::DATE)::TEXT",
+        |row| row.get::<_, String>(0),
+    );
+    for (index, row) in waiting.body.as_array().unwrap().iter().enumerate() {
+        let path = format!("/late-entries/{}/answer", row["id"]);
+        let body = json!({ "version": 1, "allow": true, "count_id": null, "date": today[0] });
+        let key = format!("answer {index}");
+        let answer = shops.ask(&shops.owner, &key, "POST", &path, body).await;
+        assert_eq!(answer.status, 200, "{answer:?}");
+    }
+    let spent = format!("SELECT COUNT(*) FROM expenses WHERE user_id = {id}");
+    assert_eq!(shops.count(&spent), 4);
+    let expenses = shops.get(&shops.owner, "/expenses?shop_id=2").await;
+    assert_eq!(expenses.body.as_array().unwrap().len(), 3, "{expenses:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_phone_does_its_work_in_its_own_name_and_shop() {
     let shops = Shops::open().await;
     let (id, phone) = shops.phone("Door", '1').await;
@@ -580,6 +653,116 @@ async fn a_name_that_is_taken_keeps_no_phone_on() {
     let answer = shops.post(&shops.manager, &end, Value::Null).await;
     assert_eq!(answer.status, 200, "{answer:?}");
     assert_eq!(shops.get(&phone, "/me").await.status, 401);
+}
+
+/// What a phone gets with no right at all, and with each one alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_sees_only_what_it_was_given() {
+    let shops = Shops::open().await;
+    // Of the day, by somebody else, with a photo.
+    let salary = shops
+        .ask(&shops.manager, "1", "POST", "/expenses", spend(500))
+        .await;
+    let salary = salary.body["id"].clone();
+    let photo = shops
+        .photo(
+            &format!("Bearer {}", shops.manager),
+            &format!("?for=expense&of={salary}"),
+            10,
+        )
+        .await;
+    let goods = json!({ "supplier_name": "Printer", "note": "3 boxes" });
+    let goods = shops.post(&shops.manager, "/arrivals", goods).await;
+    assert_eq!(goods.status, 200, "{goods:?}");
+    let goods = &goods.body["id"];
+    let rights = [
+        "can_record_attendance",
+        "can_receive_goods",
+        "can_enter_expenses",
+        "can_add_customers",
+    ];
+    let (attendance, receive, expenses, customers) = (rights[0], rights[1], rights[2], rights[3]);
+    let paths = [
+        ("/attendance/today".to_owned(), vec![attendance]),
+        ("/arrivals".to_owned(), vec![receive]),
+        ("/owed-goods".to_owned(), vec![receive]),
+        (format!("/photos?for=arrival&of={goods}"), vec![receive]),
+        ("/expenses".to_owned(), vec![expenses]),
+        ("/expenses?q=tea".to_owned(), vec![expenses]),
+        ("/expenses/categories".to_owned(), vec![expenses]),
+        (format!("/photos?for=expense&of={salary}"), vec![expenses]),
+        (format!("/photos/{photo}/small"), vec![expenses]),
+        (format!("/photos/{photo}"), vec![expenses]),
+        ("/parties/customers?q=".to_owned(), vec![customers, receive]),
+    ];
+    for (index, given) in [None].into_iter().chain(rights.map(Some)).enumerate() {
+        let mut body = json!({ "name": format!("phone {index}") });
+        for right in rights {
+            body[right] = json!(given == Some(right));
+        }
+        let (_, code) = shops.add(&shops.manager, body).await;
+        let key = index.to_string().repeat(64);
+        assert_eq!(shops.begin(&code, &key).await.status, 200);
+        let phone = format!("Phone {key}");
+        for (path, needed) in &paths {
+            let status = shops.status(&phone, path).await;
+            let may = given.is_some_and(|given| needed.contains(&given));
+            let refused = if path.starts_with("/photos/") {
+                404
+            } else {
+                403
+            };
+            assert_eq!(status, if may { 200 } else { refused }, "{given:?} {path}");
+        }
+        let more = format!("?for=expense&of={salary}");
+        let more = shops.status_of_photo(&phone, &more, 40).await;
+        assert!([403, 404].contains(&more), "{given:?} {more}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_finds_customers_a_few_at_a_time() {
+    let shops = Shops::open().await;
+    let (_, phone) = shops.phone("Door", '1').await;
+    shops.db.run(
+        "INSERT INTO customers (name, phone, address, search_text)
+         SELECT 'Buyer ' || n, '09' || n, '', 'buyer' || n FROM generate_series(1, 100) n",
+    );
+    for (who, most) in [(&phone, 30), (&shops.manager, 100)] {
+        let list = shops
+            .get(who, "/parties/customers?q=buyer&limit=5000")
+            .await;
+        assert_eq!(list.body.as_array().unwrap().len(), most);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_that_begins_twice_at_once_is_told_that_it_worked() {
+    let shops = Shops::open().await;
+    let (id, _) = shops.phone("Door", '1').await;
+    // With the key that it has, and with a new one.
+    for key in [key('1'), key('2')] {
+        let path = format!("/phones/{id}/code");
+        let code = shops.post(&shops.manager, &path, Value::Null).await;
+        let code = code.body["code"].as_str().unwrap();
+        // Holds up both until the other one is there too.
+        let address = shops.db.address.clone();
+        let (locked, wait) = tokio::sync::oneshot::channel();
+        let holder = std::thread::spawn(move || {
+            let mut other = postgres::Client::connect(&address, postgres::NoTls).unwrap();
+            let lock = "BEGIN; SELECT 1 FROM phones FOR UPDATE";
+            other.batch_execute(lock).unwrap();
+            locked.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(400));
+            other.batch_execute("COMMIT").unwrap();
+        });
+        wait.await.unwrap();
+        let (a, b) = tokio::join!(shops.begin(code, &key), shops.begin(code, &key));
+        holder.join().unwrap();
+        assert_eq!((a.status, b.status), (200, 200), "{a:?} {b:?}");
+        let me = shops.get(&format!("Phone {key}"), "/me").await;
+        assert_eq!(me.body["user_id"], id, "{me:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -27,6 +27,11 @@ struct Shops {
 }
 
 impl Shops {
+    /// These cases exercise leaving after the ten-second delay.
+    fn shift_underway(&self) {
+        self.db.run("UPDATE attendance SET came_at = came_at - 11");
+    }
+
     async fn open() -> Self {
         let db = Database::new();
         let state = App::open(&db.address).unwrap();
@@ -195,6 +200,7 @@ async fn people_come_and_leave_in_whichever_shop_they_work_today() {
     assert_eq!(usual["people"], json!([]));
 
     // Shop B has no working hours, so nobody has to agree.
+    t.shift_underway();
     let left = t.post(SCAN, &t.till_b, leave(&badge)).await;
     assert_eq!(left["status"], "left");
     for again in [come(&badge), leave(&badge)] {
@@ -211,6 +217,7 @@ async fn leaving_during_working_hours_waits_for_a_manager() {
     let manager_a = t.staff("manager-a", t.a, &["can_manage_people"]).await;
     let manager_b = t.staff("manager-b", t.b, &["can_manage_people"]).await;
     t.post(SCAN, &t.till_a, come(&badge)).await;
+    t.shift_underway();
     for _ in 0..2 {
         let asked = t.post(SCAN, &t.till_a, leave(&badge)).await;
         assert_eq!(asked["status"], "asked");
@@ -280,6 +287,7 @@ async fn a_badge_tells_whose_it_is_before_anything_is_written() {
     let again = t.post(SCAN, &t.till_a, come(&badge)).await;
     assert_eq!(again["event_id"], Value::Null);
     t.always_working(t.b).await;
+    t.shift_underway();
     let here = t.post(look, &t.till_b, shown.clone()).await;
     assert_eq!(
         (&here["status"], &here["shop"]),
@@ -287,7 +295,7 @@ async fn a_badge_tells_whose_it_is_before_anything_is_written() {
     );
     assert_eq!(
         (&here["came_at"], &here["has_to_ask"]),
-        (&came["at"], &json!(true))
+        (&json!(came["at"].as_i64().unwrap() - 11), &json!(true))
     );
     t.post(SCAN, &t.till_b, leave(&badge)).await;
     let asked = t.post(look, &t.till_a, shown.clone()).await;
@@ -540,6 +548,7 @@ async fn a_late_scan_waits_beside_what_happened_since() {
         yes.clone(),
     )
     .await;
+    t.shift_underway();
     let looked = t.post("/attendance/look", &t.till_a, shown).await;
     assert_eq!(
         (&looked["status"], &looked["late_came"]),
@@ -570,6 +579,7 @@ async fn whoever_asked_and_then_stayed_until_the_end_has_left() {
     // Hours can be entered twice.
     t.always_working(t.a).await;
     t.post(SCAN, &t.till_a, come(&badge)).await;
+    t.shift_underway();
     let asked = t.post(SCAN, &t.till_a, leave(&badge)).await;
     assert_eq!(asked["status"], "asked");
     let none = json!({ "start": null, "end": null });
@@ -675,6 +685,7 @@ async fn two_scans_at_once_make_one_record() {
     assert_eq!(count("SELECT COUNT(*) FROM attendance_events"), 1);
 
     // A scan sent again after a lost answer changes nothing either.
+    t.shift_underway();
     let key = new_key();
     for _ in 0..2 {
         let (_, left) = t.send("POST", SCAN, &t.till_a, &key, leave(&badge)).await;
@@ -2544,4 +2555,64 @@ async fn whoever_chooses_an_assortment_sees_what_is_here_and_sells() {
     }
     assert_eq!(refused, 11, "29 more are allowed after the first");
     t.get("/assorted?q=star", &t.till_a).await;
+}
+
+#[tokio::test]
+async fn leaving_immediately_does_not_end_a_shift_or_ask_for_permission() {
+    let t = Shops::open().await;
+    let (_, badge) = t.person("May", t.a).await;
+    t.always_working(t.b).await;
+    assert_eq!(
+        t.post(SCAN, &t.till_b, come(&badge)).await["status"],
+        "came"
+    );
+    assert_eq!(
+        t.post(SCAN, &t.till_a, come(&badge)).await["status"],
+        "already_here"
+    );
+    let key = new_key();
+    let (status, answer) = t.send("POST", SCAN, &t.till_b, &key, leave(&badge)).await;
+    assert_eq!(answer["error"], "too_soon", "{status} {answer}");
+    assert_eq!(status, StatusCode::CONFLICT);
+    for till in [&t.till_a, &t.till_b] {
+        t.refused(
+            "POST",
+            "/attendance/look",
+            till,
+            json!({"badge":badge}),
+            "too_soon",
+        )
+        .await;
+        t.refused("POST", SCAN, till, leave(&badge), "too_soon")
+            .await;
+    }
+    assert_eq!(t.get("/attendance/waiting", &t.owner).await, json!([]));
+    assert_eq!(
+        t.db.query(
+            "SELECT left_at IS NULL AND asked_at IS NULL AND came_at IS NOT NULL FROM attendance",
+            |r| r.get::<_, bool>(0)
+        ),
+        [true]
+    );
+    assert_eq!(
+        t.db.query("SELECT count(*) FROM attendance_events", |r| r
+            .get::<_, i64>(0)),
+        [1]
+    );
+    assert_eq!(
+        t.db.query(
+            "SELECT count(*) FROM activity WHERE kind='attendance'",
+            |r| r.get::<_, i64>(0)
+        ),
+        [1]
+    );
+    t.shift_underway();
+    let (status, answer) = t.send("POST", SCAN, &t.till_a, &key, leave(&badge)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answer["status"], "left");
+    assert_eq!(
+        t.db.query("SELECT count(*) FROM attendance_events", |r| r
+            .get::<_, i64>(0)),
+        [2]
+    );
 }
