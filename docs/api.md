@@ -1014,7 +1014,7 @@ These routes need `can_receive_goods` and move no stock. Everyone in a shop sees
 
 | Route | Notes |
 |---|---|
-| `GET /arrivals`, `POST /arrivals` **key** | One of `supplier_id`, `supplier_name` and `transfer_id`, with `badge` of who brought them, `photo` and `note` |
+| `GET /arrivals`, `POST /arrivals` **key** | Exactly one of `supplier_id`, `supplier_name`, `transfer_id` and `"between_shops": true`, with `badge` of who brought them, `photo` and `note` |
 | `PUT /arrivals/{id}/purchase` | Needs `can_purchase` instead. `purchase_id` says which purchase it was entered as, and `null` takes that back. Better is `arrival_id` on the purchase itself, which joins them as it is saved. An arrival is entered once: another purchase is refused with `already_entered` |
 | `POST /arrivals/{id}/cancel` | `reason` |
 | `GET /owed-goods`, `POST /owed-goods` **key** | Goods a customer bought and still has to get: `customer_id`, `note`, `sale_id`, `photo` |
@@ -1022,7 +1022,9 @@ These routes need `can_receive_goods` and move no stock. Everyone in a shop sees
 | `POST /owed-goods/{id}/deliver` | `photo` as proof |
 | `POST /owed-goods/{id}/cancel` | `reason` |
 
-An arrival is `open` until its purchase is entered or its transfer is counted, so an open one means goods that are here but not in stock. If its purchase is corrected, it follows the new one. If the purchase is undone, it is open again.
+For goods from another shop use `transfer_id` when there is a transfer voucher. Without one, send `"between_shops": true` with an active deliverer's `badge` (missing or unknown gives `unknown_badge`). Show these rows as goods from another shop with `brought_by`, the photo and note. The supplier and transfer fields stay null. This records no stock or cost. Neither purchase route accepts these goods (`not_open`). They are `done` as soon as they are saved and never appear in `GET /arrivals?open=true`. A mistake can still be cancelled with a reason. It then shows as `cancelled`.
+
+An ordinary arrival is `open` until its purchase is entered or its transfer is counted, so an open one means goods that are here but not in stock. If its purchase is corrected, it follows the new one. If the purchase is undone, it is open again.
 
 ## Orders and deliveries
 

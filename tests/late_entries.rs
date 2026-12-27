@@ -141,6 +141,20 @@ async fn two_phones_and_a_lost_answer() {
             );
         }
     }
+    // Goods from another shop that came while the line was down.
+    let person = json!({"name":"Driver","shop_id":shop,"joined":"2020-01-01"});
+    let person = id(&setup.ok(&owner, "POST", "/people", person).await);
+    let badge = format!("/people/{person}/badge");
+    let badge = setup.ok(&owner, "POST", &badge, Value::Null).await["badge"].clone();
+    let goods = json!({"between_shops":true,"badge":badge,"late":late});
+    let goods = setup.ok(&first, "POST", "/arrivals", goods).await;
+    assert_eq!(
+        db.query(
+            &format!("SELECT business_date=(to_timestamp({at}) AT TIME ZONE 'Asia/Yangon')::date AND brought_by={person} FROM arrivals WHERE between_shops AND id={}", id(&goods)),
+            |r| r.get::<_, bool>(0)
+        ),
+        [true]
+    );
     assert_eq!(
         db.query(
             "SELECT count(*) FROM activity WHERE kind='expense' AND 'late_expense'=ANY(unusual)",
