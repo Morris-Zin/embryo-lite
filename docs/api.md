@@ -51,6 +51,7 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `pack_changed` | A code holds another number of pieces than when somebody asked for the correction. Refuse it and ask again | `product_id` |
 | `returned_more_than_sold` | | `sale_line_id`, `returnable`, unless it is someone else's sale |
 | `cost_unknown` | A return without its sale, or a corrected product, of goods that never had a cost | `product_id` |
+| `which_customer` | Choose who gets the goods and retry with the same key | A list of `id`, `name`, `phone` and `here` |
 | `possible_duplicate` | The phone number is on file | The matching records |
 | `already_exists` | A code, barcode, name or old number is taken | `product_id` and `name`, or `field`, with `numbers` for old debts |
 | `count_missing` | A product that was sent has no count | `product_ids` |
@@ -1012,15 +1013,23 @@ Whoever left cannot come back the same day (`already_left`). A manager corrects 
 
 These routes need `can_receive_goods` and move no stock. Everyone in a shop sees all of them. With `open=true` a list shows what is still open from any day. Otherwise it takes `from`, `to` and `before_id` like other [lists](#lists). `photo` is the address of a picture that is kept somewhere else.
 
+For owed goods send exactly one of `customer_id` and `customer_name`. Names ignore case, extra spaces and invisible marks. Burmese and Latin digits count alike. With `sale_id` the buyer must match that sale.
+
+- Without a phone, a name picks the one customer known here by a sale, debt, order or owed goods. With `customer_phone`, only a unique match of both name and phone is picked, even across shops.
+- If the name exists but nobody can be picked, 409 `which_customer` lists the matches. `here` says whether this shop knows each one. Retry with the same key and the chosen `customer_id` instead of the name. If none is known here and this is someone different, keep the name and send `new_customer: true`. If someone has since become known here or the same phone already matches, choose again.
+- A name with no matches creates a customer together with the goods. Both kinds of creation need `can_add_customers`. Without a phone the number is empty. Adding customers through `/parties/customers` still requires a phone.
+
 | Route | Notes |
 |---|---|
 | `GET /arrivals`, `POST /arrivals` **key** | Exactly one of `supplier_id`, `supplier_name`, `transfer_id` and `"between_shops": true`, with `badge` of who brought them, `photo` and `note` |
 | `PUT /arrivals/{id}/purchase` | Needs `can_purchase` instead. `purchase_id` says which purchase it was entered as, and `null` takes that back. Better is `arrival_id` on the purchase itself, which joins them as it is saved. An arrival is entered once: another purchase is refused with `already_entered` |
 | `POST /arrivals/{id}/cancel` | `reason` |
-| `GET /owed-goods`, `POST /owed-goods` **key** | Goods a customer bought and still has to get: `customer_id`, `note`, `sale_id`, `photo` |
+| `GET /owed-goods`, `POST /owed-goods` **key** | Goods a customer bought and still has to get: `customer_id` or `customer_name`, optional `customer_phone`, `note`, `sale_id`, `photo` |
 | `PUT /owed-goods/{id}` | `note`, `photo`, `receipt_back` and `version`. After the delivery only `receipt_back` can change |
 | `POST /owed-goods/{id}/deliver` | `photo` as proof |
 | `POST /owed-goods/{id}/cancel` | `reason` |
+
+`GET /owed-goods?delivered=true` lists only delivered goods, newest delivery first. Here `from` and `to` are inclusive delivery days in Yangon, both defaulting to today. The returned `date` is still the original entry day. Deliveries in the same second come in descending `id` order. For the next 100 keep the same filters and send the last row's `id` as `before_id`. Combining `delivered=true` with `open=true` gives `invalid_request`.
 
 For goods from another shop use `transfer_id` when there is a transfer voucher. Without one, send `"between_shops": true` with an active deliverer's `badge` (missing or unknown gives `unknown_badge`). Show these rows as goods from another shop with `brought_by`, the photo and note. The supplier and transfer fields stay null. This records no stock or cost. Neither purchase route accepts these goods (`not_open`). They are `done` as soon as they are saved and never appear in `GET /arrivals?open=true`. A mistake can still be cancelled with a reason. It then shows as `cancelled`.
 

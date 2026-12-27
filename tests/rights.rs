@@ -2690,7 +2690,6 @@ const NOT_IN_THE_LAB: &[(&str, &str, &str)] = &[
     ("POST", "/token", NO_RECORD),
     ("POST", "/bank-accounts", ONE_ROW),
     ("POST", "/orders", ONE_ROW),
-    ("POST", "/owed-goods", ONE_ROW),
     ("POST", "/parked", ONE_ROW),
     ("POST", "/people", ONE_ROW),
     ("POST", "/parties/{kind}", ONE_ROW),

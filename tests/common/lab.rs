@@ -1559,6 +1559,12 @@ impl World {
                 "/arrivals".into(),
                 json!({ "between_shops": true, "badge": "the card of person 2" }),
             ),
+            post(
+                "owe goods to somebody new",
+                b,
+                "/owed-goods".into(),
+                json!({ "customer_name": "New buyer", "note": "Lamp" }),
+            ),
             Ask {
                 name: "take the first photo off a product",
                 who: b,
@@ -1847,13 +1853,18 @@ fn whole_book(client: &mut Client) -> String {
     for row in &columns {
         let (table, column): (String, String) = (row.get(0), row.get(1));
         if tables.last().is_none_or(|(last, _)| *last != table) {
-            tables.push((table, Vec::new()));
+            tables.push((table.clone(), Vec::new()));
         }
         let internal = column.ends_with("_id") && !KEPT.contains(&column.as_str());
         if !internal && !LEFT_OUT.contains(&column.as_str()) {
-            let shown = match TIMES.contains(&column.as_str()) {
-                true => format!("{column} IS NULL"),
-                false => column,
+            let shown = match column.as_str() {
+                time if TIMES.contains(&time) => format!("{time} IS NULL"),
+                // Who it is, because a try that broke off uses up a number of a new customer.
+                "customer_id" => format!(
+                    "(SELECT ROW(c.name, c.phone)::TEXT FROM customers c
+                      WHERE c.id = {table}.customer_id)"
+                ),
+                _ => column,
             };
             tables.last_mut().unwrap().1.push(shown);
         }

@@ -738,6 +738,7 @@ async fn a_phone_sees_only_what_it_was_given() {
         ("/attendance/today".to_owned(), vec![attendance]),
         ("/arrivals".to_owned(), vec![receive]),
         ("/owed-goods".to_owned(), vec![receive]),
+        ("/owed-goods?delivered=true".to_owned(), vec![receive]),
         (format!("/photos?for=arrival&of={goods}"), vec![receive]),
         ("/expenses".to_owned(), vec![expenses]),
         ("/expenses?q=tea".to_owned(), vec![expenses]),
@@ -774,6 +775,12 @@ async fn a_phone_sees_only_what_it_was_given() {
             };
             assert_eq!(status, if may { 200 } else { refused }, "{given:?} {path}");
         }
+        // To make a customer of a new name takes both rights.
+        let named = json!({ "customer_name": "Nobody yet", "note": "1 box" });
+        let named = shops.post(&phone, "/owed-goods", named).await;
+        assert_eq!(named.status, 403, "{given:?} {named:?}");
+        let made = "SELECT COUNT(*) FROM customers WHERE name = 'Nobody yet'";
+        assert_eq!(shops.count(made), 0);
         let more = format!("?for=expense&of={salary}");
         let more = shops.status_of_photo(&phone, &more, 40).await;
         assert!([403, 404].contains(&more), "{given:?} {more}");

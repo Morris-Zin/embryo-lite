@@ -306,6 +306,79 @@ pub fn optional(value: Option<&str>, max: usize) -> ApiResult<Option<String>> {
     Ok((!text.is_empty()).then_some(text))
 }
 
+/// Only an owed-goods entry may introduce a customer without a phone.
+pub fn owed_customer(
+    db: &Connection,
+    session: &Session,
+    shop: i64,
+    name: &str,
+    phone: Option<&str>,
+    sold_to: Option<i64>,
+    new_customer: bool,
+) -> ApiResult<i64> {
+    let name = text::clean(name)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let name = required(&name, "name_required")?;
+    let phone = match phone.map(str::trim) {
+        None | Some("") => String::new(),
+        Some(number) => checked_phone(number)?,
+    };
+    // Search ignores all spaces. Check word boundaries before assigning goods.
+    let exact = text::words(&name);
+    let key = exact.concat();
+    // Take the lock before looking. A concurrent first entry may have just
+    // made this customer known here, even after someone chose "new".
+    lock::parties(db)?;
+    // Old debts are sales too. A linked sale already identifies the buyer.
+    let mut matches: Vec<(i64, String, String, bool)> = db.query(
+        "SELECT c.id, c.name, c.phone,
+                EXISTS (SELECT 1 FROM sales WHERE shop_id = $2 AND customer_id = c.id)
+             OR EXISTS (SELECT 1 FROM orders WHERE shop_id = $2 AND customer_id = c.id)
+             OR EXISTS (SELECT 1 FROM owed_goods WHERE shop_id = $2 AND customer_id = c.id)
+         FROM customers c
+         WHERE c.search_text = $1 AND ($3::BIGINT IS NULL OR c.id = $3) ORDER BY c.id",
+        params![key, shop, sold_to],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    matches.retain(|(_, other, _, _)| text::words(other) == exact);
+    let mut candidates = matches.iter().filter(|(_, _, number, here)| {
+        if phone.is_empty() {
+            *here
+        } else {
+            number == &phone
+        }
+    });
+    let first = candidates.next();
+    if !new_customer
+        && let Some((id, ..)) = first
+        && candidates.next().is_none()
+    {
+        return Ok(*id);
+    }
+    if sold_to.is_some() {
+        return Err(ApiError::invalid("unknown_reference"));
+    }
+    let elsewhere_only = !matches.iter().any(|row| row.3);
+    if matches.is_empty() || (new_customer && elsewhere_only && first.is_none()) {
+        session.require(Right::AddCustomers)?;
+        return Party {
+            name,
+            phone,
+            address: String::new(),
+        }
+        .save(db, Kind::Customers);
+    }
+    let choices: Vec<_> = matches
+        .into_iter()
+        .map(
+            |(id, name, phone, here)| json!({"id": id, "name": name, "phone": phone, "here": here}),
+        )
+        .collect();
+    Err(ApiError::conflict("which_customer").with(Value::Array(choices)))
+}
+
 /// A name, phone and address ready to store.
 pub struct Party {
     name: String,

@@ -416,7 +416,11 @@ async fn cancel(
 #[serde(deny_unknown_fields)]
 struct NewOwed {
     late: Option<crate::late_entries::Late>,
-    customer_id: i64,
+    customer_id: Option<i64>,
+    customer_name: Option<String>,
+    customer_phone: Option<String>,
+    #[serde(default)]
+    new_customer: bool,
     /// The voucher they were sold on, if it was entered here.
     sale_id: Option<i64>,
     /// What the customer still has to get.
@@ -425,6 +429,65 @@ struct NewOwed {
     /// Waiting photos that belong to it.
     #[serde(default)]
     photos: Vec<i64>,
+}
+
+impl NewOwed {
+    fn save(&self, db: &Connection, session: &Session, shop: i64) -> ApiResult<Value> {
+        if self.new_customer && (self.customer_id.is_some() || self.sale_id.is_some()) {
+            return Err(ApiError::invalid("invalid_request"));
+        }
+        let sold_to = match self.sale_id {
+            Some(sale) => Some(db.query_opt(
+                "SELECT customer_id FROM sales WHERE id = $1 AND shop_id = $2 AND customer_id IS NOT NULL",
+                [sale, shop], |row| row.get(0),
+            )?.ok_or_else(|| ApiError::invalid("unknown_reference"))?),
+            None => None,
+        };
+        let customer = match (self.customer_id, self.customer_name.as_deref()) {
+            (Some(id), None) => {
+                if sold_to.is_some_and(|buyer| buyer != id) {
+                    return Err(ApiError::invalid("unknown_reference"));
+                }
+                id
+            }
+            (None, Some(name)) => crate::parties::owed_customer(
+                db,
+                session,
+                shop,
+                name,
+                self.customer_phone.as_deref(),
+                sold_to,
+                self.new_customer,
+            )?,
+            _ => return Err(ApiError::invalid("invalid_request")),
+        };
+        let sent = crate::late_entries::received(self.late.as_ref(), shop)?;
+        let id = db.insert(
+            "INSERT INTO owed_goods (shop_id, business_date, created_at, user_id, customer_id,
+                                     sale_id, note, photo, late)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::TEXT::JSONB) RETURNING id",
+            params![
+                shop,
+                sent.date,
+                sent.now,
+                session.user_id,
+                customer,
+                self.sale_id,
+                optional(Some(&self.note), NOTE)?
+                    .ok_or_else(|| ApiError::invalid("note_required"))?,
+                optional(self.photo.as_deref(), PHOTO)?,
+                sent.detail()
+            ],
+        )?;
+        photos::attach(db, session, Kind::Owed, id, &self.photos)?;
+        Did::new("owed")
+            .with("late", sent.late)
+            .of(id)
+            .about(Name::Customer(customer))
+            .with("note", self.note.as_str())
+            .save(db, session)?;
+        Ok(json!({ "id": id }))
+    }
 }
 
 /// Goods that a customer bought and that still have to be brought to them.
@@ -441,56 +504,42 @@ pub async fn owe(
     }
     post_once(&app, session, &headers, "owed", body, move |db, session| {
         session.require(Right::ReceiveGoods)?;
-        let shop = session.shop()?;
-        if let Some(sale) = input.sale_id {
-            let theirs = db.exists(
-                "SELECT 1 FROM sales WHERE id = $1 AND shop_id = $2 AND customer_id = $3",
-                [sale, shop, input.customer_id],
-            )?;
-            if !theirs {
-                return Err(ApiError::invalid("unknown_reference"));
-            }
-        }
-        let sent = crate::late_entries::received(input.late.as_ref(), shop)?;
-        let id = db.insert(
-            "INSERT INTO owed_goods (shop_id, business_date, created_at, user_id, customer_id,
-                                     sale_id, note, photo, late)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::TEXT::JSONB) RETURNING id",
-            params![
-                shop,
-                sent.date,
-                sent.now,
-                session.user_id,
-                input.customer_id,
-                input.sale_id,
-                optional(Some(&input.note), NOTE)?
-                    .ok_or_else(|| ApiError::invalid("note_required"))?,
-                optional(input.photo.as_deref(), PHOTO)?,
-                sent.detail()
-            ],
-        )?;
-        photos::attach(db, session, Kind::Owed, id, &input.photos)?;
-        Did::new("owed")
-            .with("late", sent.late)
-            .of(id)
-            .about(Name::Customer(input.customer_id))
-            .with("note", input.note.as_str())
-            .save(db, session)?;
-        Ok(json!({ "id": id }))
+        input.save(db, session, session.shop()?)
     })
     .await
+}
+
+#[derive(Deserialize)]
+pub struct DeliveryFilter {
+    #[serde(default)]
+    delivered: bool,
 }
 
 pub async fn owed(
     State(app): State<App>,
     session: Session,
     Query(filter): Query<Filter>,
+    Query(delivery): Query<DeliveryFilter>,
 ) -> ApiResult<Json<Value>> {
     session.require(Right::ReceiveGoods)?;
+    if delivery.delivered && filter.open {
+        return Err(ApiError::invalid("invalid_request"));
+    }
     app.db
         .read(move |db| {
             let shop = session.readable_shop(filter.shop_id)?;
             let (from, to) = filter.days(db, &session, shop)?;
+            // A receipt edit leaves both parts of the delivery cursor unchanged.
+            let page = if delivery.delivered {
+                "o.delivered_at BETWEEN $2 AND $3
+                 AND ($4::BIGINT IS NULL OR (o.delivered_at, o.id) < (
+                     SELECT p.delivered_at, p.id FROM owed_goods p
+                     WHERE p.shop_id = $1 AND p.id = $4 AND p.delivered_at BETWEEN $2 AND $3
+                 ))
+                 ORDER BY o.delivered_at DESC, o.id DESC"
+            } else {
+                "o.business_date BETWEEN $2 AND $3 AND o.id < $4 ORDER BY o.id DESC"
+            };
             let open = match filter.open {
                 true => "o.delivered_at IS NULL AND o.cancelled_reason IS NULL",
                 false => "true",
@@ -505,12 +554,18 @@ pub async fn owed(
                  FROM owed_goods o JOIN users u ON u.id = o.user_id
                  JOIN customers c ON c.id = o.customer_id LEFT JOIN sales s ON s.id = o.sale_id
                  LEFT JOIN users d ON d.id = o.delivered_by
-                 WHERE o.shop_id = $1 AND o.business_date BETWEEN $2 AND $3 AND o.id < $4
-                   AND {open}
-                 ORDER BY o.id DESC LIMIT 100"
+                 WHERE o.shop_id = $1 AND {open} AND {page} LIMIT 100"
             );
-            let before = filter.before_id.unwrap_or(i64::MAX);
-            let rows: Vec<Value> = db.query(&sql, params![shop, from, to, before], object)?;
+            let rows: Vec<Value> = if delivery.delivered {
+                let end = |day: &str| clock::parse(day).map(clock::day_end)
+                    .ok_or_else(|| ApiError::invalid("invalid_date"));
+                let start = end(&from)? - 86_399;
+                let last = end(&to)?;
+                db.query(&sql, params![shop, start, last, filter.before_id], object)?
+            } else {
+                let before = filter.before_id.unwrap_or(i64::MAX);
+                db.query(&sql, params![shop, from, to, before], object)?
+            };
             Ok(Json(json!(rows)))
         })
         .await
@@ -612,3 +667,6 @@ pub async fn cancel_owed(
     )
     .await
 }
+
+#[cfg(test)]
+mod by_name_tests;
