@@ -29,11 +29,13 @@ pub const SEEN_EVERY: i64 = 60 * 60;
 const CODE_LASTS: i64 = 10 * 60;
 
 /// What a phone can be given. None of it shows costs, profit or what somebody owes.
-const GIVEN: [Right; 4] = [
+const GIVEN: [Right; 5] = [
     Right::RecordAttendance,
     Right::ReceiveGoods,
     Right::EnterExpenses,
     Right::AddCustomers,
+    // Of all that this opens, `ROUTES` has only the payments noted without a sale.
+    Right::CollectDebts,
 ];
 
 const GET: Method = Method::GET;
@@ -60,6 +62,10 @@ const ROUTES: &[(Method, &str)] = &[
     (GET, "/expenses/categories"),
     (POST, "/expenses/{id}/void"),
     (GET, "/payment-methods"),
+    (GET, "/noted-payments"),
+    (POST, "/noted-payments"),
+    (GET, "/noted-payments/{id}"),
+    (POST, "/noted-payments/{id}/void"),
     // Only customers, never suppliers.
     (GET, "/parties/customers"),
     (POST, "/parties/customers"),
@@ -97,6 +103,8 @@ pub struct NewPhone {
     can_enter_expenses: bool,
     #[serde(default = "yes")]
     can_add_customers: bool,
+    #[serde(default = "yes")]
+    can_collect_debts: bool,
 }
 
 fn yes() -> bool {
@@ -119,6 +127,7 @@ pub async fn add(
         input.can_receive_goods,
         input.can_enter_expenses,
         input.can_add_customers,
+        input.can_collect_debts,
     ];
     let given: Vec<Right> = (GIVEN.into_iter().zip(wanted))
         .filter_map(|(right, wanted)| wanted.then_some(right))

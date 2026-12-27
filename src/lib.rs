@@ -30,6 +30,7 @@ mod links;
 mod money;
 mod moves;
 mod new_books;
+mod noted_payments;
 mod offline;
 mod old_debts;
 mod old_records;
@@ -186,7 +187,7 @@ impl App {
 
 /// What an app can rely on. Goes up by one with every change of a request or an answer that a newer
 /// app needs. An app only updates itself once the server in use offers what it needs.
-pub const API: u32 = 22;
+pub const API: u32 = 23;
 /// Apps that were written for less than this are refused. While shops use the app, they must go on
 /// working, so raise this only when none of them runs such an app any more.
 pub const OLDEST: u32 = 3;
@@ -652,6 +653,12 @@ fn checking_the_shelves() -> Router<App> {
 /// Finding electronic payments in the bank's statements.
 fn checking_the_bank() -> Router<App> {
     Router::new()
+        .route(
+            "/noted-payments",
+            get(noted_payments::list).post(noted_payments::record),
+        )
+        .route("/noted-payments/{id}", get(noted_payments::show))
+        .route("/noted-payments/{id}/void", post(noted_payments::void))
         .route(
             "/bank-accounts",
             get(bank::accounts).post(bank::add_account),

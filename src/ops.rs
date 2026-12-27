@@ -886,11 +886,27 @@ const CHECKS: &[(&str, &str)] = &[
         "SELECT COUNT(*) FROM (
              SELECT i.match_id FROM bank_match_items i JOIN bank_matches m ON m.id = i.match_id
              LEFT JOIN receipts r ON r.id = i.receipt_id LEFT JOIN bank_lines l ON l.id = i.line_id
+             LEFT JOIN noted_payments n ON n.id=i.noted_payment_id
+             LEFT JOIN bank_money b ON b.id=i.line_id
              WHERE i.active
              GROUP BY i.match_id, m.kind, m.undone_at
-             HAVING m.undone_at IS NOT NULL OR BOOL_OR(r.voided)
-                 OR (m.kind <> 'explained' AND COALESCE(SUM(r.amount_cents), 0)
+             HAVING m.undone_at IS NOT NULL OR BOOL_OR(r.voided) OR BOOL_OR(n.voided)
+                 OR (COUNT(n.id)>0 AND (COUNT(*)<>2 OR COUNT(n.id)<>1 OR COUNT(b.id)<>1
+                   OR COUNT(m.group_id)>0 OR m.kind='explained'
+                   OR MAX(n.method_id)<>MAX(b.method_id)
+                   OR (m.kind='exact' AND MAX(n.business_date)<>MAX(b.business_date))))
+                 OR (m.kind <> 'explained' AND COALESCE(SUM(COALESCE(r.amount_cents,n.amount_cents)), 0)
                                                <> COALESCE(SUM(l.amount_cents), 0)))",
+    ),
+    (
+        "a noted payment has lost its electronic method or proof",
+        "SELECT COUNT(*) FROM noted_payments n JOIN payment_methods m ON m.id = n.method_id
+             LEFT JOIN photos p ON p.id = n.photo_id
+             LEFT JOIN photo_links l ON l.kind = 'noted_payment' AND l.of_id = n.id
+                 AND l.photo_id = n.photo_id AND l.removed_at IS NULL
+             WHERE m.cash OR m.box OR (n.photo_id IS NOT NULL AND
+                 (p.waiting OR p.shop_id IS DISTINCT FROM n.shop_id
+                    OR l.shop_id IS DISTINCT FROM n.shop_id))",
     ),
     (
         "broken goods do not match what was decided about them",
