@@ -570,6 +570,12 @@ async fn the_end_of_a_number_warns_only_with_the_same_amount_on_the_same_day() {
     assert!(note("0100994321", 1700, false).await.worked());
     assert_eq!(note("4321", 1700, false).await.body["error"], twice);
     assert!(note("4322", 1700, false).await.worked());
+    // One phone notes four digits, another one six, whichever comes first.
+    assert!(note("4321", 1800, false).await.worked());
+    assert_eq!(note("994321", 1800, false).await.body["error"], twice);
+    assert!(note("994321", 1900, false).await.worked());
+    assert_eq!(note("4321", 1900, false).await.body["error"], twice);
+    assert!(note("884321", 1900, false).await.worked());
     // The whole number is one payment, whatever else was typed.
     assert_eq!(note("0100994321", 9900, false).await.body["error"], twice);
     assert!(note("4321", 1500, true).await.worked());

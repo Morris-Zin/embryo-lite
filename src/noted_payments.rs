@@ -164,9 +164,9 @@ impl Proof {
                      WHERE method_id = $1 AND reference = $2 AND NOT voided AND NOT $3
                      UNION ALL SELECT 1 FROM noted_payments
                      WHERE method_id = $1 AND business_date = $4 AND amount_cents = $5
-                         AND NOT voided AND CASE WHEN $3 THEN right(reference, length($2)) = $2
-                             ELSE reference ~ '^[0-9]{1,6}$'
-                                  AND right($2, length(reference)) = reference END
+                         AND NOT voided AND ($3 AND right(reference, length($2)) = $2
+                             OR reference ~ '^[0-9]{1,6}$'
+                                AND right($2, length(reference)) = reference)
                      LIMIT 1",
                     params![
                         self.method_id,
