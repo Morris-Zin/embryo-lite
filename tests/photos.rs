@@ -573,6 +573,7 @@ async fn whoever_leaves_in_another_shop_is_still_seen_by_the_manager_of_that_day
     let scan = |action: &str| json!({ "action": action, "badge": "the card of person 1" });
     let path = "/attendance/scan";
     setup.ok(&shops.neighbour, "POST", path, scan("come")).await;
+    shops.db.run("UPDATE attendance SET came_at = came_at - 11");
     let left = setup.ok(&shops.clerk, "POST", path, scan("leave")).await;
     let of = format!("/photos?for=attendance&of={}", left["event_id"]);
     let photo = shops.photo(&shops.clerk, &of, 1).await;

@@ -26,6 +26,7 @@ use crate::vouchers::{next_number, parse, post_once};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NewExpense {
+    late: Option<crate::late_entries::Late>,
     category: String,
     #[serde(default)]
     note: String,
@@ -40,11 +41,49 @@ struct NewExpense {
 static EXPENSE: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO expenses (number, shop_id, user_id, business_date, category, note, amount_cents,
-                               method_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, {}) RETURNING id",
+                               method_id, late)
+         VALUES ($1, $2, $3, $4, $5, $6, $7,
+            CASE WHEN $10::BIGINT IS NULL THEN {} ELSE
+                (SELECT method_id FROM late_entries
+                 WHERE id = $10 AND shop_id = $2 AND user_id = $3 AND answered_at IS NULL)
+            END, $9::TEXT::JSONB) RETURNING id",
         cash::method_or_box("$8")
     )
 });
+
+pub struct Expense {
+    pub shop: i64,
+    pub user: i64,
+    pub date: String,
+    pub late: Option<Value>,
+    pub category: String,
+    pub note: String,
+    pub amount: i64,
+    pub method: Option<i64>,
+}
+impl Expense {
+    /// A waiting expense already had its method checked when the money left.
+    /// For approval use that locked row even if the method is no longer offered.
+    pub fn save(&self, db: &Connection, waiting: Option<i64>) -> ApiResult<(i64, String)> {
+        let number = next_number(db, self.shop, "E")?;
+        let id = db.insert(
+            &EXPENSE,
+            params![
+                number,
+                self.shop,
+                self.user,
+                self.date,
+                self.category,
+                self.note,
+                self.amount,
+                self.method,
+                self.late.as_ref().map(Value::to_string),
+                waiting
+            ],
+        )?;
+        Ok((id, number))
+    }
+}
 
 pub async fn add_expense(
     State(app): State<App>,
@@ -53,6 +92,10 @@ pub async fn add_expense(
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let input: NewExpense = parse(&body)?;
+    let body = crate::late_entries::business(body, input.late.as_ref(), &session)?;
+    if input.late.is_some() {
+        session.require(Right::EnterExpenses)?;
+    }
     post_once(
         &app,
         session,
@@ -69,27 +112,34 @@ pub async fn add_expense(
             if amount == 0 {
                 return Err(ApiError::invalid("invalid_amount"));
             }
-            let number = next_number(db, shop, "E")?;
-            let id = db.insert(
-                &EXPENSE,
-                params![
-                    number,
-                    shop,
-                    session.user_id,
-                    clock::text(clock::today()),
-                    category,
-                    note,
-                    amount,
-                    input.method_id
-                ],
-            )?;
+            let sent = crate::late_entries::received(input.late.as_ref(), shop)?;
+            let expense = Expense {
+                shop,
+                user: session.user_id,
+                date: sent.date,
+                late: sent.late,
+                category,
+                note,
+                amount,
+                method: input.method_id,
+            };
+            if let Some(waiting) = crate::late_entries::wait(db, session, &expense, &input.photos)?
+            {
+                return Ok(waiting);
+            }
+            let (id, number) = expense.save(db, None)?;
             photos::attach(db, session, Kind::Expense, id, &input.photos)?;
             Did::new("expense")
                 .of(id)
                 .numbered(&number)
                 .worth(amount)
-                .with("category", category)
-                .with("note", note)
+                .with("category", expense.category)
+                .unusual(
+                    crate::activity::Unusual::LateExpense,
+                    expense.late.is_some() && expense.date < clock::text(clock::today()),
+                )
+                .with("late", expense.late)
+                .with("note", expense.note)
                 .save(db, session)?;
             Ok(json!({ "id": id, "number": number }))
         },
