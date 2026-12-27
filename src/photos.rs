@@ -81,6 +81,7 @@ pub enum Kind {
     LateEntry,
     Person,
     OldRecord,
+    NotedPayment,
 }
 
 /// Whose vouchers somebody sees.
@@ -270,6 +271,12 @@ const RULES: &[Rule] = &[
             &[Right::SeeAllVouchers],
         )
     },
+    work(
+        Kind::NotedPayment,
+        "noted_payment",
+        "noted_payments",
+        &[Right::CollectDebts],
+    ),
 ];
 
 /// Something that has photos, as far as this person may see it.
@@ -330,15 +337,18 @@ impl Kind {
         if self == Self::LateEntry {
             session.require_owner()?;
         }
+        if self == Self::NotedPayment && session.agent.is_some() {
+            return Err(ApiError::forbidden());
+        }
         let rule = self.rule();
         if let [first, ..] = rule.rights
             && !rule.rights.iter().any(|right| session.may(*right))
         {
             return Err(ApiError::missing_right(first.name()));
         }
-        // Several people use the shop's phones, and see what was spent today.
-        let todays = session.phone && self == Self::Expense;
-        if todays {
+        // Several people use the shop's phones, and see what was spent and came in today.
+        let todays = session.phone && matches!(self, Self::Expense | Self::NotedPayment);
+        if session.phone && self == Self::Expense {
             session.require(Right::EnterExpenses)?;
         }
         let (thing, other_shop, maker) = self.load(db, id)?;
@@ -379,6 +389,7 @@ impl Kind {
     fn open_to(self, db: &Connection, session: &Session, id: i64) -> ApiResult<Thing> {
         match self {
             Self::LateEntry => return Err(ApiError::not_found()),
+            Self::NotedPayment => return Err(ApiError::forbidden()),
             Self::Product => session.require(Right::ChangePrices)?,
             Self::Person => session.require(Right::ManagePeople)?,
             Self::NewBook => session.require(Right::ChangePrices)?,
@@ -768,12 +779,27 @@ fn link(db: &Connection, session: &Session, thing: &Thing, photos: &[i64]) -> Ap
         // From now on nobody deletes it.
         let known = db.execute(
             "UPDATE photos SET waiting = false
-             WHERE id = $1 AND (user_id = $2 OR (waiting AND shop_id = $3))",
-            params![photo, session.user_id, session.shop().ok()],
+             WHERE id = $1 AND (user_id = $2 OR ((waiting OR $4) AND shop_id = $3))",
+            params![
+                photo,
+                session.user_id,
+                session.shop().ok(),
+                thing.kind == Kind::NotedPayment
+            ],
         )?;
         if known == 0 {
             return Err(ApiError::invalid("unknown_photo").with(json!({ "photo_id": photo })));
         }
+    }
+    // An uploader can usually reuse a photo. Keep payment evidence in its own shop,
+    // even if another request waited for the same photo above.
+    if thing.kind != Kind::NotedPayment
+        && db.exists(
+            "SELECT 1 FROM noted_payments WHERE photo_id = ANY($1) LIMIT 1",
+            params![photos],
+        )?
+    {
+        return Err(ApiError::invalid("unknown_photo"));
     }
     // One that was taken off and comes back says who brought it back.
     let new = db.execute(
@@ -877,7 +903,7 @@ fn show(mut row: Value, session: &Session) -> Value {
         let may = match kind {
             Some(Kind::Product) => session.may(Right::ChangePrices),
             Some(Kind::Person) => session.may(Right::ManagePeople),
-            Some(Kind::OldRecord) => false,
+            Some(Kind::OldRecord | Kind::NotedPayment) => false,
             _ => own || session.is_owner(),
         };
         let there = fields["removed_at"].is_null();
@@ -899,7 +925,7 @@ pub async fn list(
     Query(of): Query<Of>,
 ) -> ApiResult<Json<Value>> {
     let (kind, id) = of.required()?;
-    let of_phones = [Kind::Arrival, Kind::Owed, Kind::Expense];
+    let of_phones = [Kind::Arrival, Kind::Owed, Kind::Expense, Kind::NotedPayment];
     if session.phone && !of_phones.contains(&kind) {
         return Err(ApiError::forbidden());
     }
@@ -1148,6 +1174,9 @@ pub async fn remove(
     let (kind, of) = of.required()?;
     app.write_as(session, move |db, session| {
         let thing = kind.seen(db, session, of)?;
+        if kind == Kind::NotedPayment {
+            return Err(ApiError::forbidden());
+        }
         if kind == Kind::Product {
             lock::product_list(db)?;
         }

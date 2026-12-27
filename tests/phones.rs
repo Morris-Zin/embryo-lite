@@ -276,6 +276,48 @@ async fn a_phone_sees_what_the_shop_spent_today_and_takes_back_its_own() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_phone_sees_todays_payments_and_takes_back_its_own() {
+    let shops = Shops::open().await;
+    let (_, phone) = shops.phone("Door", '1').await;
+    let (_, other) = shops.phone("Desk", '2').await;
+    let method = json!({ "name": "Another" });
+    let method = (shops.ask(&shops.owner, "", "POST", "/payment-methods", method)).await;
+    assert_eq!(method.status, 200, "{method:?}");
+    let now: i64 = shops.count("SELECT EXTRACT(EPOCH FROM now())::BIGINT");
+    let note = async |who: &str, cents: i64| {
+        let body = json!({ "method_id": method.body["id"], "amount_cents": cents, "paid_at": now });
+        let key = cents.to_string();
+        let answer = shops.ask(who, &key, "POST", "/noted-payments", body).await;
+        assert_eq!(answer.status, 200, "{answer:?}");
+        answer.body["id"].clone()
+    };
+    let own = note(&phone, 500).await;
+    let old = note(&phone, 600).await;
+    let others = note(&other, 700).await;
+    shops.db.run(&format!(
+        "UPDATE noted_payments SET business_date = business_date - 1,
+             paid_at = paid_at - 86400 WHERE id = {old}"
+    ));
+    let list = shops.get(&phone, "/noted-payments?from=2020-01-01").await;
+    let rows = list.body.as_array().unwrap().iter();
+    let seen: Vec<&Value> = rows.map(|row| &row["amount_cents"]).collect();
+    assert_eq!(seen, [700, 500]);
+    for (payment, status) in [(&own, 200), (&others, 200), (&old, 404)] {
+        let path = format!("/noted-payments/{payment}");
+        assert_eq!(shops.get(&phone, &path).await.status, status);
+    }
+    for (payment, status) in [(&others, 403), (&old, 403), (&own, 200)] {
+        let path = format!("/noted-payments/{payment}/void");
+        let version = shops.count(&format!(
+            "SELECT version FROM noted_payments WHERE id = {payment}"
+        ));
+        let body = json!({ "version": version, "reason": "wrong" });
+        let answer = shops.post(&phone, &path, body).await;
+        assert_eq!(answer.status, status, "{answer:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_phone_sees_the_photos_of_what_it_may_see() {
     let shops = Shops::open().await;
     let (_, phone) = shops.phone("Door", '1').await;
@@ -432,6 +474,7 @@ async fn a_phone_does_its_work_in_its_own_name_and_shop() {
         "/expenses/categories",
         "/attendance/today",
         "/payment-methods",
+        "/noted-payments",
         "/parties/customers?q=ay",
     ] {
         assert_eq!(shops.get(&phone, path).await.status, 200, "{path}");
@@ -513,7 +556,7 @@ async fn a_phone_opens_nothing_else() {
     let given: Vec<&str> = (rights.filter(|(_, value)| **value == json!(true)))
         .map(|(name, _)| name.as_str())
         .collect();
-    assert_eq!(given.len(), 4, "{given:?}");
+    assert_eq!(given.len(), 5, "{given:?}");
 
     // It is an account, but nobody can sign in to it, change it or let an assistant ask for it.
     for password in ["", "long-password"] {
@@ -675,13 +718,22 @@ async fn a_phone_sees_only_what_it_was_given() {
     let goods = shops.post(&shops.manager, "/arrivals", goods).await;
     assert_eq!(goods.status, 200, "{goods:?}");
     let goods = &goods.body["id"];
+    let proof = shops
+        .photo(&format!("Bearer {}", shops.manager), "", 20)
+        .await;
+    let paid = shops.count("SELECT EXTRACT(EPOCH FROM now())::BIGINT");
+    let paid = json!({ "method_id": 2, "amount_cents": 700, "paid_at": paid, "photo_id": proof });
+    let paid = shops.post(&shops.manager, "/noted-payments", paid).await;
+    assert_eq!(paid.status, 200, "{paid:?}");
+    let paid = &paid.body["id"];
     let rights = [
         "can_record_attendance",
         "can_receive_goods",
         "can_enter_expenses",
         "can_add_customers",
+        "can_collect_debts",
     ];
-    let (attendance, receive, expenses, customers) = (rights[0], rights[1], rights[2], rights[3]);
+    let [attendance, receive, expenses, customers, payments] = rights;
     let paths = [
         ("/attendance/today".to_owned(), vec![attendance]),
         ("/arrivals".to_owned(), vec![receive]),
@@ -694,6 +746,14 @@ async fn a_phone_sees_only_what_it_was_given() {
         (format!("/photos/{photo}/small"), vec![expenses]),
         (format!("/photos/{photo}"), vec![expenses]),
         ("/parties/customers?q=".to_owned(), vec![customers, receive]),
+        ("/noted-payments".to_owned(), vec![payments]),
+        (format!("/noted-payments/{paid}"), vec![payments]),
+        (
+            format!("/photos?for=noted_payment&of={paid}"),
+            vec![payments],
+        ),
+        (format!("/photos/{proof}/small"), vec![payments]),
+        (format!("/photos/{proof}"), vec![payments]),
     ];
     for (index, given) in [None].into_iter().chain(rights.map(Some)).enumerate() {
         let mut body = json!({ "name": format!("phone {index}") });

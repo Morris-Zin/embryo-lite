@@ -43,6 +43,35 @@ fn work_routes() -> Vec<Line> {
     let reason = json!({ "reason": "typed wrong" });
     vec![
         ("GET", "/agents", Owner, "", null.clone()),
+        (
+            "GET",
+            "/noted-payments",
+            Staff(&["can_collect_debts"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/noted-payments/{id}",
+            Staff(&["can_collect_debts"]),
+            "/noted-payments/1",
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/noted-payments",
+            Staff(&["can_collect_debts"]),
+            "",
+            json!({"paid_at": std::time::UNIX_EPOCH.elapsed().unwrap().as_secs(), "method_id": 2,
+            "amount_cents": 900, "photo_id": 71, "reference": "P-3"}),
+        ),
+        (
+            "POST",
+            "/noted-payments/{id}/void",
+            Staff(&["can_collect_debts"]),
+            "/noted-payments/1/void",
+            json!({ "reason": "typed wrong", "version": 1 }),
+        ),
         // Every question in it is asked with the rights of whoever sends it. See below.
         (
             "POST",
@@ -128,6 +157,7 @@ fn work_routes() -> Vec<Line> {
                 "can_receive_goods",
                 "can_enter_expenses",
                 "can_add_customers",
+                "can_collect_debts",
             ]),
             "",
             json!({ "name": "Phone N" }),
