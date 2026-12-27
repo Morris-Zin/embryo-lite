@@ -471,6 +471,10 @@ R1,return,{today},,Aye,0911111111,,50,550,550,PEN,Pen,1,500,500,300"
         rows.map(|row| row["number"].as_str().unwrap().to_owned())
             .collect()
     };
+    // Only this is still owed, whatever the old voucher says.
+    let owed = json!({ "shop_id": 1, "debts": [{ "customer_id": 1, "number": "V1", "date": before,
+                                                  "due_cents": 40_000 }] });
+    setup.ok(&t.owner, "POST", "/old-debts", owed).await;
     let path = format!("/reports/sales-profit?from={before}&to={today}");
     let only_new = t.get(&path).await;
     assert_eq!(named(&only_new), new);
@@ -482,8 +486,8 @@ R1,return,{today},,Aye,0911111111,,50,550,550,PEN,Pen,1,500,500,300"
     assert_eq!(named(&both), all);
     let totals = json!({
         "vouchers": 5, "pieces": 9, "subtotal_cents": 500_000, "discount_cents": 10_000,
-        "other_cents": 200_000, "total_cents": 690_000, "paid_cents": 600_000,
-        "due_cents": 90_000, "cost_cents": 230_000, "gross_profit_cents": 210_000,
+        "other_cents": 200_000, "total_cents": 690_000, "paid_cents": 650_000,
+        "due_cents": 40_000, "cost_cents": 230_000, "gross_profit_cents": 210_000,
         "returns_cents": 55_000, "returned_cost_cents": 30_000,
         "gross_profit_after_returns_cents": 190_000, "without_cost": 1,
     });
@@ -506,7 +510,7 @@ R1,return,{today},,Aye,0911111111,,50,550,550,PEN,Pen,1,500,500,300"
     assert_eq!(
         json!(shown.map(|name| &one[name])),
         json!([
-            true, "Aye", 200_000, 10_000, 200_000, 390_000, 300_000, 90_000, 130_000, 60_000, "",
+            true, "Aye", 200_000, 10_000, 200_000, 390_000, 350_000, 40_000, 130_000, 60_000, "",
             "Shop A"
         ])
     );
@@ -538,6 +542,14 @@ R1,return,{today},,Aye,0911111111,,50,550,550,PEN,Pen,1,500,500,300"
     let of_aye = t.get(&format!("{path}&customer_id=1")).await;
     assert_eq!(named(&of_aye), [new[1].as_str(), "V1"]);
     assert_eq!(of_aye["totals"], Value::Null);
+    for wrong in ["supplier_id=1", "supplier_id=1&customer_id=1"] {
+        let (status, why) = t.ask(&t.owner, &format!("{path}&{wrong}")).await;
+        assert_eq!(
+            (status, &why["error"]),
+            (422, &json!("invalid_party")),
+            "{wrong}"
+        );
+    }
     let of_shop = t.get(&format!("{path}&shop_id=2")).await;
     assert_eq!(named(&of_shop), ["W1"]);
     let gone = format!("{path}&before_old=true&before_id=999");
@@ -561,6 +573,291 @@ R1,return,{today},,Aye,0911111111,,50,550,550,PEN,Pen,1,500,500,300"
     assert_eq!(mine["totals"]["vouchers"], 4);
     let hidden = t.staff("hidden", &rights[..2]).await;
     assert_eq!(t.ask(&hidden, &path).await.0, 403);
+    t.adds_up();
+}
+
+/// Every page of a list goes on where the last one ended, however long the pages are.
+async fn pages(t: &Shops, path: &str, all: &[&str]) {
+    for most in 1..=all.len() + 1 {
+        let mut found: Vec<String> = Vec::new();
+        let mut next = String::new();
+        loop {
+            let page = t.get(&format!("{path}&limit={most}{next}")).await;
+            let Some(last) = page.as_array().unwrap().last() else {
+                break;
+            };
+            let old = last["old_program"] == true;
+            next = format!("&before_id={}&before_old={old}", last["id"]);
+            let numbers = page.as_array().unwrap().iter().map(|row| &row["number"]);
+            found.extend(numbers.map(|number| number.as_str().unwrap().to_owned()));
+        }
+        assert_eq!(found, all, "{path}, {most} at once");
+    }
+}
+
+/// In one list by date, each once: an old voucher and the debt that is left of it are the same.
+#[tokio::test]
+async fn old_and_new_vouchers_stand_in_one_list() {
+    let t = Shops::open().await;
+    let (today, before) = (t.day(0), t.day(1));
+    let rows = format!(
+        "V1,sale,{before},09:30,Aye,0911111111,100,2000,3900,3000,PEN,Pen,4,500,2000,600
+V2,sale,{before},,Passer-by,,,,500,0,PEN,Pen,1,500,500,
+V3,sale,{today},,,,,,500,600,PEN,Pen,1,500,500,
+R1,return,{today},10:00,Aye,0911111111,,50,550,300,PEN,Pen,1,500,500,300"
+    );
+    t.import("A", &rows).await.unwrap();
+    let other = format!("W1,sale,{before},10:00,,,,,500,500,PEN,Pen,1,500,500,200");
+    t.import("B", &other).await.unwrap();
+    let setup = Setup::new(&t.app, &t.db);
+    let inside = setup.login("owner", Some(1)).await;
+    let opening = json!({ "shop_id": 1, "product_id": 1, "reason": "opening", "qty_change": 10,
+                          "unit_cost_cents": 40_000 });
+    setup
+        .ok(&inside, "POST", "/stock-adjustments", opening)
+        .await;
+    let sale = json!({ "customer_id": 1, "lines": [{ "product_id": 1, "qty": 1 }],
+                       "paid_cents": 100_000 });
+    let sold = setup.ok(&inside, "POST", "/sales", sale).await;
+    let new = sold["number"].as_str().unwrap();
+    // LOST has no old voucher, so it stands for itself.
+    let debts = json!({ "shop_id": 1, "debts": [
+        { "customer_id": 1, "number": "V1", "date": before, "due_cents": 70_000 },
+        { "customer_id": 1, "number": "LOST", "date": before, "due_cents": 5_000 }] });
+    let ids = setup.ok(&t.owner, "POST", "/old-debts", debts).await["ids"].take();
+
+    let path = format!("/sales?from={before}");
+    assert_eq!(
+        t.numbers(&t.owner, &path).await,
+        [new, "OLD LOST", "OLD V1"]
+    );
+    let path = format!("{path}&with_old=true");
+    let all = [new, "V3", "OLD LOST", "W1", "V2", "V1"];
+    pages(&t, &path, &all).await;
+    for (query, found) in [
+        ("shop_id=2", &["W1"][..]),
+        ("customer_id=1", &[new, "OLD LOST", "V1"]),
+        ("q=aye", &[new, "OLD LOST", "V1"]),
+        ("q=v2", &["V2"]),
+        ("q=old+v1", &["V1"]),
+        ("q=3900", &["V1"]),
+        // By the old vouchers V2 is owed too, but nobody owes it any more.
+        ("unpaid=true", &["OLD LOST", "V1"]),
+        ("unpaid=true&customer_id=1", &["OLD LOST", "V1"]),
+        ("unpaid=true&shop_id=2", &[]),
+    ] {
+        pages(&t, &format!("{path}&{query}"), found).await;
+    }
+
+    let shown = async |number: &str| {
+        let rows = t.get(&path).await;
+        let mut rows = rows.as_array().unwrap().iter();
+        let row = rows.find(|row| row["number"] == number).unwrap();
+        let named = ["total_cents", "paid_cents", "due_cents", "debt_id"];
+        json!(named.map(|name| &row[name]))
+    };
+    let debt = &ids[0];
+    assert_eq!(shown("V1").await, json!([390_000, 320_000, 70_000, debt]));
+    assert_eq!(shown("V2").await, json!([50_000, 50_000, 0, null]));
+    assert_eq!(shown("V3").await, json!([50_000, 50_000, 0, null]));
+    let paid = json!({ "amount_cents": 30_000, "method_id": 1, "seen_due_cents": 70_000 });
+    let receipts = format!("/sales/{debt}/receipts");
+    setup.ok(&inside, "POST", &receipts, paid).await;
+    assert_eq!(shown("V1").await, json!([390_000, 350_000, 40_000, debt]));
+    let paid = json!({ "amount_cents": 40_000, "method_id": 1, "seen_due_cents": 40_000 });
+    setup.ok(&inside, "POST", &receipts, paid).await;
+    assert_eq!(shown("V1").await, json!([390_000, 390_000, 0, debt]));
+    assert_eq!(
+        t.numbers(&t.owner, &format!("{path}&unpaid=true")).await,
+        ["OLD LOST"]
+    );
+
+    let row = t.get(&format!("{path}&q=v1")).await[0].clone();
+    let fields = [
+        "customer",
+        "customer_phone",
+        "subtotal_cents",
+        "discount_cents",
+        "other_cents",
+    ];
+    assert_eq!(
+        json!(fields.map(|name| &row[name])),
+        json!(["Aye", "0911111111", 200_000, 10_000, 200_000])
+    );
+    // The fields of a sale of this system are all there.
+    let ours = t.get(&path).await[0].clone();
+    for name in ours.as_object().unwrap().keys() {
+        assert!(row.get(name).is_some(), "{name}");
+    }
+
+    let returns = format!("/returns?from={before}&with_old=true");
+    pages(&t, &returns, &["R1"]).await;
+    pages(&t, &format!("{returns}&customer_id=1"), &["R1"]).await;
+    let back = t.get(&returns).await[0].clone();
+    let amounts = json!([
+        back["total_cents"],
+        back["refund_cents"],
+        back["old_program"]
+    ]);
+    assert_eq!(amounts, json!([55_000, 30_000, true]));
+    let gone = format!("{path}&before_old=true&before_id=999");
+    assert_eq!(t.ask(&t.owner, &gone).await.0, 409);
+
+    // A customer who has another name now is found by both, and also one whom the old voucher
+    // does not name clearly.
+    t.db.run("UPDATE old_sales SET customer_id = NULL WHERE number = 'V1'");
+    pages(
+        &t,
+        &format!("{path}&customer_id=1"),
+        &[new, "OLD LOST", "V1"],
+    )
+    .await;
+    t.db.run("UPDATE customers SET name = 'Mya', search_text = 'mya' WHERE id = 1");
+    for query in ["q=mya", "q=aye"] {
+        let found = t.numbers(&t.owner, &format!("{path}&{query}")).await;
+        assert!(found.contains(&"V1".to_owned()), "{query}: {found:?}");
+    }
+
+    // Staff find nothing old without the right to see everybody's, and no other shop's.
+    let own = t.staff("own", &["can_see_profit"]).await;
+    assert_eq!(t.numbers(&own, &path).await, [""; 0]);
+    let all = t.staff("all", &["can_see_all_vouchers"]).await;
+    let found = [new, "V3", "OLD LOST", "V2", "V1"];
+    assert_eq!(t.numbers(&all, &path).await, found);
+    let older = format!("V0,sale,{},,,,,,500,500,PEN,Pen,1,500,500,300", t.day(9));
+    t.import("A", &older).await.unwrap();
+    let far = "/sales?from=2020-01-01&with_old=true";
+    assert_eq!(t.numbers(&all, far).await, found);
+    t.adds_up();
+}
+
+/// The day of a debt is typed, so it can be another one than that of the old voucher. Whichever
+/// days are asked for, the debt is there, and never twice.
+#[tokio::test]
+async fn a_debt_on_another_day_than_its_voucher_is_not_lost() {
+    let t = Shops::open().await;
+    let days = |rows: [(&str, i64); 2], kind: &str, who: &str| {
+        rows.map(|(number, ago)| {
+            let day = t.day(ago);
+            format!("{number},{kind},{day},,{who},,,500,0,PEN,Pen,1,500,500,")
+        })
+    };
+    let sold = days([("EARLY", 6), ("LATE", 2)], "sale", "Aye,0911111111");
+    t.import("A", &sold.join("\n")).await.unwrap();
+    let bought = days([("EARLY", 6), ("LATE", 2)], "purchase", "Maker,0922222222");
+    let bought = bought.map(|row| row + ",");
+    t.import_bought("A", &bought.join("\n")).await.unwrap();
+    let setup = Setup::new(&t.app, &t.db);
+    for (route, whose) in [
+        ("/old-debts", "customer_id"),
+        ("/old-supplier-debts", "supplier_id"),
+    ] {
+        let debt = |number: &str, ago| {
+            // More than the voucher was for, as nobody checks what is typed.
+            json!({ whose: 1, "number": number, "date": t.day(ago), "due_cents": 70_000 })
+        };
+        let debts = json!({ "shop_id": 1, "debts": [debt("EARLY", 1), debt("LATE", 8)] });
+        setup.ok(&t.owner, "POST", route, debts).await;
+    }
+    for list in ["sales", "purchases"] {
+        for (from, to, found) in [
+            (9, 0, &["LATE", "EARLY"][..]),
+            (3, 0, &["OLD EARLY", "LATE"]),
+            (9, 4, &["EARLY", "OLD LATE"]),
+            (1, 1, &["OLD EARLY"]),
+            (8, 7, &["OLD LATE"]),
+            (5, 3, &[]),
+        ] {
+            let path = format!(
+                "/{list}?from={}&to={}&with_old=true",
+                t.day(from),
+                t.day(to)
+            );
+            pages(&t, &path, found).await;
+            pages(&t, &format!("{path}&unpaid=true"), found).await;
+            pages(&t, &format!("{path}&q=700"), found).await;
+        }
+        let path = format!("/{list}?from={}&with_old=true", t.day(9));
+        for row in t.get(&path).await.as_array().unwrap() {
+            assert_eq!(
+                json!([row["paid_cents"], row["due_cents"]]),
+                json!([0, 70_000])
+            );
+        }
+    }
+    // Staff see four days of vouchers, so of the first one only the debt.
+    let clerk = t.staff("clerk", &["can_see_all_vouchers"]).await;
+    let far = "/sales?from=2020-01-01&with_old=true";
+    assert_eq!(t.numbers(&clerk, far).await, ["OLD EARLY", "LATE"]);
+    t.adds_up();
+}
+
+/// The same for what was bought.
+#[tokio::test]
+async fn old_and_new_purchases_stand_in_one_list() {
+    let t = Shops::open().await;
+    let before = t.day(1);
+    let rows = format!(
+        "P1,purchase,{before},09:30,Maker,0922222222,100,2000,3900,3000,PEN,Pen,4,500,2000,1500,Came late
+P2,purchase,{before},,Maker,0922222222,,,500,0,PEN,Pen,1,500,500,,
+R1,return,{before},,Maker,0922222222,,,500,100,PEN,Pen,1,500,500,500,"
+    );
+    t.import_bought("A", &rows).await.unwrap();
+    let setup = Setup::new(&t.app, &t.db);
+    let inside = setup.login("owner", Some(1)).await;
+    let bought = json!({ "supplier_id": 1, "lines": [{ "product_id": 1, "qty": 1,
+                         "unit_price_cents": 40_000 }], "paid_cents": 40_000 });
+    let bought = setup.ok(&inside, "POST", "/purchases", bought).await;
+    let new = bought["number"].as_str().unwrap();
+    let debts = json!({ "shop_id": 1, "debts": [
+        { "supplier_id": 1, "number": "P1", "date": before, "due_cents": 70_000 }] });
+    let ids = setup
+        .ok(&t.owner, "POST", "/old-supplier-debts", debts)
+        .await["ids"]
+        .take();
+    let path = format!("/purchases?from={before}&with_old=true");
+    for (query, found) in [
+        ("", &[new, "P2", "P1"][..]),
+        ("&supplier_id=1", &[new, "P2", "P1"]),
+        ("&q=came+late", &["P1"]),
+        ("&unpaid=true", &["P1"]),
+    ] {
+        pages(&t, &format!("{path}{query}"), found).await;
+    }
+    let rows = t.get(&path).await;
+    let old = &rows[2];
+    let fields = [
+        "goods_cents",
+        "freight_cents",
+        "paid_cents",
+        "due_cents",
+        "debt_id",
+        "remark",
+    ];
+    assert_eq!(
+        json!(fields.map(|name| &old[name])),
+        json!([190_000, 200_000, 320_000, 70_000, ids[0], "Came late"])
+    );
+    for name in rows[0].as_object().unwrap().keys() {
+        assert!(old.get(name).is_some(), "{name}");
+    }
+    let returns = format!("/purchase-returns?from={before}&with_old=true");
+    pages(&t, &returns, &["R1"]).await;
+    pages(&t, &format!("{returns}&unpaid=true"), &[]).await;
+    let back = t.get(&returns).await[0].clone();
+    let fields = [
+        "total_cents",
+        "received_cents",
+        "credited_cents",
+        "open_cents",
+    ];
+    assert_eq!(
+        json!(fields.map(|name| &back[name])),
+        json!([50_000, 10_000, 40_000, 0])
+    );
+    // What something cost is for those who may see it.
+    let clerk = t.staff("clerk", &["can_see_all_vouchers"]).await;
+    assert_eq!(t.numbers(&clerk, &path).await, [""; 0]);
     t.adds_up();
 }
 

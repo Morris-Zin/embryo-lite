@@ -14,8 +14,9 @@ use crate::auth::{Caller, Session};
 use crate::cash;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
-use crate::history::{Filter, Mixed, object, start};
+use crate::history::{Filter, Mixed, object};
 use crate::money;
+use crate::old_sales::{Before, Side};
 use crate::parties::{optional, required};
 use crate::photos::{self, Kind};
 use crate::rights::Right;
@@ -341,6 +342,8 @@ pub async fn sales_profit(
         session.require(right)?;
     }
     let shop = report_shop(&session, filter.shop_id)?;
+    let customer = filter.customer()?;
+    let older = Before::beside(Side::Sales, false, &session, &filter);
     app.db
         .report(move |db| {
             let today = clock::text(clock::today());
@@ -351,15 +354,33 @@ pub async fn sales_profit(
             };
             let to = checked_date(filter.to.as_deref(), today)?;
             let most = filter.most();
-            let vouchers = earnings(db, shop, &from, &to, &filter, most)?;
-            let mut t = Earned::between(db, shop, &from, &to)?;
-            if filter.with_old {
-                t.add(&Earned::before(db, shop, &from, &to)?);
+            let mixed = Mixed::start(db, "sales", older, to.clone(), &filter)?;
+            let of = Of {
+                shop,
+                from: &from,
+                day: &mixed.day,
+                customer,
+                most: most as i64,
+            };
+            let mut vouchers = of.sold(db, mixed.new)?;
+            if let Some(older) = older {
+                vouchers.extend(of.sold_before(db, older, mixed.old)?);
+                // Stable, and each of the two came in its order.
+                vouchers.sort_by(|a, b| (&b.date, a.old_program).cmp(&(&a.date, b.old_program)));
+                vouchers.truncate(most);
             }
+            add_goods(db, &mut vouchers)?;
+            add_old_goods(db, &mut vouchers)?;
             // The days are not added up for each customer.
-            let totals = match filter.party() {
+            let totals = match customer {
                 Some(_) => Value::Null,
-                None => t.shown(filter.with_old),
+                None => {
+                    let mut t = Earned::between(db, shop, &from, &to)?;
+                    if let Some(older) = older {
+                        t.add(&Earned::before(db, older, shop, &from, &to)?);
+                    }
+                    t.shown(filter.with_old)
+                }
             };
             Ok(Json(SalesProfit {
                 from,
@@ -476,7 +497,13 @@ impl Earned {
 
     /// With the program from before. Nothing is known to have been earned with a voucher that has
     /// goods without a cost.
-    fn before(db: &Connection, shop: Option<i64>, from: &str, to: &str) -> ApiResult<Self> {
+    fn before(
+        db: &Connection,
+        older: Before,
+        shop: Option<i64>,
+        from: &str,
+        to: &str,
+    ) -> ApiResult<Self> {
         let of = "($1::BIGINT IS NULL OR v.shop_id = $1) AND v.business_date BETWEEN $2 AND $3";
         let pieces = db.query_one(
             &format!(
@@ -498,7 +525,8 @@ impl Earned {
             sold("v.discount_cents"),
             sold("v.other_cents"),
             sold("v.total_cents"),
-            sold("v.paid_cents"),
+            sold(&older.due()),
+            sold(&older.paid()),
             sold("v.cost_cents"),
             sold(gross),
             returned("v.total_cents"),
@@ -508,25 +536,27 @@ impl Earned {
         ]
         .join(", ");
         Ok(db.query_one(
-            &format!("SELECT {sums} FROM old_sales v WHERE {of}"),
+            &format!(
+                "SELECT {sums} FROM old_sales v LEFT JOIN {} WHERE {of}",
+                older.debt()
+            ),
             params![shop, from, to],
             |row| {
-                let (total, paid): (i64, i64) = (row.get(4)?, row.get(5)?);
                 Ok(Self {
                     vouchers: row.get(0)?,
                     pieces,
                     subtotal: row.get(1)?,
                     discount: row.get(2)?,
                     other: row.get(3)?,
-                    total,
-                    paid,
-                    due: total - paid,
-                    cost: row.get(6)?,
-                    gross: row.get(7)?,
-                    returns: row.get(8)?,
-                    returned_cost: row.get(9)?,
-                    returned_gross: row.get(10)?,
-                    without_cost: row.get(11)?,
+                    total: row.get(4)?,
+                    due: row.get(5)?,
+                    paid: row.get(6)?,
+                    cost: row.get(7)?,
+                    gross: row.get(8)?,
+                    returns: row.get(9)?,
+                    returned_cost: row.get(10)?,
+                    returned_gross: row.get(11)?,
+                    without_cost: row.get(12)?,
                 })
             },
         )?)
@@ -570,40 +600,6 @@ impl Earned {
         }
         shown
     }
-}
-
-/// The newest `most` vouchers after which nothing was shown yet.
-fn earnings(
-    db: &Connection,
-    shop: Option<i64>,
-    from: &str,
-    to: &str,
-    filter: &Filter,
-    most: usize,
-) -> ApiResult<Vec<EarnedVoucher>> {
-    let mixed = if filter.with_old {
-        Mixed::start(db, ("sales", "old_sales"), to.to_owned(), filter)?
-    } else {
-        let (day, new) = start(db, "sales", to.to_owned(), filter.before_id)?;
-        Mixed { day, new, old: 0 }
-    };
-    let of = Of {
-        shop,
-        from,
-        day: &mixed.day,
-        customer: filter.party(),
-        most: most as i64,
-    };
-    let mut vouchers = of.sold(db, mixed.new)?;
-    if filter.with_old {
-        vouchers.extend(of.sold_before(db, mixed.old)?);
-        // Stable, and each of the two came in its order.
-        vouchers.sort_by(|a, b| (&b.date, a.old_program).cmp(&(&a.date, b.old_program)));
-        vouchers.truncate(most);
-    }
-    add_goods(db, &mut vouchers)?;
-    add_old_goods(db, &mut vouchers)?;
-    Ok(vouchers)
 }
 
 /// Which vouchers.
@@ -684,9 +680,17 @@ impl Of<'_> {
         )?)
     }
 
-    /// Who made them, and what of them came back later, is not known. What was paid is what the
-    /// old program said when its file was made.
-    fn sold_before(&self, db: &Connection, before: i64) -> ApiResult<Vec<EarnedVoucher>> {
+    /// Who made them, and what of them came back later, is not known.
+    fn sold_before(
+        &self,
+        db: &Connection,
+        older: Before,
+        before: i64,
+    ) -> ApiResult<Vec<EarnedVoucher>> {
+        let customers = match self.customer {
+            Some(_) => older.with_party("h.id"),
+            None => self.customers().to_owned(),
+        };
         Ok(db.query(
             &format!(
                 "SELECT v.id, v.number, v.business_date,
@@ -694,17 +698,19 @@ impl Of<'_> {
                                                 AT TIME ZONE 'Asia/Yangon')::BIGINT),
                 v.shop_id, v.shop, NULLIF(v.customer, ''),
                 v.total_cents + v.discount_cents - v.other_cents, v.discount_cents, v.other_cents,
-                v.total_cents, v.paid_cents, v.cost_cents,
+                v.total_cents, {}, v.cost_cents,
                 v.total_cents - v.other_cents - v.cost_cents
          FROM (SELECT s.*, h.name AS shop FROM shops h CROSS JOIN LATERAL (
-                   SELECT * FROM old_sales
+                   SELECT * FROM old_sales v
                    WHERE shop_id = h.id AND business_date >= $2 AND NOT is_return
-                     AND (business_date, id) < ($3, $4) AND {}
+                     AND (business_date, id) < ($3, $4) AND ({customers})
                    ORDER BY business_date DESC, id DESC LIMIT $5) s
                WHERE $1::BIGINT IS NULL OR h.id = $1
                ORDER BY s.business_date DESC, s.id DESC LIMIT $5) v
+             LEFT JOIN {}
          ORDER BY v.business_date DESC, v.id DESC",
-                self.customers()
+                older.due(),
+                older.debt()
             ),
             params![
                 self.shop,
@@ -715,7 +721,7 @@ impl Of<'_> {
                 self.customer
             ],
             |row| {
-                let (total, paid): (i64, i64) = (row.get(10)?, row.get(11)?);
+                let (total, due): (i64, i64) = (row.get(10)?, row.get(11)?);
                 Ok(EarnedVoucher {
                     id: row.get(0)?,
                     number: row.get(1)?,
@@ -731,9 +737,9 @@ impl Of<'_> {
                     other_cents: Some(row.get(9)?),
                     total_cents: total,
                     returned_cents: 0,
-                    paid_cents: paid,
+                    paid_cents: (total - due).max(0),
                     credited_cents: 0,
-                    due_cents: total - paid,
+                    due_cents: due,
                     salesperson_id: None,
                     salesperson: None,
                     old_program: true,
