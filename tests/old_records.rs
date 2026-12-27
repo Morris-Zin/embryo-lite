@@ -407,3 +407,15 @@ async fn the_profit_report_counts_the_old_program_only_when_asked() {
     let (_, seen) = t.ask(&deputy, &format!("{path}&with_old=true")).await;
     assert_eq!(seen["shops"], json!([shop]));
 }
+
+/// The amount of an old expense can be missing in the file.
+#[tokio::test]
+async fn an_old_expense_without_an_amount_does_not_stop_the_profit_report() {
+    let t = Shops::open().await;
+    let day = t.day(3);
+    t.import(&format!("ledger_expense,1,A,{day},,,Tea,,,,"))
+        .await
+        .unwrap();
+    let path = format!("/reports/profit?from={day}&to={day}&with_old=true");
+    assert_eq!(t.get(&path).await["shops"][0]["expenses_cents"], 0);
+}

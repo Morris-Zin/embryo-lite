@@ -204,7 +204,7 @@ impl OldEarned {
             &format!(
                 "SELECT shop_id, COALESCE(SUM(sales), 0)::BIGINT, COALESCE(SUM(cost), 0)::BIGINT,
                         COALESCE(SUM(gross), 0)::BIGINT, COALESCE(SUM(without_cost), 0)::BIGINT,
-                        SUM(expenses)::BIGINT
+                        COALESCE(SUM(expenses), 0)::BIGINT
                  FROM (SELECT v.shop_id, SUM(g.goods) AS sales, SUM(v.cost_cents * d.sign) AS cost,
                               SUM(g.goods - v.cost_cents * d.sign) AS gross,
                               SUM(g.goods) FILTER (WHERE v.cost_cents IS NULL) AS without_cost,
