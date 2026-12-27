@@ -336,6 +336,11 @@ impl Kind {
         {
             return Err(ApiError::missing_right(first.name()));
         }
+        // Several people use the shop's phones, and see what was spent today.
+        let todays = session.phone && self == Self::Expense;
+        if todays {
+            session.require(Right::EnterExpenses)?;
+        }
         let (thing, other_shop, maker) = self.load(db, id)?;
         if self == Self::OldRecord {
             old_records::check_seen(db, session, id)?;
@@ -349,8 +354,6 @@ impl Kind {
             .flatten()
             .find(|shop| session.readable_shop(Some(*shop)).is_ok())
             .ok_or_else(ApiError::not_found)?;
-        // Several people use the shop's phones, and see what was spent today.
-        let todays = session.phone && self == Self::Expense;
         let everyones = match rule.whose {
             _ if other_shop == Some(shop) || todays => true,
             Whose::All => true,

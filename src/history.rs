@@ -259,6 +259,10 @@ pub async fn list(
     filter: Filter,
     kind: &'static Kind,
 ) -> ApiResult<Json<Value>> {
+    let todays = session.phone && kind.table == EXPENSES.table;
+    if todays {
+        session.require(Right::EnterExpenses)?;
+    }
     app.db
         .read_or_list(filter.takes_long(), move |db| {
             let shops = shops(db, &session, filter.shop_id)?;
@@ -276,7 +280,7 @@ pub async fn list(
             newest(shops, |shop| {
                 let mut from = from.clone().max(session.earliest_visible(db, shop)?);
                 let mut own = only_own(&session, kind);
-                if session.phone && kind.table == EXPENSES.table {
+                if todays {
                     // Several people use the shop's phones, and see what the shop spent today.
                     from = from.max(clock::text(clock::today()));
                     own = None;

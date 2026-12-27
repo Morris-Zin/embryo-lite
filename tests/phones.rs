@@ -655,6 +655,116 @@ async fn a_name_that_is_taken_keeps_no_phone_on() {
     assert_eq!(shops.get(&phone, "/me").await.status, 401);
 }
 
+/// What a phone gets with no right at all, and with each one alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_sees_only_what_it_was_given() {
+    let shops = Shops::open().await;
+    // Of the day, by somebody else, with a photo.
+    let salary = shops
+        .ask(&shops.manager, "1", "POST", "/expenses", spend(500))
+        .await;
+    let salary = salary.body["id"].clone();
+    let photo = shops
+        .photo(
+            &format!("Bearer {}", shops.manager),
+            &format!("?for=expense&of={salary}"),
+            10,
+        )
+        .await;
+    let goods = json!({ "supplier_name": "Printer", "note": "3 boxes" });
+    let goods = shops.post(&shops.manager, "/arrivals", goods).await;
+    assert_eq!(goods.status, 200, "{goods:?}");
+    let goods = &goods.body["id"];
+    let rights = [
+        "can_record_attendance",
+        "can_receive_goods",
+        "can_enter_expenses",
+        "can_add_customers",
+    ];
+    let (attendance, receive, expenses, customers) = (rights[0], rights[1], rights[2], rights[3]);
+    let paths = [
+        ("/attendance/today".to_owned(), vec![attendance]),
+        ("/arrivals".to_owned(), vec![receive]),
+        ("/owed-goods".to_owned(), vec![receive]),
+        (format!("/photos?for=arrival&of={goods}"), vec![receive]),
+        ("/expenses".to_owned(), vec![expenses]),
+        ("/expenses?q=tea".to_owned(), vec![expenses]),
+        ("/expenses/categories".to_owned(), vec![expenses]),
+        (format!("/photos?for=expense&of={salary}"), vec![expenses]),
+        (format!("/photos/{photo}/small"), vec![expenses]),
+        (format!("/photos/{photo}"), vec![expenses]),
+        ("/parties/customers?q=".to_owned(), vec![customers, receive]),
+    ];
+    for (index, given) in [None].into_iter().chain(rights.map(Some)).enumerate() {
+        let mut body = json!({ "name": format!("phone {index}") });
+        for right in rights {
+            body[right] = json!(given == Some(right));
+        }
+        let (_, code) = shops.add(&shops.manager, body).await;
+        let key = index.to_string().repeat(64);
+        assert_eq!(shops.begin(&code, &key).await.status, 200);
+        let phone = format!("Phone {key}");
+        for (path, needed) in &paths {
+            let status = shops.status(&phone, path).await;
+            let may = given.is_some_and(|given| needed.contains(&given));
+            let refused = if path.starts_with("/photos/") {
+                404
+            } else {
+                403
+            };
+            assert_eq!(status, if may { 200 } else { refused }, "{given:?} {path}");
+        }
+        let more = format!("?for=expense&of={salary}");
+        let more = shops.status_of_photo(&phone, &more, 40).await;
+        assert!([403, 404].contains(&more), "{given:?} {more}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_finds_customers_a_few_at_a_time() {
+    let shops = Shops::open().await;
+    let (_, phone) = shops.phone("Door", '1').await;
+    shops.db.run(
+        "INSERT INTO customers (name, phone, address, search_text)
+         SELECT 'Buyer ' || n, '09' || n, '', 'buyer' || n FROM generate_series(1, 100) n",
+    );
+    for (who, most) in [(&phone, 30), (&shops.manager, 100)] {
+        let list = shops
+            .get(who, "/parties/customers?q=buyer&limit=5000")
+            .await;
+        assert_eq!(list.body.as_array().unwrap().len(), most);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_that_begins_twice_at_once_is_told_that_it_worked() {
+    let shops = Shops::open().await;
+    let (id, _) = shops.phone("Door", '1').await;
+    // With the key that it has, and with a new one.
+    for key in [key('1'), key('2')] {
+        let path = format!("/phones/{id}/code");
+        let code = shops.post(&shops.manager, &path, Value::Null).await;
+        let code = code.body["code"].as_str().unwrap();
+        // Holds up both until the other one is there too.
+        let address = shops.db.address.clone();
+        let (locked, wait) = tokio::sync::oneshot::channel();
+        let holder = std::thread::spawn(move || {
+            let mut other = postgres::Client::connect(&address, postgres::NoTls).unwrap();
+            let lock = "BEGIN; SELECT 1 FROM phones FOR UPDATE";
+            other.batch_execute(lock).unwrap();
+            locked.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(400));
+            other.batch_execute("COMMIT").unwrap();
+        });
+        wait.await.unwrap();
+        let (a, b) = tokio::join!(shops.begin(code, &key), shops.begin(code, &key));
+        holder.join().unwrap();
+        assert_eq!((a.status, b.status), (200, 200), "{a:?} {b:?}");
+        let me = shops.get(&format!("Phone {key}"), "/me").await;
+        assert_eq!(me.body["user_id"], id, "{me:?}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn one_key_for_two_places_at_once_opens_one() {
     let shops = Shops::open().await;
