@@ -374,6 +374,12 @@ pub async fn stop(
     session.require_owner()?;
     app.write_as(session, move |db, session| {
         session.require_owner()?;
+        // The line in the history needs the shop too, and a payment that is being noted has it
+        // before it asks for the side. So everybody takes the shop first.
+        db.exists(
+            "SELECT 1 FROM shops WHERE id = $1 FOR KEY SHARE",
+            [input.shop_id],
+        )?;
         let changed = db.execute(
             "UPDATE sides SET side = 'closing', turn = $3 WHERE shop_id = $1 AND kind = $2
                  AND turn < $3",

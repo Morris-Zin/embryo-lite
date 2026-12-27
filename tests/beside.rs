@@ -1150,3 +1150,23 @@ async fn goods_that_are_being_saved_do_not_miss_the_new_phone() {
     // The insert drew the first number. The change has to tell it once more.
     assert!(seen[0]["seq"].as_i64() > Some(1), "{seen:?}");
 }
+
+/// A payment that is being noted has the shop and then asks for the side.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_side_closes_without_getting_stuck_with_what_is_being_saved() {
+    let shops = Shops::followed().await;
+    (shops.db).run("BEGIN; SELECT 1 FROM shops WHERE id = 2 FOR UPDATE");
+    let stop = json!({ "shop_id": 2, "kind": "payments", "turn": 2 });
+    let stop = shops.ask(&shops.owner, "", "POST", "/sides/stop", stop);
+    let save = async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        // Less than PostgreSQL takes to find out that two wait for each other.
+        shops.db.run(
+            "SET LOCAL lock_timeout = '300ms';
+             SELECT 1 FROM sides WHERE shop_id = 2 AND kind = 'payments' FOR SHARE; COMMIT",
+        );
+    };
+    let (answer, ()) = tokio::join!(stop, save);
+    assert_eq!(answer.status, 200, "{answer:?}");
+    assert_eq!(answer.body["side"], "closing");
+}
