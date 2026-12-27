@@ -10,7 +10,16 @@ pub fn now() -> i64 {
 
 /// The shops' business day. Myanmar is UTC+06:30 all year.
 pub fn today() -> Date {
-    OffsetDateTime::now_utc().to_offset(offset!(+6:30)).date()
+    dated_now().0
+}
+
+/// Read once so the day and the second always agree, even at midnight.
+pub fn dated_now() -> (Date, i64) {
+    dated(OffsetDateTime::now_utc())
+}
+
+fn dated(at: OffsetDateTime) -> (Date, i64) {
+    (at.to_offset(offset!(+6:30)).date(), at.unix_timestamp())
 }
 
 /// The last second of a shops' business day.
@@ -43,4 +52,14 @@ pub fn moment(date: Date, time: &str) -> Option<i64> {
 /// First visible day when `days` business days, today included, are allowed.
 pub fn window_start(days: i64) -> String {
     text(today() - Duration::days(days - 1))
+}
+
+#[test]
+fn the_second_that_starts_a_new_business_year() {
+    use time::macros::{date, datetime};
+
+    let before = datetime!(2026-12-31 17:29:59 UTC);
+    let after = before + Duration::SECOND;
+    assert_eq!(dated(before), (date!(2026 - 12 - 31), 1_798_738_199));
+    assert_eq!(dated(after), (date!(2027 - 01 - 01), 1_798_738_200));
 }
