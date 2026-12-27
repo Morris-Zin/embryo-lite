@@ -15,7 +15,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::parties::{optional, required};
 use crate::rights::Right;
 use crate::text;
-use crate::vouchers::{Edit, Replaced, parse, post_once, still};
+use crate::vouchers::{Edit, Replaced, parse, post_once, require_all, still};
 
 const LONGEST_CODE: usize = 20;
 
@@ -131,9 +131,10 @@ pub async fn update(
     State(app): State<App>,
     session: Session,
     Path(id): Path<i64>,
-    Edit { seen, new }: Edit<Group>,
+    Edit { seen, new: body }: Edit<Value>,
 ) -> ApiResult<Json<Value>> {
-    let (new, shown) = new.checked()?;
+    require_all(&body, &["name", "code", "remark"])?;
+    let (new, shown) = parse::<Group>(&body)?.checked()?;
     app.write_as(session, move |db, session| {
         session.require(Right::ChangePrices)?;
         lock::product_list(db)?;
@@ -143,11 +144,7 @@ pub async fn update(
             "UPDATE product_groups SET code = $2, name = $3, remark = $4, shown = $5 WHERE id = $1",
             params![id, new.code, new.name, new.remark, shown],
         )?;
-        let products = db.execute(
-            "UPDATE products SET product_group = $2
-             WHERE spelled(product_group) = spelled($1) AND product_group <> $2",
-            params![before, shown],
-        )?;
+        let products = rename(db, "product_group", &before, None, &shown)?;
         let did = Did::new("product_group_change").numbered(&shown);
         replaced.finish(db, session, did.with("products", products))?;
         Ok(Json(json!({ "id": id, "group": shown })))
@@ -228,12 +225,7 @@ pub async fn update_subgroup(
             "UPDATE product_subgroups SET name = $2 WHERE id = $1",
             params![id, name],
         )?;
-        let products = db.execute(
-            "UPDATE products SET subgroup = $3
-             WHERE spelled(product_group) = spelled($1) AND spelled(subgroup) = spelled($2)
-               AND subgroup <> $3",
-            params![group, before, name],
-        )?;
+        let products = rename(db, "subgroup", &group, Some(&before), &name)?;
         let did = Did::new("product_subgroup_change").numbered(&name);
         let did = did.with("group", group).with("products", products);
         replaced.finish(db, session, did)?;
@@ -271,6 +263,28 @@ pub async fn delete_subgroup(
         Ok(Json(json!({ "id": id })))
     })
     .await
+}
+
+/// Gives all products of a group, or of one of its subgroups, the new name in `field`. Returns how
+/// many they were.
+fn rename(
+    db: &Connection,
+    field: &str,
+    group: &str,
+    subgroup: Option<&str>,
+    name: &str,
+) -> ApiResult<usize> {
+    // In the order in which vouchers lock products, or the two would wait for each other.
+    let sql = format!(
+        "SELECT id FROM products
+         WHERE spelled(product_group) = spelled($1)
+           AND ($2::TEXT IS NULL OR spelled(subgroup) = spelled($2)) AND {field} <> $3
+         ORDER BY id FOR NO KEY UPDATE"
+    );
+    let products: Vec<i64> = db.query(&sql, params![group, subgroup, name], |row| row.get(0))?;
+    let sql = format!("UPDATE products SET {field} = $2 WHERE id = ANY($1)");
+    db.execute(&sql, params![products, name])?;
+    Ok(products.len())
 }
 
 /// What products have as their group.

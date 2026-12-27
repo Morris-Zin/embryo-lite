@@ -142,7 +142,12 @@ fn groups_come_from_the_goods() {
     shops.disconnect();
 
     upgrades::upgrade(&shops.address).unwrap();
-    assert_eq!(goods(), before);
+    let after = goods();
+    let same = [0, 2, 3].map(|index| after[index] == before[index]);
+    assert_eq!((after.len(), same), (before.len(), [true; 3]));
+    let other = "SELECT CONCAT_WS('/', product_group, subgroup) FROM products WHERE id = 2";
+    let other = shops.query(other, |row| row.get::<_, String>(0));
+    assert_eq!(other, ["012 - Pens/Blue"], "one spelling for all");
     let groups = "SELECT CONCAT_WS('/', g.code, g.name, g.shown, s.name)
                   FROM product_groups g JOIN product_subgroups s ON s.group_id = g.id";
     let groups = shops.query(groups, |row| row.get::<_, String>(0));

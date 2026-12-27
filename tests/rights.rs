@@ -1667,7 +1667,7 @@ fn routes(world: &World) -> Vec<Line> {
             "/product-groups/{id}",
             Staff(&["can_change_prices"]),
             path(format!("/product-groups/{}", ids.product_group)),
-            json!({ "name": "Maps" }),
+            json!({ "name": "Maps", "code": "7", "remark": "" }),
         ),
         (
             "DELETE",

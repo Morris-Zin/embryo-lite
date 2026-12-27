@@ -5882,6 +5882,14 @@ async fn groups_are_made_renamed_and_deleted() {
     assert_eq!(sorted("P1").await, ["012 - Pens", "Blue pens"]);
     assert_eq!(sorted("P2").await, ["012 - Pens", "Red pens"]);
     assert_eq!(sorted("C1").await, ["7 - Cups", "Blue pens"]);
+    let digits = pen("C2", "၇ - Cups", "Blue pens");
+    t.ok("POST", "/products", &trusted, digits).await;
+    assert_eq!(sorted("C2").await, ["7 - Cups", "Blue pens"]);
+    let digits = pen("D1", "၁၂ - Maps ၅", "Large");
+    t.ok("POST", "/products", &trusted, digits).await;
+    assert_eq!(sorted("D1").await, ["12 - Maps ၅", "Large"]);
+    t.sql("DELETE FROM product_subgroups WHERE name = 'Large'");
+    t.sql("DELETE FROM product_groups WHERE name = 'Maps ၅'");
 
     let list = t.ok("GET", "/product-groups", &trusted, Value::Null).await;
     assert_eq!(list[1]["code"], "7", "{list}");
@@ -5919,11 +5927,17 @@ async fn groups_are_made_renamed_and_deleted() {
         .await;
     // The same change again counts as saved, another one from the old window does not.
     t.ok("PUT", &path, &trusted, new).await;
-    let other = json!({ "code": "4", "name": "Writing", "version": 1 });
+    let other = json!({ "code": "4", "name": "Writing", "remark": "", "version": 1 });
     t.refused("PUT", &path, &trusted, other, "changed_since")
         .await;
-    let cups = json!({ "code": "7", "name": "cups", "version": 2 });
-    t.refused("PUT", &path, &trusted, cups, "already_exists")
+    let cups = json!({ "code": "7", "name": "cups", "remark": "", "version": 2 });
+    let taken = t
+        .refused("PUT", &path, &trusted, cups, "already_exists")
+        .await;
+    assert_eq!(taken["field"], "name");
+    // What is left out would be emptied.
+    let part = json!({ "name": "Writing", "version": 2 });
+    t.refused("PUT", &path, &trusted, part, "all_fields_required")
         .await;
 
     // Only what holds nothing any more is deleted, by someone who saw it as it is.
@@ -5942,7 +5956,7 @@ async fn groups_are_made_renamed_and_deleted() {
         .refused("DELETE", &blue(2), &trusted, Value::Null, "group_in_use")
         .await;
     assert_eq!(left, json!({ "products": 1 }));
-    t.sql("UPDATE products SET product_group = NULL, subgroup = NULL WHERE code <> 'C1'");
+    t.sql("UPDATE products SET product_group = NULL, subgroup = NULL WHERE code NOT LIKE 'C%'");
     t.refused("DELETE", &blue(1), &trusted, Value::Null, "changed_since")
         .await;
     t.ok("DELETE", &blue(2), &trusted, Value::Null).await;

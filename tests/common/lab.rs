@@ -1553,7 +1553,7 @@ impl World {
             put(
                 "rename a product group",
                 format!("/product-groups/{}", ids.product_group),
-                json!({ "code": "8", "name": "Old maps",
+                json!({ "code": "8", "name": "Old maps", "remark": "",
                         "version": self.version("product_groups", ids.product_group) }),
             ),
             Ask {

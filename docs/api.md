@@ -485,8 +485,8 @@ Sending the same photo again gives the same `id`, so it needs no `Idempotency-Ke
 | `GET /copy?after=` | For a copy on a shop's computer, to look goods up while the server cannot be reached. See [below](#a-copy-in-the-shop) |
 | `GET /products/choices` | What to choose from: `brands`, `units`, and `groups` with a `name` and its `subgroups` |
 | `GET /product-groups` | The groups by name, each with `id`, `version`, `code`, `name`, `remark` and its `subgroups` with `id`, `version` and `name`. `group` is what its products have as their `group`: `012 - Pens` for the code `012`, only the name without a code |
-| `POST /product-groups` **key** | `name`, and if wanted `code` and `remark`. Returns `id` and `group`. Needs `can_change_prices`, as all changes of groups |
-| `PUT /product-groups/{id}` | `name`, `code`, `remark` and `version`. All products of the group get the new name |
+| `POST /product-groups` **key** | `name`, and if wanted `code` and `remark`. Returns `id` and `group`. Needs `can_change_prices`, as all changes on these routes |
+| `PUT /product-groups/{id}` | `name`, `code`, `remark` and `version`, all given. All products of the group get the new name |
 | `DELETE /product-groups/{id}?version=` | Only without products and subgroups, see `group_in_use` |
 | `POST /product-subgroups` **key** | `group_id` and `name`. Returns `id` |
 | `PUT /product-subgroups/{id}`, `DELETE /product-subgroups/{id}?version=` | `name` and `version`. The same as with a group |
@@ -505,7 +505,7 @@ Sending the same photo again gives the same `id`, so it needs no `Idempotency-Ke
 | `POST /stock-adjustments` **key** | Owner. `shop_id`, `product_id`, `reason`, `qty_change`, `unit_cost_cents`, `seen_qty`, `note`. For many products at once, see [below](#correcting-many-products-at-once) |
 | `GET /stock-adjustments` | Owner. What was corrected by hand, with `code`, `name`, `unit`, `entered_by`, `created_at` and `note`. Without `shop_id` in every shop. See [Lists](#lists) |
 
-A product with a `group` or `subgroup` that is not in the list yet adds it. Capital letters and spaces make no other group: the product gets the name that is in the list.
+A product with a `group` or `subgroup` that is not in the list yet adds it, whoever saves the product. So a form that was open while a colleague renamed or deleted the group brings the old name back. Look at the list before saving. Capital letters, spaces and Burmese digits make no other group: the product gets the name that is in the list.
 
 A product has the fields above plus `id`, `prices` such as `{"1": 50000}`, and `stock_here` for the caller's shop.
 
