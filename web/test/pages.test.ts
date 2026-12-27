@@ -151,7 +151,7 @@ describe('looking up what was read', () => {
   it('puts what the reader recognised first', async () => {
     const post = vi.spyOn(session, 'post').mockResolvedValueOnce([[book, pen], [book], [], [{ ...pen, exact: true }]])
     expect(await look([line('a', 'P7'), line('b'), line('c', 'P7')])).toEqual([[pen, book], [book], [{ ...pen, points: 0 }]])
-    expect(post).toHaveBeenCalledExactlyOnceWith('/products/likely', { texts: ['a', 'b', 'c', 'P7'], most: 5 })
+    expect(post).toHaveBeenCalledExactlyOnceWith('/products/likely', { texts: ['a', 'b', 'c', 'P7'], most: 5 }, { token: session.token })
   })
 
   it('keeps the lines when a search fails, but not for somebody who has left', async () => {
@@ -160,5 +160,71 @@ describe('looking up what was read', () => {
     expect((await look(many)).map((found) => found.length)).toEqual([...Array(100).fill(0), 1])
     post.mockRejectedValue(new Failure('left'))
     await expect(look([line('a')])).rejects.toThrow('left')
+  })
+})
+
+describe('reading a photo', () => {
+  afterEach(() => {
+    pages.clear()
+    vi.unstubAllGlobals()
+  })
+
+  function convert() {
+    const photo = new Blob(['page'])
+    let finish!: () => void
+    vi.stubGlobal('Image', class {
+      naturalWidth = 20
+      naturalHeight = 20
+      decode() { return Promise.resolve() }
+    })
+    vi.stubGlobal('document', {
+      createElement: () => ({
+        getContext: () => ({ drawImage: () => {} }),
+        toBlob: (done: (value: Blob) => void) => { finish = () => done(photo) },
+      }),
+    })
+    pages.open(session.person)
+    const reading = pages.read(new File(['page'], 'page.jpg'))
+    return { reading, photo, finish: () => finish() }
+  }
+
+  it('discards conversion after leaving and returning to the same page', async () => {
+    const post = answers()
+    const pending = convert()
+    await Promise.resolve()
+    expect(pages.busy).toBe(true)
+    pages.open('other')
+    pages.open(session.person)
+    const newer = order()
+    pages.orders = [newer]
+    pending.finish()
+    await pending.reading
+    expect(post).not.toHaveBeenCalled()
+    expect([pages.photo, pages.busy, pages.orders]).toEqual(['', false, [newer]])
+  })
+
+  it('discards a conversion when the session changes away from the order screen', async () => {
+    const post = answers()
+    const pending = convert()
+    await Promise.resolve()
+    vi.spyOn(session, 'token', 'get').mockReturnValue('next')
+    pending.finish()
+    await pending.reading
+    expect(post).not.toHaveBeenCalled()
+    expect([pages.photo, pages.busy, pages.orders]).toEqual(['', false, null])
+  })
+
+  it('reads and stores the current photo with the same session', async () => {
+    vi.spyOn(session, 'token', 'get').mockReturnValue('current')
+    const post = answers().mockResolvedValueOnce({ orders: [{ lines: [] }] }).mockResolvedValueOnce({ id: 1 })
+    const pending = convert()
+    await Promise.resolve()
+    pending.finish()
+    await pending.reading
+    expect(post.mock.calls.map(([path, body, options]) => [path, body, options?.token])).toEqual([
+      ['/order-page', pending.photo, 'current'], ['/photos', pending.photo, 'current'],
+    ])
+    expect(pages.orders).toHaveLength(1)
+    expect(pages.busy).toBe(false)
   })
 })

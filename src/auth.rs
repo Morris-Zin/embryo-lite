@@ -37,8 +37,8 @@ pub struct Pass {
     pub number: String,
     pub date: String,
     pub created_at: i64,
-    /// Whether the person may still sign in.
-    pub active: bool,
+    /// Whether the person may still sign in at this shop.
+    pub active_here: bool,
 }
 
 #[derive(Clone)]
@@ -58,7 +58,10 @@ impl Session {
     pub fn of_pass(db: &Connection, token: &str) -> ApiResult<(Self, Pass)> {
         static SELECT: LazyLock<String> = LazyLock::new(|| {
             format!(
-                "SELECT u.id, u.role, p.shop_id, u.active, p.id, p.number, p.business_date,
+                "SELECT u.id, u.role, p.shop_id,
+                        u.active AND (u.role = 'owner' OR EXISTS (
+                            SELECT 1 FROM user_shops m WHERE m.user_id = u.id AND m.shop_id = p.shop_id)),
+                        p.id, p.number, p.business_date,
                         p.created_at, {}
                  FROM offline_passes p JOIN users u ON u.id = p.user_id WHERE p.token_hash = $1",
                 *rights::COLUMNS
@@ -80,7 +83,7 @@ impl Session {
                 agent: None,
             };
             let pass = Pass {
-                active: row.get(3)?,
+                active_here: row.get(3)?,
                 id: row.get(4)?,
                 number: row.get(5)?,
                 date: row.get(6)?,

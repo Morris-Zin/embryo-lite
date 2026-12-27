@@ -253,7 +253,7 @@ fn put_back(
             money::share(cost, before + qty, sold) - money::share(cost, before, sold)
         }
         None if !stock.has_known_cost(now.id) => 0,
-        None => stock.newest_cost(now.id, pieces)?,
+        None => stock.return_value(now.id, pieces)?,
     };
     stock.put_layers(source, now.id, &Layers::one(pieces, cost), false)?;
     stock.save()
