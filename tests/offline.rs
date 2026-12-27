@@ -588,11 +588,17 @@ async fn goods_that_are_gone_are_never_refused() {
     assert_eq!(kinds(&t.newest().await), ["not_allowed"]);
     t.record(&pass, pens(2, 1)).await;
     assert_eq!(kinds(&t.newest().await), Vec::<&str>::new());
+    // A discount on one line needs the same permission as a voucher discount.
+    let mut line = pens(3, 1);
+    line["lines"][0]["discount_cents"] = json!(100);
+    line["paid_cents"] = json!(900);
+    t.record(&pass, line).await;
+    assert_eq!(kinds(&t.newest().await), ["not_allowed"]);
     for change in ["can_sell = false", "can_sell = true, active = false"] {
         t.world.db.run(&format!(
             "UPDATE users SET {change} WHERE username = 'clerk'"
         ));
-        let place = 3 + i64::from(change.contains("active"));
+        let place = 4 + i64::from(change.contains("active"));
         t.record(&pass, pens(place, 1)).await;
         assert_eq!(kinds(&t.newest().await), ["not_allowed"], "{change}");
     }
