@@ -14,6 +14,7 @@ const USAGE: &str = "usage:
   embryo-lite import products|customers|suppliers|sellers <file.csv>
   embryo-lite import stock <shop code> <file.csv>
   embryo-lite import debts <shop code> <file.csv>
+  embryo-lite import people|attendance|arrivals|owed-goods|photos <file.csv>
   embryo-lite import old-sales <shop code> <file.csv>
   embryo-lite import old-purchases <shop code> <file.csv>
   embryo-lite import old-records <file.csv>

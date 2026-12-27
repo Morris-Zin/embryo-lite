@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::App;
 use crate::auth::Session;
+use crate::carried;
 use crate::clock;
 use crate::db::{self, Connection, lock, params};
 use crate::error::{ApiError, ApiResult};
@@ -46,6 +47,20 @@ const KINDS: &[(&str, Seen)] = &[
     ("ledger_withdrawal", Seen::ByOwner),
     ("money_move", Seen::ByOwner),
     ("transfer", Seen::ByAll),
+    // Of the program whose people and open work come in with `carried`.
+    ("payment", Seen::ByAll),
+    ("expense", Seen::With(Right::EnterExpenses)),
+    ("cash", Seen::With(Right::MoveCash)),
+    ("arrival", Seen::With(Right::ReceiveGoods)),
+    ("owed", Seen::With(Right::ReceiveGoods)),
+    ("delivery", Seen::ByAll),
+    ("stock_check", Seen::ByAll),
+    // What a whole day brought in.
+    ("day", Seen::With(Right::SeeProfit)),
+    ("purchase", Seen::With(Right::SeeCosts)),
+    ("debt", Seen::With(Right::SeeCosts)),
+    // A bank account belongs to no single shop.
+    ("bank", Seen::ByOwner),
 ];
 
 pub fn is_kind(name: &str) -> bool {
@@ -76,7 +91,9 @@ pub struct Row {
     date: String,
     /// Such as 16:05.
     time: Option<String>,
-    /// What was spent, taken out or moved. Below zero if that much came back.
+    /// Instead of `time`, such as 2026-12-01 16:05:30. It can be on another day than `date`.
+    at: Option<String>,
+    /// What it means below zero depends on the kind, see docs/api.md.
     amount: Option<String>,
     title: Option<String>,
     status: Option<String>,
@@ -117,6 +134,15 @@ pub fn read(shops: &BTreeMap<String, i64>, row: Row) -> Result<Record, String> {
     }
     let at = filled(row.time)
         .map(|time| clock::moment(day, &time).ok_or_else(|| wrong("the time is not like 16:05")));
+    let at = match (at, filled(row.at)) {
+        (at, None) => at,
+        (None, Some(at)) => Some(
+            carried::moment(&at)
+                .map(|(_, at)| at)
+                .map_err(|error| wrong(&error)),
+        ),
+        (Some(_), Some(_)) => return Err(wrong("time and at are both there")),
+    };
     let long = |value: Option<String>| {
         optional(value.as_deref(), LONG)
             .map(Option::unwrap_or_default)
@@ -199,6 +225,16 @@ pub fn save(db: &Connection, records: &[Record]) -> Result<(usize, usize), Strin
         new += added;
         changed += done.len() - added;
     }
+    if changed > 0 {
+        // The photos of a record are looked for by its shop and day.
+        db.execute(
+            "UPDATE photo_links l SET shop_id = o.shop_id, business_date = o.business_date
+             FROM old_records o WHERE l.kind = 'old_record' AND l.of_id = o.id
+                 AND (l.shop_id, l.business_date) IS DISTINCT FROM (o.shop_id, o.business_date)",
+            (),
+        )
+        .map_err(|error| error.to_string())?;
+    }
     db.execute("ANALYZE old_records", ())
         .map_err(|error| error.to_string())?;
     Ok((new, changed))
@@ -207,10 +243,15 @@ pub fn save(db: &Connection, records: &[Record]) -> Result<(usize, usize), Strin
 /// Takes out what files brought in of this kind for these days of a shop.
 pub fn remove(db: &Connection, kind: &str, shop: i64, from: &str, to: &str) -> db::Result<u64> {
     lock::old_sales(db)?;
-    db.execute(
-        "DELETE FROM old_records
-         WHERE kind = $1 AND shop_id = $2 AND business_date BETWEEN $3 AND $4",
+    // Nothing would ever show their photos again.
+    db.query_one(
+        "WITH gone AS (DELETE FROM old_records
+             WHERE kind = $1 AND shop_id = $2 AND business_date BETWEEN $3 AND $4 RETURNING id),
+         links AS (DELETE FROM photo_links
+             WHERE kind = 'old_record' AND of_id IN (SELECT id FROM gone))
+         SELECT COUNT(*) FROM gone",
         params![kind, shop, from, to],
+        |row| row.get::<i64>(0).map(|count| count as u64),
     )
 }
 
@@ -379,7 +420,7 @@ pub async fn show(
 }
 
 /// Refuses a record as "not found" if the list would not show it to this person.
-fn check_seen(db: &Connection, session: &Session, id: i64) -> ApiResult<()> {
+pub fn check_seen(db: &Connection, session: &Session, id: i64) -> ApiResult<()> {
     session.require(Right::SeeAllVouchers)?;
     let row: Option<(Option<i64>, String, String, bool)> = db.query_opt(
         "SELECT shop_id, business_date, kind, deleted FROM old_records WHERE id = $1",

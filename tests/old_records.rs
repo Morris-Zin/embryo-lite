@@ -150,7 +150,7 @@ async fn a_wrong_file_changes_nothing() {
     let tomorrow = t.day(-1);
     for (row, why) in [
         ("transfer,9,A,2026-01-06,,1,Again,,,,", "twice"),
-        ("expense,10,A,2026-01-06,,1,X,,,,", "not a kind"),
+        ("gift,10,A,2026-01-06,,1,X,,,,", "not a kind"),
         ("transfer,10,C,2026-01-06,,1,X,,,,", "no shop"),
         ("transfer,10,A,6.1.2026,,1,X,,,,", "not like"),
         ("transfer,10,A,2026-01-06,9.30,1,X,,,,", "not like"),
@@ -288,7 +288,7 @@ async fn records_add_up_and_can_be_taken_out() {
     let remove = async |kind: &str, shop: &str, from: &str| {
         ops::remove_old_records(&t.state, kind, shop, from, "2026-02-28").await
     };
-    assert!(remove("expense", "A", "2026-02-01").await.is_err());
+    assert!(remove("gift", "A", "2026-02-01").await.is_err());
     assert!(remove("ledger_expense", "X", "2026-02-01").await.is_err());
     assert_eq!(remove("ledger_expense", "A", "2026-02-01").await, Ok(2));
     let left = t.titles(&t.owner, "/old-records?kind=ledger_expense").await;
