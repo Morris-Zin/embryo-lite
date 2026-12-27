@@ -4737,6 +4737,109 @@ async fn broken_goods_never_reach_the_shelf_until_someone_finds_them_good() {
 }
 
 #[tokio::test]
+async fn broken_history_shares_every_cent_even_across_pages() {
+    let t = Shops::open().await;
+    let item = t.product("P", json!({"1": 200})).await;
+    let here = t.login("owner", "owner-password", Some(t.retail)).await;
+    let supplier = t.party("suppliers", "09222222").await;
+    for (qty, price) in [(102, 100), (1, 200)] {
+        t.ok(
+            "POST",
+            "/purchases",
+            &here,
+            json!({"supplier_id":supplier,
+            "lines":[{"product_id":item,"qty":qty,"unit_price_cents":price}]}),
+        )
+        .await;
+    }
+    let sale = t
+        .ok(
+            "POST",
+            "/sales",
+            &here,
+            json!({"paid_cents":20600,
+        "lines":[{"product_id":item,"qty":103}]}),
+        )
+        .await;
+    // The first piece is already back. The rest wait for inspection.
+    let back = t
+        .ok(
+            "POST",
+            "/returns",
+            &here,
+            json!({"sale_id":sale["id"],"lines":[
+        {"sale_line_id":1,"qty":1}, {"sale_line_id":1,"qty":102,"broken":true}]}),
+        )
+        .await;
+    assert_eq!(back["refund_cents"], 20600);
+    for _ in 0..102 {
+        t.ok(
+            "POST",
+            "/broken/2/check",
+            &here,
+            json!({"qty":1,"outcome":"good"}),
+        )
+        .await;
+    }
+    let first = t.ok("GET", "/broken/checked", &here, Value::Null).await;
+    assert_eq!(first.as_array().unwrap().len(), 100);
+    let path = format!("/broken/checked?before_id={}", first[99]["id"]);
+    let rest = t.ok("GET", &path, &here, Value::Null).await;
+    assert_eq!(rest.as_array().unwrap().len(), 2);
+    let mut value = 100; // The first piece, returned intact.
+    let checks = rest
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .chain(first.as_array().unwrap().iter().rev());
+    for (i, check) in checks.enumerate() {
+        value += check["cost_cents"].as_i64().unwrap();
+        assert_eq!(value, 10_400 * (i as i64 + 2) / 103);
+    }
+    assert_eq!(value, t.number("SELECT value_cents FROM stock"));
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn broken_history_can_show_a_whole_large_line() {
+    let t = Shops::open().await;
+    let item = t.product("P", json!({"1": 100_000})).await;
+    let here = t.login("owner", "owner-password", Some(t.retail)).await;
+    let qty = 10_000_000;
+    let value = 1_000_000_000_000_i64;
+    t.opening(t.retail, item, qty, 100_000).await;
+    let sale = t
+        .ok(
+            "POST",
+            "/sales",
+            &here,
+            json!({"paid_cents":value,
+        "lines":[{"product_id":item,"qty":qty}]}),
+        )
+        .await;
+    t.ok(
+        "POST",
+        "/returns",
+        &here,
+        json!({"sale_id":sale["id"],
+        "lines":[{"sale_line_id":1,"qty":qty,"broken":true}]}),
+    )
+    .await;
+    t.ok(
+        "POST",
+        "/broken/1/check",
+        &here,
+        json!({"qty":qty,"outcome":"good"}),
+    )
+    .await;
+    let history = t.ok("GET", "/broken/checked", &here, Value::Null).await;
+    assert_eq!(history[0]["cost_cents"], value);
+    assert_eq!(t.number("SELECT value_cents FROM stock"), value);
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
 async fn a_replayed_history_skips_broken_goods() {
     let t = Shops::open().await;
     let pen = t.product("PEN", json!({ "1": 100 })).await;
