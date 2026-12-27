@@ -16,10 +16,11 @@ use crate::clock;
 use crate::debts::{self, Credit, Debt};
 use crate::error::{ApiError, ApiResult};
 use crate::guesses::Lookups;
-use crate::history::{self, Filter, Shops, With, object, start};
+use crate::history::{self, Filter, Mixed, Shops, With, object};
 use crate::layers::Layers;
 use crate::links::{Code, Holder};
 use crate::money;
+use crate::old_sales::{Before, Side};
 use crate::orders;
 use crate::parked;
 use crate::parties::optional;
@@ -1058,16 +1059,18 @@ pub async fn list(
             let today = clock::text(clock::today());
             let from = checked_date(filter.from.as_deref(), today.clone())?;
             let to = checked_date(filter.to.as_deref(), today)?;
-            let (day, before) = start(db, "sales", to, filter.before_id)?;
+            let older = Before::beside(Side::Sales, false, &session, &filter);
+            let mixed = Mixed::start(db, "sales", older, to, &filter)?;
             let asked = filter.condition(
                 &["s.number", "o.number", "c.search_text", "c.phone", "s.remark"],
                 Some("s.total_cents"),
                 Some("s.paid_cents + s.credited_cents < s.total_cents"),
-                With::Customer("s.customer_id"),
+                With::Customer("s.customer_id = $6"),
             )?;
             let most = filter.most();
+            let once = older.map_or("true", Before::not_shown);
             let sql = format!(
-                "{} WHERE s.shop_id = $1 AND s.business_date >= $2
+                "{} WHERE s.shop_id = $1 AND s.business_date >= $2 AND {once}
                    AND (s.business_date, s.id) < ($3, $4) AND ($7::BIGINT IS NULL OR s.user_id = $7) AND {asked}
                  ORDER BY s.business_date DESC, s.id DESC LIMIT {most}",
                 Sale::SELECT
@@ -1075,9 +1078,13 @@ pub async fn list(
             history::newest(shops, most, |shop| {
                 let from = from.clone().max(session.earliest_visible(db, shop)?);
                 let own = only_own(&session);
-                Ok(db.query(&sql, params![shop, from, day, before, filter.typed(), filter.party(), own], |row| {
+                let mut rows = db.query(&sql, params![shop, from, mixed.day, mixed.new, filter.typed(), filter.party(), own], |row| {
                     Sale::from_row(row).map(|sale| sale.json(&session))
-                })?)
+                })?;
+                if let Some(older) = older {
+                    rows.extend(older.list(db, shop, &from, &mixed, &filter)?);
+                }
+                Ok(rows)
             })
         })
         .await

@@ -11,6 +11,7 @@ use crate::App;
 use crate::auth::Session;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
+use crate::old_sales::{Before, Side};
 use crate::purchases::unit_cost;
 use crate::rights::Right;
 use crate::sales::checked_date;
@@ -43,11 +44,11 @@ pub struct Filter {
     supplier_id: Option<i64>,
 }
 
-/// The column that says with whom a kind of voucher was made.
+/// The condition that a kind of voucher was made with `$6`, a customer or a supplier.
 #[derive(Clone, Copy)]
-pub enum With {
-    Customer(&'static str),
-    Supplier(&'static str),
+pub enum With<'a> {
+    Customer(&'a str),
+    Supplier(&'a str),
     Nobody,
 }
 
@@ -76,8 +77,8 @@ impl Filter {
         };
         let party = match (self.customer_id, self.supplier_id, with) {
             (None, None, _) => "$6::BIGINT IS NULL".to_owned(),
-            (Some(_), None, With::Customer(id)) | (None, Some(_), With::Supplier(id)) => {
-                format!("{id} = $6")
+            (Some(_), None, With::Customer(is)) | (None, Some(_), With::Supplier(is)) => {
+                format!("({is})")
             }
             // To leave it out would show everybody's.
             _ => return Err(ApiError::invalid("invalid_party")),
@@ -91,6 +92,14 @@ impl Filter {
     /// The customer or the supplier that was asked for.
     pub fn party(&self) -> Option<i64> {
         self.customer_id.or(self.supplier_id)
+    }
+
+    /// The customer that was asked for, where nothing has a supplier.
+    pub fn customer(&self) -> ApiResult<Option<i64>> {
+        match self.supplier_id {
+            Some(_) => Err(ApiError::invalid("invalid_party")),
+            None => Ok(self.customer_id),
+        }
     }
 
     /// How many vouchers one answer holds. A report of a whole month asks for long ones, because
@@ -124,8 +133,10 @@ pub struct Kind {
     total: Option<&'static str>,
     /// The condition that something is still owed.
     owed: Option<&'static str>,
-    with: With,
+    with: With<'static>,
     shows_costs: bool,
+    /// Where those from before are, and whether they are among the returns there.
+    old: Option<(Side, bool)>,
 }
 
 const RETURNS: Kind = Kind {
@@ -140,8 +151,9 @@ const RETURNS: Kind = Kind {
     searched: &["v.number", "s.number", "c.search_text", "c.phone"],
     total: None,
     owed: None,
-    with: With::Customer("v.customer_id"),
+    with: With::Customer("v.customer_id = $6"),
     shows_costs: false,
+    old: Some((Side::Sales, true)),
 };
 
 const RECEIPTS: Kind = Kind {
@@ -166,8 +178,9 @@ const RECEIPTS: Kind = Kind {
     ],
     total: None,
     owed: None,
-    with: With::Customer("c.id"),
+    with: With::Customer("c.id = $6"),
     shows_costs: false,
+    old: None,
 };
 
 pub const PURCHASES: Kind = Kind {
@@ -183,8 +196,9 @@ pub const PURCHASES: Kind = Kind {
     searched: &["v.number", "p.search_text", "p.phone", "v.remark"],
     total: Some("v.goods_cents"),
     owed: Some("NOT v.voided AND v.paid_cents + v.credited_cents < v.goods_cents"),
-    with: With::Supplier("v.supplier_id"),
+    with: With::Supplier("v.supplier_id = $6"),
     shows_costs: true,
+    old: Some((Side::Purchases, false)),
 };
 
 /// Goods that went back to suppliers.
@@ -200,8 +214,9 @@ pub const PURCHASE_RETURNS: Kind = Kind {
     searched: &["v.number", "b.number", "p.search_text", "p.phone", "v.remark"],
     total: Some("v.total_cents"),
     owed: Some("NOT v.voided AND v.received_cents + v.credited_cents < v.total_cents"),
-    with: With::Supplier("v.supplier_id"),
+    with: With::Supplier("v.supplier_id = $6"),
     shows_costs: true,
+    old: Some((Side::Purchases, true)),
 };
 
 const SUPPLIER_PAYMENTS: Kind = Kind {
@@ -214,8 +229,9 @@ const SUPPLIER_PAYMENTS: Kind = Kind {
     searched: &["v.number", "b.number", "p.search_text", "p.phone"],
     total: None,
     owed: None,
-    with: With::Supplier("b.supplier_id"),
+    with: With::Supplier("b.supplier_id = $6"),
     shows_costs: true,
+    old: None,
 };
 
 const EXPENSES: Kind = Kind {
@@ -228,6 +244,7 @@ const EXPENSES: Kind = Kind {
     owed: None,
     with: With::Nobody,
     shows_costs: false,
+    old: None,
 };
 
 /// Turns a row into JSON using its column names.
@@ -287,15 +304,17 @@ pub struct Mixed {
 impl Mixed {
     pub fn start(
         db: &Connection,
-        (new, old): (&str, &str),
+        new: &str,
+        older: Option<Before>,
         to: String,
         filter: &Filter,
     ) -> ApiResult<Self> {
-        if !filter.before_old || filter.before_id.is_none() {
+        let old = older.filter(|_| filter.before_old && filter.before_id.is_some());
+        let Some(old) = old.map(Before::table) else {
             let (day, new) = start(db, new, to, filter.before_id)?;
             let old = i64::MAX;
             return Ok(Self { day, new, old });
-        }
+        };
         still_there(db, old, filter.before_id)?;
         let (day, old) = start(db, old, to, filter.before_id)?;
         let new = 0;
@@ -336,8 +355,8 @@ pub fn most(limit: Option<i64>) -> usize {
     })
 }
 
-/// The newest vouchers of these shops, at most this many. `read` gives those of one shop, newest
-/// first, because the index of every kind starts with the shop.
+/// The newest vouchers of these shops, at most this many. `read` gives those of one shop,
+/// because the index of every kind starts with the shop. Those from before come last on their day.
 pub fn newest(
     shops: Vec<(i64, String)>,
     most: usize,
@@ -351,7 +370,10 @@ pub fn newest(
             rows.push(row);
         }
     }
-    let place = |row: &Value| (row["date"].as_str().map(str::to_owned), row["id"].as_i64());
+    let place = |row: &Value| {
+        let day = row["date"].as_str().map(str::to_owned);
+        (day, row["old_program"] != true, row["id"].as_i64())
+    };
     rows.sort_by_cached_key(|row| std::cmp::Reverse(place(row)));
     rows.truncate(most);
     Ok(Json(json!(rows)))
@@ -373,12 +395,14 @@ pub async fn list(
             let today = clock::text(clock::today());
             let from = checked_date(filter.from.as_deref(), today.clone())?;
             let to = checked_date(filter.to.as_deref(), today)?;
-            let (day, before) = start(db, kind.table, to, filter.before_id)?;
+            let older = kind.old.and_then(|(side, returns)| Before::beside(side, returns, &session, &filter));
+            let mixed = Mixed::start(db, kind.table, older, to, &filter)?;
+            let once = older.map_or("true", Before::not_shown);
             let select = kind.select;
             let asked = filter.condition(kind.searched, kind.total, kind.owed, kind.with)?;
             let most = filter.most();
             let sql = format!(
-                "{select} WHERE v.shop_id = $1 AND v.business_date >= $2
+                "{select} WHERE v.shop_id = $1 AND v.business_date >= $2 AND {once}
                    AND (v.business_date, v.id) < ($3, $4) AND ($7::BIGINT IS NULL OR v.user_id = $7) AND {asked}
                  ORDER BY v.business_date DESC, v.id DESC LIMIT {most}"
             );
@@ -390,7 +414,11 @@ pub async fn list(
                     from = from.max(clock::text(clock::today()));
                     own = None;
                 }
-                Ok(db.query(&sql, params![shop, from, day, before, filter.typed(), filter.party(), own], object)?)
+                let mut rows = db.query(&sql, params![shop, from, mixed.day, mixed.new, filter.typed(), filter.party(), own], object)?;
+                if let Some(older) = older {
+                    rows.extend(older.list(db, shop, &from, &mixed, &filter)?);
+                }
+                Ok(rows)
             })
         })
         .await

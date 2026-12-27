@@ -15,7 +15,7 @@ use crate::auth::Session;
 use crate::clock;
 use crate::db::{Connection, lock, params};
 use crate::error::{ApiError, ApiResult};
-use crate::history::{self, Filter, With, object};
+use crate::history::{self, Filter, Mixed, With, object};
 use crate::parties::normal_phone;
 use crate::reports::report_shop;
 use crate::rights::Right;
@@ -55,6 +55,9 @@ struct Names {
     note: (&'static str, &'static str),
     /// What the amounts are called when they are added up.
     amount: &'static str,
+    /// Where the debts from before are, and what was owed when they came in.
+    debts: &'static str,
+    owed: &'static str,
 }
 
 const SALES: Names = Names {
@@ -68,6 +71,8 @@ const SALES: Names = Names {
     party: "customer",
     note: ("", ""),
     amount: "sales_cents",
+    debts: "sales",
+    owed: "total_cents",
 };
 
 const PURCHASES: Names = Names {
@@ -81,6 +86,8 @@ const PURCHASES: Names = Names {
     party: "supplier",
     note: (", note", ", v.note"),
     amount: "bought_cents",
+    debts: "purchases",
+    owed: "goods_cents",
 };
 
 impl Side {
@@ -349,6 +356,193 @@ fn select(side: Side) -> String {
     )
 }
 
+/// Vouchers from before for a list or a report that also has those of this system. Each has the
+/// fields of the others there.
+///
+/// One that was not paid can be here twice, as the old voucher and as a debt from before. It is
+/// shown once, with its goods and total, and with what is owed for it now. Without such a debt
+/// nothing is owed: the old program often did not mark on the voucher that it was paid.
+#[derive(Clone, Copy)]
+pub struct Before {
+    side: Side,
+    returns: bool,
+}
+
+impl Before {
+    /// Nothing if they were not asked for, or if this person may not see them.
+    pub fn beside(side: Side, returns: bool, session: &Session, filter: &Filter) -> Option<Self> {
+        (filter.with_old && side.check(session).is_ok()).then_some(Self { side, returns })
+    }
+
+    pub const fn table(self) -> &'static str {
+        self.side.names().vouchers
+    }
+
+    /// The condition that a voucher of this system is not the debt of one that is shown.
+    pub const fn not_shown(self) -> &'static str {
+        match (self.side, self.returns) {
+            (_, true) => "true",
+            (Side::Sales, false) => {
+                "NOT (s.old_debt AND EXISTS (SELECT 1 FROM old_sales b WHERE b.shop_id = s.shop_id
+                     AND b.number = SUBSTR(s.number, 5) AND NOT b.is_return))"
+            }
+            (Side::Purchases, false) => {
+                "NOT (v.old_debt AND EXISTS (SELECT 1 FROM old_purchases b WHERE b.shop_id = v.shop_id
+                     AND b.number = SUBSTR(v.number, 5) AND NOT b.is_return))"
+            }
+        }
+    }
+
+    /// The debt of voucher `v` as `d`.
+    pub fn debt(self) -> String {
+        let debts = self.side.names().debts;
+        format!(
+            "{debts} d ON d.old_debt AND NOT v.is_return AND d.shop_id = v.shop_id
+                 AND d.number = 'OLD ' || v.number"
+        )
+    }
+
+    /// What is owed for it now.
+    pub fn due(self) -> String {
+        let owed = self.side.names().owed;
+        format!("COALESCE(d.{owed} - d.paid_cents - d.credited_cents, 0)")
+    }
+
+    /// The ids of a shop's vouchers with such a debt.
+    fn owed(self, shop: &str, which: &str) -> String {
+        let Names {
+            vouchers, debts, ..
+        } = self.side.names();
+        format!(
+            "SELECT b.id FROM {debts} d JOIN {vouchers} b
+                 ON b.shop_id = d.shop_id AND b.number = SUBSTR(d.number, 5) AND NOT b.is_return
+             WHERE d.old_debt AND d.shop_id = {shop} AND {which}"
+        )
+    }
+
+    /// The condition that voucher `v` was made with `$6`. The debt can know whom an old voucher
+    /// does not name clearly.
+    pub fn with_party(self, shop: &str) -> String {
+        let party_id = self.side.names().party_id;
+        let owed = self.owed(shop, &format!("d.{party_id} = $6"));
+        format!("v.{party_id} = $6 OR v.id = ANY(ARRAY({owed}))")
+    }
+
+    fn select(self) -> String {
+        let due = self.due();
+        // What was not paid for a return was taken off a debt.
+        let credited = "GREATEST(v.total_cents - v.paid_cents, 0)";
+        let party = match self.side {
+            Side::Sales => {
+                "v.sold_at AS created_at, COALESCE(v.customer_id, d.customer_id) AS customer_id,
+                 NULLIF(v.customer, '') AS customer"
+            }
+            Side::Purchases => {
+                "v.bought_at AS created_at, COALESCE(v.supplier_id, d.supplier_id) AS supplier_id,
+                 NULLIF(v.supplier, '') AS supplier, NULLIF(v.phone, '') AS supplier_phone,
+                 NULLIF(v.note, '') AS remark, false AS voided, NULL AS entered_by"
+            }
+        };
+        let goods = "v.total_cents + v.discount_cents - v.other_cents";
+        let amounts = match (self.side, self.returns) {
+            (Side::Sales, false) => format!(
+                "NULLIF(v.phone, '') AS customer_phone, NULL AS remark, NULL AS sold_by,
+                 {goods} AS subtotal_cents, v.discount_cents, v.other_cents, v.total_cents,
+                 0 AS returned_cents, v.total_cents - {due} AS paid_cents, 0 AS credited_cents,
+                 {due} AS due_cents, d.id AS debt_id, false AS old_debt, NULL AS offline_number,
+                 NULL AS steps, NULL AS salesperson, NULL AS salesperson_id"
+            ),
+            (Side::Sales, true) => "NULL AS sale_id, NULL AS sale_number, v.total_cents,
+                 v.paid_cents AS refund_cents, NULL AS refund_method, NULL AS entered_by"
+                .to_owned(),
+            (Side::Purchases, false) => format!(
+                "{goods} AS subtotal_cents, v.discount_cents,
+                 v.total_cents - v.other_cents AS goods_cents, v.other_cents AS freight_cents,
+                 NULL AS freight_method, v.total_cents - {due} AS paid_cents, 0 AS credited_cents,
+                 {due} AS due_cents, d.id AS debt_id, false AS old_debt"
+            ),
+            (Side::Purchases, true) => format!(
+                "NULL AS purchase_id, NULL AS purchase_number, v.total_cents,
+                 v.paid_cents AS received_cents, {credited} AS credited_cents, 0 AS open_cents"
+            ),
+        };
+        format!(
+            "SELECT v.id, v.number, v.business_date AS date, {party}, {amounts}, true AS old_program"
+        )
+    }
+
+    /// One shop's, the newest first, after those that were shown.
+    pub fn list(
+        self,
+        db: &Connection,
+        shop: i64,
+        from: &str,
+        mixed: &Mixed,
+        filter: &Filter,
+    ) -> ApiResult<Vec<Value>> {
+        let Names {
+            vouchers,
+            parties,
+            party_id,
+            owed,
+            ..
+        } = self.side.names();
+        let with = self.with_party("$1");
+        let with = match self.side {
+            Side::Sales => With::Customer(&with),
+            Side::Purchases => With::Supplier(&with),
+        };
+        let unpaid = match self.returns {
+            true => "false".to_owned(),
+            false => {
+                let open = format!("d.paid_cents + d.credited_cents < d.{owed}");
+                format!("v.id IN ({})", self.owed("$1", &open))
+            }
+        };
+        // Somebody can have another name or phone since then, and is still found by it. A receipt
+        // has the number of the debt.
+        let debt = format!(
+            "(STRPOS(LOWER(REPLACE(d.number, ' ', '')), $5) > 0 OR d.{party_id} IN (SELECT c.id FROM {parties} c
+                 WHERE STRPOS(LOWER(REPLACE(c.search_text, ' ', '')), $5) > 0
+                    OR STRPOS(LOWER(REPLACE(c.phone, ' ', '')), $5) > 0))"
+        );
+        let by_debt = format!("CASE WHEN v.id IN ({}) THEN $5 END", self.owed("$1", &debt));
+        let note = match self.side {
+            Side::Sales => "NULL",
+            Side::Purchases => "v.note",
+        };
+        let asked = filter.condition(
+            &["v.number", "v.search_text", "v.phone", note, &by_debt],
+            Some("v.total_cents"),
+            Some(&unpaid),
+            with,
+        )?;
+        let sql = format!(
+            "{} FROM (SELECT v.* FROM {vouchers} v
+                      WHERE v.shop_id = $1 AND v.business_date >= $2
+                        AND (v.business_date, v.id) < ($3, $4) AND v.is_return = $7 AND {asked}
+                      ORDER BY v.business_date DESC, v.id DESC LIMIT {}) v
+             LEFT JOIN {}",
+            self.select(),
+            filter.most(),
+            self.debt()
+        );
+        Ok(db.query(
+            &sql,
+            params![
+                shop,
+                from,
+                mixed.day,
+                mixed.old,
+                filter.typed(),
+                filter.party(),
+                self.returns
+            ],
+            object,
+        )?)
+    }
+}
+
 pub async fn list(
     State(app): State<App>,
     session: Session,
@@ -369,8 +563,8 @@ async fn listed(app: &App, session: Session, side: Side, filter: Filter) -> ApiR
     side.check(&session)?;
     let vouchers = side.names().vouchers;
     let with = match side {
-        Side::Sales => With::Customer("v.customer_id"),
-        Side::Purchases => With::Supplier("v.supplier_id"),
+        Side::Sales => With::Customer("v.customer_id = $6"),
+        Side::Purchases => With::Supplier("v.supplier_id = $6"),
     };
     let far_back = !filter.typed().is_empty() || filter.party().is_some();
     app.db

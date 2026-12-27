@@ -239,7 +239,7 @@ Such a debt is then a purchase with `"old_debt": true`, no lines and no transpor
 
 ### Sales from before
 
-What a shop sold with the program it used before can be looked up here. Such vouchers only come in with [a file](#csv-files) on the server, and nobody can change them. Nothing else counts them: no stock, debt, drawer or day, and no other list or report shows them unless it is asked `with_old=true`. The opening stock and the [debts from before](#debts-from-before) already contain what they did.
+What a shop sold with the program it used before can be looked up here. Such vouchers only come in with [a file](#csv-files) on the server, and nobody can change them. Nothing else counts them: no stock, debt, drawer or day, and no other list or report shows them unless it is asked [`with_old=true`](#old-and-new-vouchers-in-one-list). The opening stock and the [debts from before](#debts-from-before) already contain what they did.
 
 | Route | Notes |
 |---|---|
@@ -886,12 +886,12 @@ to the expense on approval.
 `GET /reports/sales-profit?with_old=true` also has the [sales from before](#sales-from-before), in one list by date, the newest first. On one day the old ones come last.
 
 - An old voucher has `"old_program": true` and `other_cents`. Its `id` is that of `GET /old-sales/{id}`, and a sale of this system can have the same one. If the last voucher of a page is an old one, send `before_old=true` with its `before_id`. If a newer file replaced it, the answer is 409 `changed_since`: start again.
-- `entered_by` is empty, `remark` is `null`, and `created_at` is the start of its day if no time is known. `paid_cents` and `due_cents` are what the old program said when its file was made, so never collect money by them.
+- `entered_by` is empty, `remark` is `null`, and `created_at` is the start of its day if no time is known. `due_cents` is what is owed for it now, by its [debt from before](#debts-from-before), and everything else counts as paid. From `api` 36 on, before that both were what the old program said.
 - `cost_cents` and `gross_profit_cents` are `null` if the old program had no cost for some of the goods, on the voucher and on such a line. The gross profit leaves out `other_cents`. A line's `product_id` can be `null`, and its `unit` empty.
 - `totals` are of both. They also have `other_cents`, and `without_cost`, which counts the old vouchers and returns that no cost and no profit has. Old returns are in the same three amounts as others: `returns_cents`, `returned_cost_cents` and `gross_profit_after_returns_cents`.
 - If a shop sells in both programs on the same days, both are counted.
 
-With `customer_id` only that customer's vouchers are listed, and `totals` is `null`: add up the list.
+With `customer_id` only that customer's vouchers are listed, and `totals` is `null`: add up the list. `supplier_id` is refused with `invalid_party`.
 
 Today's report has `vouchers`, `sales_cents`, `returns_cents`, `net_sales_cents`, `received_cents`, `refunded_cents`, `net_received_cents`, `due_from_today_cents` and `expenses_cents`. `paid_to_suppliers_cents` is money that went to suppliers, and `received_from_suppliers_cents` money they gave back for returned goods. `freight_paid_cents` is money paid for transport, on the day it was paid. None of these four is part of `net_received_cents`. What the drawer should hold is in [Counting the drawer](#counting-the-drawer).
 
@@ -1375,6 +1375,16 @@ Sales, purchases and both kinds of return have `created_at`, in seconds since 19
 `q` finds part of the voucher's number, the customer's or supplier's name or phone, or the remark. On sales, purchases and returns to suppliers it also finds the exact total in kyat, such as `41400`. Expenses are found by category and note, and receipts and supplier payments also by the number of a voucher they paid. Spaces and letter case make no difference. `/transfers` and `/cash-moves` have no `q`. With `unpaid=true`, `/sales`, `/purchases` and `/purchase-returns` show only vouchers that still have something owed.
 
 From `api` 21 on, `customer_id` gives only one customer's `/sales`, `/receipts` and `/returns`, and `supplier_id` one supplier's `/purchases`, `/purchase-returns` and `/supplier-payments`. Older servers leave it out without a word and send everybody's. Send `from` to look further back than today. The wrong one of the two is refused with `invalid_party`. `other_shop_id` gives only the `/transfers` with that shop at the other end, or at either end when all shops are listed.
+
+### Old and new vouchers in one list
+
+From `api` 36 on, `with_old=true` on `/sales`, `/returns`, `/purchases` and `/purchase-returns` also gives the vouchers from before, by date, the newest first. On one day the old ones come last. Older servers leave it out without a word. Whoever may not see the old ones, as under [Sales from before](#sales-from-before), gets only the others. All other filters work on both.
+
+- An old voucher has `"old_program": true` and the same fields as the others in that list. What nobody knows is `null`, such as `sold_by` and `entered_by`, and `created_at` where no time is known. Its `id` is that of `GET /old-sales/{id}` or `GET /old-purchases/{id}`, and a voucher of this system can have the same one. Nobody can change it, or take goods back with it.
+- If the last voucher of a page is an old one, send `before_old=true` with its `before_id`. If a newer file replaced it, the answer is 409 `changed_since`: start again.
+- A voucher that is a [debt from before](#debts-from-before) too comes once, as the old voucher with its goods. `due_cents` is what is owed now, and `debt_id` the sale or purchase of the debt: pay that one. Everything else counts as paid, whatever the old voucher said, because payments were often not marked on it. A debt without an old voucher stands for itself, as before.
+- A sale has `other_cents` too, which is in its `total_cents`. For a purchase the same is `freight_cents`, and `paid_cents` and `due_cents` are of the goods with it.
+- For a return, `refund_cents` or `received_cents` is the money that was given back.
 
 ## The next number
 
