@@ -1050,7 +1050,7 @@ impl World {
                 b,
                 "/sales".into(),
                 json!({ "customer_id": 1, "paid_cents": 2_000, "order_id": ids.order,
-                        "lines": [{ "product_id": PEN, "qty": 2 }] }),
+                        "salesperson_id": 2, "lines": [{ "product_id": PEN, "qty": 2 }] }),
             ),
             post(
                 "replace a purchase",

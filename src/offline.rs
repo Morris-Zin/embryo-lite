@@ -74,6 +74,7 @@ struct OfflineSale {
     discount_cents: i64,
     paid_cents: i64,
     remark: Option<String>,
+    salesperson_id: Option<i64>,
     parked_id: Option<i64>,
 }
 
@@ -200,7 +201,13 @@ impl Slip<'_> {
             had: Vec::new(),
             full: Vec::new(),
         };
-        let sale = self.sale.usual();
+        let mut sale = self.sale.usual();
+        if let Some(person) = sale.salesperson_id
+            && !db.exists("SELECT 1 FROM people WHERE id = $1", [person])?
+        {
+            // The sale took place, whatever name came with it.
+            sale.salesperson_id = None;
+        }
         let saved = post_sale(db, session, &sale, &when)?;
         let id = saved["id"]
             .as_i64()
@@ -357,6 +364,7 @@ impl OfflineSale {
             due_cents: 0,
             discount_cents: self.discount_cents,
             remark: self.remark.clone(),
+            salesperson_id: self.salesperson_id,
             parked_id: None,
             order_id: None,
             photos: Vec::new(),

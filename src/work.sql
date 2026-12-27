@@ -23,6 +23,9 @@ CREATE TABLE people (
 );
 CREATE TRIGGER people_changed BEFORE UPDATE ON people
     FOR EACH ROW EXECUTE FUNCTION record_changed();
+-- Who served the customer, if somebody was chosen. `user_id` is the account that saved the sale,
+-- and only that one counts for who may see it.
+ALTER TABLE sales ADD COLUMN salesperson_id BIGINT REFERENCES people(id);
 
 -- Whoever leaves between these minutes of the day has to ask. No row: nobody has to.
 CREATE TABLE work_hours (

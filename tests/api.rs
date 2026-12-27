@@ -5634,6 +5634,7 @@ async fn earnings_keep_every_field_of_a_sale_at_a_typed_price() {
             "id": sold["id"], "number": sold["number"], "date": saved["date"],
             "created_at": saved["created_at"], "shop_id": t.retail, "shop": "Shop A",
             "customer": null, "entered_by": "owner", "remark": null,
+            "salesperson_id": null, "salesperson": null,
             "subtotal_cents": 510, "discount_cents": 7, "total_cents": 503,
             "returned_cents": 0, "paid_cents": 503, "credited_cents": 0, "due_cents": 0,
             "cost_cents": 300, "gross_profit_cents": 203,
@@ -9183,4 +9184,71 @@ async fn an_owner_without_a_shop_sees_the_lists_of_all_shops() {
 async fn purchase_line(t: &Shops, bought: &Value) -> Value {
     let path = format!("/purchases/{}", bought["id"]);
     t.ok("GET", &path, &t.owner, Value::Null).await["lines"][0]["id"].clone()
+}
+
+#[tokio::test]
+async fn a_sale_says_who_served_the_customer() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100 })).await;
+    t.opening(t.retail, pen, 9, 10).await;
+    let mut people = Vec::new();
+    for (name, shop) in [("Zaw", t.retail), ("Aye", t.wholesale), ("Gone", t.retail)] {
+        let person = json!({ "name": name, "shop_id": shop, "joined": "2026-01-01",
+                             "monthly_pay_cents": 100, "active": true });
+        people.push(t.ok("POST", "/people", &t.owner, person).await["id"].clone());
+    }
+    let gone = json!({ "name": "Gone", "shop_id": t.retail, "joined": "2026-01-01",
+                       "monthly_pay_cents": 100, "active": false, "version": 1 });
+    t.ok("PUT", &format!("/people/{}", people[2]), &t.owner, gone)
+        .await;
+    let ann = t.staff("a", &[t.retail], false).await;
+    let bob = t.staff("b", &[t.retail], false).await;
+
+    // The people of this shop first, no pay, and nobody who left.
+    let list = t.ok("GET", "/salespeople", &ann, Value::Null).await;
+    let names: Vec<_> = (list.as_array().unwrap().iter())
+        .map(|one| one["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Zaw", "Aye"]);
+    let fields: Vec<_> = list[0].as_object().unwrap().keys().collect();
+    assert_eq!(fields, ["id", "name", "shop"]);
+
+    let sell = |person: &Value| {
+        json!({ "paid_cents": 100, "salesperson_id": person,
+                "lines": [{ "product_id": pen, "qty": 1, "price_level": 1 }] })
+    };
+    // A list on a screen can be older than the day somebody left.
+    for (place, name) in [(1, "Aye"), (2, "Gone")] {
+        let sold = t.ok("POST", "/sales", &ann, sell(&people[place])).await;
+        let path = format!("/sales/{}", sold["id"]);
+        let shown = t.ok("GET", &path, &ann, Value::Null).await;
+        assert_eq!(shown["salesperson"], name);
+        assert_eq!(shown["salesperson_id"], people[place]);
+        assert_eq!(shown["sold_by"], "a");
+        let list = t.ok("GET", "/sales", &ann, Value::Null).await;
+        assert_eq!(list[0]["salesperson"], name);
+        let path = "/reports/sales-profit?limit=1";
+        let report = t.ok("GET", path, &t.owner, Value::Null).await;
+        assert_eq!(report["vouchers"][0]["salesperson"], name);
+        assert_eq!(report["vouchers"][0]["salesperson_id"], people[place]);
+        assert_eq!(report["vouchers"][0]["entered_by"], "a");
+        // Who looks for a return learns it as little as the account.
+        let path = format!("/sales/by-number/{}", sold["number"].as_str().unwrap());
+        let found = t.ok("GET", &path, &bob, Value::Null).await;
+        assert_eq!(found["salesperson"], Value::Null);
+        assert_eq!(found["salesperson_id"], Value::Null);
+    }
+    let sold = t.ok("POST", "/sales", &ann, sell(&Value::Null)).await;
+    let path = format!("/sales/{}", sold["id"]);
+    let shown = t.ok("GET", &path, &ann, Value::Null).await;
+    assert_eq!(shown["salesperson"], Value::Null);
+    t.refused(
+        "POST",
+        "/sales",
+        &ann,
+        sell(&json!(999)),
+        "unknown_reference",
+    )
+    .await;
+    assert_adds_up(&t);
 }

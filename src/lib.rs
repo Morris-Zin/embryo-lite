@@ -203,7 +203,7 @@ impl App {
 
 /// What an app can rely on. Goes up by one with every change of a request or an answer that a newer
 /// app needs. An app only updates itself once the server in use offers what it needs.
-pub const API: u32 = 30;
+pub const API: u32 = 31;
 /// Apps that were written for less than this are refused. While shops use the app, they must go on
 /// working, so raise this only when none of them runs such an app any more.
 pub const OLDEST: u32 = 3;
@@ -589,6 +589,7 @@ fn money_out_and_reports() -> Router<App> {
 /// What people do in the shops beside vouchers.
 fn everyday_work() -> Router<App> {
     Router::new()
+        .route("/salespeople", get(people::salespeople))
         .route("/people", get(people::list).post(people::create))
         .route("/people/{id}", put(people::update))
         .route(

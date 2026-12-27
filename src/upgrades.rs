@@ -29,6 +29,7 @@ const STEPS: &[&str] = &[
     include_str!("upgrades/between_shops.sql"),
     include_str!("upgrades/beside.sql"),
     include_str!("upgrades/product_groups.sql"),
+    "ALTER TABLE sales ADD COLUMN salesperson_id BIGINT REFERENCES people(id)",
 ];
 
 const _: () = assert!(

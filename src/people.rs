@@ -76,6 +76,24 @@ pub async fn list(State(app): State<App>, session: Session) -> ApiResult<Json<Va
         .await
 }
 
+/// Who can be chosen as the salesperson of a sale: only names, for everybody who sells. Those who
+/// usually work in this shop come first, because anybody can come to help in any other.
+pub async fn salespeople(State(app): State<App>, session: Session) -> ApiResult<Json<Value>> {
+    session.require(Right::Sell)?;
+    app.db
+        .read(move |db| {
+            let people: Vec<Value> = db.query(
+                "SELECT p.id, p.name, s.name AS shop
+                 FROM people p JOIN shops s ON s.id = p.shop_id WHERE p.active
+                 ORDER BY p.shop_id IS DISTINCT FROM $1, p.name, p.id",
+                [session.shop().ok()],
+                object,
+            )?;
+            Ok(Json(json!(people)))
+        })
+        .await
+}
+
 pub async fn create(
     State(app): State<App>,
     session: Session,

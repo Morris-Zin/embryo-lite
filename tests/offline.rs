@@ -770,3 +770,17 @@ async fn many_tills_come_back_at_the_same_moment() {
     assert_eq!(t.number(sold), all);
     t.books_are_right();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_salesperson_comes_along_and_never_stops_a_sale() {
+    let t = Lab::open().await;
+    let pass = t.pass(CLERK).await;
+    for (place, person, kept) in [(1, 2, json!(2)), (2, 999, Value::Null)] {
+        let mut sale = pens(place, 1);
+        sale["salesperson_id"] = json!(person);
+        let saved = t.record(&pass, sale).await;
+        let shown = t.get(CLERK, &format!("/sales/{}", id(&saved))).await;
+        assert_eq!(shown["salesperson_id"], kept);
+    }
+    t.books_are_right();
+}

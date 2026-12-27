@@ -184,7 +184,8 @@ An arrival and its purchase must be of the same supplier, and an order and its s
 
 | Route | Body |
 |---|---|
-| `POST /sales` **key** | `customer_id`, `price_level`, `lines`, `discount_cents`, `paid_cents` or `payments`, `due_cents`, `remark`, `parked_id`, `order_id` and `seen_sales`, see [What was not sent](#what-was-not-sent) |
+| `POST /sales` **key** | `customer_id`, `price_level`, `lines`, `discount_cents`, `paid_cents` or `payments`, `due_cents`, `remark`, `salesperson_id`, `parked_id`, `order_id` and `seen_sales`, see [What was not sent](#what-was-not-sent) |
+| `GET /salespeople` | Needs `can_sell`. Everybody who works in any shop, to choose from: `id`, `name` and the `shop` where they usually are. Those of this shop come first |
 | `GET /sales` | List. See [Lists](#lists) |
 | `GET /sales/{id}` | One sale with its lines |
 | `POST /sales/{id}/receipts` **key** | `amount_cents`, `method_id` and `seen_due_cents`, for money paid later for this sale |
@@ -215,6 +216,7 @@ An arrival and its purchase must be of the same supplier, and an order and its s
 - A sale cannot be voided. Correct it with a return, or [ask for a correction](#corrections-of-a-sale). One with `old_debt` is a [debt from before](#debts-from-before).
 - In `GET /sales/{id}`, `due_cents` is what is owed now: `total_cents` minus `paid_cents` minus `credited_cents`, which is what the customer's returns took off this sale. `returned_cents` is the value of its own goods that came back. Each line has an `id`, which returns need, a `returned_qty`, and the product's `group` and `subgroup`. `payments` lists the money taken for it, with `date`, `method_id`, `method` and `amount_cents`. People with `can_collect_debts` also get `receipt_cents`, the whole payment, which may have cleared other sales too, and `credits`, the returns that took something off this one, with `return_id`, `number`, `date` and `amount_cents`. Money that was given back is only on the return.
 - A line's `price_level` is `null` when the price was typed and is not the price of the chosen number, and for sales made before this was recorded.
+- `salesperson_id` is who served the customer, one of the [people](#people-and-attendance) and not an account. It can be left out, and it gives nobody a right to see the sale. Somebody who left since can still be sent. Sales have `salesperson_id` and `salesperson`, the name, in the list too, both `null` where `sold_by` is.
 - Sales have `sold_by`, the username, or `null` when a return finds someone else's sale, and `customer_phone`, in the list too. Purchases have `supplier_phone`, `old_debt`, and `group` and `subgroup` on each line.
 - A shop with `takes_all_payments` can take money for any shop's sales, and its `unpaid` lists them all with `shop_id` and `shop`. The money counts in the shop that took it.
 - `POST /sales/{id}/receipts` returns the receipt's `number` and what is still due.
@@ -315,7 +317,7 @@ The owner allows this for each shop with `sells_offline`, which is off at first.
 | Route | Body |
 |---|---|
 | `POST /offline-pass` | Needs `can_sell`, and a session in a shop. Ask for it after signing in and after changing shops. Returns `token`, `number`, `date` and `now`. In a shop that does not allow it: `offline_sales_off` |
-| `POST /offline-sales` **key** | With the pass's `token` instead of the session's: `place`, `sold_at`, `customer_id`, `lines`, `discount_cents`, `paid_cents`, `remark`, `parked_id`. Returns `id`, `number`, `offline_number` and `total_cents` |
+| `POST /offline-sales` **key** | With the pass's `token` instead of the session's: `place`, `sold_at`, `customer_id`, `lines`, `discount_cents`, `paid_cents`, `remark`, `salesperson_id`, `parked_id`. A salesperson that the server does not know is left out. Returns `id`, `number`, `offline_number` and `total_cents` |
 | `GET /offline-sales?shop_id=&open=true` | Owner. What came in this way, with `differences`. Up to 100, newest first. For more, send the last `sale_id` as `before_id` |
 | `POST /offline-sales/{id}/seen` | Owner. Takes the sale with this `sale_id` off the open ones |
 | `GET /offline-missing` | Owner. Slips that never came, though later ones of the same pass did: `pass_id`, `number`, `first`, `last`, `shop`, `sold_by` and `date`. Up to 100 |
@@ -325,7 +327,7 @@ A pass records the sales of one person on one day in one shop. It opens nothing 
 
 - The slip shows the pass's `number`, a dash and `place`, which counts the sales of the pass from 1: `A-T57-3`. The usual `number` comes with the reply. Searching sales finds both, and a sale's `offline_number` keeps the first.
 - Write the sale and its key to the disk before printing the slip, and delete it only after a reply with status 200.
-- When `POST /sales` gave no answer, the same sale can be made offline with the same key. It is then saved once, whichever of the two arrived, and the reply says under which number. If the goods, prices, discounts, customer or way of paying are not the same, both are saved, and `sent_twice` tells the owner.
+- When `POST /sales` gave no answer, the same sale can be made offline with the same key. It is then saved once, whichever of the two arrived, and the reply says under which number. If the goods, prices, discounts, customer or way of paying are not the same, both are saved, and `sent_twice` tells the owner. Another remark or salesperson makes no second sale, and the one that arrived first keeps its own.
 - The key goes with the person: a sale that one person tried at `POST /sales` cannot be made with another person's pass under the same key.
 - A `place` more than 1,000 after the last one that arrived is refused as `invalid_request`.
 - A line can say how many `units` a packing had when it was sold. The stock goes down by today's number.
@@ -379,7 +381,7 @@ Whoever made a sale can say what it should have been and why, and somebody with 
 ```
 
 - `reason` is `changed_mind`, `not_found`, `typed_wrong` or `other`, which needs a `note`.
-- `less` is what comes off the lines of the sale. `more` is what is sold instead or on top: a sale as `POST /sales` takes it, without `parked_id`, `order_id` and `photos`. At least one of the two is needed (`nothing_to_change`). For another price, take the goods off and add them with the new one. For another customer, take everything off and add it for the right one.
+- `less` is what comes off the lines of the sale. `more` is what is sold instead or on top: a sale as `POST /sales` takes it, without `parked_id`, `order_id` and `photos`. At least one of the two is needed (`nothing_to_change`). For another price, take the goods off and add them with the new one. For another customer, take everything off and add it for the right one. Without a `salesperson_id`, the new sale gets the one of the first. People who may not see whose sale it was get no salesperson in `more` either, unless the seller asked, whose name they read in `asked_by`.
 - The sale itself stays as it was printed. Approving posts a return for `less` and a new sale for `more`, both or none, with today's date and in the name of the person who asked. So the drawer and the day of the sale stay as they were, and today's change.
 - What comes back is taken off this sale's own debt, on any day. What was paid already goes back in money, as `refund_cents`, by `refund_method_id`. Left out, that is cash, however the sale was paid. The customer's other debts stay as they are.
 - Staff can approve corrections of sales from today and the three days before. Older ones are for the owner (`too_late`). Whoever may approve can also approve what they asked for themselves. The history names both people.
@@ -900,7 +902,7 @@ The profit report has one row per shop in `shops`:
 
 The report of sale vouchers has `totals` for the whole period and `vouchers`, the newest 100 of them, or up to 1,000 with `limit`. For the next page, send the last one's `id` as `before_id`.
 
-- A voucher has `id`, `number`, `date`, `created_at`, `shop_id`, `shop`, `customer`, `entered_by`, `remark`, `subtotal_cents`, `discount_cents`, `total_cents`, `returned_cents`, `paid_cents`, `credited_cents`, `due_cents`, `cost_cents`, `gross_profit_cents` and `lines`.
+- A voucher has `id`, `number`, `date`, `created_at`, `shop_id`, `shop`, `customer`, `entered_by`, `salesperson_id`, `salesperson`, `remark`, `subtotal_cents`, `discount_cents`, `total_cents`, `returned_cents`, `paid_cents`, `credited_cents`, `due_cents`, `cost_cents`, `gross_profit_cents` and `lines`.
 - A line has `id`, `product_id`, `code`, `name`, `unit`, `qty`, `foc`, `price_level`, `unit_price_cents`, `discount_cents`, `amount_cents`, `voucher_discount_cents`, `cost_cents` and `gross_profit_cents`. `amount_cents` is before the voucher's discount, as in `GET /sales/{id}`. The gross profit is after both discounts.
 - `totals` has `vouchers`, `pieces`, `subtotal_cents`, `discount_cents`, `total_cents`, `paid_cents`, `due_cents`, `cost_cents` and `gross_profit_cents`. Packs count as the pieces in them.
 - Returns are not taken off a voucher's profit. `totals` has `returns_cents` and `returned_cost_cents` for goods that came back in the period, whenever they were sold. `gross_profit_after_returns_cents` is the gross profit of the profit report.

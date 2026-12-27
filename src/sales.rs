@@ -53,6 +53,8 @@ pub struct NewSale {
     #[serde(default)]
     pub discount_cents: i64,
     pub remark: Option<String>,
+    /// Who served the customer. Only a note: it gives nobody a right to see the sale.
+    pub salesperson_id: Option<i64>,
     /// The parked voucher that this one finishes.
     pub parked_id: Option<i64>,
     /// The order that this sends, or a part of it.
@@ -436,8 +438,8 @@ fn post(
     let number = numbers.next().ok_or(db::Error::NoRow)?;
     db.later(
         "INSERT INTO sales (id, number, shop_id, customer_id, user_id, business_date, created_at,
-                            total_cents, paid_cents, discount_cents, remark)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                            total_cents, paid_cents, discount_cents, remark, salesperson_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
         params![
             sale,
             number,
@@ -449,7 +451,8 @@ fn post(
             total,
             paid,
             input.discount_cents,
-            remark
+            remark,
+            input.salesperson_id
         ],
     )?;
     let there: Vec<i64> = (priced.iter().map(|line| line.holder.id))
@@ -787,6 +790,8 @@ struct Sale {
     old_debt: bool,
     /// How far the goods are, as JSON.
     steps: String,
+    salesperson_id: Option<i64>,
+    salesperson: Option<String>,
 }
 
 impl Sale {
@@ -797,9 +802,11 @@ impl Sale {
                                  (SELECT COALESCE(JSON_AGG(JSON_BUILD_OBJECT('id', t.id, 'step', t.step,
                                       'marked_at', t.marked_at, 'marked_by', m.username) ORDER BY t.id), '[]')
                                   FROM sale_steps t JOIN users m ON m.id = t.marked_by
-                                  WHERE t.sale_id = s.id AND t.taken_back_at IS NULL)::TEXT
+                                  WHERE t.sale_id = s.id AND t.taken_back_at IS NULL)::TEXT,
+                                 s.salesperson_id, w.name
                           FROM sales s JOIN users u ON u.id = s.user_id LEFT JOIN customers c ON c.id = s.customer_id
-                              LEFT JOIN offline_sales o ON o.sale_id = s.id";
+                              LEFT JOIN offline_sales o ON o.sale_id = s.id
+                              LEFT JOIN people w ON w.id = s.salesperson_id";
 
     fn from_row(row: &Row) -> db::Result<Self> {
         Ok(Self {
@@ -822,6 +829,8 @@ impl Sale {
             credited: row.get(16)?,
             old_debt: row.get(17)?,
             steps: row.get(18)?,
+            salesperson_id: row.get(19)?,
+            salesperson: row.get(20)?,
         })
     }
 
@@ -863,6 +872,7 @@ impl Sale {
     fn json(&self, session: &Session) -> Value {
         let closed = self.is_closed_to(session);
         let sold_by = (!closed).then_some(&self.sold_by);
+        let salesperson = (!closed).then_some(&self.salesperson);
         let steps: Option<Value> = (!closed)
             .then(|| serde_json::from_str(&self.steps).ok())
             .flatten();
@@ -875,7 +885,8 @@ impl Sale {
             "returned_cents": self.returned, "paid_cents": self.paid,
             "credited_cents": self.credited, "due_cents": self.due(),
             "offline_number": self.offline_number, "old_debt": self.old_debt,
-            "steps": steps,
+            "steps": steps, "salesperson": salesperson,
+            "salesperson_id": (!closed).then_some(self.salesperson_id),
         })
     }
 
@@ -937,6 +948,7 @@ pub struct Mended {
     pub number: String,
     pub shop: i64,
     pub date: String,
+    pub salesperson: Option<i64>,
 }
 
 /// A sale that the caller may see and that has goods.
@@ -947,13 +959,14 @@ pub fn to_mend(db: &Connection, session: &Session, id: i64) -> ApiResult<Mended>
 
 pub fn mended(db: &Connection, id: i64) -> ApiResult<Mended> {
     Ok(db.query_one(
-        "SELECT number, shop_id, business_date FROM sales WHERE id = $1",
+        "SELECT number, shop_id, business_date, salesperson_id FROM sales WHERE id = $1",
         [id],
         |row| {
             Ok(Mended {
                 number: row.get(0)?,
                 shop: row.get(1)?,
                 date: row.get(2)?,
+                salesperson: row.get(3)?,
             })
         },
     )?)

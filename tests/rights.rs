@@ -253,6 +253,13 @@ fn work_routes() -> Vec<Line> {
         ),
         (
             "GET",
+            "/salespeople",
+            Staff(&["can_sell"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "GET",
             "/people",
             Staff(&["can_manage_people"]),
             "",
