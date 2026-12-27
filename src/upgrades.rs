@@ -28,6 +28,7 @@ const STEPS: &[&str] = &[
     include_str!("upgrades/noted_payments.sql"),
     include_str!("upgrades/between_shops.sql"),
     include_str!("upgrades/beside.sql"),
+    include_str!("upgrades/product_groups.sql"),
 ];
 
 const _: () = assert!(

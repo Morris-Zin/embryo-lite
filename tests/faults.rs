@@ -28,6 +28,8 @@ const REFUSED_AGAIN: &[(&str, &str)] = &[
     ("cancel owed goods", "not_open"),
     ("cancel an arrival", "not_open"),
     ("throw a parked sale away", "not_found"),
+    ("delete a product group", "not_found"),
+    ("delete a subgroup", "not_found"),
 ];
 
 /// Sends a voucher until somebody knows what became of it, as a till does.

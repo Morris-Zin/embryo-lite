@@ -681,7 +681,7 @@ pub fn browse(
     )
 }
 
-/// What products already have in the fields that people should choose from, not type again.
+/// What people should choose from, not type again.
 pub async fn choices(State(app): State<App>, _: Session) -> ApiResult<Json<Value>> {
     app.db
         .read(|db| {
@@ -691,8 +691,11 @@ pub async fn choices(State(app): State<App>, _: Session) -> ApiResult<Json<Value
             )?;
             let units = all("SELECT sale_unit FROM products UNION SELECT purchase_unit FROM products ORDER BY 1")?;
             let pairs: Vec<(String, Option<String>)> = db.query(
-                "SELECT DISTINCT product_group, subgroup FROM products
-                 WHERE product_group IS NOT NULL ORDER BY 1, 2",
+                // Also from the goods, which can still have another spelling from before.
+                "SELECT product_group, subgroup FROM products WHERE product_group IS NOT NULL
+                 UNION SELECT g.shown, s.name
+                 FROM product_groups g LEFT JOIN product_subgroups s ON s.group_id = g.id
+                 ORDER BY 1, 2",
                 (),
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;

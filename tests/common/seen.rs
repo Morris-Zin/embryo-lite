@@ -26,7 +26,7 @@ pub fn look(db: &Database, method: &str, path: &str, body: &mut Value) {
         }
         ("PUT", [table, id]) => {
             let table = table.replace('-', "_");
-            let edited = "products shops people payment_methods bank_accounts orders owed_goods parked short_names customer_groups new_books";
+            let edited = "products shops people payment_methods bank_accounts orders owed_goods parked short_names customer_groups new_books product_groups product_subgroups";
             if edited.split(' ').any(|name| name == table) {
                 add(body, "version", version(&table, id));
             }
