@@ -46,6 +46,7 @@ mod phones;
 pub mod photo_copies;
 mod photos;
 mod price_list;
+mod product_groups;
 mod products;
 #[cfg(kani)]
 mod proofs;
@@ -202,7 +203,7 @@ impl App {
 
 /// What an app can rely on. Goes up by one with every change of a request or an answer that a newer
 /// app needs. An app only updates itself once the server in use offers what it needs.
-pub const API: u32 = 28;
+pub const API: u32 = 30;
 /// Apps that were written for less than this are refused. While shops use the app, they must go on
 /// working, so raise this only when none of them runs such an app any more.
 pub const OLDEST: u32 = 3;
@@ -378,6 +379,19 @@ fn masters() -> Router<App> {
         .route("/copy", get(copies::changes))
         .route("/products/choices", get(products::choices))
         .route("/products/likely", post(products::likely))
+        .route(
+            "/product-groups",
+            get(product_groups::list).post(product_groups::create),
+        )
+        .route(
+            "/product-groups/{id}",
+            put(product_groups::update).delete(product_groups::delete),
+        )
+        .route("/product-subgroups", post(product_groups::create_subgroup))
+        .route(
+            "/product-subgroups/{id}",
+            put(product_groups::update_subgroup).delete(product_groups::delete_subgroup),
+        )
         .route(
             "/short-names",
             get(short_names::list).post(short_names::add),

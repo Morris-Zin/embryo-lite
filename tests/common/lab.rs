@@ -119,6 +119,10 @@ pub struct Ids {
     pub cash_move: i64,
     pub parked: i64,
     pub parked_purchase: i64,
+    pub product_group: i64,
+    pub product_subgroup: i64,
+    pub other_product_subgroup: i64,
+    pub empty_product_group: i64,
     pub count: i64,
     pub expected: i64,
     pub arrival: i64,
@@ -704,6 +708,7 @@ impl World {
         let bring = json!({ "order_ids": [on_the_way], "person_id": 1 });
         ids.delivery = id(&setup.ok(b, "POST", "/deliveries", bring).await);
         Self::new_books(setup, b, ids).await;
+        Self::product_groups(setup, b, ids).await;
         let mut counted = json!({ "lines": [{ "product_id": PEN, "qty": 1 }] });
         seen::look_at_shelf(setup.db, 2, &mut counted);
         setup.ok(b, "POST", "/stock-checks", counted).await;
@@ -711,6 +716,20 @@ impl World {
             .ok(b, "GET", "/stock-checks?open=true", Value::Null)
             .await;
         ids.counted_line = id(&open[0]["lines"][0]);
+    }
+
+    async fn product_groups(setup: &Setup<'_>, b: &str, ids: &mut Ids) {
+        let group = json!({ "code": "7", "name": "Maps" });
+        ids.product_group = id(&setup.ok(b, "POST", "/product-groups", group).await);
+        for (name, kept) in [
+            ("Small", &mut ids.product_subgroup),
+            ("Large", &mut ids.other_product_subgroup),
+        ] {
+            let subgroup = json!({ "group_id": ids.product_group, "name": name });
+            *kept = id(&setup.ok(b, "POST", "/product-subgroups", subgroup).await);
+        }
+        let empty = json!({ "name": "Globes" });
+        ids.empty_product_group = id(&setup.ok(b, "POST", "/product-groups", empty).await);
     }
 
     async fn new_books(setup: &Setup<'_>, b: &str, ids: &mut Ids) {
@@ -1517,6 +1536,52 @@ impl World {
                 format!("/new-books/{}/close", ids.new_book),
                 json!({ "closed": true, "seen_waiting": 1 }),
             ),
+            put(
+                "sort goods into a group",
+                format!("/products/{CUP}"),
+                json!({ "code": "CUP", "barcode": null, "name": "Cup", "brand": null,
+                        "group": "7 - maps", "subgroup": "small", "sale_unit": "pcs",
+                        "purchase_unit": "pcs", "units_per_purchase_unit": 1, "active": true,
+                        "photo_url": null, "version": self.version("products", CUP) }),
+            ),
+            post(
+                "add a product group",
+                b,
+                "/product-groups".into(),
+                json!({ "name": "Rulers" }),
+            ),
+            put(
+                "rename a product group",
+                format!("/product-groups/{}", ids.product_group),
+                json!({ "code": "8", "name": "Old maps", "remark": "",
+                        "version": self.version("product_groups", ids.product_group) }),
+            ),
+            Ask {
+                name: "delete a product group",
+                who: b,
+                method: "DELETE",
+                path: format!("/product-groups/{}?version=1", ids.empty_product_group),
+                body: Value::Null,
+            },
+            post(
+                "add a subgroup",
+                b,
+                "/product-subgroups".into(),
+                json!({ "group_id": ids.empty_product_group, "name": "Round" }),
+            ),
+            put(
+                "rename a subgroup",
+                format!("/product-subgroups/{}", ids.product_subgroup),
+                json!({ "name": "Tiny",
+                        "version": self.version("product_subgroups", ids.product_subgroup) }),
+            ),
+            Ask {
+                name: "delete a subgroup",
+                who: b,
+                method: "DELETE",
+                path: format!("/product-subgroups/{}?version=1", ids.product_subgroup),
+                body: Value::Null,
+            },
             post(
                 "add a customer group",
                 b,

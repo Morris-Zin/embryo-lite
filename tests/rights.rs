@@ -1654,6 +1654,55 @@ fn routes(world: &World) -> Vec<Line> {
             path(format!("/supplier-payments/{}/void", ids.supplier_payment)),
             reason.clone(),
         ),
+        ("GET", "/product-groups", SignedIn, "", null.clone()),
+        (
+            "POST",
+            "/product-groups",
+            Staff(&["can_change_prices"]),
+            "",
+            json!({ "name": "Rulers" }),
+        ),
+        (
+            "PUT",
+            "/product-groups/{id}",
+            Staff(&["can_change_prices"]),
+            path(format!("/product-groups/{}", ids.product_group)),
+            json!({ "name": "Maps", "code": "7", "remark": "" }),
+        ),
+        (
+            "DELETE",
+            "/product-groups/{id}",
+            Staff(&["can_change_prices"]),
+            path(format!(
+                "/product-groups/{}?version=1",
+                ids.empty_product_group
+            )),
+            null.clone(),
+        ),
+        (
+            "POST",
+            "/product-subgroups",
+            Staff(&["can_change_prices"]),
+            "",
+            json!({ "group_id": ids.product_group, "name": "Round" }),
+        ),
+        (
+            "PUT",
+            "/product-subgroups/{id}",
+            Staff(&["can_change_prices"]),
+            path(format!("/product-subgroups/{}", ids.product_subgroup)),
+            json!({ "name": "Tiny" }),
+        ),
+        (
+            "DELETE",
+            "/product-subgroups/{id}",
+            Staff(&["can_change_prices"]),
+            path(format!(
+                "/product-subgroups/{}?version=1",
+                ids.other_product_subgroup
+            )),
+            null.clone(),
+        ),
         ("GET", "/short-names", SignedIn, "", null.clone()),
         (
             "POST",
@@ -2631,6 +2680,8 @@ const ONE_ROW: &str = "saves one row that no voucher counts with";
 const WITHOUT_KEY: &[(&str, &str, &str)] = &[
     ("DELETE", "/parked/{id}", ONCE),
     ("DELETE", "/photos/{id}", SAME),
+    ("DELETE", "/product-groups/{id}", ONCE),
+    ("DELETE", "/product-subgroups/{id}", ONCE),
     ("POST", "/copied", QUESTIONS),
     ("POST", "/outbox/again", SAME),
     ("POST", "/outbox/told", SAME),
@@ -2706,6 +2757,8 @@ const WITHOUT_KEY: &[(&str, &str, &str)] = &[
     ("PUT", "/payment-methods/{id}", VERSION),
     ("PUT", "/people/{id}", VERSION),
     ("PUT", "/people/{id}/badge", SAME),
+    ("PUT", "/product-groups/{id}", VERSION),
+    ("PUT", "/product-subgroups/{id}", VERSION),
     ("PUT", "/products/{id}", VERSION),
     ("PUT", "/products/{id}/link", SAME),
     ("PUT", "/products/{id}/prices", SAME),

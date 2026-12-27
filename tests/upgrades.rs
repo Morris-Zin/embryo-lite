@@ -126,3 +126,32 @@ async fn an_upgraded_database_is_like_a_new_one() {
     assert_eq!(ops::check(&old.address), Ok(vec![]));
     App::open_existing(&old.address).unwrap();
 }
+
+#[test]
+fn groups_come_from_the_goods() {
+    let shops = Database::new();
+    shops.run(include_str!("old.sql"));
+    shops.run(
+        "UPDATE products SET product_group = '012 - Pens', subgroup = 'Blue' WHERE id IN (1, 3);
+         UPDATE products SET product_group = '012 -  pens', subgroup = 'blue' WHERE id = 2;
+         UPDATE products SET subgroup = 'Large' WHERE id = 4",
+    );
+    let goods = "SELECT TO_JSONB(p)::TEXT FROM products p ORDER BY id";
+    let goods = || shops.query(goods, |row| row.get::<_, String>(0));
+    let before = goods();
+    shops.disconnect();
+
+    upgrades::upgrade(&shops.address).unwrap();
+    let after = goods();
+    let same = [0, 2, 3].map(|index| after[index] == before[index]);
+    assert_eq!((after.len(), same), (before.len(), [true; 3]));
+    let other = "SELECT CONCAT_WS('/', product_group, subgroup) FROM products WHERE id = 2";
+    let other = shops.query(other, |row| row.get::<_, String>(0));
+    assert_eq!(other, ["012 - Pens/Blue"], "one spelling for all");
+    let groups = "SELECT CONCAT_WS('/', g.code, g.name, g.shown, s.name)
+                  FROM product_groups g JOIN product_subgroups s ON s.group_id = g.id";
+    let groups = shops.query(groups, |row| row.get::<_, String>(0));
+    assert_eq!(groups, ["012/Pens/012 - Pens/Blue"]);
+    let all = "SELECT COUNT(*) FROM product_groups";
+    assert_eq!(shops.query(all, |row| row.get::<_, i64>(0)), [1]);
+}

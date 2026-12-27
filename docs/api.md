@@ -86,6 +86,7 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `invalid_link`, `link_too_deep` | A code linked to itself, or to or from another packing code | |
 | `linked_since` | A transfer counted or corrected under a code that became a packing code after it was sent. Send a new transfer instead | `product_id` |
 | `goods_on_the_way` | A code to be linked is in an unfinished transfer | `product_id` |
+| `group_in_use` | A group that is deleted still has products or subgroups, a subgroup still has products | `products`, and `subgroups` for a group |
 | `all_fields_required` | A change left fields out | `missing` |
 | `changed_since` | Someone else changed the record after it was read | `version` |
 | `stock_changed`, `due_changed`, `returned_changed`, `refund_changed`, `moved_since` | The stock, the debt or the goods are no longer as the person saw them, see [Saying what the person saw](#saying-what-the-person-saw) | What to send next |
@@ -146,7 +147,7 @@ Two people can work on the same thing without knowing of each other. So whoever 
 
 | Request | Field | Where it comes from | Refused with |
 |---|---|---|---|
-| `PUT` of a product, customer, supplier, shop, staff account, person, payment method, bank account, order, customer group, new book, parked voucher or owed goods | `version` | The record's `version`. It changes with every change | `changed_since`. If the record already is as it was sent, that counts as saved |
+| `PUT` of a product, customer, supplier, shop, staff account, person, payment method, bank account, order, customer group, product group or subgroup, new book, parked voucher or owed goods | `version` | The record's `version`. It changes with every change | `changed_since`. If the record already is as it was sent, that counts as saved |
 | `POST /stock-checks`, on every line | `last_move` | `GET /products?counting=true` with `q` or `ids`. Ask when the product is first scanned, before it is counted | `moved_since`, with the `product_ids` to count again |
 | `POST /stock-adjustments` | `seen_qty` | `base_qty` of that shop where there is one, otherwise `qty` | `stock_changed`, with `seen_qty` |
 | `POST /stock-adjustments` with `lines`, on every line | `seen_qty` | The same | `stock_changed`, with `lines`: the `product_id` and `seen_qty` of each one that changed |
@@ -483,6 +484,12 @@ Sending the same photo again gives the same `id`, so it needs no `Idempotency-Ke
 | `GET /products?group=&subgroup=&brand=&q=` | Products of a group or brand by name, 30 at a time. For the next page, send the last one's `id` as `after_id`. Every filter can be left out |
 | `GET /copy?after=` | For a copy on a shop's computer, to look goods up while the server cannot be reached. See [below](#a-copy-in-the-shop) |
 | `GET /products/choices` | What to choose from: `brands`, `units`, and `groups` with a `name` and its `subgroups` |
+| `GET /product-groups` | The groups by name, each with `id`, `version`, `code`, `name`, `remark` and its `subgroups` with `id`, `version` and `name`. `group` is what its products have as their `group`: `012 - Pens` for the code `012`, only the name without a code |
+| `POST /product-groups` **key** | `name`, and if wanted `code` and `remark`. Returns `id` and `group`. Needs `can_change_prices`, as all changes on these routes |
+| `PUT /product-groups/{id}` | `name`, `code`, `remark` and `version`, all given. All products of the group get the new name |
+| `DELETE /product-groups/{id}?version=` | Only without products and subgroups, see `group_in_use` |
+| `POST /product-subgroups` **key** | `group_id` and `name`. Returns `id` |
+| `PUT /product-subgroups/{id}`, `DELETE /product-subgroups/{id}?version=` | `name` and `version`. The same as with a group |
 | `GET /products?...&stock=all` | Adds `stock` to each product: what `GET /products/{id}/stock` returns |
 | `GET /products/{id}` | One product |
 | `GET /products/{id}/cost` | Needs `can_see_costs`. `cost` as in the [price list](#many-prices-at-once), for one `sale_unit` of this code |
@@ -497,6 +504,8 @@ Sending the same photo again gives the same `id`, so it needs no `Idempotency-Ke
 | `GET /products/{id}/recent-sales?customer_id=` | The latest sales of this product that the caller can see, up to 30 lines. `customer_id` is optional. With `all_shops=true`, only for the owner, from every shop, and each line names its `shop` |
 | `POST /stock-adjustments` **key** | Owner. `shop_id`, `product_id`, `reason`, `qty_change`, `unit_cost_cents`, `seen_qty`, `note`. For many products at once, see [below](#correcting-many-products-at-once) |
 | `GET /stock-adjustments` | Owner. What was corrected by hand, with `code`, `name`, `unit`, `entered_by`, `created_at` and `note`. Without `shop_id` in every shop. See [Lists](#lists) |
+
+A product with a `group` or `subgroup` that is not in the list yet adds it, whoever saves the product. A subgroup is added only together with a group. So a form that was open while a colleague renamed or deleted the group brings the old name back. Look at the list before saving. Capital letters, spaces and Burmese digits make no other group: the product gets the name that is in the list.
 
 A product has the fields above plus `id`, `prices` such as `{"1": 50000}`, and `stock_here` for the caller's shop.
 

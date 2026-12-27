@@ -5828,6 +5828,166 @@ async fn whoever_pays_suppliers_can_find_them() {
 }
 
 #[tokio::test]
+async fn groups_are_made_renamed_and_deleted() {
+    let t = Shops::open().await;
+    let trusted = t.staff("a", &[t.retail], true).await;
+    let pens = json!({ "code": "၀12", "name": " Pens " });
+    let pens = t.ok("POST", "/product-groups", &trusted, pens).await;
+    assert_eq!(pens["group"], "012 - Pens");
+    let blue = json!({ "group_id": pens["id"], "name": "Blue pens" });
+    let blue = t.ok("POST", "/product-subgroups", &trusted, blue).await;
+    // An empty group can be chosen too.
+    let choices = t
+        .ok("GET", "/products/choices", &trusted, Value::Null)
+        .await;
+    let groups = json!([{ "name": "012 - Pens", "subgroups": ["Blue pens"] }]);
+    assert_eq!(choices["groups"], groups);
+    // Capital letters and spaces make no other group, wherever the name comes from.
+    let same = json!({ "name": "012 -  PENS" });
+    t.refused("POST", "/product-groups", &trusted, same, "already_exists")
+        .await;
+    let same = json!({ "group_id": pens["id"], "name": "blue  PENS" });
+    t.refused(
+        "POST",
+        "/product-subgroups",
+        &trusted,
+        same,
+        "already_exists",
+    )
+    .await;
+    let pen = |code: &str, group: &str, subgroup: &str| {
+        json!({ "code": code, "name": code, "sale_unit": "pcs", "group": group,
+                "subgroup": subgroup, "prices": { "1": 100 } })
+    };
+    for (code, group, subgroup) in [
+        ("P1", "012 - pens", "bluepens"),
+        ("P2", "012-Pens", "Red pens"),
+        ("C1", "7 - Cups", "Blue pens"),
+    ] {
+        let id = t
+            .ok("POST", "/products", &trusted, pen(code, group, subgroup))
+            .await;
+        assert!(id["id"].is_i64());
+    }
+    let shown = async |code: &str| {
+        let found = t
+            .ok("GET", &format!("/products?q={code}"), &trusted, Value::Null)
+            .await;
+        found[0].clone()
+    };
+    let sorted = async |code: &str| {
+        let product = shown(code).await;
+        [product["group"].clone(), product["subgroup"].clone()]
+    };
+    assert_eq!(sorted("P1").await, ["012 - Pens", "Blue pens"]);
+    assert_eq!(sorted("P2").await, ["012 - Pens", "Red pens"]);
+    assert_eq!(sorted("C1").await, ["7 - Cups", "Blue pens"]);
+    let digits = pen("C2", "၇ - Cups", "Blue pens");
+    t.ok("POST", "/products", &trusted, digits).await;
+    assert_eq!(sorted("C2").await, ["7 - Cups", "Blue pens"]);
+    let digits = pen("D1", "၁၂ - Maps ၅", "Large");
+    t.ok("POST", "/products", &trusted, digits).await;
+    assert_eq!(sorted("D1").await, ["12 - Maps ၅", "Large"]);
+    t.sql("DELETE FROM product_subgroups WHERE name = 'Large'");
+    t.sql("DELETE FROM product_groups WHERE name = 'Maps ၅'");
+
+    let list = t.ok("GET", "/product-groups", &trusted, Value::Null).await;
+    assert_eq!(list[1]["code"], "7", "{list}");
+    assert_eq!(list[1]["name"], "Cups");
+    let names = |group: &Value| -> Vec<Value> {
+        let subgroups = group["subgroups"].as_array().unwrap();
+        subgroups.iter().map(|one| one["name"].clone()).collect()
+    };
+    assert_eq!(names(&list[0]), ["Blue pens", "Red pens"]);
+    assert_eq!(names(&list[1]), ["Blue pens"]);
+
+    // A new name goes to all goods, and an open window with the old one is told.
+    let window = shown("P1").await;
+    let untouched = shown("C1").await;
+    let path = format!("/product-groups/{}", pens["id"]);
+    let new = json!({ "code": "3", "name": "Writing", "remark": "all", "version": 1 });
+    let renamed = t.ok("PUT", &path, &trusted, new.clone()).await;
+    assert_eq!(renamed["group"], "3 - Writing");
+    let version = |product: &Value| product["version"].as_i64().unwrap();
+    let after_group = version(&shown("P1").await);
+    assert!(after_group > version(&window));
+    let path_blue = format!("/product-subgroups/{}", blue["id"]);
+    let new_blue = json!({ "name": "BLUE", "version": 1 });
+    t.ok("PUT", &path_blue, &trusted, new_blue).await;
+    assert!(version(&shown("P1").await) > after_group);
+    assert_eq!(sorted("P1").await, ["3 - Writing", "BLUE"]);
+    assert_eq!(sorted("P2").await, ["3 - Writing", "Red pens"]);
+    assert_eq!(shown("C1").await, untouched);
+    let mut old = window.clone();
+    let fields = old.as_object_mut().unwrap();
+    fields.retain(|field, _| {
+        let sent = "code barcode name brand group subgroup sale_unit purchase_unit
+                    units_per_purchase_unit active photo_url version";
+        sent.split_whitespace().any(|one| one == field)
+    });
+    old["name"] = json!("Other");
+    let product = format!("/products/{}", window["id"]);
+    t.refused("PUT", &product, &trusted, old, "changed_since")
+        .await;
+    // The same change again counts as saved, another one from the old window does not.
+    t.ok("PUT", &path, &trusted, new).await;
+    let other = json!({ "code": "4", "name": "Writing", "remark": "", "version": 1 });
+    t.refused("PUT", &path, &trusted, other, "changed_since")
+        .await;
+    let cups = json!({ "code": "7", "name": "cups", "remark": "", "version": 2 });
+    let taken = t
+        .refused("PUT", &path, &trusted, cups, "already_exists")
+        .await;
+    assert_eq!(taken["field"], "name");
+    // What is left out would be emptied.
+    let part = json!({ "name": "Writing", "version": 2 });
+    t.refused("PUT", &path, &trusted, part, "all_fields_required")
+        .await;
+
+    // Only what holds nothing any more is deleted, by someone who saw it as it is.
+    let left = t
+        .refused(
+            "DELETE",
+            &format!("{path}?version=2"),
+            &trusted,
+            Value::Null,
+            "group_in_use",
+        )
+        .await;
+    assert_eq!(left, json!({ "products": 2, "subgroups": 2 }));
+    let blue = |version: i64| format!("{path_blue}?version={version}");
+    let left = t
+        .refused("DELETE", &blue(2), &trusted, Value::Null, "group_in_use")
+        .await;
+    assert_eq!(left, json!({ "products": 1 }));
+    t.sql("UPDATE products SET product_group = NULL, subgroup = NULL WHERE code NOT LIKE 'C%'");
+    t.refused("DELETE", &blue(1), &trusted, Value::Null, "changed_since")
+        .await;
+    t.ok("DELETE", &blue(2), &trusted, Value::Null).await;
+    let red = t.number("SELECT id FROM product_subgroups WHERE name = 'Red pens'");
+    let red = format!("/product-subgroups/{red}?version=1");
+    t.ok("DELETE", &red, &trusted, Value::Null).await;
+    let gone = format!("{path}?version=2");
+    t.ok("DELETE", &gone, &trusted, Value::Null).await;
+    t.refused("DELETE", &gone, &trusted, Value::Null, "not_found")
+        .await;
+    assert_eq!(t.number("SELECT COUNT(*) FROM product_groups"), 1);
+
+    // The longest name that a product can have as its group.
+    for (length, fits) in [(200, true), (201, false)] {
+        let name = "x".repeat(length - "12 - ".len());
+        let long = json!({ "code": "12", "name": name });
+        match fits {
+            true => t.ok("POST", "/product-groups", &trusted, long).await,
+            false => {
+                t.refused("POST", "/product-groups", &trusted, long, "text_too_long")
+                    .await
+            }
+        };
+    }
+}
+
+#[tokio::test]
 async fn goods_are_browsed_and_old_vouchers_are_searched() {
     let t = Shops::open().await;
     for (code, group, subgroup, brand) in [
