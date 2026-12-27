@@ -77,18 +77,29 @@ pub async fn checked(
                 from = from.max(session.earliest_visible(db, session.shop()?)?);
             }
             let to = checked_date(filter.to.as_deref(), today)?;
+            // As in put_back, each decision gets the difference of two running shares.
+            // Count earlier pieces even outside this page. Multiply in NUMERIC before
+            // integer division because a valid line cost times its quantity can overflow.
             let mut rows: Vec<Value> = db.query(
                 "SELECT c.id, c.business_date AS date, c.outcome, c.qty, c.note,
                             r.number AS return_number, r.shop_id, h.name AS shop, l.product_id,
                             p.code, p.name, p.sale_unit AS unit, c.to_shop_id,
                             u.username AS checked_by, t.username AS taken_by,
-                            COALESCE(x.cost_cents, s.cost_cents) * c.qty / s.qty AS cost_cents
+                            (div(part.cost * (part.prior + c.qty), s.qty)
+                             - div(part.cost * part.prior, s.qty))::BIGINT AS cost_cents
                      FROM broken_checks c JOIN sale_return_lines l ON l.id = c.return_line_id
                      JOIN sale_returns r ON r.id = l.return_id JOIN shops h ON h.id = r.shop_id
                      JOIN products p ON p.id = l.product_id JOIN users u ON u.id = c.user_id
                      JOIN users t ON t.id = r.user_id
                      LEFT JOIN sale_lines s ON s.id = l.sale_line_id
                      LEFT JOIN right_costs x ON x.sale_line_id = s.id
+                     CROSS JOIN LATERAL (
+                         SELECT COALESCE(x.cost_cents, s.cost_cents)::NUMERIC AS cost,
+                                (SELECT COALESCE(SUM(e.qty), 0) FROM sale_return_lines e
+                                 WHERE e.sale_line_id = s.id AND e.id < l.id)
+                              + (SELECT COALESCE(SUM(e.qty), 0) FROM broken_checks e
+                                 WHERE e.return_line_id = l.id AND e.id < c.id) AS prior
+                     ) part
                      WHERE c.business_date BETWEEN $1 AND $2 AND ($3::BIGINT IS NULL OR r.shop_id = $3)
                        AND c.id < $4
                      ORDER BY c.id DESC LIMIT 100",
