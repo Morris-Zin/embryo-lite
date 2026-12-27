@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use crate::App;
 use crate::activity::{Did, Name};
 use crate::auth::Session;
+use crate::beside;
 use crate::error::{ApiError, ApiResult};
 use crate::history::object;
 use crate::money;
@@ -306,7 +307,8 @@ pub fn optional(value: Option<&str>, max: usize) -> ApiResult<Option<String>> {
     Ok((!text.is_empty()).then_some(text))
 }
 
-/// Only an owed-goods entry may introduce a customer without a phone.
+/// Whose goods they are, and whether the name made a new customer. Only an owed-goods entry may
+/// introduce one without a phone.
 pub fn owed_customer(
     db: &Connection,
     session: &Session,
@@ -315,7 +317,7 @@ pub fn owed_customer(
     phone: Option<&str>,
     sold_to: Option<i64>,
     new_customer: bool,
-) -> ApiResult<i64> {
+) -> ApiResult<(i64, bool)> {
     let name = text::clean(name)
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -331,44 +333,48 @@ pub fn owed_customer(
     // Take the lock before looking. A concurrent first entry may have just
     // made this customer known here, even after someone chose "new".
     lock::parties(db)?;
-    // Old debts are sales too. A linked sale already identifies the buyer.
+    // Old debts are sales too. A linked sale already identifies the buyer. A phone on file under
+    // another name is most likely the same person, so that is asked too.
     let mut matches: Vec<(i64, String, String, bool)> = db.query(
         "SELECT c.id, c.name, c.phone,
                 EXISTS (SELECT 1 FROM sales WHERE shop_id = $2 AND customer_id = c.id)
              OR EXISTS (SELECT 1 FROM orders WHERE shop_id = $2 AND customer_id = c.id)
              OR EXISTS (SELECT 1 FROM owed_goods WHERE shop_id = $2 AND customer_id = c.id)
          FROM customers c
-         WHERE c.search_text = $1 AND ($3::BIGINT IS NULL OR c.id = $3) ORDER BY c.id",
-        params![key, shop, sold_to],
+         WHERE (c.search_text = $1 OR ($4 <> '' AND c.phone = $4))
+           AND ($3::BIGINT IS NULL OR c.id = $3) ORDER BY c.id",
+        params![key, shop, sold_to, phone],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     )?;
-    matches.retain(|(_, other, _, _)| text::words(other) == exact);
-    let mut candidates = matches.iter().filter(|(_, _, number, here)| {
-        if phone.is_empty() {
-            *here
-        } else {
-            number == &phone
-        }
+    let named = |other: &str| text::words(other) == exact;
+    let same_phone = |number: &str| !phone.is_empty() && number == phone;
+    matches.retain(|(_, other, number, _)| named(other) || same_phone(number));
+    let mut candidates = (matches.iter()).filter(|(_, other, number, here)| {
+        named(other)
+            && if phone.is_empty() {
+                *here
+            } else {
+                same_phone(number)
+            }
     });
     let first = candidates.next();
     if !new_customer
         && let Some((id, ..)) = first
         && candidates.next().is_none()
     {
-        return Ok(*id);
+        return Ok((*id, false));
     }
     if sold_to.is_some() {
         return Err(ApiError::invalid("unknown_reference"));
     }
-    let elsewhere_only = !matches.iter().any(|row| row.3);
-    if matches.is_empty() || (new_customer && elsewhere_only && first.is_none()) {
+    if matches.is_empty() || (new_customer && first.is_none()) {
         session.require(Right::AddCustomers)?;
-        return Party {
+        let party = Party {
             name,
             phone,
             address: String::new(),
-        }
-        .save(db, Kind::Customers);
+        };
+        return Ok((party.save(db, Kind::Customers)?, true));
     }
     let choices: Vec<_> = matches
         .into_iter()
@@ -392,6 +398,14 @@ impl Party {
         Ok(Self {
             name: required(name, "name_required")?,
             phone,
+            address: optional(Some(address), 500)?.unwrap_or_default(),
+        })
+    }
+
+    fn without_phone(name: &str, address: &str) -> ApiResult<Self> {
+        Ok(Self {
+            name: required(name, "name_required")?,
+            phone: String::new(),
             address: optional(Some(address), 500)?.unwrap_or_default(),
         })
     }
@@ -587,10 +601,14 @@ pub async fn update(
     require_all(&body, &["name", "phone", "address"])?;
     let input: NewParty = parse(&body)?;
     let kind = Kind::parse(&kind)?;
-    let party = Party::check(&input.name, &input.phone, &input.address)?;
+    let without_phone = input.phone.trim().is_empty();
+    let party = match without_phone {
+        true => Party::without_phone(&input.name, &input.address)?,
+        false => Party::check(&input.name, &input.phone, &input.address)?,
+    };
     app.write_as(session, move |db, session| {
         session.require(kind.right())?;
-        if !input.allow_duplicate {
+        if !input.allow_duplicate && !without_phone {
             lock::parties(db)?;
             // People who share a phone stay as they are when something else about one changes.
             let kept = db.exists(
@@ -605,6 +623,22 @@ pub async fn update(
             }
         }
         let replaced = Replaced::lock(db, kind.table(), id, seen)?;
+        // Goods can be owed to somebody whose phone nobody knows. That stays so until somebody
+        // enters one, and then it cannot be taken away again.
+        let never_had_one = format!(
+            "SELECT 1 FROM {} WHERE id = $1 AND phone = ''",
+            kind.table()
+        );
+        if without_phone && !db.exists(&never_had_one, [id])? {
+            return Err(ApiError::invalid("phone_required"));
+        }
+        let other_name = db.exists(
+            &format!(
+                "SELECT 1 FROM {} WHERE id = $1 AND (name, phone) IS DISTINCT FROM ($2, $3)",
+                kind.table()
+            ),
+            params![id, party.name, party.phone],
+        )?;
         db.execute(
             &format!(
                 "UPDATE {} SET name = $2, phone = $3, address = $4, search_text = $5 WHERE id = $1",
@@ -618,6 +652,12 @@ pub async fn update(
                 text::search_text([&*party.name])
             ],
         )?;
+        if other_name {
+            match kind {
+                Kind::Customers => beside::customer_changed(db, id)?,
+                Kind::Suppliers => beside::supplier_changed(db, id)?,
+            }
+        }
         let saved = set_price_level(db, session, kind, id, input.price_level)
             .and_then(|()| input.details.save(db, session, kind, id));
         // A form that sends back an old limit is out of date. It asks for no right.

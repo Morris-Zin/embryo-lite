@@ -339,3 +339,52 @@ fn another_shops_customer_needs_a_choice_or_a_matching_phone() {
             .unwrap()
     );
 }
+
+#[test]
+fn a_known_phone_asks_and_a_new_phone_tells_two_people_apart() {
+    let store = Store::open("phones");
+    let db = store.connect();
+    let goods = |name: &str, phone: &str, new: bool| json!({"customer_name":name,"customer_phone":phone,"new_customer":new,"note":"Desk"});
+    let customers = || -> i64 {
+        db.query_one("SELECT COUNT(*) FROM customers", (), |row| row.get(0))
+            .unwrap()
+    };
+    send(&db, "first-key", goods("Sample", "09111", false)).unwrap();
+    // Most likely the same person under another spelling.
+    let error = send(&db, "other-key", goods("Sampel", "09-111", false)).unwrap_err();
+    assert_eq!(error.code, "which_customer");
+    assert_eq!(
+        error.detail,
+        json!([{"id":1,"name":"Sample","phone":"09111","here":true}])
+    );
+    assert_eq!(customers(), 1);
+    // Two people can share a phone.
+    send(&db, "other-key", goods("Sampel", "09-111", true)).unwrap();
+    assert_eq!(customers(), 2);
+    send(&db, "again-key", goods("Sampel", "09111", false)).unwrap();
+    assert_eq!(customers(), 2);
+
+    // Somebody else of the same name.
+    let error = send(&db, "second-key", goods("Sample", "09777", false)).unwrap_err();
+    assert_eq!(error.code, "which_customer");
+    send(&db, "second-key", goods("Sample", "09777", true)).unwrap();
+    assert_eq!(customers(), 3);
+    // The same person once more is not made twice.
+    let error = send(&db, "third-key", goods("Sample", "09777", true)).unwrap_err();
+    assert_eq!(error.code, "which_customer");
+    // Without a phone nothing tells a third one apart.
+    let error = send(&db, "fourth-key", goods("Sample", "", true)).unwrap_err();
+    assert_eq!(error.code, "which_customer");
+    assert_eq!(customers(), 3);
+
+    // The owner sees who made each of the three, in the line of the goods.
+    let made: Vec<Option<String>> = db
+        .query(
+            "SELECT detail->>'new_customer' FROM activity WHERE kind = 'owed' ORDER BY id",
+            (),
+            |row| row.get(0),
+        )
+        .unwrap();
+    let made: Vec<_> = made.iter().map(Option::as_deref).collect();
+    assert_eq!(made, [Some("Sample"), Some("Sampel"), None, Some("Sample")]);
+}

@@ -94,6 +94,69 @@ pub fn accepted(db: &Connection, late_entry: i64, expense: i64) -> ApiResult<()>
     Ok(())
 }
 
+/// The other program gets the customer's name and phone with the goods that they still have to get,
+/// so those are told again. Customers belong to neither side, so this refuses nothing, and work
+/// that is not written down here stays as the other program has it.
+pub fn customer_changed(db: &Connection, customer: i64) -> ApiResult<()> {
+    told_again(
+        db,
+        "customers",
+        ("owed_goods", "owed"),
+        "owed_goods v WHERE v.customer_id = $1 AND v.delivered_at IS NULL",
+        customer,
+    )
+}
+
+/// The same for the supplier of goods that arrived and are not entered as a purchase yet.
+pub fn supplier_changed(db: &Connection, supplier: i64) -> ApiResult<()> {
+    told_again(
+        db,
+        "suppliers",
+        ("arrivals", "arrival"),
+        "arrivals v WHERE v.supplier_id = $1 AND v.purchase_id IS NULL",
+        supplier,
+    )
+}
+
+fn told_again(
+    db: &Connection,
+    party_table: &str,
+    (work, kind): (&str, &str),
+    records: &str,
+    party: i64,
+) -> ApiResult<()> {
+    if !db.exists("SELECT 1 FROM sides", ())? {
+        return Ok(());
+    }
+    // An entry for this party that is being saved now is waited for, and found below. One that
+    // comes later waits for this, and names the party as it is then.
+    db.exists(
+        &format!("SELECT 1 FROM {party_table} WHERE id = $1 FOR UPDATE"),
+        [party],
+    )?;
+    // Whoever changes the side waits for this, as for anything else that is being saved.
+    let shops: Vec<i64> = db.query(
+        "SELECT shop_id FROM sides WHERE kind = $1 AND side = 'here' ORDER BY shop_id FOR SHARE",
+        [work],
+        |row| row.get(0),
+    )?;
+    if shops.is_empty() {
+        return Ok(());
+    }
+    db.execute(
+        &format!(
+            "INSERT INTO outbox AS o (kind, id, shop_id, seq, changed_at)
+             SELECT $2, id, shop_id, nextval('outbox_seq'), EXTRACT(EPOCH FROM now())::BIGINT
+             FROM (SELECT v.id, v.shop_id FROM {records} AND v.cancelled_reason IS NULL
+                       AND v.shop_id = ANY($3) ORDER BY v.id) again
+             ON CONFLICT (kind, id) DO UPDATE SET seq = nextval('outbox_seq'),
+                 changed_at = excluded.changed_at, refused = NULL"
+        ),
+        params![party, kind, shops],
+    )?;
+    Ok(())
+}
+
 /// What comes from the other program is not told to it again, and comes in whichever side the
 /// work is on. Until the end of this transaction.
 pub fn carrying(db: &Connection) -> ApiResult<()> {
