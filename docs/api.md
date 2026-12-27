@@ -69,6 +69,8 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `old_debt` | A purchase that is a [debt from before](#debts-from-before) cannot be voided or replaced | |
 | `goods_already_used` | A voided purchase's goods are gone, or their code was linked since | `product_id`, `on_hand`, `needed` |
 | `already_voided` | | |
+| `already_changed` | The side that the owner closes was opened again since | `turn` |
+| `other_side` | This kind of work is written down in [the program that stands by](#another-program-that-stands-by) | |
 | `already_answered` | Somebody approved, refused or withdrew the correction meanwhile | `status` |
 | `waiting_for_owner` | A cash expense waits for the owner, or staff counted the drawer wrong too often | |
 | `already_closed` | The day's cash is right or accepted | |
@@ -112,7 +114,7 @@ These are the ones staff can meet. Others point to a mistake in the app.
 
 An answer can be `null`. Then nothing is known about that question, and it has to be asked alone. That happens
 
-- to routes that cannot be asked here: photos, `/health`, `/agents`, the sign-in pages of assistants, `/together` itself, and addresses that do not exist,
+- to routes that cannot be asked here: photos, `/health`, `/agents`, `/outbox`, the sign-in pages of assistants, `/together` itself, and addresses that do not exist,
 - when the questions before it took 4 seconds together, or it was not answered by then,
 - when the answers before it came to 512 kB.
 
@@ -999,7 +1001,7 @@ Times are in seconds since 1970, dates are the shops' days. Everyone has one rec
 | `status` | Meaning |
 |---|---|
 | `came`, `left` | Written down |
-| `already_here` | They came before. Nothing changed |
+| `already_here` | They came before. Nothing changed. Also has `known: true`, so a phone has nothing to keep |
 | `asked` | It is within the hours of the shop where they scan, so a manager has to agree. Once one does, they have left at the time they asked |
 
 A person who is still here cannot leave in the first ten seconds after arrival,
@@ -1284,7 +1286,27 @@ A phone that lies in a shop asks for no password every morning. It is an account
 | `POST /phones/{id}/end` | Switches it off for good. What it was saving is saved before this answers, or refused |
 | `POST /phones/enroll` | Not signed in. `code`, and a `key` that the phone makes itself: 64 random hexadecimal digits. Answers with `id`, `name` and `shop_id`, and with the same when the phone asks again. A phone may keep its key when it gets the place of another, and leaves its own. A code works once and for ten minutes, or the code is `unknown_code` |
 
-From then on it sends `Authorization: Phone <key>` instead of `Bearer`. Everything else is `forbidden` but these: `/me`, `/attendance/look`, `/scan`, `/late` and `/today`, arrivals and owed goods except which purchase they were entered as, expenses, electronic payment proofs, `GET /payment-methods`, finding customers, 30 at most, and adding them, sending and showing a photo, and `GET /photos` for an arrival, owed goods, an expense or a payment that it may see. It keeps its key when it is refused with 401, and shows that somebody has to let it begin again. An entry keeps its `Idempotency-Key` under a new key. Another place is another account, so a phone sends what still waits before it takes one, or an entry could be saved twice. It finds customers only with `can_add_customers` or `can_receive_goods`. With `can_enter_expenses` it sees all expenses of its shop from today, not only its own, and may take back those that it entered itself. Without it, it sees none. With `can_collect_debts` the same goes for electronic payment proofs, and it never sees what a customer owes.
+From then on it sends `Authorization: Phone <key>` instead of `Bearer`. Everything else is `forbidden` but these: `/me`, `/copied`, `GET /sides`, `/sides/heard`, `/attendance/look`, `/scan`, `/late` and `/today`, arrivals and owed goods except which purchase they were entered as, expenses, electronic payment proofs, `GET /payment-methods`, finding customers, 30 at most, and adding them, sending and showing a photo, and `GET /photos` for an arrival, owed goods, an expense or a payment that it may see. It keeps its key when it is refused with 401, and shows that somebody has to let it begin again. An entry keeps its `Idempotency-Key` under a new key. Another place is another account, so a phone sends what still waits before it takes one, or an entry could be saved twice. It finds customers only with `can_add_customers` or `can_receive_goods`. With `can_enter_expenses` it sees all expenses of its shop from today, not only its own, and may take back those that it entered itself. Without it, it sees none. With `can_collect_debts` the same goes for electronic payment proofs, and it never sees what a customer owes.
+
+## Another program that stands by
+
+Shops that used another program can go back to it at any moment, as long as it knows everything that was written down here. `sides` says for each shop and kind of work (`arrivals`, `owed_goods`, `attendance`, `expenses`, `payments`) where it is written down: `here`, `there`, or `closing`, which is nowhere for a moment. Without sides, none of this does anything. Once there is one, work of a shop that has none is refused like that of the other side.
+
+A courier, a small program beside the server, carries everything over. Its key opens the routes marked with "Courier" and nothing else: `Authorization: Courier <key>`. The server knows only its SHA-256, from `EMBRYO_COURIER`. With it, a server that starts writes none of these kinds down before the courier has sent `PUT /sides`, also when there are no sides yet. So set it only where a courier runs.
+
+| Route | Notes |
+|---|---|
+| `GET /sides` | `sides` of the caller's shop: `shop_id`, `shop`, `kind`, `side`, `turn` and `sure`. The owner sees every shop, and how many records are `waiting` to go over and since when, and those that were `refused`, with `why` |
+| `PUT /sides` | Courier. `asked`, the number from `GET /outbox` that was read before the other program was asked: with an older one nothing changes. `sides`, each with `shop_id`, `kind`, `side` and `turn`, as the other program has them. The higher `turn` counts. With the same one only what is `closing` changes, to `here` or `there`. `lacks: true` closes in any case, until a higher `turn`: this server was put back from a backup and the other program has more of that work. `newest`, if the other program was told a higher number than `seq`: what changes from now on gets higher ones. `look`: `was`, the number from that `GET /outbox`, and `now`, how far the other program has counted. If this server has a lower one than `was`, it was put back from a backup meanwhile, and nothing of the request counts. Answers with what counts here now. The other side opens only when this one is closed |
+| `POST /sides/stop` | The owner. `shop_id`, `kind` and the new `turn`. Closes this side at once. What is being saved is saved before the answer |
+| `POST /sides/heard` | A phone saw a higher `turn` at the other program. Nothing of that `kind` is written down here until the courier has asked there |
+| `GET /outbox` | Courier. `seq`, the newest change here, `waiting`, how many records still have to be told, `ask`, `true` while this server waits to hear the sides again, `asked`, a number to send back with them, `look`, how far the other program had counted when it last said so (lower than before: this server was put back from a backup), `sides`, each with the `shop_id`, `kind`, `side` and `turn` that this server knew, and `records`, up to 50 that the other program does not have as they are now: `kind`, `here`, `seq`, `shop_id`, `shop`, `changed_at` and the whole `record`, whose `id` is the key it was sent with. A `late_expense` waits for the owner here. For the other program it is an expense like any other, and the `expense` that the owner makes of it has the same `id` |
+| `POST /outbox/told` | Courier. `told`, each with `kind`, `here` and `seq`, and `refused` with the reason if the other program did not take it |
+| `GET /outbox/photos/{id}` | Courier |
+| `POST /outbox/again` | The owner. Tries what was refused once more |
+| `POST /copied` | `keys` of entries, up to 100. Answers with those that the other program has too. Until then the phone that sent them keeps them |
+
+A change that belongs to the other side is refused with `other_side`, and nothing is saved. That also happens after a start of the server, until the courier has been there. An entry with a key that the other program knew already is not saved twice: the answer has `known`, with the number of the record here or, for something finished, its `old_record_id`. What comes in with `embryo-lite import` never goes back.
 
 ## AI assistants
 

@@ -608,10 +608,13 @@ pub async fn scan(
                     .with("status", status)
                     .save(db, session)?,
             }
-            Ok(
-                json!({ "status": status, "person": { "id": person, "name": name }, "at": now,
-                       "event_id": event }),
-            )
+            let mut answer = json!({ "status": status, "at": now, "event_id": event,
+                                     "person": { "id": person, "name": name } });
+            if event.is_none() {
+                // Nothing was saved, so a phone has nothing to keep until it is copied.
+                answer["known"] = json!(true);
+            }
+            Ok(answer)
         },
     )
     .await

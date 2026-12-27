@@ -140,6 +140,40 @@ fn work_routes() -> Vec<Line> {
             "/agents/1/calls",
             null.clone(),
         ),
+        // What stands by is in tests/beside.rs.
+        ("GET", "/sides", SignedIn, "", null.clone()),
+        (
+            "PUT",
+            "/sides",
+            PassOnly,
+            "",
+            json!({ "asked": 1, "sides": [] }),
+        ),
+        (
+            "POST",
+            "/sides/stop",
+            Owner,
+            "",
+            json!({ "shop_id": 2, "kind": "arrivals", "turn": 2 }),
+        ),
+        (
+            "POST",
+            "/sides/heard",
+            SignedIn,
+            "",
+            json!({ "kind": "arrivals", "turn": 2 }),
+        ),
+        ("POST", "/copied", SignedIn, "", json!({ "keys": [] })),
+        ("GET", "/outbox", PassOnly, "", null.clone()),
+        ("POST", "/outbox/told", PassOnly, "", json!({ "told": [] })),
+        (
+            "GET",
+            "/outbox/photos/{id}",
+            PassOnly,
+            "/outbox/photos/72",
+            null.clone(),
+        ),
+        ("POST", "/outbox/again", Owner, "", null.clone()),
         // The phones themselves are in tests/phones.rs.
         (
             "GET",
@@ -2105,13 +2139,14 @@ async fn questions_asked_together_are_answered_as_if_asked_alone() {
         }
         assert_eq!(answers.len(), paths.len());
         for (path, answer) in paths.iter().zip(&answers) {
-            // Photos, what assistants may do, and what is not JSON.
+            // Photos, what assistants may do, what is not JSON, and what only the courier asks.
             let elsewhere = [
                 "/photos",
                 "/agents",
                 "/authorize",
                 "/.well-known",
                 "/health",
+                "/outbox",
             ];
             let elsewhere = elsewhere.iter().any(|start| path.starts_with(start));
             assert_eq!(answer.is_null(), elsewhere, "{path}: {answer}");
@@ -2589,12 +2624,19 @@ const REPLACED: &str =
 const DRAFTS: &str = "it only parks, with the name of the draft as the key";
 const NO_RECORD: &str = "signs in or calculates, and changes nothing that anyone works with. Signing in leaves a line in the activity each time";
 const QUESTIONS: &str = "it only asks";
+const STANDS_BY: &str = "nothing stands by in the lab, see tests/beside.rs";
 const ONE_ROW: &str = "saves one row that no voucher counts with";
 
 /// Every changing route needs an `Idempotency-Key`, or it is here with what else keeps it safe.
 const WITHOUT_KEY: &[(&str, &str, &str)] = &[
     ("DELETE", "/parked/{id}", ONCE),
     ("DELETE", "/photos/{id}", SAME),
+    ("POST", "/copied", QUESTIONS),
+    ("POST", "/outbox/again", SAME),
+    ("POST", "/outbox/told", SAME),
+    ("POST", "/sides/heard", SAME),
+    ("POST", "/sides/stop", SAME),
+    ("PUT", "/sides", SAME),
     ("POST", "/phones", UNIQUE),
     ("POST", "/phones/enroll", ONCE),
     ("POST", "/phones/{id}/code", NEWEST_CODE),
@@ -2678,6 +2720,12 @@ const WITHOUT_KEY: &[(&str, &str, &str)] = &[
 /// others are here, with the reason.
 const NOT_IN_THE_LAB: &[(&str, &str, &str)] = &[
     ("POST", "/photos", ONE_PHOTO),
+    ("POST", "/copied", QUESTIONS),
+    ("POST", "/outbox/again", STANDS_BY),
+    ("POST", "/outbox/told", STANDS_BY),
+    ("POST", "/sides/heard", STANDS_BY),
+    ("POST", "/sides/stop", STANDS_BY),
+    ("PUT", "/sides", STANDS_BY),
     ("POST", "/phones", ONE_ROW),
     ("POST", "/phones/enroll", ONE_ROW),
     ("POST", "/phones/{id}/code", ONE_ROW),

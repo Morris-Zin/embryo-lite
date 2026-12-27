@@ -50,7 +50,9 @@ fn send(db: &Connection, key: &str, mut body: Value) -> ApiResult<Value> {
     let sent = Sent::new(&headers, "owed", Some(1), &body)?;
     db.transaction(&Default::default(), |db| {
         let owner = Session::owner(db)?;
-        activity::told(db, || sent.once(db, || input.save(db, &owner, 1)))
+        activity::told(db, || {
+            sent.once_beside(db, "owed", || input.save(db, &owner, 1))
+        })
     })
 }
 

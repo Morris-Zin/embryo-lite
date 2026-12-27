@@ -483,7 +483,7 @@ pub fn token_of(headers: &HeaderMap) -> ApiResult<&str> {
     secret(headers, "Bearer ").ok_or_else(ApiError::unauthorized)
 }
 
-fn secret<'a>(headers: &'a HeaderMap, sort: &str) -> Option<&'a str> {
+pub fn secret<'a>(headers: &'a HeaderMap, sort: &str) -> Option<&'a str> {
     let value = headers.get(header::AUTHORIZATION)?;
     value.to_str().ok()?.strip_prefix(sort)
 }

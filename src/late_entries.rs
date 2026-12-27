@@ -279,6 +279,7 @@ fn decide(db: &Connection, session: &Session, id: i64, answer: &Answer) -> ApiRe
         }
         expense.date = date;
         let (saved, number) = expense.save(db, Some(id))?;
+        crate::beside::accepted(db, id, saved)?;
         photos::moved(db, (Kind::LateEntry, id), (Kind::Expense, saved))?;
         audit = audit
             .numbered(&number)

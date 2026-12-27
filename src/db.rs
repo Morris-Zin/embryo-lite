@@ -33,7 +33,7 @@ use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::unflushed::Unflushed;
 
-pub const SCHEMA_VERSION: i64 = 35;
+pub const SCHEMA_VERSION: i64 = 36;
 
 /// Vouchers saved at the same time. Fewer keep two processor cores and the disk busy, but on a
 /// busy day several wait for goods that another voucher is just taking, and they must not keep a
@@ -122,6 +122,11 @@ impl Error {
             Some(&SqlState::T_R_SERIALIZATION_FAILURE),
         ]
         .contains(&self.state())
+    }
+
+    /// The work belongs to the other program. See `goes_along` in work.sql.
+    pub fn is_other_side(&self) -> bool {
+        self.state().is_some_and(|state| state.code() == "EL001")
     }
 
     /// Text with a character that PostgreSQL cannot store, such as an empty byte.

@@ -27,7 +27,8 @@ const USAGE: &str = "usage:
 
 EMBRYO_DB is the address of the PostgreSQL database, such as
   postgresql://embryo@localhost/embryo
-EMBRYO_URL is where the internet finds this server, for AI assistants that sign in";
+EMBRYO_URL is where the internet finds this server, for AI assistants that sign in.
+EMBRYO_COURIER is the SHA-256 of the key of a courier, see docs/api.md";
 
 fn main() -> ExitCode {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -158,6 +159,10 @@ async fn start(database: &str) -> Result<(), String> {
     if let Ok(url) = env::var("EMBRYO_URL") {
         app = app.found_at(&url);
     }
+    if let Ok(hash) = env::var("EMBRYO_COURIER") {
+        app = app.with_courier(&hash);
+    }
+    app.begin().await?;
     // systemd names the folder of the service.
     if let Some(folders) = env::var_os("STATE_DIRECTORY")
         && let Some(folder) = env::split_paths(&folders).next()

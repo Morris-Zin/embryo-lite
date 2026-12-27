@@ -145,6 +145,7 @@ pub const KINDS: &[&str] = &[
     "phone_code",
     "phone_start",
     "phone_end",
+    "side_stop",
     "assistant_end",
 ];
 

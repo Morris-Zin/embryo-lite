@@ -45,6 +45,9 @@ const PUT: Method = Method::PUT;
 /// All that a phone may ask for. Each route still checks what this phone was given.
 const ROUTES: &[(Method, &str)] = &[
     (GET, "/me"),
+    (GET, "/sides"),
+    (POST, "/sides/heard"),
+    (POST, "/copied"),
     (POST, "/attendance/look"),
     (POST, "/attendance/scan"),
     (POST, "/attendance/late"),

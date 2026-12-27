@@ -14,6 +14,7 @@ use serde_json::Value;
 use crate::App;
 use crate::arrivals::NOTE;
 use crate::auth::Session;
+use crate::beside;
 use crate::clock;
 use crate::db::{Connection, lock, params};
 use crate::error::{ApiError, ApiResult};
@@ -99,6 +100,9 @@ pub fn import(
     kind: &str,
     bytes: &[u8],
 ) -> Option<Result<usize, String>> {
+    if let Err(error) = beside::carrying(db) {
+        return Some(Err(told(error)));
+    }
     Some(match kind {
         "people" => all(db, bytes, |row: &PersonRow| &row.id, |row| person(db, row)),
         "attendance" => all(
@@ -428,6 +432,7 @@ pub async fn photos(app: &App, list: &Path) -> Result<usize, String> {
         let (added, unknown) = app
             .db
             .write(move |db| {
+                beside::carrying(db)?;
                 let owner = Session::owner(db)?;
                 if pictures.iter().any(|(row, _)| row.r#for.starts_with(OLD)) {
                     // Nobody moves or takes out a record while its photo comes in.
