@@ -754,6 +754,8 @@ pub struct Filter {
     from: Option<String>,
     to: Option<String>,
     before_id: Option<i64>,
+    /// Only transfers with this shop at the other end. For all shops, at either end.
+    other_shop_id: Option<i64>,
     /// Only transfers that still need someone, however old.
     #[serde(default)]
     open: bool,
@@ -799,11 +801,20 @@ pub async fn list(
                 &format!(
                     "{} WHERE ($1::BIGINT IS NULL OR t.shop_id = $1 OR t.to_shop_id = $1)
                        AND (t.business_date BETWEEN $2 AND $3 OR t.last_date BETWEEN $2 AND $3)
+                       AND ($5::BIGINT IS NULL
+                            OR t.to_shop_id = $5 AND ($1::BIGINT IS NULL OR t.shop_id = $1)
+                            OR t.shop_id = $5 AND ($1::BIGINT IS NULL OR t.to_shop_id = $1))
                        AND t.id < $4 {only_open}
                      ORDER BY t.id DESC LIMIT 100",
                     select()
                 ),
-                params![shop, from, to, filter.before_id.unwrap_or(i64::MAX)],
+                params![
+                    shop,
+                    from,
+                    to,
+                    filter.before_id.unwrap_or(i64::MAX),
+                    filter.other_shop_id
+                ],
                 object,
             )?;
             Ok(Json(json!(rows)))
