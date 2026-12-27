@@ -303,20 +303,26 @@ pub async fn begin(State(app): State<App>, Json(input): Json<Begin>) -> ApiResul
         .write(move |db| {
             activity::told(db, || {
                 let now = clock::now();
+                // When a phone asks twice at once, the second waits here for the first, and then
+                // finds the code used. It must not take away the key that the first one set.
+                let place: Option<i64> = db.query_opt(
+                    "SELECT user_id FROM phones WHERE code_hash = $1 AND code_until > $2 FOR UPDATE",
+                    params![code, now],
+                    |row| row.get(0),
+                )?;
                 // A phone keeps its key when it moves to another place, and leaves the old one.
                 db.execute(
                     "UPDATE phones SET key_hash = NULL WHERE key_hash = $2 AND EXISTS (
-                         SELECT 1 FROM phones n JOIN users u ON u.id = n.user_id
-                         WHERE n.code_hash = $1 AND n.code_until > $3 AND u.active)",
-                    params![code, key, now],
+                         SELECT 1 FROM users WHERE id = $1 AND active)",
+                    params![place, key],
                 )?;
                 let begun = db.query_opt(
                     "UPDATE phones p SET key_hash = $2, seen_at = $3, code_hash = NULL,
                                          code_until = NULL
                      FROM users u
-                     WHERE p.code_hash = $1 AND p.code_until > $3 AND u.id = p.user_id AND u.active
+                     WHERE p.user_id = $1 AND u.id = p.user_id AND u.active
                      RETURNING p.user_id, p.shop_id",
-                    params![code, key, now],
+                    params![place, key, now],
                     |row| Ok((row.get::<i64>(0)?, row.get::<i64>(1)?)),
                 )?;
                 match begun {

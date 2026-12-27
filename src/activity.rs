@@ -119,6 +119,8 @@ pub const KINDS: &[&str] = &[
     "attendance_answer",
     "attendance_correction",
     "absences",
+    "late_entry",
+    "late_entry_answer",
     "late_scan",
     "late_scan_answer",
     // Photos.
@@ -158,16 +160,18 @@ pub enum Unusual {
     BelowZero,
     /// Goods came back and nobody showed the sale they are from.
     WithoutVoucher,
+    LateExpense,
 }
 
 impl Unusual {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Undone,
         Self::BigDiscount,
         Self::StockReduced,
         Self::PriceChanged,
         Self::BelowZero,
         Self::WithoutVoucher,
+        Self::LateExpense,
     ];
 
     fn name(self) -> &'static str {
@@ -178,6 +182,7 @@ impl Unusual {
             Self::PriceChanged => "price_changed",
             Self::BelowZero => "below_zero",
             Self::WithoutVoucher => "without_voucher",
+            Self::LateExpense => "late_expense",
         }
     }
 }

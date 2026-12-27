@@ -119,6 +119,7 @@ pub struct Ids {
     pub asked: i64,
     /// A badge that was scanned while the server was away.
     pub late: i64,
+    pub waiting_expense: i64,
     pub statement: i64,
     pub free_lines: [i64; 2],
     pub found: i64,
@@ -158,6 +159,10 @@ pub const PEN_BOX: i64 = 3;
 pub const WAITING_PHOTO: i64 = 71;
 /// Can become a box of cups.
 pub const CUP_BOX: i64 = 4;
+
+fn delayed_expense(shop: i64, at: i64) -> Value {
+    json!({"category":"Tea","amount_cents":40,"late":{"shop_id":shop,"at":at,"clock_sure":false}})
+}
 
 fn seconds() -> i64 {
     let since = std::time::SystemTime::UNIX_EPOCH.elapsed().unwrap();
@@ -497,6 +502,10 @@ impl World {
         }
         let count = json!({ "counted_cents": 1 });
         let day = setup.ok(b, "POST", "/cash-counts", count).await;
+        let waiting = setup
+            .ok(a, "POST", "/expenses", delayed_expense(1, seconds()))
+            .await;
+        ids.waiting_expense = waiting["late_entry_id"].as_i64().unwrap();
         ids.count = id(day["counts"].as_array().unwrap().last().unwrap());
         ids.expected = day["expected_cents"].as_i64().unwrap();
         setup.ok(c, "GET", "/me", Value::Null).await;
@@ -514,6 +523,11 @@ impl World {
             setup.ok(b, "POST", "/people", person).await;
         }
         for action in ["come", "leave"] {
+            if action == "leave" {
+                setup
+                    .db
+                    .run("UPDATE attendance SET came_at = came_at - 11 WHERE person_id = 1");
+            }
             let scan = json!({ "action": action, "person_id": 1 });
             setup.ok(b, "POST", "/attendance/scan", scan).await;
         }
@@ -986,6 +1000,18 @@ impl World {
                 b,
                 "/expenses".into(),
                 json!({ "category": "Tea", "amount_cents": 40 }),
+            ),
+            post(
+                "send an expense with an uncertain clock",
+                b,
+                "/expenses".into(),
+                delayed_expense(2, self.made),
+            ),
+            post(
+                "approve a waiting expense",
+                b,
+                format!("/late-entries/{}/answer", ids.waiting_expense),
+                json!({"version":1,"allow":true,"count_id":null}),
             ),
             post(
                 "void an expense",

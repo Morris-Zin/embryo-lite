@@ -78,6 +78,7 @@ pub enum Kind {
     StockCheck,
     Attendance,
     LateScan,
+    LateEntry,
     Person,
     OldRecord,
 }
@@ -247,6 +248,7 @@ const RULES: &[Rule] = &[
             &[Right::ManagePeople],
         )
     },
+    work(Kind::LateEntry, "late_entry", "late_entries", &[]),
     Rule {
         kind: Kind::Person,
         name: "person",
@@ -325,11 +327,19 @@ impl Kind {
 
     /// The thing, if this person may see it. Otherwise it is "not found", as in its own list.
     fn seen(self, db: &Connection, session: &Session, id: i64) -> ApiResult<Thing> {
+        if self == Self::LateEntry {
+            session.require_owner()?;
+        }
         let rule = self.rule();
         if let [first, ..] = rule.rights
             && !rule.rights.iter().any(|right| session.may(*right))
         {
             return Err(ApiError::missing_right(first.name()));
+        }
+        // Several people use the shop's phones, and see what was spent today.
+        let todays = session.phone && self == Self::Expense;
+        if todays {
+            session.require(Right::EnterExpenses)?;
         }
         let (thing, other_shop, maker) = self.load(db, id)?;
         if self == Self::OldRecord {
@@ -344,8 +354,6 @@ impl Kind {
             .flatten()
             .find(|shop| session.readable_shop(Some(*shop)).is_ok())
             .ok_or_else(ApiError::not_found)?;
-        // Several people use the shop's phones, and see what was spent today.
-        let todays = session.phone && self == Self::Expense;
         let everyones = match rule.whose {
             _ if other_shop == Some(shop) || todays => true,
             Whose::All => true,
@@ -370,6 +378,7 @@ impl Kind {
     /// The thing, if this person may add a photo to it later.
     fn open_to(self, db: &Connection, session: &Session, id: i64) -> ApiResult<Thing> {
         match self {
+            Self::LateEntry => return Err(ApiError::not_found()),
             Self::Product => session.require(Right::ChangePrices)?,
             Self::Person => session.require(Right::ManagePeople)?,
             Self::NewBook => session.require(Right::ChangePrices)?,

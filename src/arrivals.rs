@@ -29,6 +29,7 @@ pub const NOTE: usize = 1_000;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NewArrival {
+    late: Option<crate::late_entries::Late>,
     /// Goods from a supplier have one of these two. The name is for one that is not known yet.
     supplier_id: Option<i64>,
     supplier_name: Option<String>,
@@ -51,6 +52,10 @@ pub async fn arrive(
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let input: NewArrival = parse(&body)?;
+    let body = crate::late_entries::business(body, input.late.as_ref(), &session)?;
+    if input.late.is_some() {
+        session.require(Right::ReceiveGoods)?;
+    }
     let badge = input.badge.as_deref().map(auth::badge_hash);
     post_once(
         &app,
@@ -61,6 +66,7 @@ pub async fn arrive(
         move |db, session| {
             session.require(Right::ReceiveGoods)?;
             let shop = session.shop()?;
+            let sent = crate::late_entries::received(input.late.as_ref(), shop)?;
             let supplier = optional(input.supplier_name.as_deref(), 200)?;
             let sources = [
                 input.supplier_id.is_some(),
@@ -92,19 +98,20 @@ pub async fn arrive(
             };
             let id = db.insert(
                 "INSERT INTO arrivals (shop_id, business_date, created_at, user_id, supplier_id,
-                                   supplier_name, transfer_id, brought_by, photo, note)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id",
+                                   supplier_name, transfer_id, brought_by, photo, note, late)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::TEXT::JSONB) RETURNING id",
                 params![
                     shop,
-                    clock::text(clock::today()),
-                    clock::now(),
+                    sent.date,
+                    sent.now,
                     session.user_id,
                     input.supplier_id,
                     supplier,
                     input.transfer_id,
                     brought_by,
                     optional(input.photo.as_deref(), PHOTO)?,
-                    optional(Some(&input.note), NOTE)?.unwrap_or_default()
+                    optional(Some(&input.note), NOTE)?.unwrap_or_default(),
+                    sent.detail()
                 ],
             )?;
             photos::attach(db, session, Kind::Arrival, id, &input.photos)?;
@@ -113,7 +120,11 @@ pub async fn arrive(
                 (_, Some(supplier), _) => Some(Name::Supplier(supplier)),
                 (.., transfer) => transfer.map(|id| Name::Number("transfers", id)),
             };
-            Did::new("arrival").of(id).about(from).save(db, session)?;
+            Did::new("arrival")
+                .with("late", sent.late)
+                .of(id)
+                .about(from)
+                .save(db, session)?;
             Ok(json!({ "id": id }))
         },
     )
@@ -167,7 +178,7 @@ pub async fn arrivals(
             };
             let sql = format!(
                 "SELECT * FROM (
-                     SELECT a.id, a.business_date AS date, a.created_at, u.username AS entered_by,
+                     SELECT a.id, a.business_date AS date, a.created_at, a.late::JSON AS late, u.username AS entered_by,
                             a.supplier_id, COALESCE(s.name, a.supplier_name) AS supplier,
                             a.transfer_id, t.number AS transfer, f.name AS from_shop,
                             p.name AS brought_by, a.photo, a.note, a.cancelled_reason,
@@ -393,6 +404,7 @@ async fn cancel(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NewOwed {
+    late: Option<crate::late_entries::Late>,
     customer_id: i64,
     /// The voucher they were sold on, if it was entered here.
     sale_id: Option<i64>,
@@ -412,6 +424,10 @@ pub async fn owe(
     Json(body): Json<Value>,
 ) -> ApiResult<Json<Value>> {
     let input: NewOwed = parse(&body)?;
+    let body = crate::late_entries::business(body, input.late.as_ref(), &session)?;
+    if input.late.is_some() {
+        session.require(Right::ReceiveGoods)?;
+    }
     post_once(&app, session, &headers, "owed", body, move |db, session| {
         session.require(Right::ReceiveGoods)?;
         let shop = session.shop()?;
@@ -424,24 +440,27 @@ pub async fn owe(
                 return Err(ApiError::invalid("unknown_reference"));
             }
         }
+        let sent = crate::late_entries::received(input.late.as_ref(), shop)?;
         let id = db.insert(
             "INSERT INTO owed_goods (shop_id, business_date, created_at, user_id, customer_id,
-                                     sale_id, note, photo)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id",
+                                     sale_id, note, photo, late)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::TEXT::JSONB) RETURNING id",
             params![
                 shop,
-                clock::text(clock::today()),
-                clock::now(),
+                sent.date,
+                sent.now,
                 session.user_id,
                 input.customer_id,
                 input.sale_id,
                 optional(Some(&input.note), NOTE)?
                     .ok_or_else(|| ApiError::invalid("note_required"))?,
-                optional(input.photo.as_deref(), PHOTO)?
+                optional(input.photo.as_deref(), PHOTO)?,
+                sent.detail()
             ],
         )?;
         photos::attach(db, session, Kind::Owed, id, &input.photos)?;
         Did::new("owed")
+            .with("late", sent.late)
             .of(id)
             .about(Name::Customer(input.customer_id))
             .with("note", input.note.as_str())
@@ -466,7 +485,7 @@ pub async fn owed(
                 false => "true",
             };
             let sql = format!(
-                "SELECT o.id, o.business_date AS date, o.created_at, u.username AS entered_by,
+                "SELECT o.id, o.business_date AS date, o.created_at, o.late::JSON AS late, u.username AS entered_by,
                         o.customer_id, c.name AS customer, c.phone, c.address, o.sale_id,
                         s.number AS sale, o.note, o.photo, o.receipt_back, o.version, o.delivered_at,
                         d.username AS delivered_by, o.delivered_photo, o.cancelled_reason,

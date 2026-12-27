@@ -203,7 +203,7 @@ const SUPPLIER_PAYMENTS: Kind = Kind {
 const EXPENSES: Kind = Kind {
     table: "expenses",
     select: "SELECT v.id, v.number, v.business_date AS date, v.category, v.note,
-        v.amount_cents, m.name AS method, v.voided, u.username AS entered_by
+        v.amount_cents, m.name AS method, v.late::JSON AS late, v.voided, u.username AS entered_by
     FROM expenses v JOIN users u ON u.id = v.user_id JOIN payment_methods m ON m.id = v.method_id",
     searched: &["v.number", "v.category", "v.note"],
     total: None,
@@ -296,6 +296,10 @@ pub async fn list(
     filter: Filter,
     kind: &'static Kind,
 ) -> ApiResult<Json<Value>> {
+    let todays = session.phone && kind.table == EXPENSES.table;
+    if todays {
+        session.require(Right::EnterExpenses)?;
+    }
     app.db
         .read_or_list(filter.takes_long(), move |db| {
             let shops = shops(db, &session, filter.shop_id)?;
@@ -313,7 +317,7 @@ pub async fn list(
             newest(shops, |shop| {
                 let mut from = from.clone().max(session.earliest_visible(db, shop)?);
                 let mut own = only_own(&session, kind);
-                if session.phone && kind.table == EXPENSES.table {
+                if todays {
                     // Several people use the shop's phones, and see what the shop spent today.
                     from = from.max(clock::text(clock::today()));
                     own = None;

@@ -69,7 +69,7 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `goods_already_used` | A voided purchase's goods are gone, or their code was linked since | `product_id`, `on_hand`, `needed` |
 | `already_voided` | | |
 | `already_answered` | Somebody approved, refused or withdrew the correction meanwhile | `status` |
-| `waiting_for_owner` | Staff counted the drawer wrong too often | |
+| `waiting_for_owner` | A cash expense waits for the owner, or staff counted the drawer wrong too often | |
 | `already_closed` | The day's cash is right or accepted | |
 | `day_changed` | The owner accepts a count that is no longer the newest, or the cash changed meanwhile | |
 | `too_late` | The voucher is too old for this person to replace or void, or a return with `only_this_sale` is of a sale from another day | |
@@ -806,8 +806,51 @@ A line has
 | `price_changed` | The price list changed |
 | `below_zero` | A sale took the stock of something below zero. Later sales of it do not count until there is stock again |
 | `without_voucher` | Goods came back without the sale they are from |
+| `late_expense` | An expense was posted to an earlier day |
 
 A live list asks for the newest page again every few seconds and shows the lines whose `id` it does not have. Asking only for what is newer would miss a line: one that takes longer to save can appear below a newer one.
+
+## Entries made without a connection
+
+On `POST /expenses`, `POST /arrivals` and `POST /owed-goods`, include
+`"late": {"shop_id": 2, "at": 1780000000, "clock_sure": true}` when sending
+an entry after reconnecting. Use the same key and body on every retry, even after
+the time limit. Adding or removing the clock details on retry returns the original reply.
+Changing the business details still gives `idempotency_key_reused`. Sign in to the same shop with the usual rights. The phone sets
+`clock_sure` only if it checked its clock against the server and the clock has
+not moved since. `at` is Unix seconds, at most seven days old or 300 seconds ahead
+(`invalid_time` for a sure clock). Outside that range with an unsure clock,
+goods use the day received, and an expense waits with `needs_date` true.
+History shows `late` with the original `at`, `clock_sure` and
+`received_at` in seconds. The date is the local day of `at`, using receipt time
+for a clock slightly ahead. Arrivals and owed goods always go on that day.
+
+A late expense waits if its clock is uncertain, its method is now switched off
+(`method_active` is false), or its day has **any** cash count. Unknown methods are
+always refused. An ordinary online expense still requires an active method.
+An expense that waits returns
+`{"waiting": true, "late_entry_id": 1}` instead of a voucher. It affects no
+money yet. A repeat returns that same reply even after the owner answers.
+Other expenses go straight into the day they were made.
+
+| Request | Meaning |
+|---|---|
+| `GET /late-entries?shop_id=&answered=&before_id=` | Owner. Waiting expenses, or past decisions with `answered=true`. Newest 100 by entry id. Send the last id as `before_id` for more. |
+| `POST /late-entries/{id}/answer` **key** | Owner. Send the listed `version`, `allow` and, for a refusal, a nonblank `reason`. For approval send `count_id`, even when null. |
+
+Review the amount, shop, method, date, author and clock before answering.
+If `needs_date` is true, approval requires an explicit date. A payment method
+valid when submitted stays valid for approval even if it was switched off later.
+For approval use the listed latest `count_id` or null when no count exists.
+If the clock was wrong, the owner can supply `date` within the original seven-day
+window through receipt day. Use that day's latest count id from `GET /cash-day`.
+A newer count gives `day_changed`. Another answer gives `changed_since`.
+Approval creates one expense attributed to its author. The decision records
+the owner separately. A closed drawer whose expected cash changes shows
+`changed`. The reply has `late_entry_id`, `accepted` and `expense_id` (null on
+refusal). Answered entries keep the reason or the expense id and `posted_date`.
+Photos waiting with the entry are visible to the owner as `late_entry` and move
+to the expense on approval.
 
 ## Expenses and reports
 
@@ -905,6 +948,12 @@ The drawer should hold:
 3. minus cash paid back, cash expenses, cash paid to suppliers and transport paid in cash,
 4. plus and minus cash moves.
 
+The cash day includes `has_waiting_expenses`. Until the owner answers all waiting
+cash expenses for that day, a new count gives `waiting_for_owner` without using a try.
+Only the owner gets `waiting_expenses` and `waiting_expenses_cents`, the count and
+sum of proposals waiting for the owner for this shop and day across all methods.
+They do not affect expected cash until approved.
+
 Everything in the drawer is counted, and `0` must be typed. The count is saved first. The reply is the same as `GET /cash-day`, also when a count is sent again: the day as it is now, as this person may see it. It has `status`, `tries_left` and `counts`, each with an `id` and a `result` of `match`, `short` or `over`. A count matches when it is off by no more than the shop's `cash_difference_cents`. Only the owner also gets `expected_cents`, `difference_cents` and `methods`, which shows where the day's money came from and went. In `methods`, `total_cents` and `moved_cents` can be below zero, the other amounts never are, and the opening cash is in none of them. Of the owner's own counts, staff see only that there was one.
 
 Staff can count today, yesterday, and any day within `history_days`. A new `opening_cash_cents` is for today and for days that were never counted. The next count of an older day still uses the one of its last count.
@@ -950,6 +999,11 @@ Times are in seconds since 1970, dates are the shops' days. Everyone has one rec
 | `came`, `left` | Written down |
 | `already_here` | They came before. Nothing changed |
 | `asked` | It is within the hours of the shop where they scan, so a manager has to agree. Once one does, they have left at the time they asked |
+
+A person who is still here cannot leave in the first ten seconds after arrival,
+including exactly ten seconds. In any shop, both `POST /attendance/look` and
+`POST /attendance/scan` with `leave` return `too_soon` (409) in that interval.
+No request to leave is made. Another `come` still says `already_here`.
 
 Whoever left cannot come back the same day (`already_left`). A manager corrects the record instead. Leaving without having come gives `not_here`, and an old or unknown badge `unknown_badge`. Until 06:00, whoever leaves ends the day before. Whoever asked to leave and stayed until the end of the working hours just scans again.
 
@@ -1178,7 +1232,7 @@ A phone that lies in a shop asks for no password every morning. It is an account
 | `POST /phones/{id}/end` | Switches it off for good. What it was saving is saved before this answers, or refused |
 | `POST /phones/enroll` | Not signed in. `code`, and a `key` that the phone makes itself: 64 random hexadecimal digits. Answers with `id`, `name` and `shop_id`, and with the same when the phone asks again. A phone may keep its key when it gets the place of another, and leaves its own. A code works once and for ten minutes, or the code is `unknown_code` |
 
-From then on it sends `Authorization: Phone <key>` instead of `Bearer`. Everything else is `forbidden` but these: `/me`, `/attendance/look`, `/scan`, `/late` and `/today`, arrivals and owed goods except which purchase they were entered as, expenses, `GET /payment-methods`, finding and adding customers, sending and showing a photo, and `GET /photos` for an arrival, owed goods or an expense that it may see. It keeps its key when it is refused with 401, and shows that somebody has to let it begin again. An entry keeps its `Idempotency-Key` under a new key. Another place is another account, so a phone sends what still waits before it takes one, or an entry could be saved twice. It sees all expenses of its shop from today, not only its own, and may take back those that it entered itself.
+From then on it sends `Authorization: Phone <key>` instead of `Bearer`. Everything else is `forbidden` but these: `/me`, `/attendance/look`, `/scan`, `/late` and `/today`, arrivals and owed goods except which purchase they were entered as, expenses, `GET /payment-methods`, finding customers, 30 at most, and adding them, sending and showing a photo, and `GET /photos` for an arrival, owed goods or an expense that it may see. It keeps its key when it is refused with 401, and shows that somebody has to let it begin again. An entry keeps its `Idempotency-Key` under a new key. Another place is another account, so a phone sends what still waits before it takes one, or an entry could be saved twice. It finds customers only with `can_add_customers` or `can_receive_goods`. With `can_enter_expenses` it sees all expenses of its shop from today, not only its own, and may take back those that it entered itself. Without it, it sees none.
 
 ## AI assistants
 
@@ -1220,7 +1274,7 @@ Sales, purchases and both kinds of return have `created_at`, in seconds since 19
 
 `q` finds part of the voucher's number, the customer's or supplier's name or phone, or the remark. On sales, purchases and returns to suppliers it also finds the exact total in kyat, such as `41400`. Expenses are found by category and note, and receipts and supplier payments also by the number of a voucher they paid. Spaces and letter case make no difference. `/transfers` and `/cash-moves` have no `q`. With `unpaid=true`, `/sales`, `/purchases` and `/purchase-returns` show only vouchers that still have something owed.
 
-From `api` 19 on, `customer_id` gives only one customer's `/sales`, `/receipts` and `/returns`, and `supplier_id` one supplier's `/purchases`, `/purchase-returns` and `/supplier-payments`. Older servers leave it out without a word and send everybody's. Send `from` to look further back than today. The wrong one of the two is refused with `invalid_party`. `other_shop_id` gives only the `/transfers` with that shop at the other end, or at either end when all shops are listed.
+From `api` 21 on, `customer_id` gives only one customer's `/sales`, `/receipts` and `/returns`, and `supplier_id` one supplier's `/purchases`, `/purchase-returns` and `/supplier-payments`. Older servers leave it out without a word and send everybody's. Send `from` to look further back than today. The wrong one of the two is refused with `invalid_party`. `other_shop_id` gives only the `/transfers` with that shop at the other end, or at either end when all shops are listed.
 
 ## The next number
 

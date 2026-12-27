@@ -471,6 +471,15 @@ pub struct Shown {
     person_id: Option<i64>,
 }
 
+/// Reading the same badge again just after arrival must not start a departure.
+/// Include both ends of the interval and use the server clock in either shop.
+fn check_departure(came: Option<i64>, now: i64) -> ApiResult<()> {
+    if came.is_some_and(|at| (now - 10..=now).contains(&at)) {
+        return Err(ApiError::conflict("too_soon"));
+    }
+    Ok(())
+}
+
 /// Whose badge this is and what they can do now, before anything is written down.
 pub async fn look(
     State(app): State<App>,
@@ -523,6 +532,9 @@ pub async fn look(
                 Some((shop, came, left, asked)) => (Some(shop), came, left, asked),
                 None => (None, None, None, None),
             };
+            if left.is_none() {
+                check_departure(came, now)?;
+            }
             let status = match (&shop, came, left, asked) {
                 (None, ..) => "none",
                 (_, None, ..) => "absent",
@@ -647,6 +659,7 @@ fn leave(
     if today.left.is_some() {
         return Err(ApiError::conflict("already_left"));
     }
+    check_departure(today.came, now)?;
     let minute = minute_of_day(now)?;
     let working =
         working_hours(db, shop)?.is_some_and(|(start, end)| (start..end).contains(&minute));
@@ -1150,6 +1163,19 @@ pub async fn summary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_departure_delay_includes_both_ends() {
+        for at in [90, 91, 100] {
+            assert_eq!(
+                super::check_departure(Some(at), 100).unwrap_err().code,
+                "too_soon"
+            );
+        }
+        for at in [89, 101] {
+            super::check_departure(Some(at), 100).unwrap();
+        }
+    }
 
     #[test]
     fn times_of_day_are_read_strictly() {

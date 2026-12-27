@@ -1601,6 +1601,14 @@ fn routes(world: &World) -> Vec<Line> {
             null.clone(),
         ),
         ("GET", "/cash-days", Owner, "", null.clone()),
+        ("GET", "/late-entries", Owner, "", null.clone()),
+        (
+            "POST",
+            "/late-entries/{id}/answer",
+            Owner,
+            "/late-entries/1/answer",
+            json!({"version":1,"allow":false,"reason":"Duplicate"}),
+        ),
         ("GET", "/expenses", SignedIn, "", null.clone()),
         (
             "POST",

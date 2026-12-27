@@ -459,10 +459,16 @@ pub async fn search(
     if matches!(kind, Kind::Suppliers) && !session.may(kind.debts_right()) {
         session.require(kind.right())?;
     }
+    // Goods are owed to a customer, so it needs them for that too.
+    if session.phone && !session.may(Right::ReceiveGoods) {
+        session.require(Right::AddCustomers)?;
+    }
     app.db
         .read(move |db| {
             let page = if query.owing { OWING_PAGE } else { PAGE };
-            let most = query.limit.unwrap_or(page).clamp(1, LONG_PAGE);
+            // Whoever finds a phone of the shop must not get everybody at once.
+            let longest = if session.phone { PAGE } else { LONG_PAGE };
+            let most = query.limit.unwrap_or(page).clamp(1, longest);
             let phone = normal_phone(&query.q);
             // "Shop 5" is a name. Searching phones for "5" would bury the right customer.
             let (mut clause, mut args) = text::contains_all(&query.q);
