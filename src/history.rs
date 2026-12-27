@@ -16,13 +16,19 @@ use crate::rights::Right;
 use crate::sales::checked_date;
 use crate::text;
 
+/// Rows in one answer of a list.
+const PAGE: usize = 100;
+/// For a report on paper, which needs all of them. Longer answers would take a slow line, and
+/// the memory of a small server, for too long at once.
+const LONG_PAGE: usize = 1000;
+
 #[derive(Deserialize)]
 pub struct Filter {
     pub shop_id: Option<i64>,
     pub from: Option<String>,
     pub to: Option<String>,
     pub before_id: Option<i64>,
-    /// Only for the report of sale vouchers.
+    /// How many at once. See `most`.
     pub limit: Option<i64>,
     q: Option<String>,
     #[serde(default)]
@@ -79,6 +85,12 @@ impl Filter {
     /// The customer or the supplier that was asked for.
     pub fn party(&self) -> Option<i64> {
         self.customer_id.or(self.supplier_id)
+    }
+
+    /// How many vouchers one answer holds. A report of a whole month asks for long ones, because
+    /// each trip counts on a slow line.
+    pub fn most(&self) -> usize {
+        most(self.limit)
     }
 
     /// Whether this looks for words or for one customer or supplier in more than a month, which
@@ -270,10 +282,18 @@ pub fn shops(
     )?)
 }
 
-/// The newest hundred vouchers of these shops. `read` gives those of one shop, newest first,
-/// because the index of every kind starts with the shop.
+/// Rows in one answer of a list, for whoever sent this limit.
+pub fn most(limit: Option<i64>) -> usize {
+    limit.map_or(PAGE, |limit| {
+        usize::try_from(limit).unwrap_or(1).clamp(1, LONG_PAGE)
+    })
+}
+
+/// The newest vouchers of these shops, at most this many. `read` gives those of one shop, newest
+/// first, because the index of every kind starts with the shop.
 pub fn newest(
     shops: Vec<(i64, String)>,
+    most: usize,
     mut read: impl FnMut(i64) -> ApiResult<Vec<Value>>,
 ) -> ApiResult<Json<Value>> {
     let mut rows = Vec::new();
@@ -286,7 +306,7 @@ pub fn newest(
     }
     let place = |row: &Value| (row["date"].as_str().map(str::to_owned), row["id"].as_i64());
     rows.sort_by_cached_key(|row| std::cmp::Reverse(place(row)));
-    rows.truncate(100);
+    rows.truncate(most);
     Ok(Json(json!(rows)))
 }
 
@@ -309,12 +329,13 @@ pub async fn list(
             let (day, before) = start(db, kind.table, to, filter.before_id)?;
             let select = kind.select;
             let asked = filter.condition(kind.searched, kind.total, kind.owed, kind.with)?;
+            let most = filter.most();
             let sql = format!(
                 "{select} WHERE v.shop_id = $1 AND v.business_date >= $2
                    AND (v.business_date, v.id) < ($3, $4) AND ($7::BIGINT IS NULL OR v.user_id = $7) AND {asked}
-                 ORDER BY v.business_date DESC, v.id DESC LIMIT 100"
+                 ORDER BY v.business_date DESC, v.id DESC LIMIT {most}"
             );
-            newest(shops, |shop| {
+            newest(shops, most, |shop| {
                 let mut from = from.clone().max(session.earliest_visible(db, shop)?);
                 let mut own = only_own(&session, kind);
                 if todays {

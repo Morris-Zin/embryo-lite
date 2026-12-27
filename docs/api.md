@@ -1343,7 +1343,7 @@ What it parked is in `GET /parked` of that person, with `prepared_by`, `why` and
 
 ## Lists
 
-`GET /sales`, `/receipts`, `/returns`, `/purchases`, `/purchase-returns`, `/supplier-payments`, `/expenses`, `/cash-moves` and `/transfers` take `from`, `to`, `shop_id` and `before_id`. Without dates they show today. Staff see only what they entered themselves, and cash that came from another shop, within the shop's `history_days`, unless they have `can_see_all_vouchers`. They return up to 100 rows, newest first. For the next page, send the last row's `id` as `before_id`.
+`GET /sales`, `/receipts`, `/returns`, `/purchases`, `/purchase-returns`, `/supplier-payments`, `/expenses`, `/cash-moves` and `/transfers` take `from`, `to`, `shop_id` and `before_id`. Without dates they show today. Staff see only what they entered themselves, and cash that came from another shop, within the shop's `history_days`, unless they have `can_see_all_vouchers`. They return up to 100 rows, newest first, or up to 1,000 with `limit`. For the next page, send the last row's `id` as `before_id`. Older servers leave `limit` out without a word and send 100.
 
 An owner who signed in without a shop and sends no `shop_id` gets the newest 100 rows of all shops together, and pages in the same way. Each row has `shop_id` and `shop`, the name. Transfers and cash moves have `from_shop_id`, `from_shop`, `to_shop_id` and `to_shop` instead, and one between two shops comes once.
 

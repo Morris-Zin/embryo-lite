@@ -286,8 +286,8 @@ pub async fn cash_moves(
                    AND v.business_date BETWEEN $2 AND $3 AND v.id < $4
                    AND ($5::BIGINT IS NULL OR v.user_id = $5
                         OR (v.to_shop_id = $1 AND v.from_shop_id IS NOT NULL))
-                 ORDER BY v.id DESC LIMIT 100",
-                params![shop, from, to, filter.before_id.unwrap_or(i64::MAX), own],
+                 ORDER BY v.id DESC LIMIT $6",
+                params![shop, from, to, filter.before_id.unwrap_or(i64::MAX), own, filter.most() as i64],
                 object,
             )?;
             Ok(Json(json!(rows)))

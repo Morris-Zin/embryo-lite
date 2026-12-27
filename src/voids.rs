@@ -266,8 +266,12 @@ pub async fn list(
                          ON d.kind = v.kind AND d.id = v.ref_id
                      JOIN users e ON e.id = d.user_id
                      WHERE v.id < $1 AND ($2::BIGINT IS NULL OR d.shop_id = $2)
-                     ORDER BY v.id DESC LIMIT 100",
-                params![filter.before_id.unwrap_or(i64::MAX), filter.shop_id],
+                     ORDER BY v.id DESC LIMIT $3",
+                params![
+                    filter.before_id.unwrap_or(i64::MAX),
+                    filter.shop_id,
+                    filter.most() as i64
+                ],
                 object,
             )?;
             Ok(Json(json!(rows)))

@@ -398,13 +398,14 @@ async fn listed(app: &App, session: Session, side: Side, filter: Filter) -> ApiR
                 with,
             )?;
             let select = select(side);
+            let most = filter.most();
             let sql = format!(
                 "{select} WHERE v.shop_id = $1 AND v.business_date >= $2
                    AND (v.business_date, v.id) < ($3, $4)
                    AND {asked}
-                 ORDER BY v.business_date DESC, v.id DESC LIMIT 100"
+                 ORDER BY v.business_date DESC, v.id DESC LIMIT {most}"
             );
-            history::newest(shops, |shop| {
+            history::newest(shops, most, |shop| {
                 let from = from.clone().max(session.earliest_visible(db, shop)?);
                 let mut rows: Vec<Value> = db.query(
                     &sql,

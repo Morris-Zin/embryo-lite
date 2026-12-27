@@ -18,7 +18,7 @@ use crate::activity::{Did, Name, Unusual};
 use crate::auth::Session;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
-use crate::history::object;
+use crate::history::{self, object};
 use crate::layers::Layers;
 use crate::links::{self, Holder};
 use crate::money;
@@ -754,6 +754,7 @@ pub struct Filter {
     from: Option<String>,
     to: Option<String>,
     before_id: Option<i64>,
+    limit: Option<i64>,
     /// Only transfers with this shop at the other end. For all shops, at either end.
     other_shop_id: Option<i64>,
     /// Only transfers that still need someone, however old.
@@ -797,6 +798,7 @@ pub async fn list(
             } else if let Some(shop) = shop {
                 from = from.max(session.earliest_visible(db, shop)?);
             }
+            let most = history::most(filter.limit);
             let rows: Vec<Value> = db.query(
                 &format!(
                     "{} WHERE ($1::BIGINT IS NULL OR t.shop_id = $1 OR t.to_shop_id = $1)
@@ -805,7 +807,7 @@ pub async fn list(
                             OR t.to_shop_id = $5 AND ($1::BIGINT IS NULL OR t.shop_id = $1)
                             OR t.shop_id = $5 AND ($1::BIGINT IS NULL OR t.to_shop_id = $1))
                        AND t.id < $4 {only_open}
-                     ORDER BY t.id DESC LIMIT 100",
+                     ORDER BY t.id DESC LIMIT {most}",
                     select()
                 ),
                 params![
