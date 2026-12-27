@@ -63,6 +63,12 @@ pub async fn record(
     .await
 }
 
+/// Some phones note only the last digits of a payment's number. Many payments share those, so they
+/// say something only together with the same amount on the same day.
+fn only_the_end(reference: &str) -> bool {
+    reference.len() <= 6 && reference.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 impl Proof {
     fn save(&self, db: &Connection, session: &Session, shop: i64, key: &str) -> ApiResult<Value> {
         let now = clock::now();
@@ -154,9 +160,21 @@ impl Proof {
             )?;
             if let Some(reference) = &reference
                 && db.exists(
-                    "SELECT 1 FROM noted_payments WHERE method_id = $1 AND reference = $2
-                         AND NOT voided LIMIT 1",
-                    params![self.method_id, reference],
+                    "SELECT 1 FROM noted_payments
+                     WHERE method_id = $1 AND reference = $2 AND NOT voided AND NOT $3
+                     UNION ALL SELECT 1 FROM noted_payments
+                     WHERE method_id = $1 AND business_date = $4 AND amount_cents = $5
+                         AND NOT voided AND CASE WHEN $3 THEN right(reference, length($2)) = $2
+                             ELSE reference ~ '^[0-9]{1,6}$'
+                                  AND right($2, length(reference)) = reference END
+                     LIMIT 1",
+                    params![
+                        self.method_id,
+                        reference,
+                        only_the_end(reference),
+                        date,
+                        self.amount_cents
+                    ],
                 )?
             {
                 return Err(ApiError::conflict("reference_already_noted")
