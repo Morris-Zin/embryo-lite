@@ -209,9 +209,10 @@ pub struct Moment {
 
 impl Moment {
     pub fn now() -> Self {
+        let (day, at) = clock::dated_now();
         Self {
-            date: clock::text(clock::today()),
-            at: clock::now(),
+            date: clock::text(day),
+            at,
         }
     }
 }
