@@ -1,5 +1,5 @@
-//! What the shops sold with the program they used before. These vouchers are only for looking
-//! up. No stock, cost, debt, day or profit of this system counts them, because the opening
+//! What the shops sold and bought with the program they used before. These vouchers are only for
+//! looking up. No stock, cost, debt, day or profit of this system counts them, because the opening
 //! stock and the debts from before already contain what they did. So nothing else may read
 //! these tables.
 
@@ -32,20 +32,97 @@ const FILE_DAYS: i64 = 31;
 /// Vouchers saved with one question.
 const AT_ONCE: usize = 1_000;
 
+/// Which vouchers.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Side {
+    Sales,
+    Purchases,
+}
+
+/// What differs between the two.
+struct Names {
+    /// What a file of them is called.
+    file: &'static str,
+    vouchers: &'static str,
+    lines: &'static str,
+    voucher_id: &'static str,
+    at: &'static str,
+    parties: &'static str,
+    /// The column with the customer or supplier, and what it is called in an answer.
+    party_id: &'static str,
+    party: &'static str,
+    /// The column with a remark, if there is one, and what it holds.
+    note: (&'static str, &'static str),
+    /// What the amounts are called when they are added up.
+    amount: &'static str,
+}
+
+const SALES: Names = Names {
+    file: "old-sales",
+    vouchers: "old_sales",
+    lines: "old_sale_lines",
+    voucher_id: "old_sale_id",
+    at: "sold_at",
+    parties: "customers",
+    party_id: "customer_id",
+    party: "customer",
+    note: ("", ""),
+    amount: "sales_cents",
+};
+
+const PURCHASES: Names = Names {
+    file: "old-purchases",
+    vouchers: "old_purchases",
+    lines: "old_purchase_lines",
+    voucher_id: "old_purchase_id",
+    at: "bought_at",
+    parties: "suppliers",
+    party_id: "supplier_id",
+    party: "supplier",
+    note: (", note", ", v.note"),
+    amount: "bought_cents",
+};
+
+impl Side {
+    const fn names(self) -> &'static Names {
+        match self {
+            Self::Sales => &SALES,
+            Self::Purchases => &PURCHASES,
+        }
+    }
+
+    pub const fn file(self) -> &'static str {
+        self.names().file
+    }
+
+    /// Who made an old voucher is not known, so nobody has old vouchers of their own. What
+    /// something was bought for is a cost.
+    fn check(self, session: &Session) -> ApiResult<()> {
+        session.require(Right::SeeAllVouchers)?;
+        match self {
+            Self::Sales => Ok(()),
+            Self::Purchases => session.require(Right::SeeCosts),
+        }
+    }
+}
+
 // ------------------------------------------------------------------ bringing them in
 
 pub struct Voucher {
     pub number: String,
     pub is_return: bool,
     pub date: String,
-    pub sold_at: Option<i64>,
-    pub customer: String,
+    pub at: Option<i64>,
+    /// The customer or the supplier.
+    pub party: String,
     pub phone: String,
     pub discount: i64,
     /// Transport and whatever else was added to the goods, or taken off.
     pub other: i64,
     pub total: i64,
     pub paid: i64,
+    /// Only purchases have one.
+    pub note: String,
     pub lines: Vec<Line>,
 }
 
@@ -55,7 +132,8 @@ pub struct Line {
     pub qty: i64,
     pub price: i64,
     pub amount: i64,
-    /// Of all of it, as the old program had it. Empty if it had none.
+    /// Of all of it, as the old program had it. Empty if it had none. For what was bought it is
+    /// the amount with transport.
     pub cost: Option<i64>,
 }
 
@@ -63,9 +141,9 @@ impl Voucher {
     /// Whether both rows of a file belong to one voucher.
     pub fn is_same(&self, other: &Self) -> bool {
         let voucher = |v: &Self| {
-            let texts = [&v.number, &v.date, &v.customer, &v.phone].map(String::clone);
+            let texts = [&v.number, &v.date, &v.party, &v.phone, &v.note].map(String::clone);
             let amounts = [v.discount, v.other, v.total, v.paid];
-            (texts, amounts, v.is_return, v.sold_at)
+            (texts, amounts, v.is_return, v.at)
         };
         voucher(self) == voucher(other)
     }
@@ -97,7 +175,12 @@ impl Voucher {
 /// Saves all of them or none. They replace everything of the shop from their first to their last
 /// day, also on days that have no voucher any more, so a file can come again after something was
 /// corrected in the old program. Returns how many were replaced.
-pub fn save(db: &Connection, shop: i64, vouchers: &[Voucher]) -> Result<u64, String> {
+pub fn save(db: &Connection, side: Side, shop: i64, vouchers: &[Voucher]) -> Result<u64, String> {
+    let Names {
+        vouchers: table,
+        lines,
+        ..
+    } = side.names();
     let mut numbers = BTreeSet::new();
     for voucher in vouchers {
         voucher.check()?;
@@ -116,12 +199,14 @@ pub fn save(db: &Connection, shop: i64, vouchers: &[Voucher]) -> Result<u64, Str
             "the file goes from {from} to {to}, and {FILE_DAYS} days are the most"
         ));
     }
-    let replaced = remove(db, shop, from, to).map_err(failed)?;
+    let replaced = remove(db, side, shop, from, to).map_err(failed)?;
     let numbers: Vec<String> = numbers.into_iter().cloned().collect();
     let known: Option<String> = db
         .query_opt(
-            "SELECT number || ' of ' || business_date FROM old_sales
-             WHERE shop_id = $1 AND number = ANY($2) ORDER BY number LIMIT 1",
+            &format!(
+                "SELECT number || ' of ' || business_date FROM {table}
+                 WHERE shop_id = $1 AND number = ANY($2) ORDER BY number LIMIT 1"
+            ),
             params![shop, numbers],
             |row| row.get(0),
         )
@@ -130,57 +215,82 @@ pub fn save(db: &Connection, shop: i64, vouchers: &[Voucher]) -> Result<u64, Str
         return Err(format!("{known} is already there, on another day"));
     }
     for some in vouchers.chunks(AT_ONCE) {
-        insert(db, shop, some).map_err(failed)?;
+        insert(db, side, shop, some).map_err(failed)?;
     }
-    db.execute("ANALYZE old_sales, old_sale_lines", ())
+    db.execute(&format!("ANALYZE {table}, {lines}"), ())
         .map_err(failed)?;
     Ok(replaced)
 }
 
 /// Takes out what files brought in for these days of a shop. Returns how many vouchers.
-pub fn remove(db: &Connection, shop: i64, from: &str, to: &str) -> crate::db::Result<u64> {
+pub fn remove(
+    db: &Connection,
+    side: Side,
+    shop: i64,
+    from: &str,
+    to: &str,
+) -> crate::db::Result<u64> {
     lock::old_sales(db)?;
     db.execute(
-        "DELETE FROM old_sales WHERE shop_id = $1 AND business_date BETWEEN $2 AND $3",
+        &format!(
+            "DELETE FROM {} WHERE shop_id = $1 AND business_date BETWEEN $2 AND $3",
+            side.names().vouchers
+        ),
         params![shop, from, to],
     )
 }
 
-fn insert(db: &Connection, shop: i64, vouchers: &[Voucher]) -> crate::db::Result<()> {
-    let ids = db.new_ids("old_sales", vouchers.len())?;
+fn insert(db: &Connection, side: Side, shop: i64, vouchers: &[Voucher]) -> crate::db::Result<()> {
+    let Names {
+        vouchers: table,
+        lines: line_table,
+        voucher_id,
+        at,
+        parties,
+        party_id,
+        party,
+        note: (note, its_note),
+        ..
+    } = side.names();
+    let ids = db.new_ids(table, vouchers.len())?;
     let texts = |field: fn(&Voucher) -> String| vouchers.iter().map(field).collect::<Vec<_>>();
     let amounts = |field: fn(&Voucher) -> i64| vouchers.iter().map(field).collect::<Vec<_>>();
     // A customer or product that this system does not know, or not for sure, stays a text.
     db.execute(
-        "INSERT INTO old_sales (id, shop_id, number, is_return, business_date, sold_at,
-                                customer_id, customer, phone, search_text,
-                                discount_cents, other_cents, total_cents, paid_cents, cost_cents)
-         SELECT v.id, $1, v.number, v.is_return, v.day::DATE, v.sold_at,
-                (SELECT MIN(c.id) FROM customers c
+        &format!(
+            "INSERT INTO {table} (id, shop_id, number, is_return, business_date, {at},
+                                {party_id}, {party}, phone, search_text, discount_cents,
+                                other_cents, total_cents, paid_cents, cost_cents{note})
+         SELECT v.id, $1, v.number, v.is_return, v.day::DATE, v.at,
+                (SELECT MIN(c.id) FROM {parties} c
                  WHERE c.phone = v.normal_phone AND c.search_text = v.search_text
                    AND v.normal_phone <> '' HAVING COUNT(*) = 1),
-                v.customer, v.phone, v.search_text, v.discount, v.other, v.total, v.paid, v.cost
+                v.party, v.phone, v.search_text, v.discount, v.other, v.total, v.paid,
+                v.cost{its_note}
          FROM UNNEST($2::BIGINT[], $3::TEXT[], $4::BOOLEAN[], $5::TEXT[], $6::BIGINT[],
                      $7::TEXT[], $8::TEXT[], $9::TEXT[], $10::TEXT[], $11::BIGINT[],
-                     $12::BIGINT[], $13::BIGINT[], $14::BIGINT[], $15::BIGINT[])
-             AS v(id, number, is_return, day, sold_at, customer, phone, normal_phone,
-                  search_text, discount, other, total, paid, cost)",
+                     $12::BIGINT[], $13::BIGINT[], $14::BIGINT[], $15::BIGINT[],
+                     $16::TEXT[])
+             AS v(id, number, is_return, day, at, party, phone, normal_phone,
+                  search_text, discount, other, total, paid, cost, note)"
+        ),
         params![
             shop,
             ids,
             texts(|v| v.number.clone()),
             vouchers.iter().map(|v| v.is_return).collect::<Vec<_>>(),
             texts(|v| v.date.clone()),
-            vouchers.iter().map(|v| v.sold_at).collect::<Vec<_>>(),
-            texts(|v| v.customer.clone()),
+            vouchers.iter().map(|v| v.at).collect::<Vec<_>>(),
+            texts(|v| v.party.clone()),
             texts(|v| v.phone.clone()),
             texts(|v| normal_phone(&v.phone)),
-            texts(|v| text::search_text([&*v.customer])),
+            texts(|v| text::search_text([&*v.party])),
             amounts(|v| v.discount),
             amounts(|v| v.other),
             amounts(|v| v.total),
             amounts(|v| v.paid),
             vouchers.iter().map(Voucher::cost).collect::<Vec<_>>(),
+            texts(|v| v.note.clone()),
         ],
     )?;
     let lines: Vec<(i64, i64, &Line)> = ids
@@ -189,19 +299,21 @@ fn insert(db: &Connection, shop: i64, vouchers: &[Voucher]) -> crate::db::Result
         .flat_map(|(id, v)| (1..).zip(&v.lines).map(|(place, line)| (*id, place, line)))
         .collect();
     let numbers = |field: fn(&(i64, i64, &Line)) -> i64| lines.iter().map(field).collect();
-    let (sales, places): (Vec<i64>, Vec<i64>) = (numbers(|l| l.0), numbers(|l| l.1));
+    let (whose, places): (Vec<i64>, Vec<i64>) = (numbers(|l| l.0), numbers(|l| l.1));
     let (qty, price): (Vec<i64>, Vec<i64>) = (numbers(|l| l.2.qty), numbers(|l| l.2.price));
     let amount: Vec<i64> = numbers(|l| l.2.amount);
     db.execute(
-        "INSERT INTO old_sale_lines (old_sale_id, place, product_id, code, name, qty,
+        &format!(
+            "INSERT INTO {line_table} ({voucher_id}, place, product_id, code, name, qty,
                                      unit_price_cents, amount_cents, cost_cents)
-         SELECT l.sale, l.place, p.id, l.code, l.name, l.qty, l.price, l.amount, l.cost
+         SELECT l.voucher, l.place, p.id, l.code, l.name, l.qty, l.price, l.amount, l.cost
          FROM UNNEST($1::BIGINT[], $2::BIGINT[], $3::TEXT[], $4::TEXT[], $5::BIGINT[],
                      $6::BIGINT[], $7::BIGINT[], $8::BIGINT[])
-             AS l(sale, place, code, name, qty, price, amount, cost)
-         LEFT JOIN products p ON LOWER(p.code) = LOWER(l.code)",
+             AS l(voucher, place, code, name, qty, price, amount, cost)
+         LEFT JOIN products p ON LOWER(p.code) = LOWER(l.code)"
+        ),
         params![
-            sales,
+            whose,
             places,
             lines.iter().map(|l| l.2.code.clone()).collect::<Vec<_>>(),
             lines.iter().map(|l| l.2.name.clone()).collect::<Vec<_>>(),
@@ -218,15 +330,28 @@ fn insert(db: &Connection, shop: i64, vouchers: &[Voucher]) -> crate::db::Result
 
 /// What was paid and owed is what the old program said when the file was made. What is still
 /// owed now is with the debts from before, so the names say `was`.
-const SELECT: &str = "SELECT v.id, v.number, v.is_return, v.business_date AS date, v.sold_at,
-        v.customer_id, v.customer, v.phone, v.total_cents + v.discount_cents - v.other_cents
-            AS goods_cents,
-        v.discount_cents, v.other_cents, v.total_cents, v.paid_cents AS was_paid_cents,
-        v.total_cents - v.paid_cents AS was_due_cents, v.cost_cents, true AS old_program
-    FROM old_sales v";
+fn select(side: Side) -> String {
+    let Names {
+        vouchers,
+        at,
+        party_id,
+        party,
+        note: (_, note),
+        ..
+    } = side.names();
+    format!(
+        "SELECT v.id, v.number, v.is_return, v.business_date AS date, v.{at}, v.{party_id},
+            v.{party}, v.phone, v.total_cents + v.discount_cents - v.other_cents AS goods_cents,
+            v.discount_cents, v.other_cents, v.total_cents, v.paid_cents AS was_paid_cents,
+            v.total_cents - v.paid_cents AS was_due_cents, v.cost_cents{note},
+            true AS old_program
+        FROM {vouchers} v"
+    )
+}
 
 #[derive(Deserialize)]
-pub struct Buyer {
+pub struct Party {
+    #[serde(alias = "supplier_id")]
     customer_id: Option<i64>,
 }
 
@@ -234,11 +359,32 @@ pub async fn list(
     State(app): State<App>,
     session: Session,
     Query(filter): Query<Filter>,
-    Query(buyer): Query<Buyer>,
+    Query(party): Query<Party>,
 ) -> ApiResult<Json<Value>> {
-    // Who made an old voucher is not known, so nobody has old vouchers of their own.
-    session.require(Right::SeeAllVouchers)?;
-    let far_back = !filter.typed().is_empty() || buyer.customer_id.is_some();
+    listed(&app, session, Side::Sales, filter, party.customer_id).await
+}
+
+pub async fn list_bought(
+    State(app): State<App>,
+    session: Session,
+    Query(filter): Query<Filter>,
+    Query(party): Query<Party>,
+) -> ApiResult<Json<Value>> {
+    listed(&app, session, Side::Purchases, filter, party.customer_id).await
+}
+
+async fn listed(
+    app: &App,
+    session: Session,
+    side: Side,
+    filter: Filter,
+    party: Option<i64>,
+) -> ApiResult<Json<Value>> {
+    side.check(&session)?;
+    let Names {
+        vouchers, party_id, ..
+    } = side.names();
+    let far_back = !filter.typed().is_empty() || party.is_some();
     app.db
         .read_or_list(far_back, move |db| {
             let shops = history::shops(db, &session, filter.shop_id)?;
@@ -249,30 +395,31 @@ pub async fn list(
             // last page ended.
             if let Some(before) = filter.before_id
                 && !db.query_one(
-                    "SELECT EXISTS (SELECT 1 FROM old_sales WHERE id = $1)",
+                    &format!("SELECT EXISTS (SELECT 1 FROM {vouchers} WHERE id = $1)"),
                     [before],
                     |row| row.get(0),
                 )?
             {
                 return Err(ApiError::conflict("changed_since"));
             }
-            let (day, before) = history::start(db, "old_sales", to, filter.before_id)?;
+            let (day, before) = history::start(db, vouchers, to, filter.before_id)?;
             let asked = filter.condition(
                 &["v.number", "v.search_text", "v.phone"],
                 Some("v.total_cents"),
                 Some("NOT v.is_return AND v.paid_cents < v.total_cents"),
             )?;
+            let select = select(side);
             let sql = format!(
-                "{SELECT} WHERE v.shop_id = $1 AND v.business_date >= $2
+                "{select} WHERE v.shop_id = $1 AND v.business_date >= $2
                    AND (v.business_date, v.id) < ($3, $4)
-                   AND ($5::BIGINT IS NULL OR v.customer_id = $5) AND {asked}
+                   AND ($5::BIGINT IS NULL OR v.{party_id} = $5) AND {asked}
                  ORDER BY v.business_date DESC, v.id DESC LIMIT 100"
             );
             history::newest(shops, |shop| {
                 let from = from.clone().max(session.earliest_visible(db, shop)?);
                 let mut rows: Vec<Value> = db.query(
                     &sql,
-                    params![shop, from, day, before, buyer.customer_id, filter.typed()],
+                    params![shop, from, day, before, party, filter.typed()],
                     object,
                 )?;
                 rows.iter_mut().for_each(|row| hide_costs(&session, row));
@@ -287,13 +434,33 @@ pub async fn show(
     session: Session,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
-    session.require(Right::SeeAllVouchers)?;
+    shown(&app, session, Side::Sales, id).await
+}
+
+pub async fn show_bought(
+    State(app): State<App>,
+    session: Session,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    shown(&app, session, Side::Purchases, id).await
+}
+
+async fn shown(app: &App, session: Session, side: Side, id: i64) -> ApiResult<Json<Value>> {
+    side.check(&session)?;
+    let Names {
+        vouchers,
+        lines: line_table,
+        voucher_id,
+        ..
+    } = side.names();
     app.db
         .read(move |db| {
             let (shop, name): (i64, String) = db
                 .query_opt(
-                    "SELECT h.id, h.name FROM old_sales v JOIN shops h ON h.id = v.shop_id
-                     WHERE v.id = $1",
+                    &format!(
+                        "SELECT h.id, h.name FROM {vouchers} v JOIN shops h ON h.id = v.shop_id
+                         WHERE v.id = $1"
+                    ),
                     [id],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )?
@@ -303,7 +470,7 @@ pub async fn show(
                 .map_err(|_| ApiError::not_found())?;
             let mut voucher = db
                 .query_opt(
-                    &format!("{SELECT} WHERE v.id = $1 AND v.business_date >= $2"),
+                    &format!("{} WHERE v.id = $1 AND v.business_date >= $2", select(side)),
                     params![id, session.earliest_visible(db, shop)?],
                     object,
                 )?
@@ -312,8 +479,10 @@ pub async fn show(
             voucher["shop_id"] = json!(shop);
             voucher["shop"] = json!(name);
             let mut lines: Vec<Value> = db.query(
-                "SELECT product_id, code, name, qty, unit_price_cents, amount_cents, cost_cents
-                 FROM old_sale_lines WHERE old_sale_id = $1 ORDER BY place",
+                &format!(
+                    "SELECT product_id, code, name, qty, unit_price_cents, amount_cents, cost_cents
+                     FROM {line_table} WHERE {voucher_id} = $1 ORDER BY place"
+                ),
                 [id],
                 object,
             )?;
@@ -338,13 +507,20 @@ enum By {
     Day,
     Month,
     Shop,
-    Customer,
+    #[serde(rename = "customer", alias = "supplier")]
+    Party,
 }
 
 impl By {
     /// What each row says beside the amounts, what it adds up, and which rows come first.
-    fn rows(self) -> (&'static str, &'static str, &'static str) {
-        match self {
+    fn rows(self, side: Side) -> (String, String, String) {
+        let Names {
+            party_id,
+            party,
+            amount,
+            ..
+        } = side.names();
+        let (names, group, order) = match self {
             Self::Day => (
                 "v.business_date AS date, v.shop_id, h.name AS shop",
                 "v.business_date, v.shop_id, h.name",
@@ -362,27 +538,44 @@ impl By {
                 "v.shop_id",
             ),
             // One whom this system does not know is told apart by what the old program wrote.
-            Self::Customer => (
-                "v.customer_id, MAX(v.customer) AS customer, MAX(v.phone) AS phone,
-                 MIN(v.business_date) AS first_date, MAX(v.business_date) AS last_date",
-                "v.customer_id, CASE WHEN v.customer_id IS NULL THEN v.search_text END,
-                 CASE WHEN v.customer_id IS NULL THEN v.phone END",
-                "net_sales_cents DESC, customer, phone, v.customer_id",
-            ),
-        }
+            Self::Party => {
+                return (
+                    format!(
+                        "v.{party_id}, MAX(v.{party}) AS {party}, MAX(v.phone) AS phone,
+                         MIN(v.business_date) AS first_date, MAX(v.business_date) AS last_date"
+                    ),
+                    format!(
+                        "v.{party_id}, CASE WHEN v.{party_id} IS NULL THEN v.search_text END,
+                         CASE WHEN v.{party_id} IS NULL THEN v.phone END"
+                    ),
+                    format!("net_{amount} DESC, {party}, phone, v.{party_id}"),
+                );
+            }
+        };
+        (names.to_owned(), group.to_owned(), order.to_owned())
     }
 }
 
-const SUMS: &str = "COUNT(*) FILTER (WHERE NOT v.is_return) AS vouchers,
-    COALESCE(SUM(v.total_cents) FILTER (WHERE NOT v.is_return), 0) AS sales_cents,
-    COUNT(*) FILTER (WHERE v.is_return) AS returns,
-    COALESCE(SUM(v.total_cents) FILTER (WHERE v.is_return), 0) AS returns_cents,
-    COALESCE(SUM(v.total_cents * d.sign), 0) AS net_sales_cents,
-    COALESCE(SUM(v.other_cents * d.sign), 0) AS other_cents,
-    COALESCE(SUM(v.cost_cents * d.sign), 0) AS cost_cents,
-    COALESCE(SUM((v.total_cents - v.other_cents - v.cost_cents) * d.sign), 0)
-        AS gross_profit_cents,
-    COUNT(*) FILTER (WHERE v.cost_cents IS NULL) AS without_cost";
+fn sums(side: Side) -> String {
+    let amount = side.names().amount;
+    let profit = match side {
+        Side::Sales => {
+            "COALESCE(SUM((v.total_cents - v.other_cents - v.cost_cents) * d.sign), 0)
+                AS gross_profit_cents,"
+        }
+        Side::Purchases => "",
+    };
+    format!(
+        "COUNT(*) FILTER (WHERE NOT v.is_return) AS vouchers,
+         COALESCE(SUM(v.total_cents) FILTER (WHERE NOT v.is_return), 0) AS {amount},
+         COUNT(*) FILTER (WHERE v.is_return) AS returns,
+         COALESCE(SUM(v.total_cents) FILTER (WHERE v.is_return), 0) AS returns_cents,
+         COALESCE(SUM(v.total_cents * d.sign), 0) AS net_{amount},
+         COALESCE(SUM(v.other_cents * d.sign), 0) AS other_cents,
+         COALESCE(SUM(v.cost_cents * d.sign), 0) AS cost_cents, {profit}
+         COUNT(*) FILTER (WHERE v.cost_cents IS NULL) AS without_cost"
+    )
+}
 
 #[derive(Deserialize)]
 pub struct Totals {
@@ -399,8 +592,26 @@ pub async fn totals(
     Query(asked): Query<Totals>,
 ) -> ApiResult<Json<Value>> {
     session.require(Right::SeeProfit)?;
+    added_up(&app, session, Side::Sales, asked).await
+}
+
+pub async fn totals_bought(
+    State(app): State<App>,
+    session: Session,
+    Query(asked): Query<Totals>,
+) -> ApiResult<Json<Value>> {
+    Side::Purchases.check(&session)?;
+    added_up(&app, session, Side::Purchases, asked).await
+}
+
+async fn added_up(
+    app: &App,
+    session: Session,
+    side: Side,
+    asked: Totals,
+) -> ApiResult<Json<Value>> {
     // For single days this is nearly the list of vouchers, so the same people see it.
-    let names_people = asked.by == By::Customer;
+    let names_people = asked.by == By::Party;
     if names_people {
         session.require(Right::SeeAllVouchers)?;
     }
@@ -420,15 +631,19 @@ pub async fn totals(
                 Some(shop) if names_people => from.clone().max(session.earliest_visible(db, shop)?),
                 _ => from.clone(),
             };
-            let source = "FROM old_sales v JOIN shops h ON h.id = v.shop_id
+            let source = format!(
+                "FROM {} v JOIN shops h ON h.id = v.shop_id
                  CROSS JOIN LATERAL (SELECT CASE WHEN v.is_return THEN -1 ELSE 1 END) d(sign)
-                 WHERE ($1::BIGINT IS NULL OR v.shop_id = $1) AND v.business_date BETWEEN $2 AND $3";
-            let (names, group, order) = asked.by.rows();
+                 WHERE ($1::BIGINT IS NULL OR v.shop_id = $1) AND v.business_date BETWEEN $2 AND $3",
+                side.names().vouchers
+            );
+            let (names, group, order) = asked.by.rows(side);
+            let sums = sums(side);
             let mut rows: Vec<Value> = db.query(
                 &format!(
-                    "SELECT {names}, {SUMS} {source} GROUP BY {group} ORDER BY {order} LIMIT {}",
+                    "SELECT {names}, {sums} {source} GROUP BY {group} ORDER BY {order} LIMIT {}",
                     match asked.by {
-                        By::Customer => "500",
+                        By::Party => "500",
                         _ => "ALL",
                     }
                 ),
@@ -436,7 +651,7 @@ pub async fn totals(
                 object,
             )?;
             let mut all: Value =
-                db.query_one(&format!("SELECT {SUMS} {source}"), params![shop, from, to], object)?;
+                db.query_one(&format!("SELECT {sums} {source}"), params![shop, from, to], object)?;
             rows.iter_mut().for_each(|row| hide_costs(&session, row));
             hide_costs(&session, &mut all);
             Ok(Json(json!({ "from": from, "to": to, "totals": all, "rows": rows })))

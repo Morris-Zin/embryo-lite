@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use axum::Router;
 use common::Database;
 use common::lab::{Ask, Setup, send};
-use embryo_lite::{App, admin, ops, router};
+use embryo_lite::{App, Side, admin, ops, router};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -40,6 +40,8 @@ impl Shops {
         }
         let aye = json!({ "name": "Aye", "phone": "0911111111" });
         setup.ok(&owner, "POST", "/parties/customers", aye).await;
+        let maker = json!({ "name": "Maker", "phone": "0922222222" });
+        setup.ok(&owner, "POST", "/parties/suppliers", maker).await;
         let pen =
             json!({ "code": "PEN", "name": "Pen", "sale_unit": "pcs", "prices": { "1": 100_000 } });
         setup.ok(&owner, "POST", "/products", pen).await;
@@ -56,6 +58,13 @@ impl Shops {
         let file = self.dir.path().join("old.csv");
         std::fs::write(&file, format!("{HEAD}\n{rows}\n")).unwrap();
         ops::import(&self.state, "old-sales", Some(shop), &file).await
+    }
+
+    async fn import_bought(&self, shop: &str, rows: &str) -> Result<usize, String> {
+        let file = self.dir.path().join("bought.csv");
+        let head = HEAD.replace("customer", "supplier") + ",note";
+        std::fs::write(&file, format!("{head}\n{rows}\n")).unwrap();
+        ops::import(&self.state, "old-purchases", Some(shop), &file).await
     }
 
     async fn ask(&self, who: &str, path: &str) -> (u16, Value) {
@@ -205,7 +214,7 @@ async fn a_day_that_became_empty_is_replaced_too() {
     assert_eq!(t.numbers(&t.owner, "/old-sales").await, ["V3", "V1"]);
     // No file can say that the last day is empty now.
     let remove = async |shop: &str, from: &str, to: &str| {
-        ops::remove_old_sales(&t.state, shop, from, to).await
+        ops::remove_old(&t.state, Side::Sales, shop, from, to).await
     };
     assert_eq!(remove("B", "2026-01-01", "2026-01-31").await, Ok(0));
     assert_eq!(remove("a", "2026-01-06", "2026-01-31").await, Ok(1));
@@ -389,6 +398,8 @@ async fn staff_see_old_vouchers_as_far_back_as_others_and_no_costs() {
 async fn nothing_else_counts_old_vouchers() {
     let t = Shops::open().await;
     let day = t.day(0);
+    // Some lists are only for whoever works in a shop.
+    let inside = Setup::new(&t.app, &t.db).login("owner", Some(1)).await;
     let paths = [
         "/sales?shop_id=1".to_owned(),
         "/old-debts".to_owned(),
@@ -402,17 +413,139 @@ async fn nothing_else_counts_old_vouchers() {
         "/products/1/recent-sales?all_shops=true".to_owned(),
         "/customers/1/unpaid?shop_id=1".to_owned(),
         "/cash-days?shop_id=1".to_owned(),
+        "/purchases?shop_id=1".to_owned(),
+        "/suppliers/1/unpaid?shop_id=1".to_owned(),
+        "/price-list/suppliers".to_owned(),
     ];
     let look = async || {
         let mut seen = Vec::new();
         for path in &paths {
-            seen.push(t.ask(&t.owner, path).await);
+            seen.push(t.ask(&inside, path).await);
         }
         seen
     };
     let before = look().await;
+    assert!(
+        before.iter().all(|(status, _)| *status == 200),
+        "{before:?}"
+    );
     let sale = format!("V1,sale,{day},,Aye,0911111111,,,500,0,PEN,Pen,1,500,500,300");
     t.import("A", &sale).await.unwrap();
+    let bought = format!("P1,purchase,{day},,Maker,0922222222,,,500,0,PEN,Pen,1,500,500,300,");
+    t.import_bought("A", &bought).await.unwrap();
     assert_eq!(look().await, before);
     t.adds_up();
+}
+
+const BOUGHT: &str = "\
+P1,purchase,2026-01-05,09:30:15,Maker,0922222222,100,2000,3900,3000,PEN,Pen,2,500,1000,1500,Came late
+P1,purchase,2026-01-05,09:30:15,Maker,0922222222,100,2000,3900,3000,GONE,Old cup,4,250,1000,2500,Came late
+P2,purchase,2026-01-05,10:00,Passer-by,,,,500,500,pen,Pen,1,500,500,,
+R1,return,2026-02-06,,Maker,0922222222,,,500,500,PEN,Pen,1,500,500,500,";
+
+/// The same code reads both, so this is about what differs.
+#[tokio::test]
+async fn purchases_are_kept_apart_from_sales() {
+    let t = Shops::open().await;
+    let (january, february) = BOUGHT.rsplit_once('\n').unwrap();
+    assert_eq!(t.import_bought("A", january).await, Ok(3));
+    assert_eq!(t.import_bought("A", february).await, Ok(1));
+    assert_eq!(t.numbers(&t.owner, "/old-sales").await, [""; 0]);
+    t.import("A", MONTH).await.unwrap();
+    let all = ["R1", "P2", "P1"];
+    assert_eq!(t.numbers(&t.owner, "/old-purchases").await, all);
+    for (query, found) in [
+        ("supplier_id=1", &["R1", "P1"][..]),
+        ("supplier_id=2", &[]),
+        ("q=maker", &["R1", "P1"]),
+        ("unpaid=true", &["P1"]),
+        ("shop_id=2", &[]),
+    ] {
+        let path = format!("/old-purchases?{query}");
+        assert_eq!(t.numbers(&t.owner, &path).await, found, "{query}");
+    }
+    let id = t.get("/old-purchases").await[2]["id"].clone();
+    let line = |code: &str, product: Value, qty: i64, price: i64, cost: i64| {
+        json!({ "product_id": product, "code": code, "qty": qty, "unit_price_cents": price,
+                "name": if code == "PEN" { "Pen" } else { "Old cup" },
+                "amount_cents": 100_000, "cost_cents": cost })
+    };
+    assert_eq!(
+        t.get(&format!("/old-purchases/{id}")).await,
+        json!({ "id": id, "shop_id": 1, "shop": "Shop A", "number": "P1", "is_return": false,
+                "date": "2026-01-05", "bought_at": 1_767_582_015, "supplier_id": 1,
+                "supplier": "Maker", "phone": "0922222222", "goods_cents": 200_000,
+                "discount_cents": 10_000, "other_cents": 200_000, "total_cents": 390_000,
+                "was_paid_cents": 300_000, "was_due_cents": 90_000, "cost_cents": 400_000,
+                "note": "Came late", "old_program": true,
+                "lines": [line("PEN", json!(1), 2, 50_000, 150_000),
+                          line("GONE", Value::Null, 4, 25_000, 250_000)] })
+    );
+    // A purchase that comes again replaces no sale, and the other way round.
+    t.import_bought("A", january).await.unwrap();
+    let remove =
+        async |side| ops::remove_old(&t.state, side, "A", "2026-02-01", "2026-02-28").await;
+    assert_eq!(remove(Side::Sales).await, Ok(0));
+    assert_eq!(remove(Side::Purchases).await, Ok(1));
+    assert_eq!(t.numbers(&t.owner, "/old-sales").await, ["R1", "V2", "V1"]);
+    assert_eq!(t.numbers(&t.owner, "/old-purchases").await, ["P2", "P1"]);
+    let noted = "V9,sale,2026-03-05,,,,,,500,500,PEN,Pen,1,500,500,,Note";
+    let file = t.dir.path().join("noted.csv");
+    std::fs::write(&file, format!("{HEAD},note\n{noted}\n")).unwrap();
+    let refused = ops::import(&t.state, "old-sales", Some("A"), &file).await;
+    assert!(refused.unwrap_err().contains("is not kept"));
+    t.adds_up();
+}
+
+#[tokio::test]
+async fn purchases_add_up_and_are_a_cost() {
+    let t = Shops::open().await;
+    let (january, february) = BOUGHT.rsplit_once('\n').unwrap();
+    t.import_bought("A", january).await.unwrap();
+    t.import_bought("A", february).await.unwrap();
+    let by = async |by: &str| t.get(&format!("/old-purchases/totals?by={by}")).await;
+    let shops = by("shop").await;
+    let all = json!({ "vouchers": 2, "bought_cents": 440_000, "returns": 1, "returns_cents": 50_000,
+                      "net_bought_cents": 390_000, "other_cents": 200_000, "cost_cents": 350_000,
+                      "without_cost": 1 });
+    assert_eq!(shops["totals"], all);
+    let suppliers = by("supplier").await;
+    assert_eq!(suppliers["rows"][0]["supplier"], "Maker");
+    assert_eq!(suppliers["rows"][0]["supplier_id"], 1);
+    assert_eq!(suppliers["rows"][0]["net_bought_cents"], 340_000);
+    assert_eq!(suppliers["rows"][1]["supplier"], "Passer-by");
+    for way in [
+        by("month").await,
+        by("day&from=2026-01-01").await,
+        suppliers,
+    ] {
+        assert_eq!(way["totals"], all);
+        let rows = way["rows"].as_array().unwrap().iter();
+        let sum: i64 = rows
+            .map(|row| row["net_bought_cents"].as_i64().unwrap())
+            .sum();
+        assert_eq!(sum, 390_000);
+    }
+
+    let paths = [
+        "/old-purchases",
+        "/old-purchases/1",
+        "/old-purchases/totals?by=shop",
+    ];
+    for rights in [
+        &["can_see_all_vouchers", "can_see_profit"][..],
+        &["can_see_costs", "can_see_profit"],
+    ] {
+        let who = t.staff(rights[0], rights).await;
+        for path in paths {
+            assert_eq!(t.ask(&who, path).await.0, 403, "{path}");
+        }
+    }
+    let buyer = t
+        .staff("buyer", &["can_see_all_vouchers", "can_see_costs"])
+        .await;
+    // They are older than this shop lets staff look back.
+    assert_eq!(t.numbers(&buyer, paths[0]).await, [""; 0]);
+    assert_eq!(t.ask(&buyer, paths[1]).await.0, 404);
+    assert_eq!(t.ask(&buyer, "/old-purchases?shop_id=2").await.0, 403);
 }

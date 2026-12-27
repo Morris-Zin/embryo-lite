@@ -30,6 +30,7 @@ mod moves;
 mod new_books;
 mod offline;
 mod old_debts;
+mod old_records;
 mod old_sales;
 pub mod ops;
 mod orders;
@@ -88,6 +89,7 @@ const HEALTH: Duration = Duration::from_secs(2);
 pub const THREADS: usize = db::CONNECTIONS + 4;
 
 pub use db::SCHEMA_VERSION;
+pub use old_sales::Side;
 
 #[derive(Clone)]
 pub struct App {
@@ -180,7 +182,7 @@ impl App {
 
 /// What an app can rely on. Goes up by one with every change of a request or an answer that a newer
 /// app needs. An app only updates itself once the server in use offers what it needs.
-pub const API: u32 = 15;
+pub const API: u32 = 16;
 /// Apps that were written for less than this are refused. While shops use the app, they must go on
 /// working, so raise this only when none of them runs such an app any more.
 pub const OLDEST: u32 = 3;
@@ -494,6 +496,12 @@ fn money_out_and_reports() -> Router<App> {
         .route("/reports/profit", get(reports::profit))
         .route("/reports/sales-profit", get(reports::sales_profit))
         .route("/reports/debts", get(reports::debts))
+        .route("/old-records", get(old_records::list))
+        .route("/old-records/totals", get(old_records::totals))
+        .route("/old-records/{id}", get(old_records::show))
+        .route("/old-purchases", get(old_sales::list_bought))
+        .route("/old-purchases/totals", get(old_sales::totals_bought))
+        .route("/old-purchases/{id}", get(old_sales::show_bought))
         .route("/old-sales", get(old_sales::list))
         .route("/old-sales/totals", get(old_sales::totals))
         .route("/old-sales/{id}", get(old_sales::show))

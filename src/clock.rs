@@ -31,9 +31,11 @@ pub fn parse(value: &str) -> Option<Date> {
     (date.year() >= 0).then_some(date)
 }
 
-/// The moment of a shops' business day when the clock said `time`, such as 16:05.
+/// The moment of a shops' business day when the clock said `time`, such as 16:05 or 16:05:30.
 pub fn moment(date: Date, time: &str) -> Option<i64> {
-    let time = Time::parse(time, format_description!("[hour]:[minute]")).ok()?;
+    let time = Time::parse(time, format_description!("[hour]:[minute]:[second]"))
+        .or_else(|_| Time::parse(time, format_description!("[hour]:[minute]")))
+        .ok()?;
     let moment = date.with_time(time).assume_offset(offset!(+6:30));
     Some(moment.unix_timestamp())
 }

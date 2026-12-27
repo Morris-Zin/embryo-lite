@@ -15,6 +15,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::links::{self, Holder};
 use crate::money;
 use crate::old_debts::{self, Debt, Side};
+use crate::old_records;
 use crate::old_sales::{self, Line, Voucher};
 use crate::parties::{Kind, Party, normal_phone};
 use crate::products::{self, NewProduct};
@@ -84,6 +85,8 @@ struct OldSaleRow {
     date: String,
     /// Such as 16:05.
     time: Option<String>,
+    /// Or the supplier, in a file of purchases.
+    #[serde(alias = "supplier")]
     customer: Option<String>,
     phone: Option<String>,
     discount: Option<String>,
@@ -96,6 +99,8 @@ struct OldSaleRow {
     price: String,
     amount: String,
     cost: Option<String>,
+    /// Only purchases have one.
+    note: Option<String>,
 }
 
 /// Who sells a product that nobody bought here yet.
@@ -151,7 +156,7 @@ fn kyat(value: &str) -> Result<i64, String> {
 
 /// Imports a CSV file whole or not at all. Returns how many rows were added.
 /// `kind` is `products`, `customers`, `suppliers` or `sellers`, or with a shop code `stock`, `debts`,
-/// `supplier-debts` or `old-sales`.
+/// `supplier-debts`, `old-sales` or `old-purchases`. `old-records` name the shop in each row.
 pub async fn import(
     app: &App,
     kind: &str,
@@ -162,9 +167,9 @@ pub async fn import(
     let (kind, shop) = (kind.to_owned(), shop.map(str::to_owned));
     app.db
         .write(move |db| {
-            // Nobody sells meanwhile, because a file touches many products in any order. Old sales
-            // touch none.
-            if kind != "old-sales" {
+            // Nobody sells meanwhile, because a file touches many products in any order. What is only
+            // looked up touches none.
+            if !["old-sales", "old-purchases", "old-records"].contains(&&*kind) {
                 lock::change_links(db)?;
             }
             // The message travels as the detail, so that a bad file undoes everything.
@@ -178,17 +183,66 @@ pub async fn import(
         })
 }
 
-/// Takes out the old sales of a shop from one day to another, such as those of a wrong file.
-pub async fn remove_old_sales(app: &App, shop: &str, from: &str, to: &str) -> Result<u64, String> {
+/// Takes out the old sales or purchases of a shop from one day to another, such as those of a
+/// wrong file.
+pub async fn remove_old(
+    app: &App,
+    side: old_sales::Side,
+    shop: &str,
+    from: &str,
+    to: &str,
+) -> Result<u64, String> {
+    take_out(
+        app,
+        side.file(),
+        shop,
+        from,
+        to,
+        move |db, shop, from, to| old_sales::remove(db, side, shop, from, to),
+    )
+    .await
+}
+
+/// The same for old records of one kind.
+pub async fn remove_old_records(
+    app: &App,
+    kind: &str,
+    shop: &str,
+    from: &str,
+    to: &str,
+) -> Result<u64, String> {
+    if !old_records::is_kind(kind) {
+        return Err(format!("\"{kind}\" is not a kind of record"));
+    }
+    let kind = kind.to_owned();
+    take_out(
+        app,
+        "old-records",
+        shop,
+        from,
+        to,
+        move |db, shop, from, to| old_records::remove(db, &kind, shop, from, to),
+    )
+    .await
+}
+
+async fn take_out(
+    app: &App,
+    file: &'static str,
+    shop: &str,
+    from: &str,
+    to: &str,
+    remove: impl Fn(&Connection, i64, &str, &str) -> db::Result<u64> + Send + 'static,
+) -> Result<u64, String> {
     for day in [from, to] {
         clock::parse(day).ok_or_else(|| format!("{day} is not a day like 2026-12-01"))?;
     }
     let [shop, from, to] = [shop, from, to].map(str::to_owned);
     app.db
         .write(move |db| {
-            let shop = shop_id(db, "old-sales", Some(&shop))
+            let shop = shop_id(db, file, Some(&shop))
                 .map_err(|message| ApiError::invalid("remove_failed").with(message.into()))?;
-            Ok(old_sales::remove(db, shop, &from, &to)?)
+            Ok(remove(db, shop, &from, &to)?)
         })
         .await
         .map_err(|error| match error.detail {
@@ -245,11 +299,26 @@ fn import_rows(
                 })?;
             Ok(count)
         }
-        "old-sales" => {
+        "old-records" => {
+            let mut records = Vec::new();
+            let shops = old_records::shops(db)?;
+            let count = each(db, bytes, |row| {
+                records.push(old_records::read(&shops, row)?);
+                Ok(())
+            })?;
+            let (new, changed) = old_records::save(db, &records)?;
+            println!("{new} of them are new and {changed} changed");
+            Ok(count)
+        }
+        "old-sales" | "old-purchases" => {
+            let side = match kind {
+                "old-sales" => old_sales::Side::Sales,
+                _ => old_sales::Side::Purchases,
+            };
             let shop = shop_id(db, kind, shop)?;
             let mut vouchers: Vec<Voucher> = Vec::new();
             let count = each(db, bytes, |row: OldSaleRow| {
-                let mut next = old_sale(row)?;
+                let mut next = old_voucher(side, row)?;
                 match vouchers.last_mut() {
                     Some(last) if last.number == next.number => {
                         if !last.is_same(&next) {
@@ -261,7 +330,7 @@ fn import_rows(
                 }
                 Ok(())
             })?;
-            let replaced = old_sales::save(db, shop, &vouchers)?;
+            let replaced = old_sales::save(db, side, shop, &vouchers)?;
             println!("{} vouchers, instead of {replaced} before", vouchers.len());
             Ok(count)
         }
@@ -356,7 +425,7 @@ fn old_debt(db: &Connection, side: Side, row: &DebtRow) -> Result<Debt, String> 
 }
 
 /// An amount that may be below zero.
-fn signed_kyat(value: &str) -> Result<i64, String> {
+pub fn signed_kyat(value: &str) -> Result<i64, String> {
     match value.trim().strip_prefix('-') {
         Some(value) => kyat(value).map(|cents| -cents),
         None => kyat(value),
@@ -364,19 +433,26 @@ fn signed_kyat(value: &str) -> Result<i64, String> {
 }
 
 /// A voucher with one line.
-fn old_sale(row: OldSaleRow) -> Result<Voucher, String> {
+fn old_voucher(side: old_sales::Side, row: OldSaleRow) -> Result<Voucher, String> {
     let filled = |value: Option<String>| value.filter(|value| !value.is_empty());
-    let texts = [row.customer, row.phone, row.name].map(Option::unwrap_or_default);
-    let [customer, phone, name] = texts.map(|value| text::clean(&value));
-    unspoiled([&*row.number, &customer, &phone, &row.code, &name])?;
+    let texts = [row.customer, row.phone, row.name, row.note].map(Option::unwrap_or_default);
+    let [party, phone, name, note] = texts.map(|value| text::clean(&value));
+    unspoiled([&*row.number, &party, &phone, &row.code, &name])?;
     let wrong = |what: &str| format!("{}: {what}", row.number);
-    let is_return = match &*row.kind {
-        "sale" => false,
-        "return" => true,
-        _ => return Err(wrong("the kind is neither sale nor return")),
+    if side == old_sales::Side::Sales && !note.is_empty() {
+        return Err(wrong("the note of a sale is not kept"));
+    }
+    let is_return = match (&*row.kind, side) {
+        ("sale", old_sales::Side::Sales) | ("purchase", old_sales::Side::Purchases) => false,
+        ("return", _) => true,
+        _ => {
+            return Err(wrong(
+                "the kind is neither sale nor return, or purchase nor return",
+            ));
+        }
     };
     let day = clock::parse(&row.date).ok_or_else(|| wrong("the date is not like 2026-12-01"))?;
-    let sold_at = match filled(row.time) {
+    let at = match filled(row.time) {
         None => None,
         Some(time) => {
             Some(clock::moment(day, &time).ok_or_else(|| wrong("the time is not like 16:05"))?)
@@ -398,13 +474,14 @@ fn old_sale(row: OldSaleRow) -> Result<Voucher, String> {
         number: text::code(&row.number).to_uppercase(),
         is_return,
         date: clock::text(day),
-        sold_at,
-        customer,
+        at,
+        party,
         phone,
         discount: optional(row.discount).transpose()?.unwrap_or_default(),
         other: optional(row.other).transpose()?.unwrap_or_default(),
         total: signed_kyat(&row.total)?,
         paid: signed_kyat(&row.paid)?,
+        note,
         lines: vec![line],
     })
 }
@@ -617,6 +694,15 @@ const CHECKS: &[(&str, &str)] = &[
              LEFT JOIN (SELECT old_sale_id, SUM(amount_cents) AS amount,
                                CASE WHEN COUNT(*) = COUNT(cost_cents) THEN SUM(cost_cents) END AS cost
                         FROM old_sale_lines GROUP BY old_sale_id) l ON l.old_sale_id = v.id
+         WHERE l.amount - v.discount_cents + v.other_cents IS DISTINCT FROM v.total_cents
+            OR l.cost IS DISTINCT FROM v.cost_cents",
+    ),
+    (
+        "an old purchase does not match its lines",
+        "SELECT COUNT(*) FROM old_purchases v
+             LEFT JOIN (SELECT old_purchase_id, SUM(amount_cents) AS amount,
+                               CASE WHEN COUNT(*) = COUNT(cost_cents) THEN SUM(cost_cents) END AS cost
+                        FROM old_purchase_lines GROUP BY old_purchase_id) l ON l.old_purchase_id = v.id
          WHERE l.amount - v.discount_cents + v.other_cents IS DISTINCT FROM v.total_cents
             OR l.cost IS DISTINCT FROM v.cost_cents",
     ),
