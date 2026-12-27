@@ -35,6 +35,9 @@ struct NewArrival {
     supplier_name: Option<String>,
     /// Goods from another shop.
     transfer_id: Option<i64>,
+    /// The other shop sent goods without a transfer voucher.
+    #[serde(default)]
+    between_shops: bool,
     /// The badge of whoever brought them.
     badge: Option<String>,
     photo: Option<String>,
@@ -72,6 +75,7 @@ pub async fn arrive(
                 input.supplier_id.is_some(),
                 supplier.is_some(),
                 input.transfer_id.is_some(),
+                input.between_shops,
             ];
             if sources.into_iter().filter(|given| *given).count() != 1 {
                 return Err(ApiError::invalid("one_source"));
@@ -86,6 +90,7 @@ pub async fn arrive(
                 }
             }
             let brought_by: Option<i64> = match &badge {
+                None if input.between_shops => return Err(ApiError::invalid("unknown_badge")),
                 None => None,
                 Some(badge) => Some(
                     db.query_opt(
@@ -98,8 +103,8 @@ pub async fn arrive(
             };
             let id = db.insert(
                 "INSERT INTO arrivals (shop_id, business_date, created_at, user_id, supplier_id,
-                                   supplier_name, transfer_id, brought_by, photo, note, late)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::TEXT::JSONB) RETURNING id",
+                                   supplier_name, transfer_id, brought_by, photo, note, late, between_shops)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::TEXT::JSONB, $12) RETURNING id",
                 params![
                     shop,
                     sent.date,
@@ -111,13 +116,15 @@ pub async fn arrive(
                     brought_by,
                     optional(input.photo.as_deref(), PHOTO)?,
                     optional(Some(&input.note), NOTE)?.unwrap_or_default(),
-                    sent.detail()
+                    sent.detail(),
+                    input.between_shops
                 ],
             )?;
             photos::attach(db, session, Kind::Arrival, id, &input.photos)?;
             let from = match (supplier, input.supplier_id, input.transfer_id) {
                 (Some(name), ..) => Some(Name::Text(name)),
                 (_, Some(supplier), _) => Some(Name::Supplier(supplier)),
+                _ if input.between_shops => Some(Name::Text("Another shop".to_owned())),
                 (.., transfer) => transfer.map(|id| Name::Number("transfers", id)),
             };
             Did::new("arrival")
@@ -180,10 +187,11 @@ pub async fn arrivals(
                 "SELECT * FROM (
                      SELECT a.id, a.business_date AS date, a.created_at, a.late::JSON AS late, u.username AS entered_by,
                             a.supplier_id, COALESCE(s.name, a.supplier_name) AS supplier,
-                            a.transfer_id, t.number AS transfer, f.name AS from_shop,
+                            a.between_shops, a.transfer_id, t.number AS transfer, f.name AS from_shop,
                             p.name AS brought_by, a.photo, a.note, a.cancelled_reason,
                             a.purchase_id, v.number AS purchase,
                             CASE WHEN a.cancelled_reason IS NOT NULL THEN 'cancelled'
+                                 WHEN a.between_shops THEN 'done'
                                  WHEN a.transfer_id IS NOT NULL THEN
                                      CASE WHEN EXISTS (SELECT 1 FROM transfer_lines l
                                               WHERE l.transfer_id = t.id AND l.counted_qty IS NULL
@@ -274,11 +282,14 @@ pub async fn entered(
 /// Refuses a second purchase for goods that came in once. The arrival is locked, and can only
 /// have been entered as one of `known`.
 fn to_enter(db: &Connection, id: i64, supplier: i64, known: &[i64]) -> ApiResult<()> {
-    let (from, entered): (Option<i64>, Option<i64>) = db.query_one(
-        "SELECT supplier_id, purchase_id FROM arrivals WHERE id = $1",
+    let (from, entered, between_shops): (Option<i64>, Option<i64>, bool) = db.query_one(
+        "SELECT supplier_id, purchase_id, between_shops FROM arrivals WHERE id = $1",
         [id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
+    if between_shops {
+        return Err(ApiError::conflict("not_open"));
+    }
     if from.is_some_and(|from| from != supplier) {
         return Err(ApiError::invalid("unknown_reference"));
     }
@@ -293,7 +304,7 @@ fn to_enter(db: &Connection, id: i64, supplier: i64, known: &[i64]) -> ApiResult
 fn enter(db: &Connection, id: i64, purchase: Option<i64>) -> ApiResult<()> {
     let changed = db.execute(
         "UPDATE arrivals SET purchase_id = $2
-         WHERE id = $1 AND transfer_id IS NULL AND cancelled_reason IS NULL",
+         WHERE id = $1 AND transfer_id IS NULL AND NOT between_shops AND cancelled_reason IS NULL",
         params![id, purchase],
     )?;
     match changed {

@@ -2616,3 +2616,132 @@ async fn leaving_immediately_does_not_end_a_shift_or_ask_for_permission() {
         [2]
     );
 }
+
+#[tokio::test]
+async fn another_shop_can_send_goods_without_a_transfer_voucher() {
+    let t = Shops::open().await;
+    let (_, badge) = t.person("Courier", t.b).await;
+    let path = "/arrivals";
+    let body = json!({"between_shops":true,"badge":badge,"photo":"box.jpg","note":"Two boxes"});
+    let key = new_key();
+    let saved = t.send("POST", path, &t.till_a, &key, body.clone()).await;
+    assert_eq!(saved.0, StatusCode::OK, "{saved:?}");
+    assert_eq!(
+        t.send("POST", path, &t.till_a, &key, body.clone()).await,
+        saved
+    );
+    let mut changed = body.clone();
+    changed["note"] = json!("Three boxes");
+    assert_eq!(
+        t.send("POST", path, &t.till_a, &key, changed).await.1["error"],
+        "idempotency_key_reused"
+    );
+    for (field, value) in [
+        ("supplier_id", json!(1)),
+        ("supplier_name", json!("Other")),
+        ("transfer_id", json!(1)),
+    ] {
+        let mut mixed = body.clone();
+        mixed[field] = value;
+        t.refused("POST", path, &t.till_a, mixed, "one_source")
+            .await;
+    }
+    t.refused(
+        "POST",
+        path,
+        &t.till_a,
+        json!({"between_shops":false,"badge":badge}),
+        "one_source",
+    )
+    .await;
+    for invalid in [
+        json!({"between_shops":true}),
+        json!({"between_shops":true,"badge":"missing"}),
+    ] {
+        t.refused("POST", path, &t.till_a, invalid, "unknown_badge")
+            .await;
+    }
+    let arrival = id(&saved.1);
+    let open = "/arrivals?open=true";
+    let rows = t.get(path, &t.till_a).await;
+    assert_eq!(rows[0]["status"], "done");
+    assert_eq!(t.get(open, &t.till_a).await, json!([]));
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    let row = &rows[0];
+    assert_eq!(row["id"], arrival);
+    assert_eq!(row["between_shops"], true);
+    assert_eq!(row["brought_by"], "Courier");
+    assert_eq!(row["note"], body["note"]);
+    assert_eq!(row["photo"], body["photo"]);
+    for field in [
+        "supplier",
+        "supplier_id",
+        "transfer_id",
+        "transfer",
+        "from_shop",
+        "purchase_id",
+    ] {
+        assert_eq!(row[field], Value::Null);
+    }
+    assert_eq!(t.get(path, &t.till_b).await, json!([]));
+    let empty = |table: &str| {
+        t.db.query(&format!("SELECT 1 FROM {table}"), |_| ())
+            .is_empty()
+    };
+    for table in [
+        "suppliers",
+        "purchases",
+        "transfers",
+        "stock",
+        "stock_moves",
+        "known_costs",
+    ] {
+        assert!(empty(table), "{table}");
+    }
+    let supplier = t.party("suppliers", "Supplier").await;
+    let pen = t.product("PEN").await;
+    let mut purchase = json!({"supplier_id":supplier,"lines":[{"product_id":pen,"qty":1,"unit_price_cents":100}],"arrival_id":arrival});
+    t.refused(
+        "POST",
+        "/purchases",
+        &t.till_a,
+        purchase.clone(),
+        "not_open",
+    )
+    .await;
+    for table in ["purchases", "stock_moves", "known_costs"] {
+        assert!(empty(table), "{table}");
+    }
+    purchase["arrival_id"] = Value::Null;
+    let bought = id(&t.post("/purchases", &t.till_a, purchase).await);
+    for link in [json!(bought), Value::Null] {
+        t.refused(
+            "PUT",
+            &format!("/arrivals/{arrival}/purchase"),
+            &t.till_a,
+            json!({"purchase_id":link}),
+            "not_open",
+        )
+        .await;
+    }
+    let cancel = format!("/arrivals/{arrival}/cancel");
+    t.refused(
+        "POST",
+        &cancel,
+        &t.till_a,
+        json!({"reason":" "}),
+        "reason_required",
+    )
+    .await;
+    let reason = json!({"reason":"Duplicate"});
+    t.post(&cancel, &t.till_a, reason.clone()).await;
+    t.refused("POST", &cancel, &t.till_a, reason, "not_open")
+        .await;
+    assert_eq!(t.send("POST", path, &t.till_a, &key, body).await, saved);
+    assert_eq!(t.get(open, &t.till_a).await, json!([]));
+    assert_eq!(t.statuses(path, &t.till_a).await, ["cancelled"]);
+    assert_eq!(
+        t.get(path, &t.till_a).await[0]["cancelled_reason"],
+        "Duplicate"
+    );
+}

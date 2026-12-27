@@ -100,6 +100,11 @@ async fn an_upgraded_database_is_like_a_new_one() {
         "only in schema.sql and work.sql (-), only after the steps in upgrades.rs (+):\n{differences}"
     );
     let after = rows(&old);
+    for (_, arrival) in before.iter().filter(|(table, _)| table == "arrivals") {
+        assert!(after.iter().any(|(table, row)| table == "arrivals"
+            && row["id"] == arrival["id"]
+            && row["between_shops"] == false));
+    }
     for row in rows(&new) {
         assert!(
             after.contains(&row),

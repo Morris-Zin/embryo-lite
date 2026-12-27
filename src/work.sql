@@ -97,10 +97,11 @@ CREATE TABLE arrivals (
     business_date DATE NOT NULL,
     created_at BIGINT NOT NULL,
     user_id BIGINT NOT NULL REFERENCES users(id),
-    -- Where they came from: exactly one of these three.
+    -- Where they came from: exactly one of these four.
     supplier_id BIGINT REFERENCES suppliers(id),
     supplier_name TEXT,
     transfer_id BIGINT REFERENCES transfers(id),
+    between_shops BOOLEAN NOT NULL DEFAULT FALSE,
     -- The purchase they were entered as.
     purchase_id BIGINT REFERENCES purchases(id),
     brought_by BIGINT REFERENCES people(id),
@@ -109,7 +110,8 @@ CREATE TABLE arrivals (
     note TEXT NOT NULL,
     cancelled_reason TEXT,
     cancelled_by BIGINT REFERENCES users(id),
-    CHECK (NUM_NONNULLS(supplier_id, supplier_name, transfer_id) = 1),
+    CHECK (NUM_NONNULLS(supplier_id, supplier_name, transfer_id) + between_shops::INT = 1
+           AND (NOT between_shops OR (brought_by IS NOT NULL AND purchase_id IS NULL))),
     CHECK (purchase_id IS NULL OR (transfer_id IS NULL AND cancelled_reason IS NULL)),
     CHECK ((cancelled_reason IS NULL) = (cancelled_by IS NULL))
 );
