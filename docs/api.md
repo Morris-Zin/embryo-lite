@@ -14,7 +14,7 @@ Requests and replies are JSON. Amounts are whole cents (`150000` is 1,500 kyat).
 | `POST /logout` | Answers 204 with no body |
 | `POST /switch-shop` | `{"shop_id"}`. Goes on in another shop the person may work in, without the password. Answers like `/login`. The old token stops working at once, so sign in again if the answer got lost. The owner can send `null` for no shop |
 | `GET /me` | Who is signed in, their shop and rights, and `today`, the business date |
-| `PUT /password` | `{"current_password", "password"}`. The owner can send `{"user_id", "password"}` for someone else. Signs that person out everywhere, this session included |
+| `PUT /password` | Owner only, because several people can share a sign-in. `{"current_password", "password"}` for the own one, `{"user_id", "password"}` for someone else. Signs that person out everywhere, this session included |
 
 ## Errors
 
@@ -463,7 +463,7 @@ Every request needs the usual sign-in, also for the picture itself: a number alo
 | `sale`, `receipt`, `return`, `purchase`, `purchase_return`, `supplier_payment`, `expense`, `cash_move` | Whoever sees the voucher |
 | `transfer`, `cash_move` | The receiving shop sees them too |
 | `transfer`, `arrival`, `owed`, `order`, `delivery`, `stock_check` | Whoever has the right for that work, in that shop |
-| `new_book` | Whoever sees the book. Adding needs `can_change_prices` |
+| `new_book` | Whoever sees the book |
 | `attendance` | An event of a day's record, by the `event_id` of the scan. `can_manage_people` sees it. Whoever scanned the badge can add it, until the next day |
 | `late_scan` | The same for a badge that was scanned while the server was away. Once a manager agrees, its photos belong to that day |
 | `old_record` | Whoever sees the [record](#records-from-before). Nobody adds one or takes one off |
@@ -651,7 +651,7 @@ Who sells a product:
 | `gate_opens`, `gate_closes` | Customers | Such as `08:00` and `17:30`. One can be known without the other, and it can close after midnight. Otherwise `invalid_time` |
 | `credit_limit_cents` | Both | How much a customer may owe, or how much a supplier lets the shops owe. Only for a warning: no sale or purchase is refused over it. 0 means nothing at all, `null` no limit. Changing it needs `can_change_prices` for a customer and `can_pay_suppliers` for a supplier |
 | `credit_days` | Suppliers | Days until they want their money. Changing it needs `can_pay_suppliers` |
-| `bank_account` | Suppliers | Where to pay them, as they wrote it. Changing it needs `can_pay_suppliers` |
+| `bank_account` | Suppliers | Where to pay them, as they wrote it. Until `api` 24, changing it needed `can_pay_suppliers` |
 
 All of them are in the answers of `GET`. A right is only needed for a value that changes, so a form can send everything back. A field of the other kind is refused unless it is `null`.
 
@@ -962,8 +962,8 @@ Staff can count today, yesterday, and any day within `history_days`. A new `open
 | `status` | Meaning |
 |---|---|
 | `open` | Not counted yet |
-| `count_again` | The last count was wrong. Staff can count once more |
-| `for_owner` | Two counts were wrong, or four in all on a day that kept changing. Staff get `waiting_for_owner`. The owner counts or accepts it |
+| `count_again` | The last count was wrong. Staff can count again, `tries_left` times |
+| `for_owner` | Five counts were wrong, or ten in all on a day that kept changing. Staff get `waiting_for_owner`. The owner counts or accepts it |
 | `closed` | A count was right, or the owner accepted it. Another count gives `already_closed`. If the cash changes, the day opens again, and a newer count replaces what was accepted |
 | `changed` | The day's cash changed after the last count, for example because a voucher was undone. It has to be counted again, with new tries, or the owner accepts the last count. If the cash goes back to what it was, the day is again what it was before |
 
@@ -1078,7 +1078,7 @@ A shop tells its customers of a book before it is there, and writes down who wan
 | `GET /customer-groups/{id}` | With its `customers`: `id`, `name`, `phone`, `viber` |
 | `PUT /customer-groups/{id}` | `name`, `active`, `version`. One that is not active is in no list any more, and its name is free |
 | `POST /customer-groups/{id}/members` | `add` and `remove`, the numbers of customers. The others stay |
-| `GET /new-books`, `POST /new-books` **key** | `name`, and if known `about`, `message`, `price_cents`, `expected_on`, `product_id`, `photos`. The owner can name the `shop_id` that takes the orders. Seeing needs `can_handle_orders` or `can_change_prices`, entering and changing `can_change_prices`. The list works as for orders, except that the newest is on top |
+| `GET /new-books`, `POST /new-books` **key** | `name`, and if known `about`, `message`, `price_cents`, `expected_on`, `product_id`, `photos`. The owner can name the `shop_id` that takes the orders. Seeing needs `can_handle_orders` or `can_change_prices`, and so do entering and changing. The list works as for orders, except that the newest is on top |
 | `GET /new-books/{id}` | With `can_handle_orders` also `asked`, every customer on its list |
 | `PUT /new-books/{id}` | `name`, `about`, `message`, `price_cents`, `expected_on`, `product_id`, `version`. Entering and changing a book both answer its `version` after that, which stays the same when nothing changed |
 | `POST /new-books/{id}/customers` | `group_ids` and `customer_ids` to put on the list. Who is on it stays as they are. Someone who joins a group later is not added by itself |

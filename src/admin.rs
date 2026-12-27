@@ -486,18 +486,17 @@ pub struct NewPassword {
     password: String,
 }
 
-/// Changes a password and signs that person out everywhere.
+/// Changes a password and signs that person out everywhere. Only the owner may: several people
+/// share a shop's sign-in, and one of them could lock out the others.
 pub async fn set_password(
     State(app): State<App>,
     session: Session,
     Client(client): Client,
     Json(input): Json<NewPassword>,
 ) -> ApiResult<Json<Value>> {
+    session.require_owner()?;
     let user = input.user_id.unwrap_or(session.user_id);
     let own = user == session.user_id;
-    if !own {
-        session.require_owner()?;
-    }
     let (username, stored): (String, String) = app
         .db
         .read(move |db| {

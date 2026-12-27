@@ -531,11 +531,13 @@ async fn whoever_only_enters_books_sees_the_numbers_but_no_customers() {
     let seen = shop.ok(&enters, "GET", &book, Value::Null).await;
     assert_eq!((&seen["wanted_qty"], seen.get("asked")), (&json!(4), None));
     assert_eq!(seen["expected_on"], "2030-05-01");
-    // The clerk handles orders and may not change the book.
-    let change = json!({ "name": "X", "about": "", "message": "", "price_cents": null,
-                         "expected_on": null, "product_id": null, "version": 1 });
-    let (status, _) = shop.ask(&shop.clerk, "PUT", &book, change).await;
-    assert_eq!(status, 403);
+    // The clerk handles orders and may not change prices. Entering a book needs only one of them.
+    let change = json!({ "name": "Grade 6, new", "about": "", "message": "", "price_cents": 1500,
+                         "expected_on": null, "product_id": null, "version": seen["version"] });
+    shop.ok(&shop.clerk, "PUT", &book, change).await;
+    assert_eq!(shop.look(&book).await["name"], "Grade 6, new");
+    let own = json!({ "name": "Grade 9", "price_cents": 2000 });
+    shop.ok(&shop.clerk, "POST", "/new-books", own).await;
 
     // A closed book goes out of sight with the vouchers of its day.
     let close = json!({ "closed": true, "seen_waiting": 1 });
