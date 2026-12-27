@@ -76,7 +76,7 @@ pub struct Row {
     date: String,
     /// Such as 16:05.
     time: Option<String>,
-    /// Below zero for money that went out.
+    /// What was spent, taken out or moved. Below zero if that much came back.
     amount: Option<String>,
     title: Option<String>,
     status: Option<String>,

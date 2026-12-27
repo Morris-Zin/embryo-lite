@@ -612,6 +612,9 @@ async fn added_up(
 ) -> ApiResult<Json<Value>> {
     // For single days this is nearly the list of vouchers, so the same people see it.
     let names_people = asked.by == By::Party;
+    // Nobody needs the right to see profit for purchases, so no way of adding them up may say
+    // more than their list.
+    let as_listed = names_people || side == Side::Purchases;
     if names_people {
         session.require(Right::SeeAllVouchers)?;
     }
@@ -628,7 +631,7 @@ async fn added_up(
     app.db
         .report(move |db| {
             let from = match shop {
-                Some(shop) if names_people => from.clone().max(session.earliest_visible(db, shop)?),
+                Some(shop) if as_listed => from.clone().max(session.earliest_visible(db, shop)?),
                 _ => from.clone(),
             };
             let source = format!(

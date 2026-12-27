@@ -548,4 +548,21 @@ async fn purchases_add_up_and_are_a_cost() {
     assert_eq!(t.numbers(&buyer, paths[0]).await, [""; 0]);
     assert_eq!(t.ask(&buyer, paths[1]).await.0, 404);
     assert_eq!(t.ask(&buyer, "/old-purchases?shop_id=2").await.0, 403);
+    // So no sum of a single day gives them away either.
+    let today = t.day(0);
+    let new = format!("P9,purchase,{today},,Maker,,,,700,700,PEN,Pen,1,700,700,300,");
+    t.import_bought("A", &new).await.unwrap();
+    for by in ["day", "month", "shop", "supplier"] {
+        let path = format!("/old-purchases/totals?by={by}&from=2026-01-01&to=2026-01-31");
+        let (status, old) = t.ask(&buyer, &path).await;
+        assert_eq!((status, &old["rows"]), (200, &json!([])), "{by}");
+        assert_eq!(old["totals"]["vouchers"], 0, "{by}");
+        let (_, new) = t
+            .ask(
+                &buyer,
+                &format!("/old-purchases/totals?by={by}&from={today}"),
+            )
+            .await;
+        assert_eq!(new["totals"]["bought_cents"], 70_000, "{by}");
+    }
 }

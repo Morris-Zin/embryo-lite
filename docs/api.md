@@ -261,7 +261,7 @@ Staff see old vouchers only of their own shop and within its `history_days`.
 
 What a shop bought with the program it used before, from [a file](#csv-files) too, and counted by nothing else either. `GET /old-purchases`, `GET /old-purchases/{id}` and `GET /old-purchases/totals` do the same as the three for [sales from before](#sales-from-before), with these differences:
 
-- All three need `can_see_all_vouchers` and `can_see_costs`, and the totals nothing else.
+- All three need `can_see_all_vouchers` and `can_see_costs`. The totals do not need `can_see_profit`, but staff get them only within `history_days`, whatever `by` is.
 - `supplier_id`, `supplier` and `bought_at` stand for `customer_id`, `customer` and `sold_at`, also in what is asked for, and `by=supplier` for `by=customer`. `unpaid` finds what the shop still owed.
 - A voucher also has a `note`.
 - `cost_cents` is what the goods cost with transport. So it can be more than `amount_cents`.

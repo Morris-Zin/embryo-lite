@@ -1263,7 +1263,7 @@ CREATE TABLE old_records (
     shop_id BIGINT REFERENCES shops(id),
     business_date DATE NOT NULL,
     happened_at BIGINT,
-    -- Below zero for money that went out.
+    -- What was spent, taken out or moved. Below zero if that much came back.
     amount_cents BIGINT,
     title TEXT NOT NULL,
     status TEXT NOT NULL,
