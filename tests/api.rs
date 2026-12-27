@@ -5634,6 +5634,7 @@ async fn earnings_keep_every_field_of_a_sale_at_a_typed_price() {
             "id": sold["id"], "number": sold["number"], "date": saved["date"],
             "created_at": saved["created_at"], "shop_id": t.retail, "shop": "Shop A",
             "customer": null, "entered_by": "owner", "remark": null,
+            "salesperson_id": null, "salesperson": null,
             "subtotal_cents": 510, "discount_cents": 7, "total_cents": 503,
             "returned_cents": 0, "paid_cents": 503, "credited_cents": 0, "due_cents": 0,
             "cost_cents": 300, "gross_profit_cents": 203,
@@ -9178,6 +9179,11 @@ async fn a_sale_says_who_served_the_customer() {
         assert_eq!(shown["sold_by"], "a");
         let list = t.ok("GET", "/sales", &ann, Value::Null).await;
         assert_eq!(list[0]["salesperson"], name);
+        let path = "/reports/sales-profit?limit=1";
+        let report = t.ok("GET", path, &t.owner, Value::Null).await;
+        assert_eq!(report["vouchers"][0]["salesperson"], name);
+        assert_eq!(report["vouchers"][0]["salesperson_id"], people[place]);
+        assert_eq!(report["vouchers"][0]["entered_by"], "a");
         // Who looks for a return learns it as little as the account.
         let path = format!("/sales/by-number/{}", sold["number"].as_str().unwrap());
         let found = t.ok("GET", &path, &bob, Value::Null).await;

@@ -411,6 +411,8 @@ struct EarnedVoucher {
     paid_cents: i64,
     remark: Option<String>,
     returned_cents: i64,
+    salesperson: Option<String>,
+    salesperson_id: Option<i64>,
     shop: String,
     shop_id: i64,
     subtotal_cents: i64,
@@ -452,7 +454,8 @@ fn earnings(
                 c.name AS customer, u.username AS entered_by, v.remark,
                 v.total_cents + v.discount_cents AS subtotal_cents, v.discount_cents, v.total_cents,
                 v.returned_cents, v.paid_cents, v.credited_cents,
-                v.total_cents - v.paid_cents - v.credited_cents AS due_cents
+                v.total_cents - v.paid_cents - v.credited_cents AS due_cents,
+                v.salesperson_id, w.name AS salesperson
          FROM (SELECT s.*, h.name AS shop FROM shops h CROSS JOIN LATERAL (
                    SELECT * FROM sales
                    WHERE shop_id = h.id AND business_date >= $2 AND NOT old_debt
@@ -461,6 +464,7 @@ fn earnings(
                WHERE $1::BIGINT IS NULL OR h.id = $1
                ORDER BY s.business_date DESC, s.id DESC LIMIT $5) v
          JOIN users u ON u.id = v.user_id LEFT JOIN customers c ON c.id = v.customer_id
+             LEFT JOIN people w ON w.id = v.salesperson_id
          ORDER BY v.business_date DESC, v.id DESC",
         params![shop, from, day, before, most],
         |row| {
@@ -481,6 +485,8 @@ fn earnings(
                 paid_cents: row.get(13)?,
                 credited_cents: row.get(14)?,
                 due_cents: row.get(15)?,
+                salesperson_id: row.get(16)?,
+                salesperson: row.get(17)?,
                 cost_cents: 0,
                 gross_profit_cents: 0,
                 lines: Vec::new(),
