@@ -225,6 +225,16 @@ pub fn save(db: &Connection, records: &[Record]) -> Result<(usize, usize), Strin
         new += added;
         changed += done.len() - added;
     }
+    if changed > 0 {
+        // The photos of a record are looked for by its shop and day.
+        db.execute(
+            "UPDATE photo_links l SET shop_id = o.shop_id, business_date = o.business_date
+             FROM old_records o WHERE l.kind = 'old_record' AND l.of_id = o.id
+                 AND (l.shop_id, l.business_date) IS DISTINCT FROM (o.shop_id, o.business_date)",
+            (),
+        )
+        .map_err(|error| error.to_string())?;
+    }
     db.execute("ANALYZE old_records", ())
         .map_err(|error| error.to_string())?;
     Ok((new, changed))

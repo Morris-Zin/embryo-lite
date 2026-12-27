@@ -1243,11 +1243,11 @@ Two customers or two suppliers in a file may have the same phone number if their
 
 `old-purchases` follows the same rules, and `remove-old-purchases` takes them out.
 
-`old-records` has a row for each record of any shop, and no shop in the command. `id` is what the old program called it, up to 100 characters, and the only one of its `kind`. A record that is there already and that the file has differently now is changed. One that a newer file leaves out stays, so take the days out first with `remove-old-records <kind> <shop code> <from> <to>`, or send it as `deleted`. Taking records out also takes away their photos.
+`old-records` has a row for each record of any shop, and no shop in the command. `id` is what the old program called it, up to 100 characters, and the only one of its `kind`. A record that is there already and that the file has differently now is changed, and its photos go with it to another shop or day. One that a newer file leaves out stays, so take the days out first with `remove-old-records <kind> <shop code> <from> <to>`, or send it as `deleted`. Taking records out also takes away their photos.
 
 ### What the shops go on working with
 
-These files bring over what the shops still work with when they leave the program they used before. `id` is what that program called the thing, up to 100 characters, and the server remembers it. So the same file can come again and adds only what is not here yet. What people did here since stays as it is. A file comes in whole or not at all, except `photos`.
+These files bring over what the shops still work with when they leave the program they used before. `id` is what that program called the thing, up to 100 characters, and the server remembers it. It can be in a file once. So the same file can come again and adds only what is not here yet. What people did here since stays as it is. A file comes in whole or not at all, except `photos`.
 
 | File | Needed | Optional |
 |---|---|---|
@@ -1258,9 +1258,9 @@ These files bring over what the shops still work with when they leave the progra
 | photos | `for`, `id`, `file`, which lies beside the list or in a folder there | |
 
 - Bring them in this order. `shop` is the code of a shop. Days are like `2026-12-01`, and `came`, `left` and `at` like `2026-12-01 08:05:30` or `2026-12-01 08:05`, in the time of the shops. None can be in the future.
-- `here` is the number of the same person or customer on this server. A person who was entered here by hand has to be named that way, or a file with the same name is refused. They keep what was entered here, only `joined` becomes the earlier day.
+- `here` is the number of the same person or customer on this server. A person who was entered here by hand has to be named that way, or a file with the same name is refused. They keep what was entered here, also their photo, only `joined` becomes the earlier day.
 - A customer is found by name, and by phone if there is one. If that is not exactly one, the file is refused until `here` says which.
-- A person has one record a day. `left` can be in the night after.
-- `for` in `photos` is `person`, `came` or `left` with the `id` of an attendance, `arrival`, `owed`, or `old` with a kind, such as `old expense`. A photo must be one that `POST /photos` takes. They come in a few at a time while people can go on working. Those that cannot be read are named at the end, and all others are in. After an interruption, send the same list again. A photo that somebody took off here since does not come back.
+- A person has one record a day. `left` can be in the night after, before 6:00. If somebody was there before the day they `joined`, that day becomes the earlier one.
+- `for` in `photos` is `person`, `came` or `left` with the `id` of an attendance, `arrival`, `owed`, or `old` with a kind, such as `old expense`. A photo must be one that `POST /photos` takes. They come in a few at a time while people can go on working. Those that cannot be read are named at the end, and all others are in. After an interruption, send the same list again. A photo that somebody took off here since does not come back. A `person` who has a photo here keeps it, and one from the list is left out.
 
 A spreadsheet can spoil a file when it saves it. A code, barcode or phone such as `8.85E+12` and a text with `??` are refused. A lost 0 at the start of a code cannot be noticed.

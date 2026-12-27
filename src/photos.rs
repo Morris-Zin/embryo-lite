@@ -658,7 +658,8 @@ pub fn carry(
          WHERE l.kind = $1 AND l.of_id = $2 AND p.hash = $3",
         params![kind.rule().name, of, picture.hash],
     )?;
-    if known {
+    // A person has one face, the newest. The one they got here must not give way to an old one.
+    if known || kind == Kind::Person && linked(db, kind, of)? > 0 {
         return Ok(0);
     }
     // Whoever brings many in goes on after a refusal, so this one has saved nothing by then.

@@ -3,17 +3,19 @@
 //! photos of all that. Each thing remembers what the program before called it, so the same file
 //! can come again and adds only what is not here yet. What people did here since stays.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use axum::body::Bytes;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::App;
 use crate::arrivals::NOTE;
 use crate::auth::Session;
 use crate::clock;
-use crate::db::{Connection, params};
+use crate::db::{Connection, lock, params};
 use crate::error::{ApiError, ApiResult};
 use crate::ops::{each, kyat};
 use crate::parties::{normal_phone, optional, required};
@@ -25,6 +27,8 @@ use crate::text;
 const OUTSIDE_ID: usize = 100;
 /// Photos saved together. Reading them takes the time, not saving them.
 const PHOTOS_AT_ONCE: usize = 20;
+/// Before the kind of an old record that a photo belongs to.
+const OLD: &str = "old ";
 /// Photos that are named when they cannot be read.
 const NAMED: usize = 20;
 
@@ -95,22 +99,49 @@ pub fn import(
     kind: &str,
     bytes: &[u8],
 ) -> Option<Result<usize, String>> {
-    let mut new = 0;
-    let done = match kind {
-        "people" => each(db, bytes, |row| add(&mut new, person(db, &row))),
-        "attendance" => each(db, bytes, |row| add(&mut new, attendance(db, owner, &row))),
-        "arrivals" => each(db, bytes, |row| add(&mut new, arrival(db, owner, &row))),
-        "owed-goods" => each(db, bytes, |row| add(&mut new, owed(db, owner, &row))),
+    Some(match kind {
+        "people" => all(db, bytes, |row: &PersonRow| &row.id, |row| person(db, row)),
+        "attendance" => all(
+            db,
+            bytes,
+            |row: &AttendanceRow| &row.id,
+            |row| attendance(db, owner, row),
+        ),
+        "arrivals" => all(
+            db,
+            bytes,
+            |row: &ArrivalRow| &row.id,
+            |row| arrival(db, owner, row),
+        ),
+        "owed-goods" => all(
+            db,
+            bytes,
+            |row: &OwedRow| &row.id,
+            |row| owed(db, owner, row),
+        ),
         _ => return None,
-    };
-    if done.is_ok() {
-        println!("{new} of them are new");
-    }
-    Some(done)
+    })
 }
 
-fn add(new: &mut usize, result: Result<bool, String>) -> Result<(), String> {
-    result.map(|added| *new += usize::from(added))
+/// Adds the rows that are not here yet.
+fn all<T: DeserializeOwned>(
+    db: &Connection,
+    bytes: &[u8],
+    id: fn(&T) -> &String,
+    mut add: impl FnMut(&T) -> Result<bool, String>,
+) -> Result<usize, String> {
+    let (mut ids, mut new) = (BTreeSet::new(), 0);
+    let count = each(db, bytes, |row: T| {
+        // The second one would be taken for the first, and nobody would hear that it is missing.
+        let id = outside_id(id(&row))?;
+        if !ids.insert(id.to_owned()) {
+            return Err(format!("{id} is in the file twice"));
+        }
+        new += usize::from(add(&row)?);
+        Ok(())
+    })?;
+    println!("{new} of them are new");
+    Ok(count)
 }
 
 // ------------------------------------------------------------------ what each row says
@@ -257,6 +288,19 @@ fn attendance(db: &Connection, owner: &Session, row: &AttendanceRow) -> Result<b
     if left.is_some() && (came.is_none() || left < came) {
         return Err(format!("{id}: they left before they came"));
     }
+    if let Some(left) = left
+        && !people::ends(&date, left).map_err(told)?
+    {
+        return Err(format!(
+            "{id}: they left later than in the night after {date}"
+        ));
+    }
+    // Whoever was there on a day had joined by then. No other record can be before that day.
+    db.execute(
+        "UPDATE people SET joined = $2 WHERE id = $1 AND joined > $2::DATE",
+        params![person, date],
+    )
+    .map_err(told)?;
     let there = db
         .query_opt(
             "INSERT INTO attendance (person_id, business_date, shop_id, came_at, left_at)
@@ -385,6 +429,10 @@ pub async fn photos(app: &App, list: &Path) -> Result<usize, String> {
             .db
             .write(move |db| {
                 let owner = Session::owner(db)?;
+                if pictures.iter().any(|(row, _)| row.r#for.starts_with(OLD)) {
+                    // Nobody moves or takes out a record while its photo comes in.
+                    lock::old_sales(db)?;
+                }
                 let (mut added, mut unknown) = (0, Vec::new());
                 for (row, picture) in &pictures {
                     match photo_of(db, row)? {
@@ -429,7 +477,7 @@ fn picture(file: &Path) -> Result<Picture, String> {
 
 /// What a photo belongs to.
 fn photo_of(db: &Connection, row: &PhotoRow) -> ApiResult<Option<(Kind, i64)>> {
-    if let Some(kind) = row.r#for.strip_prefix("old ") {
+    if let Some(kind) = row.r#for.strip_prefix(OLD) {
         let sql = "SELECT id FROM old_records WHERE kind = $1 AND outside_id = $2";
         let id = db.query_opt(sql, [kind, row.id.trim()], |row| row.get(0))?;
         return Ok(id.map(|id| (Kind::OldRecord, id)));

@@ -245,6 +245,16 @@ async fn a_wrong_file_changes_nothing() {
         ),
         (
             "attendance",
+            "a1,p1,2026-01-05,A,2026-01-05 08:00,2026-01-14 09:00",
+            "later than in the night",
+        ),
+        (
+            "attendance",
+            "a1,p1,2026-01-05,A,2026-01-05 08:00,2026-01-06 06:00",
+            "later than in the night",
+        ),
+        (
+            "attendance",
             "a1,p1,2026-01-05,A,,\na2,p1,2026-01-05,B,,",
             "already",
         ),
@@ -275,6 +285,145 @@ async fn a_wrong_file_changes_nothing() {
         ),
     ] {
         t.refused(kind, rows, why).await;
+    }
+}
+
+#[tokio::test]
+async fn an_id_is_in_a_file_once() {
+    let t = Shops::open().await;
+    let person = "p1,May,A,2026-01-05,,true,";
+    t.import("people", person).await.unwrap();
+    for (kind, one, other) in [
+        (
+            "people",
+            "p2,June,A,2026-01-05,,true,",
+            "July,A,2026-01-05,,true,",
+        ),
+        ("attendance", "p2,p1,2026-01-05,A,,", "p1,2026-01-06,A,,"),
+        (
+            "arrivals",
+            "p2,A,2026-01-05 08:00,Someone,",
+            "A,2026-01-06 08:00,Another,",
+        ),
+        (
+            "owed-goods",
+            "p2,A,2026-01-05 08:00,Aye,,Cups,false,",
+            "A,2026-01-05 08:00,Aye,,Pens,false,",
+        ),
+    ] {
+        let twice = format!("{one}\np2,{other}");
+        t.refused(kind, &twice, "p2 is in the file twice").await;
+        // Also if the first one came with an earlier file.
+        assert_eq!(t.import(kind, one).await, Ok(1));
+        t.refused(kind, &twice, "p2 is in the file twice").await;
+    }
+}
+
+#[tokio::test]
+async fn attendance_that_came_in_can_be_corrected_here() {
+    let t = Shops::open().await;
+    t.import("people", "p1,May,A,2026-01-10,,true,")
+        .await
+        .unwrap();
+    let joined = || {
+        t.db.query("SELECT joined::TEXT FROM people", |row| {
+            row.get::<_, String>(0)
+        })
+    };
+    let days = "a1,p1,2026-01-07,A,2026-01-07 08:00,2026-01-08 05:59
+a2,p1,2026-01-05,A,2026-01-05 08:00,2026-01-05 18:00
+a3,p1,2026-01-11,A,,";
+    t.import("attendance", days).await.unwrap();
+    assert_eq!(joined(), ["2026-01-05"]);
+    let setup = Setup::new(&t.app, &t.db);
+    let records = "SELECT business_date::TEXT, came_at, left_at FROM attendance
+                   WHERE came_at IS NOT NULL";
+    let records = t.db.query(records, |row| {
+        let at = |column: usize| row.get::<_, i64>(column);
+        (row.get::<_, String>(0), at(1), at(2))
+    });
+    assert_eq!(records.len(), 2);
+    for (date, came, left) in records {
+        let body = json!({ "person_id": 1, "date": date, "shop_id": 1, "came_at": came + 60,
+                           "left_at": left, "reason": "Came later" });
+        setup.ok(&t.owner, "PUT", "/attendance", body).await;
+    }
+    // Who joined later was changed here since, and the same file does not change it back.
+    t.db.run("UPDATE people SET joined = '2026-01-06'");
+    t.import("attendance", days).await.unwrap();
+    assert_eq!(joined(), ["2026-01-06"]);
+}
+
+#[tokio::test]
+async fn photos_go_with_a_record_to_another_shop_and_day() {
+    let t = Shops::open().await;
+    let today = t.day(0);
+    let rows = format!("expense,1,A,{today},,1,Tea,,,,false\nexpense,2,A,{today},,1,Ice,,,,false");
+    t.import("old-records", &rows).await.unwrap();
+    t.file("1.jpg", &jpeg(1));
+    t.file("2.jpg", &jpeg(2));
+    let photos = "old expense,1,1.jpg\nold expense,2,2.jpg";
+    t.import("photos", photos).await.unwrap();
+    let staff = t
+        .staff("a", &["can_see_all_vouchers", "can_enter_expenses"])
+        .await;
+    let recent = async |who: &str, more: &str| {
+        let path = format!("/photos/recent?for=old_record{more}");
+        let photos = t.get(who, &path).await["photos"].take();
+        let photos = photos.as_array().unwrap().iter();
+        photos
+            .map(|photo| photo["title"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(recent(&staff, "").await, ["Ice", "Tea"]);
+    let day = t.day(1);
+    let moved = format!("expense,1,B,{day},,1,Tea,,,,false");
+    t.import("old-records", &moved).await.unwrap();
+    assert_eq!(recent(&staff, "").await, ["Ice"]);
+    assert_eq!(recent(&t.owner, "&shop_id=1").await, ["Ice"]);
+    assert_eq!(recent(&t.owner, "&shop_id=2").await, ["Tea"]);
+    assert_eq!(
+        recent(&t.owner, &format!("&from={day}&to={day}")).await,
+        ["Tea"]
+    );
+}
+
+#[tokio::test]
+async fn the_face_from_here_stays() {
+    let t = Shops::open().await;
+    t.import(
+        "people",
+        "p1,May,A,2025-01-01,,true,\np2,June,A,2025-01-01,,true,",
+    )
+    .await
+    .unwrap();
+    for number in 1..=3 {
+        t.file(&format!("{number}.jpg"), &jpeg(number));
+    }
+    let faces = async || {
+        let people = t.get(&t.owner, "/people").await;
+        let photo = |id: i64| {
+            let person = people
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|person| person["id"] == id);
+            person.unwrap()["photo"].clone()
+        };
+        [photo(1), photo(2)]
+    };
+    // The first one was photographed here.
+    t.import("photos", "person,p1,1.jpg").await.unwrap();
+    let here = faces().await[0].clone();
+    assert!(!here.is_null());
+    for _ in 0..2 {
+        assert_eq!(
+            t.import("photos", "person,p1,2.jpg\nperson,p2,3.jpg").await,
+            Ok(2)
+        );
+        let now = faces().await;
+        assert_eq!(now[0], here);
+        assert!(!now[1].is_null() && now[1] != here);
     }
 }
 

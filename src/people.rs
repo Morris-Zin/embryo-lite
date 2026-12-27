@@ -366,6 +366,11 @@ pub fn day_of(at: i64) -> ApiResult<String> {
         .map_err(|_| ApiError::invalid("invalid_time"))
 }
 
+/// Whether the work of this day can end at that moment, which may be in the night after it.
+pub fn ends(date: &str, at: i64) -> ApiResult<bool> {
+    Ok(day_of(at)? == date || day_of(at.saturating_sub(NIGHT_ENDS * 60))? == date)
+}
+
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
@@ -757,13 +762,13 @@ pub async fn correct(
         lock::row(db, "people", input.person_id)?;
         let date = workday(db, input.person_id, &input.date)?;
         let now = clock::now();
-        for (at, night) in [(input.came_at, 0), (input.left_at, NIGHT_ENDS * 60)] {
-            let Some(at) = at else { continue };
-            // A day's work can end in the night after it.
-            let days = [day_of(at)?, day_of(at.saturating_sub(night))?];
-            if at > now || !days.contains(&date) {
-                return Err(ApiError::invalid("invalid_time"));
-            }
+        let came = input.came_at.map(day_of).transpose()?;
+        let left = input.left_at.map(|at| ends(&date, at)).transpose()?;
+        if came.is_some_and(|day| day != date)
+            || left == Some(false)
+            || input.came_at.max(input.left_at) > Some(now)
+        {
+            return Err(ApiError::invalid("invalid_time"));
         }
         if input.left_at.is_some() && input.left_at < input.came_at.or(Some(i64::MAX)) {
             return Err(ApiError::invalid("invalid_time"));
