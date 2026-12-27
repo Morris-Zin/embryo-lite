@@ -455,7 +455,8 @@ pub async fn search(
     Query(query): Query<Search>,
 ) -> ApiResult<Json<Value>> {
     let kind = Kind::parse(&kind)?;
-    if matches!(kind, Kind::Suppliers) {
+    // Whoever pays suppliers has to find them too.
+    if matches!(kind, Kind::Suppliers) && !session.may(kind.debts_right()) {
         session.require(kind.right())?;
     }
     // Goods are owed to a customer, so it needs them for that too.

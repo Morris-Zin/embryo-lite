@@ -27,36 +27,66 @@ pub struct Filter {
     q: Option<String>,
     #[serde(default)]
     pub unpaid: bool,
+    customer_id: Option<i64>,
+    supplier_id: Option<i64>,
+}
+
+/// The column that says with whom a kind of voucher was made.
+#[derive(Clone, Copy)]
+pub enum With {
+    Customer(&'static str),
+    Supplier(&'static str),
+    Nobody,
 }
 
 impl Filter {
-    /// A condition that one of `fields` contains what was typed, which is `$6`, or that `total`
-    /// is that amount, and that `owed` holds if only unpaid vouchers were asked for.
+    /// A condition that one of `fields` contains what was typed, which is `$5`, or that `total`
+    /// is that amount, and that `owed` holds if only unpaid vouchers were asked for. If one
+    /// customer or supplier was asked for, that is `$6`.
     pub fn condition(
         &self,
         fields: &[&str],
         total: Option<&str>,
         owed: Option<&str>,
+        with: With,
     ) -> ApiResult<String> {
         let mut found: Vec<String> = fields
             .iter()
-            .map(|field| format!("STRPOS(LOWER(REPLACE({field}, ' ', '')), $6) > 0"))
+            .map(|field| format!("STRPOS(LOWER(REPLACE({field}, ' ', '')), $5) > 0"))
             .collect();
         found.extend(
-            total.map(|total| format!("({total} % 100 = 0 AND ({total} / 100)::TEXT = $6)")),
+            total.map(|total| format!("({total} % 100 = 0 AND ({total} / 100)::TEXT = $5)")),
         );
         let owed = match (self.unpaid, owed) {
             (false, _) => "true",
             (true, Some(owed)) => owed,
             (true, None) => return Err(ApiError::invalid("invalid_unpaid")),
         };
-        Ok(format!("($6 = '' OR {}) AND {owed}", found.join(" OR ")))
+        let party = match (self.customer_id, self.supplier_id, with) {
+            (None, None, _) => "$6::BIGINT IS NULL".to_owned(),
+            (Some(_), None, With::Customer(id)) | (None, Some(_), With::Supplier(id)) => {
+                format!("{id} = $6")
+            }
+            // To leave it out would show everybody's.
+            _ => return Err(ApiError::invalid("invalid_party")),
+        };
+        Ok(format!(
+            "($5 = '' OR {}) AND {owed} AND {party}",
+            found.join(" OR ")
+        ))
     }
 
-    /// Whether this looks for words in more than a month, which reads every voucher of that time.
+    /// The customer or the supplier that was asked for.
+    pub fn party(&self) -> Option<i64> {
+        self.customer_id.or(self.supplier_id)
+    }
+
+    /// Whether this looks for words or for one customer or supplier in more than a month, which
+    /// can read every voucher of that time.
     pub fn takes_long(&self) -> bool {
         let from = self.from.as_deref();
-        !self.typed().is_empty() && from.is_some_and(|from| *from < *clock::window_start(31))
+        let picks = !self.typed().is_empty() || self.party().is_some();
+        picks && from.is_some_and(|from| *from < *clock::window_start(31))
     }
 
     /// What was typed, without spaces, as in `text::search_text`.
@@ -76,6 +106,7 @@ pub struct Kind {
     total: Option<&'static str>,
     /// The condition that something is still owed.
     owed: Option<&'static str>,
+    with: With,
     shows_costs: bool,
 }
 
@@ -91,13 +122,14 @@ const RETURNS: Kind = Kind {
     searched: &["v.number", "s.number", "c.search_text", "c.phone"],
     total: None,
     owed: None,
+    with: With::Customer("v.customer_id"),
     shows_costs: false,
 };
 
 const RECEIPTS: Kind = Kind {
     table: "receipts",
     select: "SELECT v.id, v.number, v.business_date AS date, v.sale_id,
-        s.number AS sale_number, c.name AS customer, v.amount_cents,
+        s.number AS sale_number, c.id AS customer_id, c.name AS customer, v.amount_cents,
         m.name AS method, v.voided, u.username AS entered_by,
         (SELECT JSON_AGG(JSON_BUILD_OBJECT('sale_id', o.id, 'number', o.number,
                     'amount_cents', p.amount_cents) ORDER BY o.business_date, o.id)
@@ -116,6 +148,7 @@ const RECEIPTS: Kind = Kind {
     ],
     total: None,
     owed: None,
+    with: With::Customer("c.id"),
     shows_costs: false,
 };
 
@@ -132,6 +165,7 @@ pub const PURCHASES: Kind = Kind {
     searched: &["v.number", "p.search_text", "p.phone", "v.remark"],
     total: Some("v.goods_cents"),
     owed: Some("NOT v.voided AND v.paid_cents + v.credited_cents < v.goods_cents"),
+    with: With::Supplier("v.supplier_id"),
     shows_costs: true,
 };
 
@@ -148,6 +182,7 @@ pub const PURCHASE_RETURNS: Kind = Kind {
     searched: &["v.number", "b.number", "p.search_text", "p.phone", "v.remark"],
     total: Some("v.total_cents"),
     owed: Some("NOT v.voided AND v.received_cents + v.credited_cents < v.total_cents"),
+    with: With::Supplier("v.supplier_id"),
     shows_costs: true,
 };
 
@@ -161,6 +196,7 @@ const SUPPLIER_PAYMENTS: Kind = Kind {
     searched: &["v.number", "b.number", "p.search_text", "p.phone"],
     total: None,
     owed: None,
+    with: With::Supplier("b.supplier_id"),
     shows_costs: true,
 };
 
@@ -172,6 +208,7 @@ const EXPENSES: Kind = Kind {
     searched: &["v.number", "v.category", "v.note"],
     total: None,
     owed: None,
+    with: With::Nobody,
     shows_costs: false,
 };
 
@@ -271,10 +308,10 @@ pub async fn list(
             let to = checked_date(filter.to.as_deref(), today)?;
             let (day, before) = start(db, kind.table, to, filter.before_id)?;
             let select = kind.select;
-            let asked = filter.condition(kind.searched, kind.total, kind.owed)?;
+            let asked = filter.condition(kind.searched, kind.total, kind.owed, kind.with)?;
             let sql = format!(
                 "{select} WHERE v.shop_id = $1 AND v.business_date >= $2
-                   AND (v.business_date, v.id) < ($3, $4) AND ($5::BIGINT IS NULL OR v.user_id = $5) AND {asked}
+                   AND (v.business_date, v.id) < ($3, $4) AND ($7::BIGINT IS NULL OR v.user_id = $7) AND {asked}
                  ORDER BY v.business_date DESC, v.id DESC LIMIT 100"
             );
             newest(shops, |shop| {
@@ -285,7 +322,7 @@ pub async fn list(
                     from = from.max(clock::text(clock::today()));
                     own = None;
                 }
-                Ok(db.query(&sql, params![shop, from, day, before, own, filter.typed()], object)?)
+                Ok(db.query(&sql, params![shop, from, day, before, filter.typed(), filter.party(), own], object)?)
             })
         })
         .await

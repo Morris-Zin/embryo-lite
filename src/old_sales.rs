@@ -15,7 +15,7 @@ use crate::auth::Session;
 use crate::clock;
 use crate::db::{Connection, lock, params};
 use crate::error::{ApiError, ApiResult};
-use crate::history::{self, Filter, object};
+use crate::history::{self, Filter, With, object};
 use crate::parties::normal_phone;
 use crate::reports::report_shop;
 use crate::rights::Right;
@@ -349,42 +349,30 @@ fn select(side: Side) -> String {
     )
 }
 
-#[derive(Deserialize)]
-pub struct Party {
-    #[serde(alias = "supplier_id")]
-    customer_id: Option<i64>,
-}
-
 pub async fn list(
     State(app): State<App>,
     session: Session,
     Query(filter): Query<Filter>,
-    Query(party): Query<Party>,
 ) -> ApiResult<Json<Value>> {
-    listed(&app, session, Side::Sales, filter, party.customer_id).await
+    listed(&app, session, Side::Sales, filter).await
 }
 
 pub async fn list_bought(
     State(app): State<App>,
     session: Session,
     Query(filter): Query<Filter>,
-    Query(party): Query<Party>,
 ) -> ApiResult<Json<Value>> {
-    listed(&app, session, Side::Purchases, filter, party.customer_id).await
+    listed(&app, session, Side::Purchases, filter).await
 }
 
-async fn listed(
-    app: &App,
-    session: Session,
-    side: Side,
-    filter: Filter,
-    party: Option<i64>,
-) -> ApiResult<Json<Value>> {
+async fn listed(app: &App, session: Session, side: Side, filter: Filter) -> ApiResult<Json<Value>> {
     side.check(&session)?;
-    let Names {
-        vouchers, party_id, ..
-    } = side.names();
-    let far_back = !filter.typed().is_empty() || party.is_some();
+    let vouchers = side.names().vouchers;
+    let with = match side {
+        Side::Sales => With::Customer("v.customer_id"),
+        Side::Purchases => With::Supplier("v.supplier_id"),
+    };
+    let far_back = !filter.typed().is_empty() || filter.party().is_some();
     app.db
         .read_or_list(far_back, move |db| {
             let shops = history::shops(db, &session, filter.shop_id)?;
@@ -407,19 +395,20 @@ async fn listed(
                 &["v.number", "v.search_text", "v.phone"],
                 Some("v.total_cents"),
                 Some("NOT v.is_return AND v.paid_cents < v.total_cents"),
+                with,
             )?;
             let select = select(side);
             let sql = format!(
                 "{select} WHERE v.shop_id = $1 AND v.business_date >= $2
                    AND (v.business_date, v.id) < ($3, $4)
-                   AND ($5::BIGINT IS NULL OR v.{party_id} = $5) AND {asked}
+                   AND {asked}
                  ORDER BY v.business_date DESC, v.id DESC LIMIT 100"
             );
             history::newest(shops, |shop| {
                 let from = from.clone().max(session.earliest_visible(db, shop)?);
                 let mut rows: Vec<Value> = db.query(
                     &sql,
-                    params![shop, from, day, before, party, filter.typed()],
+                    params![shop, from, day, before, filter.typed(), filter.party()],
                     object,
                 )?;
                 rows.iter_mut().for_each(|row| hide_costs(&session, row));

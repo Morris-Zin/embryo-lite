@@ -853,7 +853,7 @@ fn routes(world: &World) -> Vec<Line> {
         (
             "GET",
             "/parties/{kind}",
-            Staff(&["can_purchase"]),
+            AnyOf(&["can_purchase", "can_pay_suppliers"]),
             "/parties/suppliers?q=some",
             null.clone(),
         ),

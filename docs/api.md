@@ -215,7 +215,7 @@ An arrival and its purchase must be of the same supplier, and an order and its s
 - A shop with `takes_all_payments` can take money for any shop's sales, and its `unpaid` lists them all with `shop_id` and `shop`. The money counts in the shop that took it.
 - `POST /sales/{id}/receipts` returns the receipt's `number` and what is still due.
 - `POST /customers/{id}/receipts` takes one payment for several sales. It clears the sale of the oldest day first, then the next, and the last one maybe only in part. It returns the receipt's `id` and `number`, `due_cents`, which is what is still due on all, and `sales` with `sale_id`, `number`, `date`, `amount_cents` and the sale's own `due_cents`. It is one receipt, so it is voided as a whole, and a bank statement shows it as one amount.
-- In `GET /receipts`, `sales` has the `sale_id`, `number` and `amount_cents` of every sale that a payment was for. `sale_id` and `sale_number` are `null` when the payment was made for the customer and not for one sale.
+- In `GET /receipts`, `customer_id` is who paid, `null` when the sale names nobody, and `sales` has the `sale_id`, `number` and `amount_cents` of every sale that a payment was for. `sale_id` and `sale_number` are `null` when the payment was made for the customer and not for one sale.
 
 ### Debts from before
 
@@ -659,7 +659,7 @@ To warn before a sale, add its `due_cents` to the one in `GET /customers/{id}/du
 
 `due_cents` is what is still owed to the caller's shop, or to every shop for an owner signed in without one. A shop with `takes_all_payments` also sees only its own here, and finds one customer's debts in all shops with `GET /customers/{id}/unpaid`. For suppliers it needs `can_pay_suppliers`.
 
-Use `/parties/suppliers` for suppliers. Suppliers need `can_purchase`, and adding or changing customers needs `can_add_customers`. Searches return up to 30, or up to `limit`: first the very name that was typed, then names that begin with it, then the others by name. A phone number already on file returns `possible_duplicate` with the matches. Send `"allow_duplicate": true` only after staff have looked at them. A `PUT` that keeps the name and the phone never gets it.
+Use `/parties/suppliers` for suppliers. Searching suppliers needs `can_purchase` or `can_pay_suppliers`, adding or changing them `can_purchase`, and adding or changing customers needs `can_add_customers`. Searches return up to 30, or up to `limit`: first the very name that was typed, then names that begin with it, then the others by name. A phone number already on file returns `possible_duplicate` with the matches. Send `"allow_duplicate": true` only after staff have looked at them. A `PUT` that keeps the name and the phone never gets it.
 
 ## Purchases and transport costs
 
@@ -1273,6 +1273,8 @@ An owner who signed in without a shop and sends no `shop_id` gets the newest 100
 Sales, purchases and both kinds of return have `created_at`, in seconds since 1970, and returns the `sale_number`.
 
 `q` finds part of the voucher's number, the customer's or supplier's name or phone, or the remark. On sales, purchases and returns to suppliers it also finds the exact total in kyat, such as `41400`. Expenses are found by category and note, and receipts and supplier payments also by the number of a voucher they paid. Spaces and letter case make no difference. `/transfers` and `/cash-moves` have no `q`. With `unpaid=true`, `/sales`, `/purchases` and `/purchase-returns` show only vouchers that still have something owed.
+
+From `api` 21 on, `customer_id` gives only one customer's `/sales`, `/receipts` and `/returns`, and `supplier_id` one supplier's `/purchases`, `/purchase-returns` and `/supplier-payments`. Older servers leave it out without a word and send everybody's. Send `from` to look further back than today. The wrong one of the two is refused with `invalid_party`. `other_shop_id` gives only the `/transfers` with that shop at the other end, or at either end when all shops are listed.
 
 ## The next number
 

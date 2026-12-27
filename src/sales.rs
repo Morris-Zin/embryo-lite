@@ -16,7 +16,7 @@ use crate::clock;
 use crate::debts::{self, Credit, Debt};
 use crate::error::{ApiError, ApiResult};
 use crate::guesses::Lookups;
-use crate::history::{self, Filter, Shops, object, start};
+use crate::history::{self, Filter, Shops, With, object, start};
 use crate::layers::Layers;
 use crate::links::{Code, Holder};
 use crate::money;
@@ -1049,17 +1049,18 @@ pub async fn list(
                 &["s.number", "o.number", "c.search_text", "c.phone", "s.remark"],
                 Some("s.total_cents"),
                 Some("s.paid_cents + s.credited_cents < s.total_cents"),
+                With::Customer("s.customer_id"),
             )?;
             let sql = format!(
                 "{} WHERE s.shop_id = $1 AND s.business_date >= $2
-                   AND (s.business_date, s.id) < ($3, $4) AND ($5::BIGINT IS NULL OR s.user_id = $5) AND {asked}
+                   AND (s.business_date, s.id) < ($3, $4) AND ($7::BIGINT IS NULL OR s.user_id = $7) AND {asked}
                  ORDER BY s.business_date DESC, s.id DESC LIMIT 100",
                 Sale::SELECT
             );
             history::newest(shops, |shop| {
                 let from = from.clone().max(session.earliest_visible(db, shop)?);
                 let own = only_own(&session);
-                Ok(db.query(&sql, params![shop, from, day, before, own, filter.typed()], |row| {
+                Ok(db.query(&sql, params![shop, from, day, before, filter.typed(), filter.party(), own], |row| {
                     Sale::from_row(row).map(|sale| sale.json(&session))
                 })?)
             })

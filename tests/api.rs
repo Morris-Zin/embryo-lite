@@ -5675,6 +5675,147 @@ async fn long_pages_of_what_vouchers_earned_hold_the_same_as_short_ones() {
 }
 
 #[tokio::test]
+async fn vouchers_are_listed_for_one_customer_supplier_or_other_shop() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100 })).await;
+    let here = t.login("owner", "owner-password", Some(t.retail)).await;
+    let there = t.login("owner", "owner-password", Some(t.wholesale)).await;
+    t.opening(t.retail, pen, 50, 60).await;
+    t.opening(t.wholesale, pen, 50, 60).await;
+    // They all have the same name.
+    let mut lists = Vec::new();
+    for number in 1..=2 {
+        let customer = t.party("customers", &format!("0911111{number}")).await;
+        let supplier = t.party("suppliers", &format!("0922222{number}")).await;
+        let sale = json!({ "customer_id": customer, "paid_cents": 0, "due_cents": 500,
+            "lines": [{ "product_id": pen, "qty": 5 }] });
+        let sale = t.ok("POST", "/sales", &here, sale).await;
+        let shown = format!("/sales/{}", sale["id"]);
+        let shown = t.ok("GET", &shown, &here, Value::Null).await;
+        let line = &shown["lines"][0]["id"];
+        let pay = format!("/sales/{}/receipts", sale["id"]);
+        let paid = json!({ "amount_cents": 100, "seen_due_cents": 500 });
+        t.ok("POST", &pay, &here, paid).await;
+        let paid = json!({ "id": t.number("SELECT MAX(id) FROM receipts") });
+        // This one is for the customer, not for one sale.
+        let pay = format!("/customers/{customer}/receipts");
+        let also = json!({ "amount_cents": 100, "seen_due_cents": 400 });
+        let also = t.ok("POST", &pay, &here, also).await;
+        let back = json!({ "sale_id": sale["id"], "lines": [{ "sale_line_id": line, "qty": 1 }] });
+        let back = t.ok("POST", "/returns", &here, back).await;
+        let goods = |qty: i64| json!([{ "product_id": pen, "qty": qty, "unit_price_cents": 60 }]);
+        let bought = json!({ "supplier_id": supplier, "paid_cents": 0, "lines": goods(5) });
+        let bought = t.ok("POST", "/purchases", &here, bought).await;
+        let pay = format!("/purchases/{}/payments", bought["id"]);
+        let money = json!({ "amount_cents": 60, "seen_due_cents": 300 });
+        t.ok("POST", &pay, &here, money).await;
+        let money = json!({ "id": t.number("SELECT MAX(id) FROM supplier_payments") });
+        let sent = json!({ "supplier_id": supplier, "lines": goods(1) });
+        let sent = t.ok("POST", "/purchase-returns", &here, sent).await;
+        lists.extend([
+            ("sales", "customer_id", customer, vec![sale]),
+            ("receipts", "customer_id", customer, vec![also, paid]),
+            ("returns", "customer_id", customer, vec![back]),
+            ("purchases", "supplier_id", supplier, vec![bought]),
+            ("supplier-payments", "supplier_id", supplier, vec![money]),
+            ("purchase-returns", "supplier_id", supplier, vec![sent]),
+        ]);
+    }
+    let ids = |rows: &Value| -> Vec<Value> {
+        let rows = rows.as_array().unwrap().iter();
+        rows.map(|row| row["id"].clone()).collect()
+    };
+    for (list, name, party, expected) in &lists {
+        let expected: Vec<_> = expected.iter().map(|it| it["id"].clone()).collect();
+        for who in [&here, &t.owner] {
+            let path = format!("/{list}?from=2020-01-01&{name}={party}");
+            let rows = t.ok("GET", &path, who, Value::Null).await;
+            assert_eq!(ids(&rows), expected, "{path}");
+            assert_eq!(rows[0][name], *party, "{path}");
+            let next = format!("{path}&before_id={}", expected[0]);
+            let rows = t.ok("GET", &next, who, Value::Null).await;
+            assert_eq!(ids(&rows), expected[1..], "{next}");
+        }
+        let path = format!("/{list}?{name}={party}&q=nobody");
+        assert_eq!(t.ok("GET", &path, &here, Value::Null).await, json!([]));
+        let path = format!("/{list}?{name}={party}");
+        assert_eq!(t.ok("GET", &path, &there, Value::Null).await, json!([]));
+        // The other kind of person would silently be everybody.
+        let other = match *name {
+            "customer_id" => "supplier_id",
+            _ => "customer_id",
+        };
+        let path = format!("/{list}?{other}={party}");
+        t.refused("GET", &path, &here, Value::Null, "invalid_party")
+            .await;
+    }
+    let path = "/expenses?customer_id=1";
+    t.refused("GET", path, &here, Value::Null, "invalid_party")
+        .await;
+
+    // Naming a customer shows staff no colleague's sale.
+    let staff = t.staff("a", &[t.retail], false).await;
+    let path = format!("/sales?customer_id={}", lists[0].2);
+    assert_eq!(t.ok("GET", &path, &staff, Value::Null).await, json!([]));
+
+    let third =
+        json!({ "code": "C", "name": "Shop C", "history_days": 30, "default_price_level": 1 });
+    let third = t.ok("POST", "/shops", &t.owner, third).await["id"].clone();
+    let send =
+        |shop: Value| json!({ "to_shop_id": shop, "lines": [{ "product_id": pen, "qty": 1 }] });
+    let mut sent = Vec::new();
+    for (from, to) in [
+        (&here, json!(t.wholesale)),
+        (&there, json!(t.retail)),
+        (&here, third.clone()),
+        (&there, third.clone()),
+    ] {
+        sent.push(t.ok("POST", "/transfers", from, send(to)).await["id"].clone());
+    }
+    for (who, other, expected) in [
+        (&here, json!(t.wholesale), vec![1, 0]),
+        (&here, third.clone(), vec![2]),
+        (&here, json!(t.retail), vec![]),
+        (&t.owner, third, vec![3, 2]),
+    ] {
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|at: usize| sent[at].clone())
+            .collect();
+        for open in ["", "&open=true"] {
+            let path = format!("/transfers?other_shop_id={other}{open}");
+            let rows = t.ok("GET", &path, who, Value::Null).await;
+            assert_eq!(ids(&rows), expected, "{path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn whoever_pays_suppliers_can_find_them() {
+    let t = Shops::open().await;
+    let supplier = t.party("suppliers", "09222222").await;
+    let ann = t.staff("ann", &[t.retail], false).await;
+    let path = "/parties/suppliers?q=some";
+    for (rights, may) in [
+        (&["sell"][..], false),
+        (&["purchase"], true),
+        (&["pay_suppliers"], true),
+    ] {
+        t.trust("ann", t.retail, rights).await;
+        if may {
+            let found = t.ok("GET", path, &ann, Value::Null).await;
+            assert_eq!(found[0]["id"], supplier, "{rights:?}");
+        } else {
+            let detail = t.refused("GET", path, &ann, Value::Null, "forbidden").await;
+            assert_eq!(detail["right"], "can_purchase");
+        }
+    }
+    let new = json!({ "name": "New", "phone": "09333333" });
+    t.refused("POST", "/parties/suppliers", &ann, new, "forbidden")
+        .await;
+}
+
+#[tokio::test]
 async fn goods_are_browsed_and_old_vouchers_are_searched() {
     let t = Shops::open().await;
     for (code, group, subgroup, brand) in [
