@@ -331,6 +331,88 @@ async fn everything_goes_over_as_it_is_now_and_under_one_name() {
     assert!(!shops.copied("e").await);
 }
 
+/// The answer to an entry can get lost, and an owner says yes or no much later.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_can_ask_what_became_of_its_entries() {
+    let shops = Shops::followed().await;
+    let (owner, door) = (&shops.owner, &shops.phone);
+    let now = shops.count("SELECT EXTRACT(EPOCH FROM now())::BIGINT");
+    let saved = async |who: &str, keys: &[&str]| -> Vec<Value> {
+        let keys: Vec<String> = keys.iter().map(|key| format!("lab-key-{key}")).collect();
+        let answer = shops.ok(who, "", "/copied", json!({ "keys": keys })).await;
+        assert_eq!(answer["copied"], json!([]));
+        answer["saved"].as_array().unwrap().clone()
+    };
+    let line = |key: &str, kind: &str, id: &Value, status: Value| json!({ "key": format!("lab-key-{key}"), "kind": kind, "id": id, "status": status });
+    let mut badges = Vec::new();
+    for name in ["Mya", "Hla"] {
+        let person = json!({ "name": name, "shop_id": 2, "joined": "2026-01-01" });
+        let person = shops.ok(owner, name, "/people", person).await["id"].clone();
+        let path = format!("/people/{person}/badge");
+        badges.push(shops.ok(owner, "", &path, json!({})).await["badge"].clone());
+    }
+
+    let arrived = shops.ok(door, "a", "/arrivals", arrival()).await["id"].clone();
+    let owed = json!({ "customer_id": 1, "note": "1 box" });
+    let owed = shops.ok(door, "o", "/owed-goods", owed).await["id"].clone();
+    let spent = shops.ok(door, "e", "/expenses", spend(500)).await["id"].clone();
+    let method = json!({ "name": "E-Pay" });
+    let method = shops.ok(owner, "m", "/payment-methods", method).await["id"].clone();
+    let paid = json!({ "method_id": method, "amount_cents": 700, "paid_at": now });
+    let paid = shops.ok(door, "p", "/noted-payments", paid).await["id"].clone();
+    let scan = json!({ "action": "come", "badge": badges[0] });
+    let scan = shops.ok(door, "s", "/attendance/scan", scan).await["event_id"].clone();
+    let mut late = Vec::new();
+    for key in ["yes", "no"] {
+        let body = json!({ "action": "come", "badge": badges[1], "at": now, "clock_sure": true });
+        late.push(shops.ok(door, key, "/attendance/late", body).await["id"].clone());
+    }
+    let mut waits = Vec::new();
+    for key in ["pay", "nay"] {
+        let mut body = spend(600);
+        body["late"] = json!({ "at": now, "clock_sure": false, "shop_id": 2 });
+        waits.push(shops.ok(door, key, "/expenses", body).await["late_entry_id"].clone());
+    }
+
+    let plain = ["a", "o", "e", "p", "s", "nobody"];
+    let expected = vec![
+        line("a", "arrival", &arrived, Value::Null),
+        line("e", "expense", &spent, Value::Null),
+        line("o", "owed", &owed, Value::Null),
+        line("p", "payment", &paid, Value::Null),
+        line("s", "scan", &scan, json!("came")),
+    ];
+    assert_eq!(saved(door, &plain).await, expected);
+    // Not for a colleague in the same shop.
+    assert_eq!(saved(&shops.clerk, &plain).await, Vec::<Value>::new());
+
+    let asked = ["nay", "no", "pay", "yes"];
+    let answered = |yes: &str, no: &str| {
+        vec![
+            line("nay", "late_expense", &waits[1], json!(no)),
+            line("no", "late_scan", &late[1], json!(no)),
+            line("pay", "late_expense", &waits[0], json!(yes)),
+            line("yes", "late_scan", &late[0], json!(yes)),
+        ]
+    };
+    assert_eq!(saved(door, &asked).await, answered("waiting", "waiting"));
+    for (id, allow) in late.iter().zip([true, false]) {
+        let path = format!("/attendance/late/{id}/answer");
+        shops.ok(owner, "", &path, json!({ "allow": allow })).await;
+    }
+    let date = shops.db.query::<String>(
+        "SELECT business_date::TEXT FROM late_entries LIMIT 1",
+        |row| row.get(0),
+    );
+    let yes = json!({ "allow": true, "version": 1, "count_id": null, "date": date[0] });
+    let no = json!({ "allow": false, "version": 1, "reason": "not ours" });
+    for (id, body) in waits.iter().zip([yes, no]) {
+        let path = format!("/late-entries/{id}/answer");
+        shops.ok(owner, &format!("answer-{id}"), &path, body).await;
+    }
+    assert_eq!(saved(door, &asked).await, answered("accepted", "refused"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_expense_that_waits_for_the_owner_goes_over_once() {
     let shops = Shops::followed().await;

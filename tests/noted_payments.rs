@@ -548,6 +548,44 @@ async fn optional_fields_and_only_four_fields_in_the_other_shop_warning() {
     s.no_money();
 }
 
+/// Phones that read only the last digits of a number. Many payments share those.
+#[tokio::test]
+async fn the_end_of_a_number_warns_only_with_the_same_amount_on_the_same_day() {
+    let s = Shops::open().await;
+    let mut keys = 0;
+    let mut note = async |reference: &str, cents: i64, reviewed: bool| {
+        keys += 1;
+        let mut ask = proof(1, reference);
+        ask.body.as_object_mut().unwrap().remove("photo_id");
+        ask.body["amount_cents"] = json!(cents);
+        ask.body["reviewed"] = json!(reviewed);
+        send(&s.app, &s.a, &format!("end-{keys}"), &ask).await
+    };
+    let twice = "reference_already_noted";
+    assert!(note("4321", 1500, false).await.worked());
+    assert!(note("4321", 1600, false).await.worked());
+    assert_eq!(note("4321", 1500, false).await.body["error"], twice);
+    // Somebody typed the whole number, or a bank's file had it.
+    assert_eq!(note("0100994321", 1600, false).await.body["error"], twice);
+    assert!(note("0100994321", 1700, false).await.worked());
+    assert_eq!(note("4321", 1700, false).await.body["error"], twice);
+    assert!(note("4322", 1700, false).await.worked());
+    // One phone notes four digits, another one six, whichever comes first.
+    assert!(note("4321", 1800, false).await.worked());
+    assert_eq!(note("994321", 1800, false).await.body["error"], twice);
+    assert!(note("994321", 1900, false).await.worked());
+    assert_eq!(note("4321", 1900, false).await.body["error"], twice);
+    assert!(note("884321", 1900, false).await.worked());
+    // The whole number is one payment, whatever else was typed.
+    assert_eq!(note("0100994321", 9900, false).await.body["error"], twice);
+    assert!(note("4321", 1500, true).await.worked());
+    s.db.run(
+        "UPDATE noted_payments SET business_date = business_date - 1, paid_at = paid_at - 86400",
+    );
+    assert!(note("4321", 1500, false).await.worked());
+    assert_eq!(note("0100994321", 9900, false).await.body["error"], twice);
+}
+
 #[tokio::test]
 async fn a_colleague_in_the_same_shop_can_void_today_with_the_seen_version() {
     let s = Shops::open().await;
