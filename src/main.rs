@@ -3,7 +3,7 @@ use std::process::ExitCode;
 use std::{env, io};
 
 use embryo_lite::{
-    App, SCHEMA_VERSION, THREADS, admin, ops, photo_copies, router, serve, standby, upgrades,
+    App, SCHEMA_VERSION, Side, THREADS, admin, ops, photo_copies, router, serve, standby, upgrades,
 };
 
 const DATABASE: &str = "postgresql://embryo@localhost/embryo";
@@ -14,9 +14,12 @@ const USAGE: &str = "usage:
   embryo-lite import products|customers|suppliers|sellers <file.csv>
   embryo-lite import stock <shop code> <file.csv>
   embryo-lite import debts <shop code> <file.csv>
-  embryo-lite import people|attendance|arrivals|owed-goods|old-records|photos <file.csv>
+  embryo-lite import people|attendance|arrivals|owed-goods|photos <file.csv>
   embryo-lite import old-sales <shop code> <file.csv>
-  embryo-lite remove-old-sales <shop code> <from> <to>
+  embryo-lite import old-purchases <shop code> <file.csv>
+  embryo-lite import old-records <file.csv>
+  embryo-lite remove-old-sales|remove-old-purchases <shop code> <from> <to>
+  embryo-lite remove-old-records <kind> <shop code> <from> <to>
   embryo-lite check
   embryo-lite upgrade
   embryo-lite save-photos <folder>
@@ -71,10 +74,25 @@ async fn run() -> Result<(), String> {
         .map_err(|error| error.code.to_owned()),
         ["import", kind, file] => import(&address, kind, None, file).await,
         ["import", kind, shop, file] => import(&address, kind, Some(shop), file).await,
-        ["remove-old-sales", shop, from, to] => {
+        [
+            what @ ("remove-old-sales" | "remove-old-purchases"),
+            shop,
+            from,
+            to,
+        ] => {
             let app = App::open_existing(&address)?.for_job(&address);
-            let count = ops::remove_old_sales(&app, shop, from, to).await?;
+            let side = match *what {
+                "remove-old-sales" => Side::Sales,
+                _ => Side::Purchases,
+            };
+            let count = ops::remove_old(&app, side, shop, from, to).await?;
             println!("removed {count} vouchers");
+            Ok(())
+        }
+        ["remove-old-records", kind, shop, from, to] => {
+            let app = App::open_existing(&address)?.for_job(&address);
+            let count = ops::remove_old_records(&app, kind, shop, from, to).await?;
+            println!("removed {count} records");
             Ok(())
         }
         ["check"] => {

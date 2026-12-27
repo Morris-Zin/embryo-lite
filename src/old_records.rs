@@ -1,8 +1,8 @@
-//! What the shops wrote down in the program they used before this one: payments, expenses,
-//! arrivals and so on. These records are only for looking up. No day, drawer, debt or profit of
-//! this system counts them, so nothing else may read this table.
+//! What the shops wrote down in the programs they used before this one and that has no goods here:
+//! expenses, moved money and transfers. These records are only for looking up. No day, drawer,
+//! debt, stock or profit of this system counts them, so nothing else may read this table.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -11,10 +11,13 @@ use serde_json::{Value, json};
 
 use crate::App;
 use crate::auth::Session;
+use crate::carried;
 use crate::clock;
-use crate::db::{self, Connection, params};
+use crate::db::{self, Connection, lock, params};
 use crate::error::{ApiError, ApiResult};
 use crate::history::{self, object};
+use crate::ops::signed_kyat;
+use crate::parties::optional;
 use crate::rights::Right;
 use crate::sales::checked_date;
 use crate::text;
@@ -23,6 +26,11 @@ use crate::text;
 const AT_ONCE: usize = 1_000;
 const PAGE: usize = 100;
 
+/// Letters in what the program before called something.
+const OUTSIDE_ID: usize = 100;
+/// Letters in a text of a record.
+const LONG: usize = 10_000;
+
 /// Who sees a kind, beside the right to see all vouchers. Nobody has old records of their own.
 enum Seen {
     ByAll,
@@ -30,9 +38,17 @@ enum Seen {
     ByOwner,
 }
 
+/// Records of another program need kinds of their own, or two books are added up as one.
 const KINDS: &[(&str, Seen)] = &[
-    ("payment", Seen::ByAll),
     // As with those of today.
+    ("ledger_expense", Seen::With(Right::EnterExpenses)),
+    // Money that the owner took out, and money moved between accounts, which belong to no
+    // single shop.
+    ("ledger_withdrawal", Seen::ByOwner),
+    ("money_move", Seen::ByOwner),
+    ("transfer", Seen::ByAll),
+    // Of the program whose people and open work come in with `carried`.
+    ("payment", Seen::ByAll),
     ("expense", Seen::With(Right::EnterExpenses)),
     ("cash", Seen::With(Right::MoveCash)),
     ("arrival", Seen::With(Right::ReceiveGoods)),
@@ -64,6 +80,101 @@ fn kinds(session: &Session) -> Vec<String> {
 
 // ------------------------------------------------------------------ bringing them in
 
+/// A row of a file.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Row {
+    kind: String,
+    id: String,
+    /// Empty for what belongs to no single shop.
+    shop: Option<String>,
+    date: String,
+    /// Such as 16:05.
+    time: Option<String>,
+    /// Instead of `time`, such as 2026-12-01 16:05:30. It can be on another day than `date`.
+    at: Option<String>,
+    /// What it means below zero depends on the kind, see docs/api.md.
+    amount: Option<String>,
+    title: Option<String>,
+    status: Option<String>,
+    note: Option<String>,
+    /// A JSON object of texts.
+    details: Option<String>,
+    deleted: Option<bool>,
+}
+
+pub fn shops(db: &Connection) -> Result<BTreeMap<String, i64>, String> {
+    let shops = db.query("SELECT code, id FROM shops", (), |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    });
+    let shops: Vec<(String, i64)> = shops.map_err(|error| error.to_string())?;
+    Ok(shops.into_iter().collect())
+}
+
+pub fn read(shops: &BTreeMap<String, i64>, row: Row) -> Result<Record, String> {
+    let filled = |value: Option<String>| value.filter(|value| !value.is_empty());
+    let id = row.id;
+    if id.is_empty() || id.chars().count() > OUTSIDE_ID {
+        return Err(format!("\"{id}\" is not an id"));
+    }
+    let wrong = |what: &str| format!("{id}: {what}");
+    if !is_kind(&row.kind) {
+        return Err(wrong(&format!("\"{}\" is not a kind of record", row.kind)));
+    }
+    let shop = match filled(row.shop) {
+        None => None,
+        Some(code) => {
+            let shop = shops.get(&text::code(&code).to_uppercase());
+            Some(*shop.ok_or_else(|| wrong(&format!("there is no shop with code {code}")))?)
+        }
+    };
+    let day = clock::parse(&row.date).ok_or_else(|| wrong("the date is not like 2026-12-01"))?;
+    if day > clock::today() {
+        return Err(wrong(&format!("{} has not come yet", row.date)));
+    }
+    let at = filled(row.time)
+        .map(|time| clock::moment(day, &time).ok_or_else(|| wrong("the time is not like 16:05")));
+    let at = match (at, filled(row.at)) {
+        (at, None) => at,
+        (None, Some(at)) => Some(
+            carried::moment(&at)
+                .map(|(_, at)| at)
+                .map_err(|error| wrong(&error)),
+        ),
+        (Some(_), Some(_)) => return Err(wrong("time and at are both there")),
+    };
+    let long = |value: Option<String>| {
+        optional(value.as_deref(), LONG)
+            .map(Option::unwrap_or_default)
+            .map_err(|error| wrong(error.code))
+    };
+    let details = match filled(row.details) {
+        None => json!({}),
+        Some(details) => serde_json::from_str(&details)
+            .ok()
+            .filter(|details: &Value| {
+                let fields = details.as_object();
+                fields.is_some_and(|fields| fields.values().all(Value::is_string))
+            })
+            .ok_or_else(|| wrong("the details are not a JSON object of texts"))?,
+    };
+    Ok(Record {
+        kind: row.kind,
+        shop,
+        date: clock::text(day),
+        at: at.transpose()?,
+        amount: filled(row.amount)
+            .map(|amount| signed_kyat(&amount))
+            .transpose()?,
+        title: long(row.title)?,
+        status: long(row.status)?,
+        note: long(row.note)?,
+        details,
+        deleted: row.deleted.unwrap_or_default(),
+        outside_id: id,
+    })
+}
+
 pub struct Record {
     pub kind: String,
     /// What the program before called it. Together with the kind it is there once.
@@ -83,6 +194,8 @@ pub struct Record {
 impl Record {
     fn searched(&self) -> String {
         let details = self.details.as_object().into_iter().flatten();
+        // Somebody who looks for a number or a few letters must not find them in an id.
+        let details = details.filter(|(name, _)| !name.ends_with("_id"));
         let details = details.filter_map(|(_, value)| value.as_str());
         text::search_text(
             [&*self.title, &self.status, &self.note]
@@ -93,7 +206,7 @@ impl Record {
 }
 
 /// Saves new records and changes those that a file has differently now. Nobody else changes them,
-/// so the same file can come again. Returns how many are new and how many changed.
+/// so the same file can come again. One that a newer file leaves out stays, see `remove`. Returns how many are new and how many changed.
 pub fn save(db: &Connection, records: &[Record]) -> Result<(usize, usize), String> {
     let mut known = BTreeSet::new();
     for record in records {
@@ -104,6 +217,7 @@ pub fn save(db: &Connection, records: &[Record]) -> Result<(usize, usize), Strin
             ));
         }
     }
+    lock::old_sales(db).map_err(|error| error.to_string())?;
     let (mut new, mut changed) = (0, 0);
     for some in records.chunks(AT_ONCE) {
         let done = insert(db, some).map_err(|error| error.to_string())?;
@@ -114,6 +228,21 @@ pub fn save(db: &Connection, records: &[Record]) -> Result<(usize, usize), Strin
     db.execute("ANALYZE old_records", ())
         .map_err(|error| error.to_string())?;
     Ok((new, changed))
+}
+
+/// Takes out what files brought in of this kind for these days of a shop.
+pub fn remove(db: &Connection, kind: &str, shop: i64, from: &str, to: &str) -> db::Result<u64> {
+    lock::old_sales(db)?;
+    // Nothing would ever show their photos again.
+    db.query_one(
+        "WITH gone AS (DELETE FROM old_records
+             WHERE kind = $1 AND shop_id = $2 AND business_date BETWEEN $3 AND $4 RETURNING id),
+         links AS (DELETE FROM photo_links
+             WHERE kind = 'old_record' AND of_id IN (SELECT id FROM gone))
+         SELECT COUNT(*) FROM gone",
+        params![kind, shop, from, to],
+        |row| row.get::<i64>(0).map(|count| count as u64),
+    )
 }
 
 /// Whether each one is new. Those that are there already and say the same are left out.
@@ -163,7 +292,8 @@ fn insert(db: &Connection, records: &[Record]) -> db::Result<Vec<bool>> {
 // ------------------------------------------------------------------ looking them up
 
 const SELECT: &str = "SELECT v.id, v.kind, v.shop_id, h.name AS shop, v.business_date AS date,
-        v.happened_at, v.amount_cents, v.title, v.status, v.note, v.deleted, true AS old_program";
+        v.happened_at, v.amount_cents, v.title, v.status, v.note, v.deleted,
+        v.details::JSON AS details, true AS old_program";
 /// `$1` is the shop, or all of them, `$2` to `$3` the days
 /// and `$4` the kinds.
 const WHERE: &str = "FROM old_records v LEFT JOIN shops h ON h.id = v.shop_id
@@ -223,6 +353,16 @@ pub async fn list(
     app.db
         .read_or_list(!typed.is_empty(), move |db| {
             let scope = asked.scope(db, &session)?;
+            // Taken out meanwhile, so nobody knows where the last page ended.
+            if let Some(before) = asked.before_id
+                && !db.query_one(
+                    "SELECT EXISTS (SELECT 1 FROM old_records WHERE id = $1)",
+                    [before],
+                    |row| row.get(0),
+                )?
+            {
+                return Err(ApiError::conflict("changed_since"));
+            }
             let (day, before) = history::start(db, "old_records", scope.to, asked.before_id)?;
             let sql = format!(
                 "{SELECT} {WHERE} AND (v.business_date, v.id) < ($3, $5) AND ($6 OR NOT v.deleted)
@@ -260,7 +400,7 @@ pub async fn show(
         .read(move |db| {
             check_seen(db, &session, id)?;
             let sql = format!(
-                "{SELECT}, v.details::JSON AS details
+                "{SELECT}
                  FROM old_records v LEFT JOIN shops h ON h.id = v.shop_id WHERE v.id = $1"
             );
             let row = db.query_opt(&sql, [id], object)?;
@@ -295,6 +435,7 @@ pub fn check_seen(db: &Connection, session: &Session, id: i64) -> ApiResult<()> 
 enum By {
     Kind,
     Month,
+    Title,
 }
 
 /// How many there are and what they add up to. Nothing deleted is in a sum.
@@ -304,22 +445,32 @@ pub async fn totals(
     Query(asked): Query<Asked>,
 ) -> ApiResult<Json<Value>> {
     session.require(Right::SeeProfit)?;
-    let month = match asked.by.unwrap_or(By::Kind) {
-        By::Kind => "",
-        By::Month => "TO_CHAR(v.business_date, 'YYYY-MM') AS month,",
+    // What each row is about, by which columns, and which come first.
+    let (names, groups, order) = match asked.by.unwrap_or(By::Kind) {
+        By::Kind => (
+            "v.kind, v.shop_id, h.name AS shop",
+            "v.kind, v.shop_id, h.name",
+            "v.kind, v.shop_id",
+        ),
+        By::Month => (
+            "v.kind, v.shop_id, h.name AS shop, TO_CHAR(v.business_date, 'YYYY-MM') AS month",
+            "v.kind, v.shop_id, h.name, month",
+            "v.kind, month DESC, v.shop_id",
+        ),
+        By::Title => (
+            "v.kind, v.title",
+            "v.kind, v.title",
+            "v.kind, amount_cents DESC, v.title",
+        ),
     };
     app.db
         .report(move |db| {
             let scope = asked.scope(db, &session)?;
             let sql = format!(
-                "SELECT v.kind, v.shop_id, h.name AS shop, {month}
-                        COUNT(*) AS records, COALESCE(SUM(v.amount_cents), 0) AS amount_cents,
+                "SELECT {names}, COUNT(*) AS records,
+                        COALESCE(SUM(v.amount_cents), 0) AS amount_cents,
                         MIN(v.business_date) AS first_date, MAX(v.business_date) AS last_date
-                 {WHERE} AND NOT v.deleted
-                 GROUP BY v.kind, v.shop_id, h.name{group}
-                 ORDER BY v.kind{order}, v.shop_id",
-                group = if month.is_empty() { "" } else { ", month" },
-                order = if month.is_empty() { "" } else { ", month DESC" },
+                 {WHERE} AND NOT v.deleted GROUP BY {groups} ORDER BY {order}"
             );
             let values = params![scope.shop, scope.from, scope.to, scope.kinds];
             let rows: Vec<Value> = db.query(&sql, values, object)?;

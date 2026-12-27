@@ -1,5 +1,6 @@
 mod common;
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::Router;
@@ -266,6 +267,24 @@ async fn a_sale_uses_the_shops_price_level_and_its_own_stock() {
     assert_eq!(sale["total_cents"], 120_000);
     assert_eq!(t.stock(pen, t.retail).await, 7);
     assert_eq!(t.stock(pen, t.wholesale).await, 7);
+}
+
+#[tokio::test]
+async fn a_sale_accepts_five_hundred_lines_and_refuses_one_more() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100 })).await;
+    t.opening(t.retail, pen, 501, 60).await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    let sale = |n: usize| {
+        let lines = vec![json!({ "product_id": pen, "qty": 1 }); n];
+        json!({ "lines": lines, "paid_cents": n * 100 })
+    };
+    t.refused("POST", "/sales", &staff, sale(501), "invalid_line_count")
+        .await;
+    assert_eq!(t.stock(pen, t.retail).await, 501);
+    let sold = t.ok("POST", "/sales", &staff, sale(500)).await;
+    assert_eq!(sold["total_cents"], 50_000);
+    assert_eq!(t.stock(pen, t.retail).await, 1);
 }
 
 #[tokio::test]
@@ -549,6 +568,79 @@ async fn credit_part_payment_and_returns_keep_the_balance_right() {
     assert_eq!(today["net_sales_cents"], 0);
     assert_eq!(today["received_cents"], 7_000);
     assert_eq!(today["refunded_cents"], 7_000);
+}
+
+#[tokio::test]
+async fn return_values_are_stock_even_when_the_refund_is_small() {
+    let t = Shops::open().await;
+    let staff = t.staff("clerk", &[t.retail], false).await;
+    t.trust("clerk", t.retail, &["take_returns", "take_old_returns"])
+        .await;
+    let item = t.product("ITEM", json!({"1": 100})).await;
+    let pack = t.product("PACK", json!({"1": 200})).await;
+    t.ok(
+        "PUT",
+        &format!("/products/{pack}/link"),
+        &t.owner,
+        json!({"base_product_id": item, "units": 2}),
+    )
+    .await;
+    let line = |code, qty| json!({"product_id":code, "qty":qty, "unit_price_cents":100});
+    // Even when an earlier item has no cost, reject the invalid pack first.
+    let bad = json!({"lines":[line(item,1), line(pack,50_000_001)]});
+    t.refused("POST", "/returns", &staff, bad, "invalid_quantity")
+        .await;
+
+    t.opening(t.wholesale, item, 1, 600_000_000_001).await;
+    let body = json!({"lines":[line(pack,1),line(item,1)]});
+    let saved = t.ok("POST", "/returns", &staff, body).await;
+    assert_eq!(saved["refund_cents"], 200);
+    assert!(saved.get("cost_cents").is_none());
+    assert_eq!(
+        t.number("SELECT cost_cents FROM sale_returns"),
+        1_800_000_000_003
+    );
+    assert_eq!(
+        t.number("SELECT value_cents FROM stock WHERE qty = 3"),
+        1_800_000_000_003
+    );
+
+    let other = t.product("OTHER", json!({"1": 100})).await;
+    t.opening(t.wholesale, other, 1, 600_000_000_001).await;
+    // The stock safety limit still applies, with no valuation details.
+    for lines in [
+        json!([line(item, 2000)]),
+        json!([line(item, 1000), line(other, 1000)]),
+    ] {
+        let detail = t
+            .refused(
+                "POST",
+                "/returns",
+                &staff,
+                json!({"lines":lines}),
+                "invalid_amount",
+            )
+            .await;
+        assert!(detail.is_null());
+    }
+    assert_eq!(t.number("SELECT count(*) FROM sale_returns"), 1);
+    assert_eq!(t.stock(item, t.retail).await, 3);
+
+    // The same valuation applies if a returned pack is found to be usable later.
+    let mut damaged = line(pack, 1);
+    damaged["broken"] = json!(true);
+    t.ok("POST", "/returns", &staff, json!({"lines":[damaged]}))
+        .await;
+    let waiting = t.ok("GET", "/broken", &t.owner, Value::Null).await;
+    let here = t.login("owner", "owner-password", Some(t.retail)).await;
+    let path = format!("/broken/{}/check", waiting[0]["id"]);
+    t.ok("POST", &path, &here, json!({"qty":1,"outcome":"good"}))
+        .await;
+    assert_eq!(
+        t.number("SELECT value_cents FROM stock WHERE qty = 5"),
+        3_000_000_000_005
+    );
+    assert_adds_up(&t);
 }
 
 #[tokio::test]
@@ -1057,6 +1149,17 @@ async fn only_the_owner_can_void_and_only_while_goods_remain() {
                 "lines": [{ "product_id": pen, "qty": qty, "unit_price_cents": price },
                           { "product_id": pen, "qty": 1, "unit_price_cents": price }] })
     };
+    // Taking the last goods off the shelf is allowed even when going below zero is not.
+    let only = t.ok("POST", "/purchases", &staff, buy(2, 500)).await["id"].clone();
+    t.ok(
+        "POST",
+        &format!("/purchases/{only}/void"),
+        &t.owner,
+        json!({ "reason": "wrong delivery" }),
+    )
+    .await;
+    assert_eq!(t.stock(pen, t.retail).await, 0);
+
     let first = t.ok("POST", "/purchases", &staff, buy(10, 500)).await["id"].clone();
     let before = t.number("SELECT value_cents FROM stock");
     let second = t.ok("POST", "/purchases", &staff, buy(2, 90_000)).await["id"].clone();
@@ -1624,6 +1727,19 @@ async fn one_payment_clears_the_oldest_sales_first() {
     t.refused("POST", &void, &t.owner, reason, "already_voided")
         .await;
     assert_adds_up(&t);
+
+    // Paying the exact balance clears every sale once, even if the reply is lost.
+    let settle = || t.send("POST", &pay, &staff, "settle-all", money(9_000, 9_000));
+    let (status, receipt) = settle().await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(receipt["due_cents"], 0);
+    assert_eq!(
+        parts(&receipt["sales"], "amount_cents"),
+        [2_000, 4_000, 3_000]
+    );
+    assert_eq!(settle().await, (status, receipt));
+    assert_eq!(dues(&t), [0, 0, 0, 5_000]);
+    assert_adds_up(&t);
 }
 
 #[tokio::test]
@@ -1935,6 +2051,41 @@ async fn debts_from_before_are_cleared_first_and_count_in_no_day() {
         [&json!(true), &json!([])]
     );
     assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn an_old_debt_batch_of_five_hundred_is_posted_once() {
+    let t = Shops::open().await;
+    let supplier = t.party("suppliers", "09222222").await;
+    let path = "/old-supplier-debts";
+    let batch = |count: usize| {
+        let debts: Vec<_> = (1..=count)
+            .map(|n| {
+                json!({ "supplier_id": supplier, "number": format!("B{n}"),
+                             "date": "2024-05-01", "due_cents": 100 })
+            })
+            .collect();
+        json!({ "shop_id": t.retail, "debts": debts })
+    };
+    t.refused("POST", path, &t.owner, batch(501), "invalid_request")
+        .await;
+    let post = |body| t.send("POST", path, &t.owner, "debt-batch-1", body);
+    let (status, saved) = post(batch(500)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["ids"].as_array().unwrap().len(), 500);
+    assert_eq!(post(batch(500)).await, (status, saved));
+    let (status, changed) = post(batch(499)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(changed["error"], "idempotency_key_reused");
+    let owed = t
+        .ok(
+            "GET",
+            "/parties/suppliers?owing=true",
+            &t.owner,
+            Value::Null,
+        )
+        .await;
+    assert_eq!(owed[0]["due_cents"], 50_000);
 }
 
 #[tokio::test]
@@ -3251,6 +3402,48 @@ async fn the_name_that_was_typed_comes_first() {
 }
 
 #[tokio::test]
+async fn a_page_can_ask_for_everybody() {
+    let t = Shops::open().await;
+    for kind in ["customers", "suppliers"] {
+        for number in 0..35 {
+            let one = json!({ "name": format!("Mya {number}"), "phone": format!("09{number:07}") });
+            t.ok("POST", &format!("/parties/{kind}"), &t.owner, one)
+                .await;
+        }
+    }
+    let owed = |customer: i64| json!({ "customer_id": customer, "number": customer.to_string(), "date": "2024-05-01", "due_cents": 100 * customer });
+    let debts: Vec<Value> = (1..=3).map(owed).collect();
+    let debts = json!({ "shop_id": t.retail, "debts": debts });
+    t.ok("POST", "/old-debts", &t.owner, debts).await;
+
+    let staff = t.staff("a", &[t.retail], false).await;
+    let ids = async |who: &str, path: &str| -> Vec<i64> {
+        let found = t.ok("GET", path, who, Value::Null).await;
+        let found = found.as_array().unwrap().iter();
+        found.map(|one| one["id"].as_i64().unwrap()).collect()
+    };
+    // The owner's list has what each of them owes, and staff's has not: two questions.
+    for (who, kind) in [
+        (&t.owner, "customers"),
+        (&staff, "customers"),
+        (&t.owner, "suppliers"),
+    ] {
+        let path = format!("/parties/{kind}?q=");
+        let page = ids(who, &path).await;
+        assert_eq!(page.len(), 30);
+        let all = ids(who, &format!("{path}&limit=5000")).await;
+        assert_eq!(all[..30], page);
+        assert_eq!(all.iter().collect::<HashSet<_>>().len(), 35);
+        assert_eq!(ids(who, &format!("{path}&limit=99999999")).await, all);
+        assert_eq!(ids(who, &format!("{path}&limit=2")).await, page[..2]);
+        assert_eq!(ids(who, &format!("{path}&limit=-1")).await, page[..1]);
+    }
+    let owing = "/parties/customers?owing=true";
+    assert_eq!(ids(&t.owner, owing).await, [3, 2, 1]);
+    assert_eq!(ids(&t.owner, &format!("{owing}&limit=2")).await, [3, 2]);
+}
+
+#[tokio::test]
 async fn packing_codes_can_be_imported_before_their_pieces() {
     let t = Shops::open().await;
     let file = t.dir.path().join("products.csv");
@@ -4544,6 +4737,109 @@ async fn broken_goods_never_reach_the_shelf_until_someone_finds_them_good() {
 }
 
 #[tokio::test]
+async fn broken_history_shares_every_cent_even_across_pages() {
+    let t = Shops::open().await;
+    let item = t.product("P", json!({"1": 200})).await;
+    let here = t.login("owner", "owner-password", Some(t.retail)).await;
+    let supplier = t.party("suppliers", "09222222").await;
+    for (qty, price) in [(102, 100), (1, 200)] {
+        t.ok(
+            "POST",
+            "/purchases",
+            &here,
+            json!({"supplier_id":supplier,
+            "lines":[{"product_id":item,"qty":qty,"unit_price_cents":price}]}),
+        )
+        .await;
+    }
+    let sale = t
+        .ok(
+            "POST",
+            "/sales",
+            &here,
+            json!({"paid_cents":20600,
+        "lines":[{"product_id":item,"qty":103}]}),
+        )
+        .await;
+    // The first piece is already back. The rest wait for inspection.
+    let back = t
+        .ok(
+            "POST",
+            "/returns",
+            &here,
+            json!({"sale_id":sale["id"],"lines":[
+        {"sale_line_id":1,"qty":1}, {"sale_line_id":1,"qty":102,"broken":true}]}),
+        )
+        .await;
+    assert_eq!(back["refund_cents"], 20600);
+    for _ in 0..102 {
+        t.ok(
+            "POST",
+            "/broken/2/check",
+            &here,
+            json!({"qty":1,"outcome":"good"}),
+        )
+        .await;
+    }
+    let first = t.ok("GET", "/broken/checked", &here, Value::Null).await;
+    assert_eq!(first.as_array().unwrap().len(), 100);
+    let path = format!("/broken/checked?before_id={}", first[99]["id"]);
+    let rest = t.ok("GET", &path, &here, Value::Null).await;
+    assert_eq!(rest.as_array().unwrap().len(), 2);
+    let mut value = 100; // The first piece, returned intact.
+    let checks = rest
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .chain(first.as_array().unwrap().iter().rev());
+    for (i, check) in checks.enumerate() {
+        value += check["cost_cents"].as_i64().unwrap();
+        assert_eq!(value, 10_400 * (i as i64 + 2) / 103);
+    }
+    assert_eq!(value, t.number("SELECT value_cents FROM stock"));
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn broken_history_can_show_a_whole_large_line() {
+    let t = Shops::open().await;
+    let item = t.product("P", json!({"1": 100_000})).await;
+    let here = t.login("owner", "owner-password", Some(t.retail)).await;
+    let qty = 10_000_000;
+    let value = 1_000_000_000_000_i64;
+    t.opening(t.retail, item, qty, 100_000).await;
+    let sale = t
+        .ok(
+            "POST",
+            "/sales",
+            &here,
+            json!({"paid_cents":value,
+        "lines":[{"product_id":item,"qty":qty}]}),
+        )
+        .await;
+    t.ok(
+        "POST",
+        "/returns",
+        &here,
+        json!({"sale_id":sale["id"],
+        "lines":[{"sale_line_id":1,"qty":qty,"broken":true}]}),
+    )
+    .await;
+    t.ok(
+        "POST",
+        "/broken/1/check",
+        &here,
+        json!({"qty":qty,"outcome":"good"}),
+    )
+    .await;
+    let history = t.ok("GET", "/broken/checked", &here, Value::Null).await;
+    assert_eq!(history[0]["cost_cents"], value);
+    assert_eq!(t.number("SELECT value_cents FROM stock"), value);
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
 async fn a_replayed_history_skips_broken_goods() {
     let t = Shops::open().await;
     let pen = t.product("PEN", json!({ "1": 100 })).await;
@@ -4688,6 +4984,14 @@ async fn what_a_supplier_is_owed_follows_every_payment() {
     assert_eq!(t.ok("GET", &unpaid, &ann, Value::Null).await, json!([]));
     let today = t.ok("GET", &t.today(), &t.owner, Value::Null).await;
     assert_eq!(today["paid_to_suppliers_cents"], 100);
+    assert_adds_up(&t);
+
+    // The first purchase was entirely on credit. Remove its whole payment.
+    let credit = buy(2, json!(0), full["id"].clone());
+    let fixed = t.ok("POST", "/purchases", &first, credit).await;
+    assert_eq!(fixed["due_cents"], 100);
+    let today = t.ok("GET", &t.today(), &t.owner, Value::Null).await;
+    assert_eq!(today["paid_to_suppliers_cents"], 0);
     assert_adds_up(&t);
 }
 
@@ -6258,6 +6562,10 @@ async fn only_who_may_see_debts_finds_customers_by_what_they_owe() {
     let bought = json!({ "supplier_id": supplier, "paid_cents": 200,
                          "lines": [{ "product_id": pen, "qty": 1, "unit_price_cents": 900 }] });
     t.ok("POST", "/purchases", &other, bought).await;
+    let activity = t
+        .ok("GET", "/activity?kind=purchase", &t.owner, Value::Null)
+        .await;
+    assert_eq!(activity[0]["detail"]["due_cents"], 700);
     let owed = "/parties/suppliers?owing=true";
     let owed = t.ok("GET", owed, &t.owner, Value::Null).await;
     assert_eq!(owed[0]["due_cents"], 700);

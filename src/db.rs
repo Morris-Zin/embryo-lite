@@ -33,7 +33,7 @@ use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::unflushed::Unflushed;
 
-pub const SCHEMA_VERSION: i64 = 29;
+pub const SCHEMA_VERSION: i64 = 30;
 
 /// Vouchers saved at the same time. Fewer keep two processor cores and the disk busy, but on a
 /// busy day several wait for goods that another voucher is just taking, and they must not keep a
@@ -1199,7 +1199,7 @@ pub mod lock {
         exclusive(db, BANK)
     }
 
-    /// One file with sales from before at a time, so that two for the same days are not both kept.
+    /// One file with vouchers or records from before at a time, so that two for the same days are not both kept.
     pub fn old_sales(db: &Connection) -> Result<()> {
         exclusive(db, OLD_SALES)
     }

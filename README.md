@@ -29,8 +29,11 @@ The server listens on `127.0.0.1:8088`. Change that with `EMBRYO_BIND`. `EMBRYO_
 | `import stock <shop code> <file.csv>` | Adds opening stock for one shop |
 | `import debts <shop code> <file.csv>` | Adds what customers already owed one shop, a row for each unpaid voucher |
 | `import old-sales <shop code> <file.csv>` | Adds what one shop sold with the program it used before, only for looking up |
-| `remove-old-sales <shop code> <from> <to>` | Takes out what files brought in for these days of a shop, such as after a file for the wrong shop |
-| `import people\|attendance\|arrivals\|owed-goods\|old-records\|photos <file.csv>` | Brings over what the shops still work with from the program they used before, and their old records, only for looking up. The same file can come again |
+| `import people\|attendance\|arrivals\|owed-goods\|photos <file.csv>` | Brings over what the shops still work with from the program they used before. The same file can come again |
+| `import old-purchases <shop code> <file.csv>` | The same for what the shop bought |
+| `import old-records <file.csv>` | The same for expenses, moved money and transfers of all shops |
+| `remove-old-sales\|remove-old-purchases <shop code> <from> <to>` | Takes out what files brought in for these days of a shop, such as after a file for the wrong shop |
+| `remove-old-records <kind> <shop code> <from> <to>` | The same for records of one kind |
 | `import supplier-debts <shop code> <file.csv>` | Adds what one shop already owed its suppliers, a row for each unpaid voucher |
 | `upgrade` | Brings the database of an older version to this one, with everything in it, or changes nothing. See [Moving to a newer version](docs/deploy.md#moving-to-a-newer-version) |
 | `check` | Recalculates every total from the vouchers and reports differences |

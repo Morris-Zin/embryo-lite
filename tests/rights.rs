@@ -13,7 +13,7 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::Request;
 use common::lab::{
-    Answer, Ask, CLERK_OFFLINE, PEN, Setup, World, id, old_records, old_sale, rights, send,
+    Answer, Ask, CLERK_OFFLINE, PEN, Setup, World, before, id, old_records, rights, send,
 };
 use common::{Database, seen};
 use embryo_lite::{App, admin, router};
@@ -1125,23 +1125,9 @@ fn routes(world: &World) -> Vec<Line> {
         ),
         (
             "GET",
-            "/old-sales",
-            Staff(&["can_see_all_vouchers"]),
-            "",
-            null.clone(),
-        ),
-        (
-            "GET",
             "/old-records/{id}",
             Staff(&["can_see_all_vouchers"]),
-            path(format!("/old-records/{}", ids.old_record)),
-            null.clone(),
-        ),
-        (
-            "GET",
-            "/old-sales/{id}",
-            Staff(&["can_see_all_vouchers"]),
-            path(format!("/old-sales/{}", ids.old_sale)),
+            path(format!("/old-records/{}", ids.old[2])),
             null.clone(),
         ),
         (
@@ -1149,6 +1135,41 @@ fn routes(world: &World) -> Vec<Line> {
             "/old-records/totals",
             Staff(&["can_see_profit", "can_see_all_vouchers"]),
             "",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/old-purchases",
+            Staff(&["can_see_all_vouchers", "can_see_costs"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/old-purchases/{id}",
+            Staff(&["can_see_all_vouchers", "can_see_costs"]),
+            path(format!("/old-purchases/{}", ids.old[1])),
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/old-purchases/totals",
+            Staff(&["can_see_all_vouchers", "can_see_costs"]),
+            "/old-purchases/totals?by=shop",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/old-sales",
+            Staff(&["can_see_all_vouchers"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/old-sales/{id}",
+            Staff(&["can_see_all_vouchers"]),
+            path(format!("/old-sales/{}", ids.old[0])),
             null.clone(),
         ),
         (
@@ -2067,7 +2088,7 @@ impl Twin {
         }
         for (shop, secret) in [(1, other), (2, 0)] {
             old_records(&db, shop, 5_000 + secret, 3_000 + cost);
-            old_sale(&db, shop, 5_000 + secret, 3_000 + secret + cost);
+            before(&db, shop, 5_000 + secret, 3_000 + secret + cost);
         }
         let tea = json!({ "category": "Tea", "amount_cents": 40 + drawer });
         let there = setup.login("owner", Some(2)).await;

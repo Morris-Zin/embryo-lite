@@ -32,7 +32,7 @@ export class Page {
 
   /** Its number. Whoever saves an order hears about it when the photo cannot be sent. */
   async id(): Promise<number> {
-    this.#sent ??= session.post<{ id: number }>('/photos', this.#photo, { patience: SENDING }).then(({ id }) => id)
+    this.#sent ??= session.post<{ id: number }>('/photos', this.#photo, { patience: SENDING, token: session.token }).then(({ id }) => id)
     const sent = this.#sent
     try {
       const id = await sent
@@ -189,38 +189,51 @@ class Pages {
 
   async read(file: File): Promise<void> {
     this.clear()
-    const photo = await smaller(file)
-    const address = (this.photo = URL.createObjectURL(photo))
+    const mine = (this.#work = {})
+    const { token, person } = session
+    const current = () => this.#work === mine && this.#person === person && session.person === person && session.token === token
     this.busy = true
     try {
-      const { orders } = await session.post<{ orders: ReadOrder[] }>('/order-page', photo, { patience: READING })
+      const photo = await smaller(file)
+      if (!current()) return
+      this.photo = URL.createObjectURL(photo)
+      const { orders } = await session.post<{ orders: ReadOrder[] }>('/order-page', photo, { patience: READING, token })
+      if (!current()) return
       const page = new Page(photo)
-      const checked = await check(orders, page)
+      const checked = await check(orders, page, current)
+      if (!current()) return
       // It goes now, so that nobody waits for it when saving.
-      if (orders.length && this.photo === address) page.id().catch(() => {})
-      if (this.photo === address) this.orders = checked
+      if (orders.length) page.id().catch(() => {})
+      this.orders = checked
+    } catch (error) {
+      if (current()) throw error
     } finally {
-      if (this.photo === address) this.busy = false
+      if (this.#work === mine) {
+        if (current()) this.busy = false
+        else this.clear()
+      }
     }
   }
 }
 
 /** The products are looked up, so that a person can check the orders. */
-async function check(orders: ReadOrder[], page: Page | null = null): Promise<Order[]> {
-  const found = await look(orders.flatMap(({ lines }) => lines))
+async function check(orders: ReadOrder[], page: Page | null = null, current?: () => boolean): Promise<Order[]> {
+  const found = await look(orders.flatMap(({ lines }) => lines), current)
   let key = 0
   return orders.map(({ customer, lines }) => new Order(customer ?? '', lines.map((line) => prepare(key, line, found[key++]!)), page))
 }
 
 /** Likely products for each line. What the reader recognised comes first. */
-export async function look(lines: ReadLine[]): Promise<Choice[][]> {
+export async function look(lines: ReadLine[], current?: () => boolean): Promise<Choice[][]> {
+  const { token } = session
   const known = [...new Set(lines.flatMap(({ code }) => (code ? [code] : [])))]
   const texts = [...lines.map(({ text }) => text), ...known]
   const found: Choice[][] = []
   for (let from = 0; from < texts.length; from += AT_ONCE) {
+    if (current && !current()) throw new Failure('left')
     const some = texts.slice(from, from + AT_ONCE)
     try {
-      found.push(...(await session.post<Choice[][]>('/products/likely', { texts: some, most: 5 })))
+      found.push(...(await session.post<Choice[][]>('/products/likely', { texts: some, most: 5 }, { token })))
     } catch (error) {
       if (!(error instanceof Failure) || error.status === 401 || error.code === 'left') throw error
       // The page was read and paid for. The person can still search for these.

@@ -20,7 +20,8 @@ const FIRST: i64 = 26;
 const STEPS: &[&str] = &[
     include_str!("upgrade_27.sql"),
     include_str!("upgrade_28.sql"),
-    include_str!("upgrades/old_records.sql"),
+    include_str!("upgrade_29.sql"),
+    include_str!("upgrades/carried.sql"),
 ];
 
 const _: () = assert!(

@@ -15,8 +15,7 @@ use crate::auth::Session;
 use crate::clock;
 use crate::db::{Connection, params};
 use crate::error::{ApiError, ApiResult};
-use crate::old_records::{self, Record};
-use crate::ops::{each, kyat, signed_kyat};
+use crate::ops::{each, kyat};
 use crate::parties::{normal_phone, optional, required};
 use crate::people;
 use crate::photos::{self, Kind, Picture};
@@ -24,8 +23,6 @@ use crate::text;
 
 /// Letters in what the program before called something.
 const OUTSIDE_ID: usize = 100;
-/// Letters in a text of an old record.
-const LONG: usize = 10_000;
 /// Photos saved together. Reading them takes the time, not saving them.
 const PHOTOS_AT_ONCE: usize = 20;
 /// Photos that are named when they cannot be read.
@@ -82,25 +79,6 @@ struct OwedRow {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RecordRow {
-    kind: String,
-    id: String,
-    /// Empty for what belongs to no single shop.
-    shop: Option<String>,
-    date: String,
-    at: Option<String>,
-    /// Below zero for money that went out.
-    amount: Option<String>,
-    title: String,
-    status: Option<String>,
-    note: Option<String>,
-    /// A JSON object of texts.
-    details: Option<String>,
-    deleted: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct PhotoRow {
     /// `person`, `came`, `left`, `arrival`, `owed`, or `old` with the kind of the record, such as
     /// `old payment`.
@@ -123,10 +101,9 @@ pub fn import(
         "attendance" => each(db, bytes, |row| add(&mut new, attendance(db, owner, &row))),
         "arrivals" => each(db, bytes, |row| add(&mut new, arrival(db, owner, &row))),
         "owed-goods" => each(db, bytes, |row| add(&mut new, owed(db, owner, &row))),
-        "old-records" => old(db, bytes),
         _ => return None,
     };
-    if kind != "old-records" && done.is_ok() {
+    if done.is_ok() {
         println!("{new} of them are new");
     }
     Some(done)
@@ -180,7 +157,7 @@ fn day(value: &str) -> Result<String, String> {
 }
 
 /// The day and the moment of `2026-12-01 08:05:30` in the shops.
-fn moment(value: &str) -> Result<(String, i64), String> {
+pub fn moment(value: &str) -> Result<(String, i64), String> {
     let wrong = || format!("\"{value}\" is not like 2026-12-01 08:05:30");
     let (date, time) = value.split_once(' ').ok_or_else(wrong)?;
     let day = day(date)?;
@@ -375,67 +352,6 @@ fn customer(db: &Connection, row: &OwedRow) -> Result<i64, String> {
             row.customer
         )),
     }
-}
-
-fn old(db: &Connection, bytes: &[u8]) -> Result<usize, String> {
-    let shops: Vec<(String, i64)> = db
-        .query("SELECT code, id FROM shops", (), |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
-        .map_err(told)?;
-    let mut records = Vec::new();
-    let count = each(db, bytes, |row: RecordRow| {
-        let id = outside_id(&row.id)?.to_owned();
-        records.push(old_record(&shops, row).map_err(|error| format!("{id}: {error}"))?);
-        Ok(())
-    })?;
-    let (new, changed) = old_records::save(db, &records)?;
-    println!("{new} of them are new and {changed} changed");
-    Ok(count)
-}
-
-fn old_record(shops: &[(String, i64)], row: RecordRow) -> Result<Record, String> {
-    if !old_records::is_kind(&row.kind) {
-        return Err(format!("\"{}\" is not a kind of record", row.kind));
-    }
-    let shop = match filled(row.shop.as_ref()) {
-        None => None,
-        Some(code) => {
-            let code = text::code(code).to_uppercase();
-            let shop = shops.iter().find(|(known, _)| *known == code);
-            Some(
-                shop.ok_or_else(|| format!("there is no shop with code \"{code}\""))?
-                    .1,
-            )
-        }
-    };
-    let long = |value: Option<&str>| optional(value, LONG).map_err(told);
-    let details = match filled(row.details.as_ref()) {
-        None => Value::Object(serde_json::Map::new()),
-        Some(details) => serde_json::from_str(details)
-            .ok()
-            .filter(|details: &Value| {
-                let texts = |fields: &serde_json::Map<_, _>| fields.values().all(Value::is_string);
-                details.as_object().is_some_and(texts)
-            })
-            .ok_or("the details are not a JSON object of texts")?,
-    };
-    Ok(Record {
-        outside_id: outside_id(&row.id)?.to_owned(),
-        kind: row.kind,
-        shop,
-        date: day(&row.date)?,
-        at: filled(row.at.as_ref())
-            .map(moment)
-            .transpose()?
-            .map(|(_, at)| at),
-        amount: filled(row.amount.as_ref()).map(signed_kyat).transpose()?,
-        title: long(Some(&row.title))?.unwrap_or_default(),
-        status: long(row.status.as_deref())?.unwrap_or_default(),
-        note: long(row.note.as_deref())?.unwrap_or_default(),
-        details,
-        deleted: row.deleted,
-    })
 }
 
 // ------------------------------------------------------------------ photos

@@ -222,10 +222,10 @@ async fn vouchers_at_the_same_moment_end_as_if_they_came_in_turn() {
     );
 }
 
-/// A file of old sales is stopped before each of its steps. A sale does not wait for it, and
+/// A file of old vouchers is stopped before each of its steps. A sale does not wait for it, and
 /// another file for the same days is there as a whole or not at all.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_file_of_old_sales_holds_up_no_sale_and_mixes_with_no_other_file() {
+async fn a_file_of_the_program_before_holds_up_no_sale_and_mixes_with_no_other_file() {
     let world = World::open().await;
     let sale = world
         .changes()
@@ -233,18 +233,25 @@ async fn a_file_of_old_sales_holds_up_no_sale_and_mixes_with_no_other_file() {
         .find(|ask| ask.name == "sell below zero")
         .unwrap();
     world.close();
+    // Records are added and replace nothing, so two files with them do not meet.
+    for kind in ["old-sales", "old-purchases"] {
+        stop_a_file_everywhere(&world, kind, &sale).await;
+    }
+}
+
+async fn stop_a_file_everywhere(world: &World, kind: &'static str, sale: &Ask) {
     let mut results = Vec::new();
     for name in ["X", "Y"] {
         let shops = world.copy();
-        assert!(shops.send("sale", &sale).await.worked());
-        assert_eq!(shops.import_old_sales(name).await, Ok(6));
+        assert!(shops.send("sale", sale).await.worked());
+        assert_eq!(shops.import_old(kind, name).await, Ok(6));
         results.push(shops.content());
     }
     let mut steps = 0;
     for step in 0.. {
         let mut shops = world.copy();
         shops.gate.set(Plan::StopBefore(step));
-        let held = tokio::spawn(shops.import_old_sales("X"));
+        let held = tokio::spawn(shops.import_old(kind, "X"));
         until("stopping the file", || {
             shops.gate.was_reached() || held.is_finished()
         })
@@ -253,9 +260,9 @@ async fn a_file_of_old_sales_holds_up_no_sale_and_mixes_with_no_other_file() {
             break;
         }
         let limit = Duration::from_secs(20);
-        let sold = tokio::time::timeout(limit, shops.send("sale", &sale)).await;
+        let sold = tokio::time::timeout(limit, shops.send("sale", sale)).await;
         assert!(sold.expect("the sale waits").worked(), "step {step}");
-        let other = tokio::spawn(shops.import_old_sales("Y"));
+        let other = tokio::spawn(shops.import_old(kind, "Y"));
         let began = Instant::now();
         until("running the other file", || {
             other.is_finished() || shops.someone_waits() || began.elapsed() > QUIET
