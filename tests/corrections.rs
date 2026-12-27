@@ -1670,3 +1670,39 @@ async fn a_bigger_box_off_sale_is_not_the_same_goods() {
         .await;
     shops.close();
 }
+
+#[tokio::test]
+async fn the_new_sale_keeps_the_salesperson() {
+    let shops = Shops::open().await;
+    for name in ["First", "Second"] {
+        let person = json!({ "name": name, "shop_id": 1, "joined": "2026-01-01",
+                             "monthly_pay_cents": null, "active": true });
+        shops.ok(&shops.owner, "POST", "/people", person).await;
+    }
+    // Left out, as by an older app, it stays. Another one can be chosen.
+    for (chosen, name) in [(Value::Null, "First"), (json!(2), "Second")] {
+        let body = json!({ "paid_cents": 100_000, "salesperson_id": 1,
+                           "lines": [{ "product_id": PEN, "qty": 1 }] });
+        let sale = id(&shops.ok(&shops.ann, "POST", "/sales", body).await);
+        let line = shops.lines(sale).await[0];
+        let mut wish = less(sale, line, 1, "typed_wrong");
+        wish["more"] = json!({ "paid_cents": 500_000, "salesperson_id": chosen,
+                               "lines": [{ "product_id": CUP, "qty": 1 }] });
+        let wish = shops.wish(wish).await;
+        let shown = shops.get(&shops.dan, &format!("/corrections/{wish}")).await;
+        assert_eq!(shown["more"]["salesperson"], name);
+        shops.approve(&shops.dan, wish).await;
+        let sales = shops.get(&shops.ann, "/sales").await;
+        assert_eq!(sales[0]["salesperson"], name);
+        assert_eq!(sales[1]["salesperson"], "First");
+    }
+    let body = json!({ "paid_cents": 100_000, "lines": [{ "product_id": PEN, "qty": 1 }] });
+    let sale = id(&shops.ok(&shops.ann, "POST", "/sales", body).await);
+    let mut wish = less(sale, shops.lines(sale).await[0], 1, "typed_wrong");
+    wish["more"] = json!({ "paid_cents": 500_000, "salesperson_id": 99,
+                           "lines": [{ "product_id": CUP, "qty": 1 }] });
+    shops
+        .refused(&shops.ann, "/corrections", wish, 422, "unknown_reference")
+        .await;
+    shops.close();
+}

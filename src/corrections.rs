@@ -337,6 +337,13 @@ fn check_more(
     {
         return Err(ApiError::invalid("unknown_reference"));
     }
+    // Apps that do not know of the salesperson leave them out, and the first sale had one.
+    more.salesperson_id = more.salesperson_id.or(sale.salesperson);
+    if let Some(person) = more.salesperson_id
+        && !db.exists("SELECT 1 FROM people WHERE id = $1", [person])?
+    {
+        return Err(ApiError::invalid("unknown_reference"));
+    }
     for part in &more.payments {
         check_method(db, part.method_id)?;
     }
@@ -965,10 +972,17 @@ fn more(db: &Connection, added: Option<&Added>) -> ApiResult<Value> {
             row.get(0)
         })?,
     };
+    let salesperson: Option<String> = match sale.salesperson_id {
+        None => None,
+        Some(id) => db.query_one("SELECT name FROM people WHERE id = $1", [id], |row| {
+            row.get(0)
+        })?,
+    };
     let parts = crate::cash::parts(sale.paid_cents, &sale.payments)?;
     let paid: i64 = parts.iter().map(|(_, amount)| amount).sum();
     Ok(json!({
         "customer_id": sale.customer_id, "customer": customer, "remark": sale.remark,
+        "salesperson_id": sale.salesperson_id, "salesperson": salesperson,
         "discount_cents": sale.discount_cents, "paid_cents": paid, "due_cents": sale.due_cents,
         "total_cents": paid + sale.due_cents, "payments": sale.payments, "lines": lines,
     }))
