@@ -257,6 +257,38 @@ Staff see old vouchers only of their own shop and within its `history_days`.
 - `shop` has `shop_id`, `shop`, `first_date` and `last_date`, so it also tells what there is.
 - `customer` has `customer_id`, `customer`, `phone`, `first_date` and `last_date`, over all the shops asked for. Those who bought the most come first, and only 500 of them, so rows can add up to less than `totals`.
 
+### Purchases from before
+
+What a shop bought with the program it used before, from [a file](#csv-files) too, and counted by nothing else either. `GET /old-purchases`, `GET /old-purchases/{id}` and `GET /old-purchases/totals` do the same as the three for [sales from before](#sales-from-before), with these differences:
+
+- All three need `can_see_all_vouchers` and `can_see_costs`. The totals do not need `can_see_profit`, but staff get them only within `history_days`, whatever `by` is.
+- `supplier_id`, `supplier` and `bought_at` stand for `customer_id`, `customer` and `sold_at`, also in what is asked for, and `by=supplier` for `by=customer`. `unpaid` finds what the shop still owed.
+- A voucher also has a `note`.
+- `cost_cents` is what the goods cost with transport. So it can be more than `amount_cents`.
+- The totals have `bought_cents` and `net_bought_cents` instead of `sales_cents` and `net_sales_cents`, and no `gross_profit_cents`.
+
+### Records from before
+
+What else the shops wrote down in a program they used before, and that has no goods here. It comes in with [a file](#csv-files), nobody can change it, and nothing else counts it.
+
+| Route | Notes |
+|---|---|
+| `GET /old-records` | Needs `can_see_all_vouchers`, because nobody has old records of their own. `kind`, `from`, `to`, `shop_id`, `before_id` and `q`, which looks through all texts of a record, but not through details whose name ends in `_id`, or is its amount in kyat. The newest hundred. 409 `changed_since` as with sales from before |
+| `GET /old-records/{id}` | The same rights. One record |
+| `GET /old-records/totals?by=&kind=&from=&to=&shop_id=` | Needs `can_see_profit` too. A row for each `kind` and shop, with `by=month` for each kind, shop and `month`, such as `2026-01`, or with `by=title` for each kind and `title` over all the shops asked for. Each has `records`, `amount_cents`, `first_date` and `last_date`. Nothing deleted is in it |
+
+Staff only get their own shop, within its `history_days`, and nothing that was deleted. An owner also gets what belongs to no single shop, with `shop_id` `null`.
+
+A record has `id`, `kind`, `shop_id`, `shop`, `date`, `happened_at` in seconds since 1970 or `null`, `amount_cents` or `null`, `title`, `status`, `note`, `details`, which are names with texts, `deleted`, and `"old_program": true`. Show a clear mark that it is from the program before. The amount is what was spent, taken out or moved, or below zero if that much came back.
+
+| `kind` | Also needs |
+|---|---|
+| `ledger_expense`, money that was spent | `can_enter_expenses` |
+| `ledger_withdrawal`, money the owner took out, and `money_move`, money moved from one account to another | Owner |
+| `transfer` of goods from its shop to another, without the goods | |
+
+A kind that somebody may not see is left out of the list without a word.
+
 ### Selling below zero
 
 While a shop's `sell_without_stock` is `true`, staff can sell goods that are on the shelf but not in the computer. `stock_here` then goes below zero. When it is `false`, such a sale gives `not_enough_stock`. Everything else that takes stock away is always refused when the shop holds too little.
@@ -1188,6 +1220,8 @@ The first row must hold these exact column names. Columns can be in any order. A
 | sellers | `code`, `supplier`, which is the supplier's name | `phone`, needed only where two suppliers have the same name |
 | debts, supplier-debts | `phone`, `name`, `number`, `date`, `due`. Phone and name must both fit the customer or supplier | |
 | old-sales | `number`, `kind`, which is `sale` or `return`, `date`, `total`, `paid`, `code`, `qty`, `price`, `amount` | `time`, such as `16:05`, `customer`, `phone`, `discount`, `other`, `name`, `cost` |
+| old-purchases | The same, with `purchase` for `sale` | The same, with `supplier` instead of `customer`, and `note` |
+| old-records | `kind`, `id`, `date`. See [Records from before](#records-from-before) | `shop`, its code, `time`, `amount`, `title`, `status`, `note`, `details`, a JSON object whose values are all texts, `deleted`, which is `true` or `false` |
 
 `sellers` says who sells goods that were never bought here, see [Prices by supplier](#prices-by-supplier). A row for each product and supplier. The same file can come twice, but it also gives back what somebody took away from a supplier in between.
 
@@ -1198,5 +1232,9 @@ Two customers or two suppliers in a file may have the same phone number if their
 [Debts from before](#debts-from-before) says what becomes of the rows of `debts` and `supplier-debts`. The dates are like `2026-12-01`.
 
 `old-sales` has a row for each line of a voucher. What belongs to the whole voucher is the same on all its rows, which follow each other: `number`, `kind`, `date`, `time`, `customer`, `phone`, `discount`, `other`, `total` and `paid`. The `amount` of all lines, minus `discount`, plus `other`, must be the `total`. `cost` is for the whole line. `other`, `total`, `paid` and `cost` can be below zero. A customer or a code that is not known here stops nothing, but only those that are here already get linked, so import products and customers first. The file replaces everything of the shop from its first to its last day, so it can come again after something was corrected in the old program. A file must therefore have all vouchers of those days. The command says how many vouchers it replaced. What a file cannot reach, such as a last day that has become empty, or a file for the wrong shop, `remove-old-sales` takes out. A number that the shop already has on a day before or after the file is refused. Make one file for each month. A file that covers more than 31 days is refused, because one wrong date would take out everything in between. People can go on selling meanwhile.
+
+`old-purchases` follows the same rules, and `remove-old-purchases` takes them out.
+
+`old-records` has a row for each record of any shop, and no shop in the command. `id` is what the old program called it, up to 100 characters, and the only one of its `kind`. A record that is there already and that the file has differently now is changed. One that a newer file leaves out stays, so take the days out first with `remove-old-records <kind> <shop code> <from> <to>`, or send it as `deleted`.
 
 A spreadsheet can spoil a file when it saves it. A code, barcode or phone such as `8.85E+12` and a text with `??` are refused. A lost 0 at the start of a code cannot be noticed.

@@ -7,7 +7,7 @@ mod common;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use common::lab::{Answer, Ask, Copy, Plan, World, difference, until};
+use common::lab::{Answer, Ask, Copy, OLD_FILES, Plan, World, difference, until};
 use embryo_lite::ops;
 
 /// Changes without a key. Sent again after they worked, they are refused, and change nothing.
@@ -112,12 +112,18 @@ async fn a_broken_connection_never_loses_doubles_or_halves_a_voucher() {
 /// Somebody runs the command again after it failed. Until then the old vouchers are there, all of
 /// them, or the new ones, if only the answer was lost.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_broken_connection_never_halves_a_file_of_old_sales() {
+async fn a_broken_connection_never_halves_a_file_of_the_program_before() {
     let world = World::open().await;
     world.close();
+    for kind in OLD_FILES {
+        cut_a_file_everywhere(&world, kind).await;
+    }
+}
+
+async fn cut_a_file_everywhere(world: &World, kind: &'static str) {
     let calm = world.copy();
     let before = calm.content();
-    assert_eq!(calm.import_old_sales("X").await, Ok(6));
+    assert_eq!(calm.import_old(kind, "X").await, Ok(6));
     let right = calm.content();
     assert_ne!(before, right);
     let mut cuts = 0;
@@ -125,19 +131,19 @@ async fn a_broken_connection_never_halves_a_file_of_old_sales() {
         for step in 0.. {
             let shops = world.copy();
             shops.gate.set(plan(step));
-            let first = shops.import_old_sales("X").await;
+            let first = shops.import_old(kind, "X").await;
             if !shops.gate.was_reached() {
                 assert_eq!(first, Ok(6));
                 break;
             }
             let left = shops.content();
-            let place = format!("{:?}: {first:?}", plan(step));
+            let place = format!("{kind} {:?}: {first:?}", plan(step));
             assert!(
                 left == right || (first.is_err() && left == before),
                 "{place}:\n{}",
                 difference(&before, &left)
             );
-            assert_eq!(shops.import_old_sales("X").await, Ok(6), "{place}");
+            assert_eq!(shops.import_old(kind, "X").await, Ok(6), "{place}");
             let content = shops.content();
             assert!(
                 content == right,

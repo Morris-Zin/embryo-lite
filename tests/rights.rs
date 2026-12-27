@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::Request;
-use common::lab::{Answer, Ask, CLERK_OFFLINE, PEN, Setup, World, id, old_sale, rights, send};
+use common::lab::{Answer, Ask, CLERK_OFFLINE, PEN, Setup, World, before, id, rights, send};
 use common::{Database, seen};
 use embryo_lite::{App, admin, router};
 use serde_json::{Value, json};
@@ -1116,6 +1116,48 @@ fn routes(world: &World) -> Vec<Line> {
         ("GET", "/old-debts", Owner, "", null.clone()),
         (
             "GET",
+            "/old-records",
+            Staff(&["can_see_all_vouchers"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/old-records/{id}",
+            Staff(&["can_see_all_vouchers"]),
+            path(format!("/old-records/{}", ids.old[2])),
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/old-records/totals",
+            Staff(&["can_see_profit", "can_see_all_vouchers"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/old-purchases",
+            Staff(&["can_see_all_vouchers", "can_see_costs"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/old-purchases/{id}",
+            Staff(&["can_see_all_vouchers", "can_see_costs"]),
+            path(format!("/old-purchases/{}", ids.old[1])),
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/old-purchases/totals",
+            Staff(&["can_see_all_vouchers", "can_see_costs"]),
+            "/old-purchases/totals?by=shop",
+            null.clone(),
+        ),
+        (
+            "GET",
             "/old-sales",
             Staff(&["can_see_all_vouchers"]),
             "",
@@ -1125,7 +1167,7 @@ fn routes(world: &World) -> Vec<Line> {
             "GET",
             "/old-sales/{id}",
             Staff(&["can_see_all_vouchers"]),
-            path(format!("/old-sales/{}", ids.old_sale)),
+            path(format!("/old-sales/{}", ids.old[0])),
             null.clone(),
         ),
         (
@@ -2043,7 +2085,7 @@ impl Twin {
             Self::a_day(&setup, token, secret, cost).await;
         }
         for (shop, secret) in [(1, other), (2, 0)] {
-            old_sale(&db, shop, 5_000 + secret, 3_000 + secret + cost);
+            before(&db, shop, 5_000 + secret, 3_000 + secret + cost);
         }
         let tea = json!({ "category": "Tea", "amount_cents": 40 + drawer });
         let there = setup.login("owner", Some(2)).await;

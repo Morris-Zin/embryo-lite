@@ -89,7 +89,8 @@ pub struct Ids {
     /// It cleared a sale and a part of the next one.
     pub shared_receipt: i64,
     pub old_debt: i64,
-    pub old_sale: i64,
+    /// See `before`.
+    pub old: [i64; 3],
     /// Asked for on the credit sale: fewer pens, and a cup more.
     pub correction: i64,
     pub old_supplier_debt: i64,
@@ -205,20 +206,39 @@ impl<'a> Setup<'a> {
     }
 }
 
-/// A voucher of the program that the shop used before, from today. Returns its id.
-pub fn old_sale(db: &Database, shop: i64, amount: i64, cost: i64) -> i64 {
+/// Files that only bring in what can be looked up.
+pub const OLD_FILES: [&str; 3] = ["old-sales", "old-purchases", "old-records"];
+
+/// What a shop did with the program it used before, from today. Returns the ids of the sale, the
+/// purchase and the record.
+pub fn before(db: &Database, shop: i64, amount: i64, cost: i64) -> [i64; 3] {
+    let today = "(now() AT TIME ZONE 'Asia/Yangon')::DATE";
+    for (table, party, amount, note, its_note) in [
+        ("old_sale", "customer", amount, "", ""),
+        // What was bought is a cost.
+        ("old_purchase", "supplier", cost, ", note", ", 'Late'"),
+    ] {
+        db.run(&format!(
+            "INSERT INTO {table}s (shop_id, number, is_return, business_date, {party}_id, {party},
+                                   phone, search_text, discount_cents, other_cents, total_cents,
+                                   paid_cents, cost_cents{note})
+             VALUES ({shop}, 'BEFORE', false, {today}, 1, 'Someone', '0912345678', 'someone', 0, 0,
+                     {amount}, {amount} - 100, {cost}{its_note});
+             INSERT INTO {table}_lines
+             SELECT id, 1, {PEN}, 'PEN', 'Pen', 1, {amount}, {amount}, {cost} FROM {table}s
+             WHERE shop_id = {shop}"
+        ));
+    }
     db.run(&format!(
-        "INSERT INTO old_sales (shop_id, number, is_return, business_date, customer_id, customer,
-                                phone, search_text, discount_cents, other_cents, total_cents,
-                                paid_cents, cost_cents)
-         VALUES ({shop}, 'BEFORE', false, (now() AT TIME ZONE 'Asia/Yangon')::DATE, 1, 'Someone',
-                 '0912345678', 'someone', 0, 0, {amount}, {amount} - 100, {cost});
-         INSERT INTO old_sale_lines
-         SELECT id, 1, {PEN}, 'PEN', 'Pen', 1, {amount}, {amount}, {cost} FROM old_sales
-         WHERE shop_id = {shop}"
+        "INSERT INTO old_records (kind, outside_id, shop_id, business_date, amount_cents, title,
+                                  status, note, details, deleted, search_text)
+         VALUES ('transfer', 't-{shop}', {shop}, {today}, {amount}, 'Tea', '', '',
+                 '{{}}', false, 'tea')"
     ));
-    let id = format!("SELECT id FROM old_sales WHERE shop_id = {shop}");
-    db.query(&id, |row| row.get(0))[0]
+    ["old_sales", "old_purchases", "old_records"].map(|table| {
+        let id = format!("SELECT id FROM {table} WHERE shop_id = {shop}");
+        db.query(&id, |row| row.get(0))[0]
+    })
 }
 
 impl World {
@@ -298,7 +318,7 @@ impl World {
             { "customer_id": 1, "number": "A-1", "date": "2020-01-02", "due_cents": 1_000 }] });
         let old = setup.ok(first, "POST", "/old-debts", old).await;
         ids.old_debt = old["ids"][0].as_i64().unwrap();
-        ids.old_sale = old_sale(&db, 2, 5_000, 3_000);
+        ids.old = before(&db, 2, 5_000, 3_000);
         let old = json!({ "shop_id": 2, "debts": [
             { "supplier_id": 1, "number": "A-1", "date": "2020-01-02", "due_cents": 1_000 }] });
         let old = setup.ok(first, "POST", "/old-supplier-debts", old).await;
@@ -1440,10 +1460,12 @@ impl Copy {
         async move { send(&app, &token, &key, &ask).await }
     }
 
-    /// A file of old sales for shop B, as the command brings it in: today's vouchers of the shop
-    /// are replaced by three with this name. It is no request, so `World::changes` has none.
-    pub fn import_old_sales(
+    /// A file of `OLD_FILES` for shop B, as the command brings it in. Today's old vouchers of the shop
+    /// are replaced by three with this name, and three records are added. It is no request, so
+    /// `World::changes` has none.
+    pub fn import_old(
         &self,
+        kind: &'static str,
         name: &str,
     ) -> impl Future<Output = Result<usize, String>> + Send + use<> {
         let state = self.state.clone().unwrap();
@@ -1451,22 +1473,36 @@ impl Copy {
             "SELECT (now() AT TIME ZONE 'Asia/Yangon')::DATE::TEXT",
             |row| row.get::<_, String>(0),
         )[0];
-        let mut text = "number,kind,date,time,customer,phone,discount,other,total,paid,\
-                        code,name,qty,price,amount,cost\n"
-            .to_owned();
+        let mut text = match kind {
+            "old-records" => "kind,id,shop,date,amount,title\n",
+            _ => {
+                "number,kind,date,time,customer,phone,discount,other,total,paid,\
+                 code,name,qty,price,amount,cost\n"
+            }
+        }
+        .to_owned();
+        let first = match kind {
+            "old-purchases" => "purchase",
+            _ => "sale",
+        };
         for number in 1..=3 {
             for code in ["PEN", "GONE"] {
-                let row = "Someone,0912345678,,,200,100";
-                writeln!(
-                    text,
-                    "{name}{number},sale,{day},,{row},{code},Thing,1,100,100,60"
-                )
-                .unwrap();
+                let row = match kind {
+                    "old-records" => format!("transfer,{name}{number}{code},B,{day},,To A"),
+                    _ => format!(
+                        "{name}{number},{first},{day},,Someone,0912345678,,,200,100,\
+                         {code},Thing,1,100,100,60"
+                    ),
+                };
+                writeln!(text, "{row}").unwrap();
             }
         }
         let mut file = tempfile::NamedTempFile::new().unwrap();
         file.write_all(text.as_bytes()).unwrap();
-        async move { ops::import(&state, "old-sales", Some("B"), file.path()).await }
+        async move {
+            let shop = (kind != "old-records").then_some("B");
+            ops::import(&state, kind, shop, file.path()).await
+        }
     }
 
     /// True once some voucher here waits for another one.
