@@ -930,6 +930,15 @@ pub async fn show(
                 |row| Ok(json!(row.get::<i64>(0)?)),
             )?;
             shown["more"] = more(db, asked.added.as_ref())?;
+            let seller = "SELECT user_id FROM sales WHERE id = $1";
+            let seller = db.query_one(seller, [asked.sale_id], |row| row.get::<i64>(0))?;
+            // Whose sale it was is told by its salesperson too, unless the seller asks.
+            if sales::only_own(&session).is_some_and(|me| me != seller) && asked.asker != seller
+                && shown["more"].is_object()
+            {
+                shown["more"]["salesperson_id"] = Value::Null;
+                shown["more"]["salesperson"] = Value::Null;
+            }
             shown["refund_method_id"] = json!(asked.refund_method);
             if asked.status == "open" && answers_for(db, &session, asked.shop)? {
                 shown["now"] = now(db, &session, id, &asked)?;

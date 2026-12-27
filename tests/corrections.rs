@@ -1706,3 +1706,38 @@ async fn the_new_sale_keeps_the_salesperson() {
         .await;
     shops.close();
 }
+
+#[tokio::test]
+async fn a_correction_does_not_tell_a_hidden_salesperson() {
+    let shops = Shops::open().await;
+    let person = json!({ "name": "First", "shop_id": 1, "joined": "2026-01-01",
+                         "monthly_pay_cents": null, "active": true });
+    shops.ok(&shops.owner, "POST", "/people", person).await;
+    let body = json!({ "paid_cents": 100_000, "salesperson_id": 1,
+                       "lines": [{ "product_id": PEN, "qty": 1 }] });
+    let sale = id(&shops.ok(&shops.ann, "POST", "/sales", body).await);
+    let mut wish = less(sale, shops.lines(sale).await[0], 1, "typed_wrong");
+    wish["more"] = json!({ "paid_cents": 500_000, "lines": [{ "product_id": CUP, "qty": 1 }] });
+    // The owner asks, so nothing here says that it was Ann's sale.
+    let wish = id(&shops.ok(&shops.owner, "POST", "/corrections", wish).await);
+    let setup = Setup::new(&shops.app, &shops.db);
+    let dan = setup.login("dan", Some(1)).await;
+    let found = shops.get(&dan, "/sales/by-number/A-S-000001").await;
+    assert_eq!(found["sold_by"], Value::Null);
+    assert_eq!(found["salesperson"], Value::Null);
+    let shown = shops.get(&dan, &format!("/corrections/{wish}")).await;
+    assert_eq!(shown["more"]["salesperson"], Value::Null, "{shown}");
+    // The new sale has it all the same, and goods that only come off have nothing to hide.
+    shops.approve(&shops.dan, wish).await;
+    assert_eq!(
+        shops.one("SELECT COUNT(*) FROM sales WHERE salesperson_id = 1"),
+        2
+    );
+    let body = json!({ "paid_cents": 100_000, "lines": [{ "product_id": PEN, "qty": 1 }] });
+    let sale = id(&shops.ok(&shops.ann, "POST", "/sales", body).await);
+    let wish = less(sale, shops.lines(sale).await[0], 1, "typed_wrong");
+    let wish = id(&shops.ok(&shops.owner, "POST", "/corrections", wish).await);
+    let shown = shops.get(&dan, &format!("/corrections/{wish}")).await;
+    assert_eq!(shown["more"], Value::Null);
+    shops.close();
+}

@@ -327,7 +327,7 @@ A pass records the sales of one person on one day in one shop. It opens nothing 
 
 - The slip shows the pass's `number`, a dash and `place`, which counts the sales of the pass from 1: `A-T57-3`. The usual `number` comes with the reply. Searching sales finds both, and a sale's `offline_number` keeps the first.
 - Write the sale and its key to the disk before printing the slip, and delete it only after a reply with status 200.
-- When `POST /sales` gave no answer, the same sale can be made offline with the same key. It is then saved once, whichever of the two arrived, and the reply says under which number. If the goods, prices, discounts, customer or way of paying are not the same, both are saved, and `sent_twice` tells the owner.
+- When `POST /sales` gave no answer, the same sale can be made offline with the same key. It is then saved once, whichever of the two arrived, and the reply says under which number. If the goods, prices, discounts, customer or way of paying are not the same, both are saved, and `sent_twice` tells the owner. Another remark or salesperson makes no second sale, and the one that arrived first keeps its own.
 - The key goes with the person: a sale that one person tried at `POST /sales` cannot be made with another person's pass under the same key.
 - A `place` more than 1,000 after the last one that arrived is refused as `invalid_request`.
 - A line can say how many `units` a packing had when it was sold. The stock goes down by today's number.
@@ -381,7 +381,7 @@ Whoever made a sale can say what it should have been and why, and somebody with 
 ```
 
 - `reason` is `changed_mind`, `not_found`, `typed_wrong` or `other`, which needs a `note`.
-- `less` is what comes off the lines of the sale. `more` is what is sold instead or on top: a sale as `POST /sales` takes it, without `parked_id`, `order_id` and `photos`. At least one of the two is needed (`nothing_to_change`). For another price, take the goods off and add them with the new one. For another customer, take everything off and add it for the right one. Without a `salesperson_id`, the new sale gets the one of the first.
+- `less` is what comes off the lines of the sale. `more` is what is sold instead or on top: a sale as `POST /sales` takes it, without `parked_id`, `order_id` and `photos`. At least one of the two is needed (`nothing_to_change`). For another price, take the goods off and add them with the new one. For another customer, take everything off and add it for the right one. Without a `salesperson_id`, the new sale gets the one of the first. `more` names nobody to people who may not see whose sale it was.
 - The sale itself stays as it was printed. Approving posts a return for `less` and a new sale for `more`, both or none, with today's date and in the name of the person who asked. So the drawer and the day of the sale stay as they were, and today's change.
 - What comes back is taken off this sale's own debt, on any day. What was paid already goes back in money, as `refund_cents`, by `refund_method_id`. Left out, that is cash, however the sale was paid. The customer's other debts stay as they are.
 - Staff can approve corrections of sales from today and the three days before. Older ones are for the owner (`too_late`). Whoever may approve can also approve what they asked for themselves. The history names both people.
