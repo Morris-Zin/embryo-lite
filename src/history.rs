@@ -28,6 +28,12 @@ pub struct Filter {
     pub from: Option<String>,
     pub to: Option<String>,
     pub before_id: Option<i64>,
+    /// Also what the shops did with the program they used before, in one list by date.
+    #[serde(default)]
+    pub with_old: bool,
+    /// `before_id` is of such an old one.
+    #[serde(default)]
+    pub before_old: bool,
     /// How many at once. See `most`.
     pub limit: Option<i64>,
     q: Option<String>,
@@ -267,6 +273,47 @@ pub fn start(
         Some(day) if day <= to => (day, before),
         _ => (to, before),
     })
+}
+
+/// Where a list goes on that holds the vouchers of this system and those from before. On one day
+/// the old ones come last.
+pub struct Mixed {
+    pub day: String,
+    /// The first id that is not shown any more, among the new and among the old ones.
+    pub new: i64,
+    pub old: i64,
+}
+
+impl Mixed {
+    pub fn start(
+        db: &Connection,
+        (new, old): (&str, &str),
+        to: String,
+        filter: &Filter,
+    ) -> ApiResult<Self> {
+        if !filter.before_old || filter.before_id.is_none() {
+            let (day, new) = start(db, new, to, filter.before_id)?;
+            let old = i64::MAX;
+            return Ok(Self { day, new, old });
+        }
+        still_there(db, old, filter.before_id)?;
+        let (day, old) = start(db, old, to, filter.before_id)?;
+        let new = 0;
+        Ok(Self { day, new, old })
+    }
+}
+
+/// A file that came again gave its old vouchers new ids, and nobody knows any more where the last
+/// page ended.
+pub fn still_there(db: &Connection, table: &str, before: Option<i64>) -> ApiResult<()> {
+    let Some(before) = before else {
+        return Ok(());
+    };
+    let sql = format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE id = $1)");
+    if db.query_one(&sql, [before], |row| row.get(0))? {
+        return Ok(());
+    }
+    Err(ApiError::conflict("changed_since"))
 }
 
 /// The shops of a list, with their names. See `Session::shop_or_all`.
