@@ -135,48 +135,49 @@ pub async fn list(
             let mut found = products::browse(db, &session, &query, among.as_deref(), PAGE + 1)?;
             let more = found.len() > PAGE;
             found.truncate(PAGE);
-            add_prices(db, &session, &mut found)?;
+            let mut found = add_prices(db, &session, found)?;
             if from.chooses() {
                 sellers::add(db, &mut found)?;
             }
-            Ok(Json(json!({ "products": found, "more": more })))
+            let mut page = json!({ "more": more });
+            page["products"] = Value::Array(found);
+            Ok(Json(page))
         })
         .await
 }
 
-fn add_prices(db: &Connection, session: &Session, products: &mut [Value]) -> ApiResult<()> {
-    let id_of = |product: &Value| product["id"].as_i64().unwrap_or_default();
-    let ids: Vec<i64> = products.iter().map(id_of).collect();
-    let prices = load(db, &ids)?;
-    let costs = match session.may(Right::SeeCosts) {
-        true => {
-            let holders = prices.iter().map(|(id, code)| code.base.unwrap_or(*id));
-            Some(costs(db, holders.collect())?)
-        }
-        false => None,
+fn add_prices(
+    db: &Connection,
+    session: &Session,
+    products: Vec<products::Product>,
+) -> ApiResult<Vec<Value>> {
+    let prices = products::ask_own_prices(db, &products)?;
+    let costs = if session.may(Right::SeeCosts) {
+        let holders = products.iter().map(|p| p.holder.id).collect();
+        Some(costs(db, holders)?)
+    } else {
+        None
     };
+    let prices = products::price_lists(prices)?;
+    let mut found = Vec::with_capacity(products.len());
     for product in products {
-        let id = id_of(product);
-        let Some(code) = prices.get(&id) else {
-            continue;
-        };
-        let shown: BTreeMap<i64, i64> = (0..LEVELS)
-            .filter_map(|at| Some((level(at), price(&prices, id, at)?)))
-            .collect();
-        product["prices"] = json!(shown);
-        if let Some(base) = code.base {
-            let own = (0..LEVELS).filter(|at| code.own[*at].is_some());
-            product["own_prices"] = json!(own.map(level).collect::<Vec<_>>());
-            product["base"] = json!({ "id": base, "units": code.units });
+        let holder = product.holder;
+        let selling = product.selling_prices(&prices)?;
+        let mut product = json!(product);
+        product["prices"] = json!(selling.prices);
+        if let Some(own) = selling.own_prices {
+            product["own_prices"] = json!(own);
+            product["base"] = json!({ "id": holder.id, "units": holder.units });
         }
         if let Some(costs) = &costs {
-            product["cost"] = match costs.get(&code.base.unwrap_or(id)) {
-                Some(cost) => cost.of(code.units)?,
+            product["cost"] = match costs.get(&holder.id) {
+                Some(cost) => cost.of(holder.units)?,
                 None => Value::Null,
             };
         }
+        found.push(product);
     }
-    Ok(())
+    Ok(found)
 }
 
 /// What one product costs, as the price list shows it.
@@ -322,10 +323,11 @@ pub async fn typed(
         let steps: Vec<_> = wanted.iter().map(|(id, one)| (*id, one)).collect();
         let changed = products::set_prices(db, session, &steps)?;
         products::tell_prices(db, session, &ids, changed)?;
-        let ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
-        let mut found = products::named(db, &ids.join(","))?;
-        add_prices(db, session, &mut found)?;
-        Ok(Json(json!({ "products": found })))
+        let found = products::in_order(db, &ids)?;
+        let found = add_prices(db, session, found)?;
+        let mut page = json!({});
+        page["products"] = Value::Array(found);
+        Ok(Json(page))
     })
     .await
 }
