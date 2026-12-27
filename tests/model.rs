@@ -822,10 +822,39 @@ struct BackLine {
     /// In sale units of the code that was named.
     units: i64,
     amount: i64,
+    /// Whether the price was agreed, and not left to what was paid.
+    typed: bool,
     /// What the goods cost when they left, and what they should have cost without purchases
     /// voided since.
     cost: i64,
     right: i64,
+}
+
+/// Pieces of one purchase line that went back together.
+#[derive(Clone, Copy)]
+struct Part {
+    units: i64,
+    amount: i64,
+    typed: bool,
+}
+
+/// What `units` more pieces of a line of `all` pieces, paid `net`, give without a price, after
+/// `parts` went back in this order. Can be below nothing, or above what is left to give.
+///
+/// All pieces together give their share. What was given without a price counts as it is, and
+/// what was given at an agreed price as the share of its place among the parts.
+fn fair_for(net: i64, all: i64, parts: &[Part], units: i64) -> i64 {
+    let share = |k: i64| worth_of(net, k, all);
+    let (mut before, mut counted) = (0, 0);
+    for part in parts {
+        counted += if part.typed {
+            share(before + part.units) - share(before)
+        } else {
+            part.amount
+        };
+        before += part.units;
+    }
+    share(before + units) - counted
 }
 
 /// A return to a supplier as it is sent.
@@ -4676,6 +4705,27 @@ impl Model {
         named.fold((0, 0), |all, l| (all.0 + l.units, all.1 + l.amount))
     }
 
+    /// The parts of one purchase line that went back with the first `backs` returns and were not
+    /// voided, in the order they were entered, and whether any was voided.
+    fn parts(&self, purchase: usize, line: usize, backs: usize) -> (Vec<Part>, bool) {
+        let (mut parts, mut any_voided) = (Vec::new(), false);
+        let of = |b: &&Back| b.purchase == Some(purchase);
+        for back in self.backs[..backs].iter().filter(of) {
+            for l in back.lines.iter().filter(|l| l.bought == Some(line)) {
+                if back.voided {
+                    any_voided = true;
+                    continue;
+                }
+                parts.push(Part {
+                    units: l.units,
+                    amount: l.amount,
+                    typed: l.typed,
+                });
+            }
+        }
+        (parts, any_voided)
+    }
+
     /// The day of a purchase. All but debts from before are of today.
     fn day_of(&self, purchase: usize) -> &str {
         let old = self.purchases[purchase].old.as_ref();
@@ -4809,9 +4859,10 @@ impl Model {
             frozen: false,
         });
         let mut asked = BTreeMap::<usize, i64>::new();
-        // Sale units and amounts of the purchase lines that took no goods, and what every line
-        // that lacks stock would have come to. Later lines are judged as if these had gone.
-        let mut unsent = BTreeMap::<usize, (i64, i64)>::new();
+        // The parts of each purchase line in this return so far, also those that took no goods,
+        // and what every line that lacks stock would have come to. Later lines are judged as if
+        // these had gone.
+        let mut here_too = BTreeMap::<usize, Vec<Part>>::new();
         let mut unfilled = 0;
         for (i, line) in sent.lines.iter().enumerate() {
             // The other lines are still looked at, as any rule may be named.
@@ -4838,9 +4889,11 @@ impl Model {
             }
             let amount = match (purchase, &bought) {
                 (Some(p), Some(bought)) => {
-                    let (mut before, mut given) = self.returned(p, line.line);
-                    let gone = unsent.get(&line.line).copied().unwrap_or_default();
-                    (before, given) = (before + gone.0, given + gone.1);
+                    let (mut parts, any_voided) = self.parts(p, line.line, back);
+                    let now = here_too.entry(line.line).or_default();
+                    parts.extend_from_slice(now);
+                    let before: i64 = parts.iter().map(|part| part.units).sum();
+                    let given: i64 = parts.iter().map(|part| part.amount).sum();
                     // Lines of this return that came before count too, refused or not.
                     let asked = asked.entry(line.line).or_default();
                     *asked += units;
@@ -4860,7 +4913,7 @@ impl Model {
                         broken.push("more_than_paid");
                         continue;
                     }
-                    let fair = share(before + units) - share(before);
+                    let fair = fair_for(bought.net, bought.units, &parts, units);
                     if typed.is_none() && fair > rest {
                         self.noted.insert("return capped at what is left");
                     }
@@ -4875,13 +4928,31 @@ impl Model {
                     if before > 0 {
                         self.noted.insert("line returned in parts");
                     }
-                    typed.unwrap_or(fair.min(rest))
+                    if typed.is_none() && any_voided {
+                        let plain = (share(before + units) - share(before)).min(rest);
+                        if fair.min(rest).max(0) != plain {
+                            self.noted
+                                .insert("part after a void giving other than its plain share");
+                        }
+                        if fair < 0 {
+                            self.noted.insert("part after a void giving nothing");
+                        }
+                        if parts.iter().any(|part| part.typed) {
+                            self.noted
+                                .insert("part after a void and beside an agreed price");
+                        }
+                    }
+                    let amount = typed.unwrap_or(fair.min(rest).max(0));
+                    now.push(Part {
+                        units,
+                        amount,
+                        typed: typed.is_some(),
+                    });
+                    amount
                 }
                 _ => typed.unwrap_or(0),
             };
             if lost {
-                let gone = unsent.entry(line.line).or_default();
-                *gone = (gone.0 + units, gone.1 + amount);
                 continue;
             }
             // A purchase line goes back out of the stock it joined. Where that code has become
@@ -4905,10 +4976,6 @@ impl Model {
             if pieces > self.stock[shop][stock].total().0 {
                 broken.push("not_enough_stock");
                 unfilled += amount;
-                if purchase.is_some() {
-                    let gone = unsent.entry(line.line).or_default();
-                    *gone = (gone.0 + units, gone.1 + amount);
-                }
                 continue;
             }
             if self.links[product].is_some() {
@@ -4936,6 +5003,7 @@ impl Model {
                 pieces,
                 units,
                 amount,
+                typed: line.price.is_some(),
                 cost,
                 right: cost,
             });
@@ -9777,6 +9845,7 @@ async fn script(seen: &mut Seen) {
     let (mut step, mut only_added, mut drawer_added) = (0, false, false);
     let mut changes_added = false;
     let mut old_added = false;
+    let mut parts_added = false;
     while let Some((shop, op)) = steps.pop_front() {
         (trace.step, trace.doing) = (step, format!("shop {shop} {op:?}"));
         let key = format!("script-{step:05}");
@@ -9809,6 +9878,10 @@ async fn script(seen: &mut Seen) {
             steps.extend(old_debt_steps(model.sales.len(), model.receipts.len()));
             steps.extend(old_supplier_steps(model.purchases.len(), model.backs.len()));
             old_added = true;
+        } else if steps.is_empty() && !parts_added {
+            let (purchase, back) = (model.purchases.len(), model.backs.len());
+            steps.extend(part_steps(purchase, back).map(|(op, _)| (2, op)));
+            parts_added = true;
         }
     }
     server.check_all(&model).await;
@@ -10057,6 +10130,79 @@ fn a_corrected_debt_to_a_supplier_gives_back_what_returns_took_off() {
             (100, 700, 0, None),
             (0, 0, 0, None),
         ]
+    );
+}
+
+/// Fixed steps for parts of a purchase line that go back around a voided part, and what the
+/// supplier gives for each line of a return. `purchase` and `back` are the numbers of the next
+/// ones.
+fn part_steps(purchase: usize, back: usize) -> impl Iterator<Item = (Op, Vec<i64>)> {
+    // Each part is a number of pieces of product 2 and the price that was agreed, if any.
+    let send = |nth: usize, parts: &[(i64, Option<i64>)]| {
+        let line = |&(qty, price): &(i64, Option<i64>)| BackSent {
+            line: 0,
+            product: 2,
+            qty,
+            sale_unit: false,
+            price,
+            bare: false,
+        };
+        Op::SendBack(Returning {
+            purchase: Some(purchase + nth),
+            supplier: None,
+            lines: parts.iter().map(line).collect(),
+            received: None,
+            method: None,
+        })
+    };
+    let void = |nth: usize| (Op::VoidBack(back + nth), vec![]);
+    let (one, two) = ((1, None), (2, None));
+    [
+        // The first 1, 2, 3 and 4 pieces are worth 100, 300, 400 and 600.
+        (bought(2, 4, 150), vec![]),
+        (send(0, &[one]), vec![100]),
+        (send(0, &[one]), vec![200]),
+        (send(0, &[one]), vec![100]),
+        void(1),
+        (send(0, &[two]), vec![400]),
+        // The same with an agreed price, which counts for the place it now has.
+        (bought(2, 4, 150), vec![]),
+        (send(1, &[one]), vec![100]),
+        (send(1, &[(1, Some(50))]), vec![50]),
+        (send(1, &[one]), vec![100]),
+        void(4),
+        (send(1, &[two]), vec![400]),
+        // The last two on two lines of one return.
+        void(7),
+        (send(1, &[one, one]), vec![200, 200]),
+        // The first 1 to 5 pieces are worth 0, 0, 100, 100 and 200. Without the first two, the
+        // third gave more than two pieces are worth.
+        (bought(2, 5, 40), vec![]),
+        (send(2, &[two]), vec![0]),
+        (send(2, &[one]), vec![100]),
+        void(9),
+        (send(2, &[one]), vec![0]),
+        (send(2, &[one]), vec![0]),
+        (send(2, &[two]), vec![100]),
+    ]
+    .into_iter()
+}
+
+#[test]
+fn parts_after_a_voided_one_give_what_all_are_worth_together() {
+    let mut model = starting_model(0);
+    for (step, (op, gives)) in part_steps(0, 0).enumerate() {
+        model.apply(2, &op).unwrap();
+        if matches!(op, Op::SendBack(_)) {
+            let lines = &model.backs.last().unwrap().lines;
+            let given: Vec<i64> = lines.iter().map(|l| l.amount).collect();
+            assert_eq!(given, gives, "step {step}: {op:?}");
+        }
+    }
+    let given = |p| model.returned(p, 0);
+    assert_eq!(
+        [given(0), given(1), given(2)],
+        [(4, 600), (4, 550), (5, 200)]
     );
 }
 
@@ -10955,6 +11101,82 @@ async fn an_older_sale_needs_the_right_to_old_returns() {
     }
 }
 
+/// Random parts of a few purchase lines go back, with and without an agreed price, and are voided
+/// in between. The seeds send too little back to come to a line again after a void.
+#[tokio::test]
+async fn random_parts_give_the_same_around_voided_ones() {
+    let mut model = starting_model(2);
+    let server = Server::open(&model).await;
+    model.today.clone_from(&server.today);
+    let (mut rng, mut posted, mut seen) = (Rng(1), Vec::new(), Seen::new());
+    for step in 0..400 {
+        let live: Vec<usize> = (0..model.backs.len())
+            .filter(|&b| !model.backs[b].voided)
+            .filter(|&b| model.backs[b].purchase == model.purchases.len().checked_sub(1))
+            .collect();
+        let op = if step % 20 == 0 {
+            // Whole kyat or not, and often too little for every piece to give something.
+            let price = rng.pick(&[40, 60, 150, 97, 10_007]);
+            bought(2, 5 + rng.below(8) as i64, price)
+        } else if !live.is_empty() && rng.chance(35) {
+            Op::VoidBack(rng.pick(&live))
+        } else {
+            let purchase = model.purchases.len() - 1;
+            let bought = &model.purchases[purchase].lines[0];
+            let each = bought.net / bought.units;
+            let mut line = || BackSent {
+                line: 0,
+                product: 2,
+                qty: rng.pick(&[1, 1, 2, 3]),
+                sale_unit: rng.chance(50),
+                price: rng
+                    .chance(25)
+                    .then(|| rng.pick(&[0, each / 2, each, each * 2])),
+                bare: false,
+            };
+            let mut lines = vec![line()];
+            if rng.chance(30) {
+                lines.push(BackSent {
+                    price: None,
+                    ..lines[0]
+                });
+            }
+            Op::SendBack(Returning {
+                purchase: Some(purchase),
+                supplier: None,
+                lines,
+                received: None,
+                method: None,
+            })
+        };
+        let key = format!("parts-{step:03}");
+        perform(
+            &server,
+            &mut model,
+            &mut rng,
+            2,
+            op,
+            key,
+            false,
+            &mut posted,
+            &mut seen,
+        )
+        .await;
+        server
+            .check_purchase(&model, model.purchases.len() - 1)
+            .await;
+    }
+    server.check_all(&model).await;
+    for name in [
+        "part after a void giving other than its plain share",
+        "part after a void giving nothing",
+        "part after a void and beside an agreed price",
+        "return capped at what is left",
+    ] {
+        assert!(seen.contains(&(name, true)), "never exercised: {name}");
+    }
+}
+
 /// Runs the seeds on every core, each with its own server.
 fn run_all(seeds: &[u64]) -> Seen {
     let next = AtomicUsize::new(0);
@@ -11351,6 +11573,9 @@ fn the_server_agrees_with_the_reference_model() {
         "replacement of a credited purchase",
         "replacement by another supplier",
         "return capped at what is left",
+        "part after a void giving other than its plain share",
+        "part after a void giving nothing",
+        "part after a void and beside an agreed price",
         "free goods sent back",
         "line returned in parts",
         "pack sent back",

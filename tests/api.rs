@@ -7693,6 +7693,111 @@ async fn boxes_and_linked_codes_go_back_by_the_piece() {
     assert_adds_up(&t);
 }
 
+/// Parts are rounded to whole kyat. Whatever is undone in between, all of it gives what was paid.
+#[tokio::test]
+async fn undoing_a_part_that_went_back_loses_nothing_of_what_was_paid() {
+    let t = Shops::open().await;
+    let here = t.login("owner", "owner-password", Some(t.retail)).await;
+    let pen = t.product("PEN", json!({ "1": 500 })).await;
+    let supplier = t.party("suppliers", "09222222").await;
+    // One voucher after the other for a line of four that cost 600 cents: how many go back, at which
+    // agreed price for each, whether it is undone at the end of this list, and what it gives.
+    let undone = true;
+    let kept = false;
+    for (name, parts, then) in [
+        // The first and the last piece give 100, the two between them 200.
+        (
+            "the middle one",
+            vec![
+                (1, None, kept, 100),
+                (1, None, undone, 200),
+                (1, None, kept, 100),
+            ],
+            vec![(2, None, 400)],
+        ),
+        (
+            "the rest in two parts",
+            vec![
+                (1, None, kept, 100),
+                (1, None, undone, 200),
+                (1, None, kept, 100),
+            ],
+            vec![(1, None, 200), (1, None, 200)],
+        ),
+        (
+            "both small ones",
+            vec![
+                (1, None, undone, 100),
+                (1, None, kept, 200),
+                (1, None, undone, 100),
+            ],
+            vec![(1, None, 100), (2, None, 300)],
+        ),
+        // Whoever agreed on less does not get the difference back with the other pieces.
+        (
+            "beside an agreed price",
+            vec![
+                (1, None, undone, 100),
+                (1, Some(50), kept, 50),
+                (1, None, kept, 100),
+            ],
+            vec![(2, None, 400)],
+        ),
+        (
+            "the agreed price itself",
+            vec![
+                (1, None, kept, 100),
+                (1, Some(50), undone, 50),
+                (1, None, kept, 100),
+            ],
+            vec![(2, None, 400)],
+        ),
+        // Never more than was paid.
+        (
+            "beside a high agreed price",
+            vec![
+                (1, None, undone, 100),
+                (1, Some(450), kept, 450),
+                (1, None, kept, 50),
+            ],
+            vec![(2, None, 100)],
+        ),
+    ] {
+        let bought = json!({ "supplier_id": supplier, "discount_cents": 200,
+                             "lines": [{ "product_id": pen, "qty": 4, "unit_price_cents": 200 }] });
+        let bought = t.ok("POST", "/purchases", &here, bought).await["id"].clone();
+        let path = format!("/purchases/{bought}");
+        let send = async |qty: i64, price: Option<i64>| {
+            let line = t.ok("GET", &path, &here, Value::Null).await["lines"][0].take();
+            let mut back = json!({ "purchase_line_id": line["id"], "qty": qty,
+                                   "seen_returned_stock_qty": line["returned_stock_qty"] });
+            if let Some(price) = price {
+                back["unit_price_cents"] = json!(price);
+            }
+            let body = json!({ "purchase_id": bought, "lines": [back] });
+            t.ok("POST", "/purchase-returns", &here, body).await
+        };
+        let mut wrong = vec![];
+        for (qty, price, undo, gives) in parts {
+            let back = send(qty, price).await;
+            assert_eq!(back["total_cents"], gives, "{name}, before");
+            if undo {
+                wrong.push(format!("/purchase-returns/{}/void", back["id"]));
+            }
+        }
+        for void in wrong {
+            let reason = json!({ "reason": "Typed twice" });
+            t.ok("POST", &void, &here, reason).await;
+        }
+        for (qty, price, gives) in then {
+            assert_eq!(send(qty, price).await["total_cents"], gives, "{name}");
+        }
+        let line = t.ok("GET", &path, &here, Value::Null).await["lines"][0].take();
+        assert_eq!(line["returned_stock_qty"], 4, "{name}");
+    }
+    assert_adds_up(&t);
+}
+
 #[tokio::test]
 async fn returned_goods_are_taken_from_the_code_that_holds_them_now() {
     let t = Shops::open().await;
