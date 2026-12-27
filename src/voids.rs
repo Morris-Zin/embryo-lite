@@ -197,24 +197,35 @@ pub fn check_recent_purchase(
     check_recent(session, date)
 }
 
+/// A shop's phone can take back an expense that it entered itself on that day.
+fn may_void(session: &Session, kind: Kind) -> ApiResult<()> {
+    match session.phone && matches!(kind, Kind::Expense) {
+        true => session.require(Right::EnterExpenses),
+        false => session.require(Right::FixRecentVouchers),
+    }
+}
+
 /// The owner can undo a voucher of any shop and day.
 fn check_voidable(db: &Connection, session: &Session, kind: Kind, id: i64) -> ApiResult<()> {
-    session.require(Right::FixRecentVouchers)?;
+    may_void(session, kind)?;
     if session.is_owner() {
         return Ok(());
     }
-    let (shop, date): (i64, String) = db
+    let (shop, date, user): (i64, String, i64) = db
         .query_opt(
             &format!(
-                "SELECT shop_id, business_date FROM {} WHERE id = $1",
+                "SELECT shop_id, business_date, user_id FROM {} WHERE id = $1",
                 kind.table()
             ),
             [id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?
         .ok_or_else(ApiError::not_found)?;
     if shop != session.shop()? {
         return Err(ApiError::not_found());
+    }
+    if session.phone && (user != session.user_id || date != clock::text(clock::today())) {
+        return Err(ApiError::missing_right(Right::FixRecentVouchers.name()));
     }
     match kind {
         Kind::Purchase => check_recent_purchase(db, session, id, &date),
@@ -272,7 +283,7 @@ async fn void(
     headers: &HeaderMap,
     body: Value,
 ) -> ApiResult<Json<Value>> {
-    session.require(Right::FixRecentVouchers)?;
+    may_void(&session, kind)?;
     let input: Void = parse(&body)?;
     let reason = required(&input.reason, "reason_required")?;
     let route = format!("void/{}/{id}", kind.name());

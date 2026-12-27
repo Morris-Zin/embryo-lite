@@ -48,6 +48,8 @@ pub struct Ask {
 }
 
 pub async fn send(app: &Router, token: &str, key: &str, ask: &Ask) -> Answer {
+    // A phone's key comes with its own word before it.
+    let sort = if token.contains(' ') { "" } else { "Bearer " };
     let body = match (&ask.body, ask.method) {
         (Value::Null, "GET" | "POST" | "DELETE") => Body::empty(),
         (body, _) => Body::from(body.to_string()),
@@ -55,7 +57,7 @@ pub async fn send(app: &Router, token: &str, key: &str, ask: &Ask) -> Answer {
     let request = Request::builder()
         .method(ask.method)
         .uri(&ask.path)
-        .header("authorization", format!("Bearer {token}"))
+        .header("authorization", format!("{sort}{token}"))
         .header("content-type", "application/json")
         .header("idempotency-key", format!("lab-key-{key}"))
         .body(body)

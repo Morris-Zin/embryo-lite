@@ -136,6 +136,10 @@ pub const KINDS: &[&str] = &[
     "shop_change",
     "offline_pass",
     "assistant",
+    "phone",
+    "phone_code",
+    "phone_start",
+    "phone_end",
     "assistant_end",
 ];
 

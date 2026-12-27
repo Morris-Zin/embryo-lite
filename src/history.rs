@@ -274,8 +274,13 @@ pub async fn list(
                  ORDER BY v.business_date DESC, v.id DESC LIMIT 100"
             );
             newest(shops, |shop| {
-                let from = from.clone().max(session.earliest_visible(db, shop)?);
-                let own = only_own(&session, kind);
+                let mut from = from.clone().max(session.earliest_visible(db, shop)?);
+                let mut own = only_own(&session, kind);
+                if session.phone && kind.table == EXPENSES.table {
+                    // Several people use the shop's phones, and see what the shop spent today.
+                    from = from.max(clock::text(clock::today()));
+                    own = None;
+                }
                 Ok(db.query(&sql, params![shop, from, day, before, own, filter.typed()], object)?)
             })
         })

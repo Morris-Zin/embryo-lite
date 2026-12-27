@@ -18,6 +18,7 @@ use crate::clock;
 use crate::connect;
 use crate::error::{ApiError, ApiResult};
 use crate::guesses::Client;
+use crate::phones;
 use crate::rights::{self, Right, Rights};
 use crate::text;
 
@@ -50,6 +51,8 @@ pub struct Session {
     token_hash: String,
     /// The connection of an AI assistant that asks for this person. See `agents`.
     pub agent: Option<i64>,
+    /// A phone of the shop, not a person. See `phones`.
+    pub phone: bool,
 }
 
 impl Session {
@@ -81,6 +84,7 @@ impl Session {
                 // It opens nothing else.
                 token_hash: String::new(),
                 agent: None,
+                phone: false,
             };
             let pass = Pass {
                 active_here: row.get(3)?,
@@ -105,6 +109,7 @@ impl Session {
             shop_id: None,
             token_hash: String::new(),
             agent: None,
+            phone: false,
         })
     }
 
@@ -196,6 +201,8 @@ impl Session {
 #[derive(Clone)]
 pub enum Caller {
     Token(String),
+    /// The key of a phone, for a route that phones may ask.
+    Phone(String),
     /// Known already, because an assistant asks.
     Known(Session),
 }
@@ -214,11 +221,7 @@ impl Caller {
     pub async fn session(self, app: &App) -> ApiResult<Session> {
         match self {
             Self::Known(session) => Ok(session),
-            Self::Token(hash) => {
-                (app.db)
-                    .look_up(move |db| Session::load(db, hash.clone()))
-                    .await
-            }
+            caller => app.db.look_up(move |db| caller.ask(db)?.done()).await,
         }
     }
 
@@ -236,6 +239,7 @@ impl Caller {
     pub fn ask<'a>(&self, db: &'a Connection) -> ApiResult<AskedSession<'a>> {
         Ok(match self {
             Self::Token(hash) => AskedSession::Coming(Session::ask(db, hash)?, hash.clone()),
+            Self::Phone(hash) => AskedSession::Coming(Session::ask_phone(db, hash)?, hash.clone()),
             Self::Known(session) => AskedSession::Known(session.clone()),
         })
     }
@@ -287,8 +291,47 @@ impl Session {
                 shop_id: row.get(2)?,
                 token_hash: String::new(),
                 agent: None,
+                phone: false,
             })
         })?)
+    }
+
+    /// The account of a phone, without its key.
+    fn ask_phone<'a>(db: &'a Connection, key_hash: &str) -> ApiResult<Asked<'a, Self>> {
+        static SELECT: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "SELECT u.id, p.shop_id, {} FROM phones p JOIN users u ON u.id = p.user_id
+                 WHERE p.key_hash = $1 AND p.seen_at > $2 AND u.active",
+                *rights::COLUMNS
+            )
+        });
+        let since = clock::now() - phones::LASTS;
+        Ok(db.ask(&SELECT, params![key_hash, since], |row| {
+            Ok(Session {
+                user_id: row.get(0)?,
+                role: Role::Staff,
+                rights: Rights::from_row(row, 2)?,
+                shop_id: Some(row.get(1)?),
+                token_hash: String::new(),
+                agent: None,
+                phone: true,
+            })
+        })?)
+    }
+
+    /// Whoever switches this phone off waits for what it is saving now, and what comes later
+    /// is refused.
+    fn hold_phone(&self, db: &Connection) -> ApiResult<()> {
+        let now = clock::now();
+        db.execute(
+            "UPDATE phones SET seen_at = $2 WHERE key_hash = $1 AND seen_at <= $3",
+            params![self.token_hash, now, now - phones::SEEN_EVERY],
+        )?;
+        let sql = "SELECT 1 FROM phones WHERE key_hash = $1 FOR SHARE";
+        match db.exists(sql, [&self.token_hash])? {
+            true => Ok(()),
+            false => Err(ApiError::unauthorized()),
+        }
     }
 
     /// An assistant that asks for a person. It never has more rights than that person has now.
@@ -350,6 +393,7 @@ impl Session {
                 shop_id,
                 token_hash: token_hash.clone(),
                 agent: Some(agent.id),
+                phone: false,
             };
             Ok((session, agent))
         })?
@@ -358,6 +402,13 @@ impl Session {
 
     /// The same session with the rights it has now.
     pub(crate) fn again(&self, db: &Connection) -> ApiResult<Self> {
+        if self.phone {
+            // An expired one must not come back to life by being held.
+            let caller = Caller::Phone(self.token_hash.clone());
+            caller.ask(db)?.done()?;
+            self.hold_phone(db)?;
+            return caller.ask(db)?.done();
+        }
         match self.agent {
             Some(_) => Self::of_agent(db, self.token_hash.clone()).map(|(session, _)| session),
             None => Self::load(db, self.token_hash.clone()),
@@ -414,6 +465,12 @@ impl FromRequestParts<App> for Caller {
                 false => Err(ApiError::forbidden()),
             };
         }
+        if let Some(key) = secret(&parts.headers, "Phone ") {
+            return match phones::may_ask(&parts.method, parts.uri.path()) {
+                true => Ok(Self::Phone(token_hash(key))),
+                false => Err(ApiError::forbidden()),
+            };
+        }
         Ok(Self::Token(token_hash(bearer(parts)?)))
     }
 }
@@ -423,11 +480,12 @@ fn bearer(parts: &Parts) -> ApiResult<&str> {
 }
 
 pub fn token_of(headers: &HeaderMap) -> ApiResult<&str> {
-    headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .ok_or_else(ApiError::unauthorized)
+    secret(headers, "Bearer ").ok_or_else(ApiError::unauthorized)
+}
+
+fn secret<'a>(headers: &'a HeaderMap, sort: &str) -> Option<&'a str> {
+    let value = headers.get(header::AUTHORIZATION)?;
+    value.to_str().ok()?.strip_prefix(sort)
 }
 
 /// What is kept of a secret that is long and random.
@@ -487,7 +545,7 @@ pub struct Account {
 
 fn account(db: &Connection, username: &str) -> ApiResult<Option<Account>> {
     Ok(db.query_opt(
-        "SELECT id, password_hash, role FROM users WHERE username = $1 AND active",
+        "SELECT id, password_hash, role FROM users WHERE username = $1 AND active AND NOT phone",
         [username],
         |row| {
             let role: String = row.get(2)?;

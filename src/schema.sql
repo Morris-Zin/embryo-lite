@@ -81,7 +81,9 @@ CREATE TABLE users (
     can_pay_suppliers BOOLEAN NOT NULL DEFAULT false,
     can_fix_recent_vouchers BOOLEAN NOT NULL DEFAULT false,
     can_close_day BOOLEAN NOT NULL DEFAULT true,
-    can_move_cash BOOLEAN NOT NULL DEFAULT false
+    can_move_cash BOOLEAN NOT NULL DEFAULT false,
+    -- Lies in a shop instead of belonging to a person. See phones.rs.
+    phone BOOLEAN NOT NULL DEFAULT false
 );
 CREATE TRIGGER users_changed BEFORE UPDATE ON users
     FOR EACH ROW EXECUTE FUNCTION record_changed();
