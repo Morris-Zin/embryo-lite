@@ -1648,6 +1648,11 @@ fn save_return(
     let shop = session.shop()?;
     let Moment { date, at } = refund.allowed.unwrap_or_else(Moment::now);
     let holders: BTreeSet<i64> = lines.iter().map(|line| line.holder.id).collect();
+    // Validate every pack before looking up any confidential valuation.
+    let pieces = lines
+        .iter()
+        .map(|line| line.holder.pieces(line.qty))
+        .collect::<ApiResult<Vec<_>>>()?;
     let mut stock = Stock::lock(db, session.user_id, &date, &[shop], holders)?;
     let ids = db.new_ids("sale_return_lines", lines.len())?;
     let number = next_number(db, shop, "RT")?;
@@ -1681,16 +1686,18 @@ fn save_return(
         ],
     )?;
     credit.save(db, id)?;
-    let mut costs = Vec::with_capacity(lines.len());
-    for (line, line_id) in lines.iter().zip(ids) {
-        let pieces = line.holder.pieces(line.qty)?;
+    let mut returned_cost = 0_i64;
+    for ((line, line_id), pieces) in lines.iter().zip(ids).zip(pieces) {
         // Broken goods stay part of what the sale cost, so the shop has lost their value.
         let cost = match line.cost {
             _ if line.broken => 0,
             Some(cost) => cost,
-            None => stock.newest_cost(line.holder.id, pieces)?,
+            None => stock.return_value(line.holder.id, pieces)?,
         };
-        costs.push(cost);
+        returned_cost = returned_cost
+            .checked_add(cost)
+            .filter(|value| (0..=money::MAX_STOCK_CENTS).contains(value))
+            .ok_or_else(|| ApiError::invalid("invalid_amount"))?;
         if !line.broken {
             let source = Source {
                 shop,
@@ -1723,7 +1730,7 @@ fn save_return(
     stock.save()?;
     db.execute(
         "UPDATE sale_returns SET cost_cents = $2 WHERE id = $1",
-        [id, money::sum(costs)?],
+        [id, returned_cost],
     )?;
     let mut did = Did::new("return")
         .of(id)

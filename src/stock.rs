@@ -172,10 +172,17 @@ impl<'a> Stock<'a> {
 
     /// Cost of `qty` units that came from nobody knows where: that of the newest known goods.
     pub fn newest_cost(&mut self, product: i64, qty: i64) -> ApiResult<i64> {
+        money::check_cents(self.return_value(product, qty)?)
+    }
+
+    /// An internal inventory valuation, not a price entered on a voucher.
+    /// scale checks the stock bound without testing the confidential cost
+    /// against the smaller limit on the amount paid back.
+    pub fn return_value(&mut self, product: i64, qty: i64) -> ApiResult<i64> {
         let known = self.known(product)?.latest.ok_or_else(|| {
             ApiError::invalid("cost_unknown").with(json!({ "product_id": product }))
         })?;
-        money::check_cents(scale(known, qty)?)
+        scale(known, qty)
     }
 
     pub fn has_known_cost(&self, product: i64) -> bool {
