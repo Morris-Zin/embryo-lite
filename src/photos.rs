@@ -935,8 +935,11 @@ pub async fn list(
             let mut things = vec![(thing.kind, thing.id)];
             if kind == Kind::Receipt {
                 let sale = "SELECT sale_id FROM receipts WHERE id = $1";
-                let sale: i64 = db.query_one(sale, [id], |row| row.get(0))?;
-                if Kind::Sale.seen(db, &session, sale).is_ok() {
+                // None for money that paid what a customer owes, whatever it was for.
+                let sale: Option<i64> = db.query_one(sale, [id], |row| row.get(0))?;
+                if let Some(sale) = sale
+                    && Kind::Sale.seen(db, &session, sale).is_ok()
+                {
                     things.push((Kind::Sale, sale));
                 }
             }

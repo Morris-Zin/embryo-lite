@@ -338,6 +338,39 @@ async fn a_payment_shows_the_photos_of_its_sale_too() {
     assert_eq!(shops.ids(&shops.owner, &of).await, [first]);
 }
 
+/// Money for all that a customer owes belongs to no single sale. Its photo, such as a picture of
+/// the transfer, has to be found all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_payment_for_several_sales_shows_its_photo_too() {
+    let shops = Shops::open().await;
+    let setup = shops.setup();
+    for _ in 0..2 {
+        let sale = json!({ "customer_id": 1, "paid_cents": 0, "due_cents": 1_000,
+                           "lines": [{ "product_id": 1, "qty": 1 }] });
+        let sale = id(&setup.ok(&shops.clerk, "POST", "/sales", sale).await);
+        let of = format!("/photos?for=sale&of={sale}");
+        shops.photo(&shops.clerk, &of, 2).await;
+    }
+    let money = json!({ "amount_cents": 1_500, "seen_due_cents": 2_000 });
+    let path = "/customers/1/receipts";
+    let receipt = id(&setup.ok(&shops.owner, "POST", path, money).await);
+    let of = format!("/photos?for=receipt&of={receipt}");
+    let photo = shops.photo(&shops.owner, &of, 1).await;
+    assert_eq!(shops.ids(&shops.owner, &of).await, [photo]);
+    // Those of the sales it paid for stay with them.
+    let count = format!("/photos/counts?for=receipt&of={receipt}");
+    let count = setup.ok(&shops.owner, "GET", &count, Value::Null).await;
+    assert_eq!(count, json!({ receipt.to_string(): 1 }));
+    let all = "/photos/recent?for=receipt";
+    let all = setup.ok(&shops.owner, "GET", all, Value::Null).await;
+    assert_eq!(all["photos"][0]["id"], photo);
+    // Also after it was undone.
+    let void = format!("/receipts/{receipt}/void");
+    let reason = json!({ "reason": "Typed twice" });
+    setup.ok(&shops.owner, "POST", &void, reason).await;
+    assert_eq!(shops.ids(&shops.owner, &of).await, [photo]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_owner_still_sees_what_was_taken_off() {
     let shops = Shops::open().await;
