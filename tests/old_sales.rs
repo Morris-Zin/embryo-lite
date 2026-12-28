@@ -1108,6 +1108,16 @@ P1,sale,{near},09:30,Maker,0922222222,,50,1100,0,PEN,Pen,0,350,0,,"
     let his = format!("{everywhere}&customer_id=1");
     assert_eq!(t.numbers(&t.owner, &his).await, [new.as_str(), "W1", "V1"]);
 
+    // V2 names nobody, but its debt does.
+    let debts = json!({ "shop_id": 1, "debts": [
+        { "customer_id": 1, "number": "V2", "date": near, "due_cents": 5_000 }] });
+    setup.ok(&t.owner, "POST", "/old-debts", debts).await;
+    let of_his = t.numbers(&boss, &format!("{joined}&customer_id=1")).await;
+    assert_eq!(of_his, [new.as_str(), "V2"]);
+    let mut of_his = t.numbers(&t.owner, &his).await;
+    of_his[1..3].sort();
+    assert_eq!(of_his, [new.as_str(), "V2", "W1", "V1"]);
+
     let purchases = "/products/1/recent-purchases?with_old=true";
     assert_eq!(
         t.numbers(&boss, purchases).await,
@@ -1144,4 +1154,32 @@ async fn a_long_history_of_a_product_is_cut_after_both_were_joined() {
     assert_eq!(found.len(), 30);
     assert_eq!(found[0], new["number"].as_str().unwrap());
     assert_eq!((found[1].as_str(), found[29].as_str()), ("V49", "V21"));
+}
+
+/// What was sold while the line was down comes late, with its own day.
+#[tokio::test]
+async fn late_sales_do_not_push_newer_ones_out_of_the_history() {
+    let t = Shops::open().await;
+    let boss = t.staff("boss", &["can_see_all_vouchers"]).await;
+    let setup = Setup::new(&t.app, &t.db);
+    let sale = json!({ "lines": [{ "product_id": 1, "qty": 1 }], "paid_cents": 100_000 });
+    let mut sold = Vec::new();
+    for _ in 0..33 {
+        let one = setup.ok(&boss, "POST", "/sales", sale.clone()).await;
+        sold.push(one["number"].as_str().unwrap().to_owned());
+    }
+    // All but the first two are of yesterday.
+    let sql = "SELECT id FROM sales ORDER BY id LIMIT 1 OFFSET 2";
+    let third: i64 = t.db.query(sql, |row| row.get(0)).remove(0);
+    for (table, id) in [("sales", "id"), ("stock_moves", "ref_id")] {
+        t.db.run(&format!(
+            "UPDATE {table} SET business_date = business_date - 1 WHERE {id} >= {third}"
+        ));
+    }
+    let path = "/products/1/recent-sales";
+    let before = t.numbers(&boss, path).await;
+    assert_eq!((before.len(), &before[0]), (30, &sold[32]), "as it was");
+    let found = t.numbers(&boss, &format!("{path}?with_old=true")).await;
+    assert_eq!(found.len(), 30);
+    assert_eq!(found[..3], [&sold[1][..], &sold[0], &sold[32]]);
 }

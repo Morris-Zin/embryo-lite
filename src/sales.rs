@@ -1135,7 +1135,7 @@ pub async fn recent_of_product(
     app.db
         .read_or_list(long, move |db| {
             let scope = shops.scope(db, &session)?;
-            let shop_name = scope.shop_name;
+            let (shop_name, most) = (scope.shop_name, history::entered(shops.with_old));
             let holder = Holder::of(db, product)?;
             let codes = match holder.id == product {
                 true => "m.product_id = $1 AND $5 = $1",
@@ -1169,7 +1169,7 @@ pub async fn recent_of_product(
                        AND CASE WHEN l.product_id = $1 THEN TRUE ELSE FALSE END
                        AND m.business_date >= $3 AND ($4::BIGINT IS NULL OR v.customer_id = $4)
                        AND ($6::BIGINT IS NULL OR v.user_id = $6) AND m.id >= $7
-                     ORDER BY m.id DESC LIMIT {RECENT}"
+                     ORDER BY m.id DESC LIMIT {most}"
                 ),
                 params![
                     product,
@@ -1182,7 +1182,7 @@ pub async fn recent_of_product(
                 ],
                 object,
             )?;
-            if !before.is_empty() {
+            if shops.with_old {
                 rows.append(&mut before);
                 rows = history::by_day(rows, RECENT);
             }

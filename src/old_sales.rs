@@ -365,6 +365,11 @@ pub fn recent_sales(
     customer: Option<i64>,
 ) -> ApiResult<Vec<Value>> {
     let shop_name = scope.shop_name;
+    let sales = Before {
+        side: Side::Sales,
+        returns: false,
+    };
+    let bought = sales.with_party("COALESCE($2, d.shop_id)", "$4");
     Ok(db.query(
         &format!(
             "SELECT v.id AS sale_id, v.number, v.business_date AS date,
@@ -372,7 +377,7 @@ pub fn recent_sales(
                     true AS old_program{shop_name}
              FROM old_sale_lines l JOIN old_sales v ON v.id = l.old_sale_id
              WHERE l.product_id = $1 AND NOT v.is_return AND ($2::BIGINT IS NULL OR v.shop_id = $2)
-               AND v.business_date >= $3 AND ($4::BIGINT IS NULL OR v.customer_id = $4)
+               AND v.business_date >= $3 AND ($4::BIGINT IS NULL OR {bought})
              ORDER BY v.business_date DESC, v.id DESC, l.place LIMIT {RECENT}"
         ),
         params![product, scope.shop, scope.earliest, customer],
@@ -474,12 +479,12 @@ impl Before {
         )
     }
 
-    /// The condition that voucher `v` was made with `$6`. The debt can know whom an old voucher
+    /// The condition that voucher `v` was made with this customer or supplier. The debt can know whom an old voucher
     /// does not name clearly.
-    pub fn with_party(self, shop: &str) -> String {
+    pub fn with_party(self, shop: &str, party: &str) -> String {
         let party_id = self.side.names().party_id;
-        let owed = self.owed(shop, &format!("d.{party_id} = $6"));
-        format!("v.{party_id} = $6 OR v.id = ANY(ARRAY({owed}))")
+        let owed = self.owed(shop, &format!("d.{party_id} = {party}"));
+        format!("v.{party_id} = {party} OR v.id = ANY(ARRAY({owed}))")
     }
 
     fn select(self) -> String {
@@ -541,7 +546,7 @@ impl Before {
             owed,
             ..
         } = self.side.names();
-        let with = self.with_party("$1");
+        let with = self.with_party("$1", "$6");
         let with = match self.side {
             Side::Sales => With::Customer(&with),
             Side::Purchases => With::Supplier(&with),
