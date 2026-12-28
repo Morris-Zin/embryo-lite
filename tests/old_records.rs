@@ -610,3 +610,84 @@ async fn old_transfers_are_in_the_list_of_transfers_of_both_shops_only_when_aske
     let too_old = record(whole.as_array().unwrap().last().unwrap());
     assert_eq!(t.ask(&tokens[0], &too_old).await.0, 404);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn old_moved_money_is_in_the_list_of_cash_moves_only_for_an_owner_who_asks() {
+    let t = Shops::open().await;
+    let [early, day] = [3, 2].map(|ago| t.day(ago));
+    let rows = [
+        format!(
+            r#"ledger_withdrawal,1,A,{early},,900,,,Rice,"{{""number"":""D1"",""account"":""Small box"",""person"":""May""}}","#
+        ),
+        format!(r#"money_move,2,B,{day},,500,Bank to till,,,"{{""number"":""M1""}}","#),
+        format!(r#"money_move,3,A,{day},,700,Till to bank,,,"{{""number"":""M2""}}","#),
+        format!("money_move,4,A,{day},,1,Taken back,,,,true"),
+        format!("ledger_expense,1,A,{day},,50,Tea,,,,"),
+        format!("cash,1,A,{day},,60,Another book,,,,"),
+    ];
+    t.import(&rows.join("\n")).await.unwrap();
+    for (number, day) in [("N1", &early), ("N2", &day)] {
+        t.db.query(
+            &format!(
+                "INSERT INTO cash_moves (number, shop_id, from_shop_id, user_id, business_date,
+                                         amount_cents)
+                 VALUES ('{number}', 1, 1, 1, '{day}', 100) RETURNING id"
+            ),
+            |row| row.get::<_, i64>(0),
+        );
+    }
+    let what = |list: &Value| -> Vec<String> {
+        let rows = list.as_array().unwrap().iter();
+        rows.map(|row| row["number"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let path = format!("/cash-moves?from={early}");
+    assert_eq!(what(&t.get(&path).await), ["N2", "N1"]);
+    let all = t.get(&format!("{path}&with_old=true")).await;
+    assert_eq!(what(&all), ["N2", "M2", "M1", "N1", "D1"]);
+    let mut names = Vec::new();
+    for row in [&all[0], &all[4]] {
+        let mut of: Vec<&String> = row.as_object().unwrap().keys().collect();
+        of.retain(|name| !["old_program", "kind", "title", "account"].contains(&name.as_str()));
+        names.push(of);
+    }
+    assert_eq!(names[0], names[1]);
+    let taken = ["kind", "account", "entered_by", "note", "amount_cents"].map(|name| &all[4][name]);
+    assert_eq!(
+        json!(taken),
+        json!(["ledger_withdrawal", "Small box", "May", "Rice", 90_000])
+    );
+    assert_eq!(all[1]["title"], "Till to bank");
+
+    for (shop, found) in [
+        ("", &["N2", "M2", "M1", "N1", "D1"][..]),
+        ("&shop_id=1", &["N2", "M2", "N1", "D1"]),
+        ("&shop_id=2", &["M1"]),
+    ] {
+        let path = format!("{path}&with_old=true{shop}");
+        let (mut next, mut read) = (String::new(), Vec::new());
+        loop {
+            let page = t.get(&format!("{path}&limit=1{next}")).await;
+            let Some(last) = page.as_array().unwrap().last().cloned() else {
+                break;
+            };
+            let old = last["old_program"] == true;
+            next = format!("&before_id={}&before_old={old}", last["id"]);
+            read.push(last);
+        }
+        assert_eq!(what(&json!(read)), found, "{shop}");
+        assert_eq!(json!(read), t.get(&path).await, "{shop}");
+    }
+
+    let rights = [
+        "can_move_cash",
+        "can_see_all_vouchers",
+        "can_see_profit",
+        "can_enter_expenses",
+    ];
+    let deputy = t.staff("deputy", &rights).await;
+    let (_, plain) = t.ask(&deputy, &path).await;
+    let (_, seen) = t.ask(&deputy, &format!("{path}&with_old=true")).await;
+    assert_eq!(what(&seen), ["N2", "N1"]);
+    assert_eq!(seen, plain);
+}

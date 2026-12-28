@@ -16,8 +16,9 @@ use crate::auth::Session;
 use crate::clock;
 use crate::db::{Connection, lock, params};
 use crate::error::{ApiError, ApiResult};
-use crate::history::{Filter, object};
+use crate::history::{self, Filter, Mixed, object};
 use crate::money;
+use crate::old_records;
 use crate::parties::{optional, required};
 use crate::rights::Right;
 use crate::sales::checked_date;
@@ -276,20 +277,35 @@ pub async fn cash_moves(
             }
             let to = checked_date(filter.to.as_deref(), today)?;
             let own = session.only_own(session.may(Right::SeeAllVouchers));
-            let rows: Vec<Value> = db.query(
-                "SELECT v.id, v.number, v.business_date AS date, v.from_shop_id, f.name AS from_shop,
+            let most = filter.most();
+            let mut last = filter.before_id.unwrap_or(i64::MAX);
+            let mut mixed = None;
+            let (mut place, mut order) = ("v.id < $4 AND $6::DATE IS NULL", "v.id DESC");
+            if filter.with_old && old_records::sees_moved_money(&session) {
+                let (before, old) = (filter.before_id, filter.before_old);
+                let start = Mixed::start(db, "cash_moves", Some("old_records"), to.clone(), before, old)?;
+                last = start.new;
+                mixed = Some(start);
+                (place, order) = ("(v.business_date, v.id) < ($6, $4)", "v.business_date DESC, v.id DESC");
+            }
+            let mut rows: Vec<Value> = db.query(
+                &format!("SELECT v.id, v.number, v.business_date AS date, v.from_shop_id, f.name AS from_shop,
                         v.to_shop_id, t.name AS to_shop, v.box, v.amount_cents, v.note, v.voided,
                         u.username AS entered_by
                  FROM cash_moves v JOIN users u ON u.id = v.user_id
                  LEFT JOIN shops f ON f.id = v.from_shop_id LEFT JOIN shops t ON t.id = v.to_shop_id
                  WHERE ($1::BIGINT IS NULL OR v.from_shop_id = $1 OR v.to_shop_id = $1)
-                   AND v.business_date BETWEEN $2 AND $3 AND v.id < $4
+                   AND v.business_date BETWEEN $2 AND $3 AND {place}
                    AND ($5::BIGINT IS NULL OR v.user_id = $5
                         OR (v.to_shop_id = $1 AND v.from_shop_id IS NOT NULL))
-                 ORDER BY v.id DESC LIMIT $6",
-                params![shop, from, to, filter.before_id.unwrap_or(i64::MAX), own, filter.most() as i64],
+                 ORDER BY {order} LIMIT {most}"),
+                params![shop, from, to, last, own, mixed.as_ref().map(|mixed| mixed.day.clone())],
                 object,
             )?;
+            if let Some(mixed) = mixed {
+                rows.extend(old_records::moved_money(db, shop, &from, &mixed, most)?);
+                rows = history::by_day(rows, most);
+            }
             Ok(Json(json!(rows)))
         })
         .await

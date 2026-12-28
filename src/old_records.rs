@@ -475,6 +475,36 @@ pub fn transfers(
     )?)
 }
 
+/// Whether this person may have the money that was moved before in the list of cash moves.
+pub fn sees_moved_money(session: &Session) -> bool {
+    session.is_owner()
+}
+
+/// Money that the owner took out or moved between accounts before, for the list that also has
+/// the cash moves of this system. Each has the fields of the others there, and `kind`, `title`
+/// and `account`, because no drawer of a shop is at either end.
+pub fn moved_money(
+    db: &Connection,
+    shop: Option<i64>,
+    from: &str,
+    mixed: &Mixed,
+    most: usize,
+) -> ApiResult<Vec<Value>> {
+    let sql = format!(
+        "SELECT v.id, v.details->>'number' AS number, v.business_date AS date,
+                NULL::BIGINT AS from_shop_id, NULL AS from_shop, NULL::BIGINT AS to_shop_id,
+                NULL AS to_shop, false AS box, v.amount_cents, v.note, false AS voided,
+                v.details->>'person' AS entered_by, v.kind, NULLIF(v.title, '') AS title,
+                v.details->>'account' AS account, true AS old_program
+         FROM old_records v
+         WHERE v.kind IN ('ledger_withdrawal', 'money_move') AND NOT v.deleted
+           AND ($1::BIGINT IS NULL OR v.shop_id = $1)
+           AND v.business_date >= $2 AND (v.business_date, v.id) < ($3, $4)
+         ORDER BY v.business_date DESC, v.id DESC LIMIT {most}"
+    );
+    Ok(db.query(&sql, params![shop, from, mixed.day, mixed.old], object)?)
+}
+
 /// One record with everything it said.
 pub async fn show(
     State(app): State<App>,
