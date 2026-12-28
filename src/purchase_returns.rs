@@ -82,6 +82,9 @@ struct Bought {
     amount: i64,
     returned_qty: i64,
     returned: i64,
+    /// What went back is taken to have given this much: what it did give, or for an agreed price
+    /// what it would have given without it. Nobody gets the difference back with other pieces.
+    counted: i64,
     /// Its code became a packing code after these goods came in, and its stock pieces.
     became_pieces: bool,
 }
@@ -120,20 +123,27 @@ impl Bought {
             return Err(ApiError::conflict("more_than_bought")
                 .with(json!({ "purchase_line_id": id, "left_stock_qty": left })));
         }
-        let (before, after) = (self.returned_qty, self.returned_qty + qty);
         let worth = self.amount - self.returned;
-        let amount = asked.unwrap_or_else(|| {
-            let paid = money::share_kyat(self.amount, after, self.qty)
-                - money::share_kyat(self.amount, before, self.qty);
-            paid.min(worth)
-        });
+        // What all pieces so far are worth, less what counts as given for them. A part that was
+        // undone in between can leave more or less than the usual share.
+        let share = money::share_kyat(self.amount, self.returned_qty + qty, self.qty);
+        let amount = asked.unwrap_or_else(|| (share - self.counted).clamp(0, worth));
         if amount > worth {
             return Err(ApiError::invalid("more_than_paid")
                 .with(json!({ "purchase_line_id": id, "left_cents": worth })));
         }
-        self.returned_qty = after;
-        self.returned += amount;
+        self.went_back(qty, amount, asked.is_some());
         Ok(amount)
+    }
+
+    fn went_back(&mut self, qty: i64, amount: i64, agreed: bool) {
+        let share = |pieces| money::share_kyat(self.amount, pieces, self.qty);
+        self.counted += match agreed {
+            true => share(self.returned_qty + qty) - share(self.returned_qty),
+            false => amount,
+        };
+        self.returned_qty += qty;
+        self.returned += amount;
     }
 }
 
@@ -157,7 +167,7 @@ fn bought(
     }
     let lines = db.query(
         "SELECT id, product_id, stock_product_id, units, stock_qty / purchase_qty, stock_qty,
-                amount_cents, returned_stock_qty, returned_cents,
+                amount_cents,
                 EXISTS (SELECT 1 FROM stock_moves m JOIN products p ON p.id = m.product_id
                         WHERE m.kind = 'purchase' AND m.ref_id = $1
                           AND m.product_id = COALESCE(l.stock_product_id, l.product_id)
@@ -172,14 +182,29 @@ fn bought(
                 per_purchase_unit: row.get(4)?,
                 qty: row.get(5)?,
                 amount: row.get(6)?,
-                returned_qty: row.get(7)?,
-                returned: row.get(8)?,
-                became_pieces: row.get(9)?,
+                returned_qty: 0,
+                returned: 0,
+                counted: 0,
+                became_pieces: row.get(7)?,
             };
             Ok((row.get(0)?, line))
         },
     )?;
-    Ok(lines.into_iter().collect())
+    let mut lines: HashMap<i64, Bought> = lines.into_iter().collect();
+    let returned: Vec<(i64, i64, i64, bool)> = db.query(
+        "SELECT b.purchase_line_id, b.stock_qty, b.amount_cents, b.unit_price_cents IS NOT NULL
+         FROM purchase_lines l JOIN purchase_return_lines b ON b.purchase_line_id = l.id
+              JOIN purchase_returns r ON r.id = b.return_id
+         WHERE l.purchase_id = $1 AND NOT r.voided ORDER BY b.id",
+        [purchase],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    for (line, qty, amount, agreed) in returned {
+        if let Some(line) = lines.get_mut(&line) {
+            line.went_back(qty, amount, agreed);
+        }
+    }
+    Ok(lines)
 }
 
 /// Refuses when someone else sent some of the same goods back meanwhile.
