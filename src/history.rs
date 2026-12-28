@@ -315,16 +315,17 @@ impl Mixed {
         new: &str,
         older: Option<&'static str>,
         to: String,
-        filter: &Filter,
+        before: Option<i64>,
+        before_old: bool,
     ) -> ApiResult<Self> {
-        let old = older.filter(|_| filter.before_old && filter.before_id.is_some());
+        let old = older.filter(|_| before_old && before.is_some());
         let Some(old) = old else {
-            let (day, new) = start(db, new, to, filter.before_id)?;
+            let (day, new) = start(db, new, to, before)?;
             let old = i64::MAX;
             return Ok(Self { day, new, old });
         };
-        still_there(db, old, filter.before_id)?;
-        let (day, old) = start(db, old, to, filter.before_id)?;
+        still_there(db, old, before)?;
+        let (day, old) = start(db, old, to, before)?;
         let new = 0;
         Ok(Self { day, new, old })
     }
@@ -378,13 +379,18 @@ pub fn newest(
             rows.push(row);
         }
     }
+    Ok(Json(json!(by_day(rows, most))))
+}
+
+/// The newest of these, at most this many. Those from before come last on their day.
+pub fn by_day(mut rows: Vec<Value>, most: usize) -> Vec<Value> {
     let place = |row: &Value| {
         let day = row["date"].as_str().map(str::to_owned);
         (day, row["old_program"] != true, row["id"].as_i64())
     };
     rows.sort_by_cached_key(|row| std::cmp::Reverse(place(row)));
     rows.truncate(most);
-    Ok(Json(json!(rows)))
+    rows
 }
 
 pub async fn list(
@@ -410,7 +416,7 @@ pub async fn list(
                 None => {}
             }
             let table = older.map(Before::table).or(spent.then_some("old_records"));
-            let mixed = Mixed::start(db, kind.table, table, to.clone(), &filter)?;
+            let mixed = Mixed::start(db, kind.table, table, to.clone(), filter.before_id, filter.before_old)?;
             let once = Before::not_shown(older);
             let select = kind.select;
             let asked = filter.condition(kind.searched, kind.total, kind.owed, kind.with)?;
