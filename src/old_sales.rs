@@ -511,9 +511,9 @@ impl Before {
         // Somebody can have another name or phone since then, and is still found by it. A receipt
         // has the number of the debt, and the list of debts what was owed at first.
         let known = format!(
-            "= ANY(ARRAY(SELECT c.id FROM {parties} c
+            "IN (SELECT c.id FROM {parties} c
                  WHERE STRPOS(LOWER(REPLACE(c.search_text, ' ', '')), $5) > 0
-                    OR STRPOS(LOWER(REPLACE(c.phone, ' ', '')), $5) > 0))"
+                    OR STRPOS(LOWER(REPLACE(c.phone, ' ', '')), $5) > 0)"
         );
         let debt = format!(
             "(STRPOS(LOWER(REPLACE(d.number, ' ', '')), $5) > 0
