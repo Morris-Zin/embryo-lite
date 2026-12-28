@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::db::Connection;
 use crate::error::{ApiError, ApiResult};
-use crate::likely::{Goods, Shelf};
+use crate::likely::{Builder, Goods, Shelf};
 use crate::short_names;
 
 #[derive(Default)]
@@ -118,26 +118,28 @@ impl Catalog {
 
 impl Names {
     fn read(db: &Connection, revision: i64) -> ApiResult<Self> {
-        let all: Vec<(i64, bool, [String; 4])> = db.query(
+        let mut builder = Builder::default();
+        let mut products = Vec::new();
+        db.stream(
             "SELECT id, active, code, name, COALESCE(brand, ''), search_text
              FROM products ORDER BY name, id",
             (),
             |row| {
-                let texts = [row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?];
-                Ok((row.get(0)?, row.get(1)?, texts))
+                products.push((row.get(0)?, row.get(1)?));
+                builder.push(Goods {
+                    code: row.text(2)?,
+                    name: row.text(3)?,
+                    brand: row.text(4)?,
+                    text: row.text(5)?,
+                });
+                Ok(())
             },
         )?;
-        let goods = all.iter().map(|(_, _, [code, name, brand, text])| Goods {
-            code,
-            name,
-            brand,
-            text,
-        });
         Ok(Self {
             revision,
-            shelf: Shelf::new(goods),
+            shelf: builder.finish(),
             recent: Mutex::default(),
-            products: all.iter().map(|(id, active, _)| (*id, *active)).collect(),
+            products,
         })
     }
 

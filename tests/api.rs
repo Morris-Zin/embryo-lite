@@ -3891,6 +3891,114 @@ async fn repeated_searches_and_scans_follow_each_shops_sales_and_prices() {
 }
 
 #[tokio::test]
+async fn an_order_can_name_the_same_product_by_code_barcode_and_part_of_its_name() {
+    let t = Shops::open().await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    let add = |code: &str, barcode: &str, active: bool| {
+        json!({
+            "code": code, "barcode": barcode, "name": "Blue Pencil",
+            "sale_unit": "pcs", "active": active
+        })
+    };
+    let first = t
+        .ok("POST", "/products", &t.owner, add("BP1", "901", true))
+        .await["id"]
+        .clone();
+    let other = t
+        .ok("POST", "/products", &t.owner, add("BP2", "902", false))
+        .await["id"]
+        .clone();
+    let line = [
+        "bp1",
+        " blue pencil ",
+        " ",
+        " ၉၀၁ ",
+        "BP2",
+        "blue pencil",
+        "902",
+        "zzz",
+        "BP1",
+        "901",
+    ];
+    let body = json!({ "texts": line.repeat(10), "most": 10 });
+    let order = t.ok("POST", "/products/likely", &staff, body.clone()).await;
+    let exact = &order[0][0];
+    assert_eq!(exact["id"], first);
+    assert_eq!(exact["exact"], true);
+    assert_eq!(exact["points"], 3000);
+    let mut similar = order[1][0].clone();
+    assert_eq!(similar["exact"], false);
+    assert!(similar["points"].as_i64().unwrap() < 1000);
+    similar["points"] = json!(3000);
+    similar["exact"] = json!(true);
+    assert_eq!(&similar, exact);
+    assert_eq!(order[4][0]["id"], other);
+    assert_eq!(order[4][0]["active"], false);
+    assert_eq!(order.as_array().unwrap().len(), 100);
+    let expected = json!([
+        order[0],
+        order[1],
+        [],
+        order[0],
+        order[4],
+        order[1],
+        order[4],
+        [],
+        order[0],
+        order[0]
+    ]);
+    assert_eq!(order[1].as_array().unwrap().len(), 1);
+    for lines in order.as_array().unwrap().chunks_exact(10) {
+        assert_eq!(lines, expected.as_array().unwrap());
+    }
+    let owner = t.ok("POST", "/products/likely", &t.owner, body).await;
+    assert_eq!(owner[1].as_array().unwrap().len(), 2);
+    assert_eq!(owner[1][0]["id"], first);
+    assert_eq!(owner[1][1]["id"], other);
+}
+
+#[tokio::test]
+async fn linked_codes_share_a_count_and_keep_their_own_prices_and_stock_units() {
+    let t = Shops::open().await;
+    let piece = t.product("P", json!({"1":100,"5":80})).await;
+    let pack = t.product("PACK", json!({"1":550})).await;
+    let pair = t.product("PAIR", json!({})).await;
+    for (id, units) in [(pack, 6), (pair, 2)] {
+        let link = json!({"base_product_id":piece,"units":units});
+        t.ok("PUT", &format!("/products/{id}/link"), &t.owner, link)
+            .await;
+    }
+    let staff = t.staff("a", &[t.retail], false).await;
+    let path = format!("/products?ids={pair},{piece},{pack},{pair}&stock=all&counting=true");
+    let before = t.ok("GET", &path, &staff, Value::Null).await;
+    assert_eq!(before[0]["last_move"], 0);
+    assert_eq!(before[0]["own_prices"], json!([]));
+    assert_eq!(before[0]["prices"], json!({"1":200,"5":160}));
+    assert_eq!(before[2]["prices"], json!({"1":550,"5":480}));
+    assert_eq!(before[1]["packs"][0]["id"], pair);
+    assert_eq!(before[1]["packs"][1]["id"], pack);
+    t.opening(t.retail, piece, 5, 42).await;
+    let sale = json!({"lines":[{"product_id":pack, "qty":1}],"paid_cents":550});
+    t.ok("POST", "/sales", &staff, sale).await;
+    t.trust("a", t.retail, &[]).await;
+    let found = t.ok("GET", &path, &staff, Value::Null).await;
+    assert_eq!(found.as_array().unwrap().len(), 3);
+    assert_ne!(found[0]["last_move"], 0);
+    for (index, id) in [pair, piece, pack].into_iter().enumerate() {
+        assert_eq!(found[index]["id"], id);
+        assert_eq!(found[index]["last_move"], found[0]["last_move"]);
+        assert_eq!(found[index]["stock_here"], -1);
+        let stock = &found[index]["stock"];
+        assert_eq!(stock.as_array().unwrap().len(), 1);
+        assert_eq!(stock[0]["shop_id"], t.retail);
+        assert!(stock[0].get("unit_cost_cents").is_none());
+    }
+    assert_eq!(found[0]["stock"][0]["loose_qty"], 1);
+    assert_eq!(found[2]["stock"][0]["loose_qty"], 5);
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
 async fn half_remembered_and_short_names_find_the_goods() {
     let t = Shops::open().await;
     for (code, name) in [
