@@ -784,7 +784,7 @@ impl Of<'_> {
         before: i64,
     ) -> ApiResult<Vec<EarnedVoucher>> {
         let customers = match self.customer {
-            Some(_) => older.with_party("h.id"),
+            Some(_) => older.with_party("h.id", "$6"),
             None => self.customers().to_owned(),
         };
         Ok(db.query(

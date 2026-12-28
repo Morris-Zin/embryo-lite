@@ -1399,6 +1399,8 @@ From `api` 39 on `/transfers` does the same with the old records of kind `transf
 
 From `api` 40 on `/cash-moves` does the same with the old records of kinds `ledger_withdrawal` and `money_move`, for the owner only. With `shop_id` it has those that the file gave to that shop, although no drawer was at either end: `from_shop_id` and `to_shop_id` are `null`. Such a row also has `kind`, `title` and `account`, the account the money was taken from. `amount_cents` is what went out.
 
+From `api` 41 on `/products/{id}/recent-sales` and `/products/{id}/recent-purchases` do the same with the lines of old sales and old purchases of this product, for whoever may see those. They come by date then, still up to 30 lines, without old returns. Of this system the 300 last entered are looked at. `all_shops=true` works on both, and `customer_id` on `recent-sales`. It also finds an old sale whose [debt from before](#debts-from-before) names that customer. The `sale_id` or `purchase_id` of an old one is that of `GET /old-sales/{id}` or `GET /old-purchases/{id}`. `foc` is `true` where the price was 0. An old purchase counts in the unit the product is sold in, and `landed_unit_cost_cents` is `null` where the file had no cost.
+
 ## The next number
 
 `GET /next-numbers` gives the number that each kind of voucher would get now in the caller's shop. The owner can name another with `?shop_id=`, and has to after signing in without one.
