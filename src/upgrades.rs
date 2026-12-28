@@ -30,6 +30,10 @@ const STEPS: &[&str] = &[
     include_str!("upgrades/beside.sql"),
     include_str!("upgrades/product_groups.sql"),
     "ALTER TABLE sales ADD COLUMN salesperson_id BIGINT REFERENCES people(id)",
+    "CREATE INDEX old_sale_lines_product ON old_sale_lines(product_id)
+         WHERE product_id IS NOT NULL;
+     CREATE INDEX old_purchase_lines_product ON old_purchase_lines(product_id)
+         WHERE product_id IS NOT NULL",
     "ALTER TABLE sides ADD COLUMN brought BIGINT",
 ];
 
