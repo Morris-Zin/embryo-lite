@@ -791,7 +791,7 @@ pub async fn list(
     Query(filter): Query<Filter>,
 ) -> ApiResult<Json<Value>> {
     app.db
-        .read(move |db| {
+        .read_or_list(filter.with_old, move |db| {
             session.require(Right::Transfer)?;
             let shop = session.shop_or_all(filter.shop_id)?;
             let today = clock::text(clock::today());
