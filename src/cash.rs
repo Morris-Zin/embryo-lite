@@ -268,7 +268,7 @@ pub async fn cash_moves(
 ) -> ApiResult<Json<Value>> {
     session.require(Right::MoveCash)?;
     app.db
-        .read(move |db| {
+        .read_or_list(filter.with_old, move |db| {
             let shop = session.shop_or_all(filter.shop_id)?;
             let today = clock::text(clock::today());
             let mut from = checked_date(filter.from.as_deref(), today.clone())?;
