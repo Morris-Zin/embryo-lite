@@ -219,6 +219,7 @@ pub fn save(db: &Connection, records: &[Record]) -> Result<(usize, usize), Strin
         }
     }
     lock::old_sales(db).map_err(|error| error.to_string())?;
+    still_here(db, records)?;
     let (mut new, mut changed) = (0, 0);
     for some in records.chunks(AT_ONCE) {
         let done = insert(db, some).map_err(|error| error.to_string())?;
@@ -239,6 +240,31 @@ pub fn save(db: &Connection, records: &[Record]) -> Result<(usize, usize), Strin
     db.execute("ANALYZE old_records", ())
         .map_err(|error| error.to_string())?;
     Ok((new, changed))
+}
+
+/// Work that this server still has itself must not be there a second time as an old record. Money
+/// is undone first, see `carried::changes`.
+fn still_here(db: &Connection, records: &[Record]) -> Result<(), String> {
+    let texts = |field: fn(&Record) -> &str| records.iter().map(field).collect::<Vec<_>>();
+    let found = db.query_opt(
+        "SELECT c.kind, c.outside_id FROM UNNEST($1::TEXT[], $2::TEXT[]) r(kind, id)
+         JOIN carried c ON c.outside_id = r.id
+             AND (c.kind = r.kind OR (c.kind = 'late_expense' AND r.kind = 'expense'))
+         LEFT JOIN expenses e ON c.kind = 'expense' AND e.id = c.id
+         LEFT JOIN late_entries l ON c.kind = 'late_expense' AND l.id = c.id
+         LEFT JOIN noted_payments p ON c.kind = 'payment' AND p.id = c.id
+         WHERE c.kind IN ('arrival', 'owed') OR NOT e.voided OR NOT p.voided
+             OR (c.kind = 'late_expense' AND l.answered_at IS NULL)
+         LIMIT 1",
+        params![texts(|r| &r.kind), texts(|r| &r.outside_id)],
+        |row| Ok((row.get::<String>(0)?, row.get::<String>(1)?)),
+    );
+    match found.map_err(|error| error.to_string())? {
+        None => Ok(()),
+        Some((kind, id)) => Err(format!(
+            "{kind} {id} is still open or counted here, so bring in its change first"
+        )),
+    }
 }
 
 /// Takes out what files brought in of this kind for these days of a shop.

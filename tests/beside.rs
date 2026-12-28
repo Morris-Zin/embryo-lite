@@ -1271,3 +1271,267 @@ async fn a_side_closes_without_getting_stuck_with_what_is_being_saved() {
     assert_eq!(answer.status, 200, "{answer:?}");
     assert_eq!(answer.body["side"], "closing");
 }
+
+// ------------------------------------------------------------------ the work comes here again
+
+impl Shops {
+    async fn import(&self, kind: &str, rows: &str) -> Result<usize, String> {
+        let head = match kind {
+            "changes" => "kind,id,decided,record",
+            "brought" => "shop,kind,turn",
+            "old-records" => "kind,id,shop,date,at,amount,title,status,note,details,deleted",
+            "owed-goods" => "id,shop,at,customer,phone,note,receipt_back,here",
+            _ => unreachable!(),
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("rows.csv");
+        std::fs::write(&file, format!("{head}\n{rows}\n")).unwrap();
+        ops::import(&self.state, kind, None, &file).await
+    }
+
+    async fn change(&self, kind: &str, id: &str, record: Value) -> Result<usize, String> {
+        self.decide(kind, id, false, record).await
+    }
+
+    async fn decide(
+        &self,
+        kind: &str,
+        id: &str,
+        decided: bool,
+        record: Value,
+    ) -> Result<usize, String> {
+        let record = match record {
+            Value::Null => String::new(),
+            record => record.to_string().replace('"', "\"\""),
+        };
+        let row = format!("{kind},{id},{decided},\"{record}\"");
+        self.import("changes", &row).await
+    }
+
+    fn text(&self, sql: &str) -> String {
+        self.db.query(sql, |row| row.get(0)).remove(0)
+    }
+
+    fn today(&self) -> String {
+        self.text("SELECT ((now() AT TIME ZONE 'Asia/Yangon')::DATE)::TEXT")
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn work_that_went_on_at_the_other_side_goes_on_here_as_it_is_there() {
+    let shops = Shops::followed().await;
+    let (owner, clerk) = (&shops.owner, &shops.clerk);
+    let person = json!({ "name": "Mya", "shop_id": 2, "joined": "2026-01-01" });
+    let person = shops.ok(owner, "p", "/people", person).await["id"].clone();
+    shops.ok(clerk, "a", "/arrivals", arrival()).await;
+    shops.ok(clerk, "b", "/arrivals", arrival()).await;
+    let owed = json!({ "customer_id": 1, "note": "1 box" });
+    shops.ok(clerk, "o", "/owed-goods", owed).await;
+    let scan = json!({ "action": "come", "person_id": person });
+    let came = shops.ok(clerk, "s", "/attendance/scan", scan).await["at"].clone();
+    let waiting = shops.outbox().await;
+    let named = |kind: &str| {
+        let found = waiting.iter().find(|one| one["kind"] == kind).unwrap();
+        found["record"]["id"].as_str().unwrap().to_owned()
+    };
+    let (person, day) = (named("person"), named("attendance"));
+    let today = shops.today();
+    let cancelled = json!({ "date": today, "supplier": "Printer", "note": "3 boxes",
+                            "cancelled": true });
+    let why = shops.change("arrival", "lab-key-a", cancelled.clone());
+    assert!(why.await.unwrap_err().contains("writes it down itself"));
+    shops.say("there", 2).await;
+    let why = shops.change("arrival", "lab-key-a", cancelled.clone());
+    assert!(why.await.unwrap_err().contains("not told of it yet"));
+    shops.take(&waiting).await;
+    let why = shops.change("arrival", "lab-key-x", cancelled.clone());
+    assert!(why.await.unwrap_err().contains("not here"));
+
+    shops
+        .db
+        .run("SET embryo.carrying = 'on'; UPDATE attendance_events SET at = at - 7200; UPDATE attendance SET came_at = came_at - 7200, business_date = ((now() - INTERVAL '2 hours') AT TIME ZONE 'Asia/Yangon')::DATE");
+    let at = |ago: i64| {
+        shops.text(&format!("SELECT TO_CHAR(TO_TIMESTAMP({came} - {ago}) AT TIME ZONE 'Asia/Yangon', 'YYYY-MM-DD HH24:MI:SS')"))
+    };
+    let worked = shops.text("SELECT business_date::TEXT FROM attendance");
+    let changes = [
+        ("arrival", "lab-key-a", cancelled),
+        (
+            "arrival",
+            "lab-key-b",
+            json!({ "date": today, "supplier": "Binder", "note": "4 boxes", "cancelled": false,
+                    "brought_by": person }),
+        ),
+        (
+            "owed",
+            "lab-key-o",
+            json!({ "note": "2 boxes", "receipt_back": true, "delivered": at(60),
+                    "cancelled": false }),
+        ),
+        (
+            "attendance",
+            &*day,
+            json!({ "now": "other-name", "date": worked, "shop": "A", "came": at(7000),
+                    "left": at(60) }),
+        ),
+        (
+            "person",
+            &*person,
+            json!({ "name": "Mya Mya", "shop": "A", "joined": "2026-02-01", "active": false,
+                    "monthly_pay": "300000" }),
+        ),
+    ];
+    let after = |sql: &str| shops.text(sql);
+    let rows = "SELECT CONCAT_WS(' | ',
+        (SELECT STRING_AGG(CONCAT_WS(',', supplier_name, note, brought_by, cancelled_reason), ' ' ORDER BY id) FROM arrivals),
+        (SELECT CONCAT_WS(',', note, receipt_back, delivered_at IS NOT NULL, delivered_by, cancelled_reason) FROM owed_goods),
+        (SELECT CONCAT_WS(',', shop_id, left_at - came_at) FROM attendance),
+        (SELECT STRING_AGG(kind, ',' ORDER BY id) FROM attendance_events),
+        (SELECT CONCAT_WS(',', name, shop_id, joined, active, monthly_pay_cents) FROM people),
+        (SELECT outside_id FROM carried WHERE kind = 'attendance'))";
+    for round in 1..=2 {
+        for (kind, id, record) in &changes {
+            let done = shops.change(kind, id, record.clone()).await;
+            assert_eq!(done, Ok(1), "{kind} {round}");
+        }
+        assert_eq!(
+            after(rows),
+            "Printer,3 boxes,changed in the program before Binder,4 boxes,1 | 2 boxes,t,t,1 | \
+             1,6940 | came,corrected_came,left | Mya Mya,1,2026-02-01,f,30000000 | other-name",
+            "{round}"
+        );
+    }
+    // Nothing of it goes back, and what is open again there is open again here.
+    assert_eq!(shops.outbox().await, Vec::<Value>::new());
+    let open = json!({ "note": "2 boxes", "receipt_back": false, "cancelled": false,
+                       "customer": { "name": "aye", "phone": "09 1111 1111" } });
+    assert_eq!(shops.change("owed", "lab-key-o", open).await, Ok(1));
+    let away = json!({ "date": worked, "shop": "A" });
+    assert_eq!(shops.change("attendance", "other-name", away).await, Ok(1));
+    let open = json!({ "date": today, "note": null, "supplier": null, "cancelled": false });
+    assert_eq!(shops.change("arrival", "lab-key-a", open).await, Ok(1));
+    assert_eq!(
+        after(rows),
+        "(no name), Binder,4 boxes,1 | 2 boxes,f,f | 1 | came,corrected_came,left,absent | \
+         Mya Mya,1,2026-02-01,f,30000000 | other-name"
+    );
+    // A file comes in whole or not at all.
+    let wrong = "arrival,lab-key-a,false,\narrival,lab-key-b,false,{}";
+    assert!(shops.import("changes", wrong).await.is_err());
+    let twice = "arrival,lab-key-a,false,\narrival,lab-key-a,false,";
+    let why = shops.import("changes", twice).await.unwrap_err();
+    assert!(why.contains("twice"), "{why}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn money_that_changed_at_the_other_side_counts_once() {
+    let shops = Shops::followed().await;
+    let (owner, clerk) = (&shops.owner, &shops.clerk);
+    let method = json!({ "name": "Pay" });
+    shops.ok(owner, "", "/payment-methods", method).await;
+    let method: i64 = shops.count("SELECT id FROM payment_methods WHERE name = 'Pay'");
+    for (key, cents) in [("e", 500), ("f", 700)] {
+        shops.ok(clerk, key, "/expenses", spend(cents)).await;
+    }
+    let mut late = spend(900);
+    let hour_ago = shops.count("SELECT EXTRACT(EPOCH FROM now())::BIGINT - 3600");
+    late["late"] = json!({ "at": hour_ago, "clock_sure": false, "shop_id": 2 });
+    let late = shops.ok(&shops.phone, "l", "/expenses", late).await;
+    let paid = json!({ "method_id": method, "amount_cents": 700, "reference": "ref 1",
+        "paid_at": shops.count("SELECT EXTRACT(EPOCH FROM now())::BIGINT") });
+    shops.ok(clerk, "pay", "/noted-payments", paid).await;
+    shops.take(&shops.outbox().await).await;
+    shops.say("there", 2).await;
+
+    // As an old record it would be there twice.
+    let today = shops.today();
+    let old = |kind: &str, id: &str| format!("{kind},lab-key-{id},B,{today},,6,Tea,,,,false");
+    for (kind, id) in [("expense", "e"), ("payment", "pay")] {
+        let why = shops.import("old-records", &old(kind, id)).await;
+        assert!(why.unwrap_err().contains("still open or counted here"));
+    }
+    for round in 1..=2 {
+        for (kind, id) in [("expense", "e"), ("payment", "pay")] {
+            let id_there = format!("lab-key-{id}");
+            assert_eq!(shops.change(kind, &id_there, json!({})).await, Ok(1));
+            assert_eq!(shops.import("old-records", &old(kind, id)).await, Ok(1));
+        }
+        let counted = "SELECT CONCAT_WS(' ',
+            (SELECT SUM(amount_cents) FROM expenses WHERE NOT voided),
+            (SELECT COUNT(*) FROM voids),
+            (SELECT COUNT(*) FROM noted_payments WHERE NOT voided),
+            (SELECT COUNT(*) FROM old_records))";
+        assert_eq!(shops.text(counted), "700 1 0 2", "{round}");
+    }
+    assert_eq!(late["waiting"], true);
+    assert_eq!(shops.change("expense", "lab-key-l", json!({})).await, Ok(1));
+    let waiting = "SELECT COUNT(*) FROM late_entries WHERE answered_at IS NULL";
+    assert_eq!(shops.count(waiting), 0);
+    // The money of the day was counted with it.
+    shops.db.run(&format!(
+        "INSERT INTO cash_counts (shop_id, business_date, counted_cents, expected_cents,
+             opening_cents, allowed_cents, user_id, created_at)
+         VALUES (2, '{today}', 0, 0, 0, 0, 1, 1)"
+    ));
+    let why = shops.change("expense", "lab-key-f", json!({})).await;
+    assert!(why.unwrap_err().contains("counted here"));
+    let done = shops.decide("expense", "lab-key-f", true, json!({})).await;
+    assert_eq!(done, Ok(1));
+    assert_eq!(shops.outbox().await, Vec::<Value>::new());
+}
+
+/// Both programs changed it, and the other one did not take what this one has.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_both_changed_waits_for_a_person() {
+    let shops = Shops::followed().await;
+    shops.ok(&shops.clerk, "a", "/arrivals", arrival()).await;
+    let mut told = shops.outbox().await[0].clone();
+    told["refused"] = json!("changed_there");
+    let told = json!({ "told": [{ "kind": told["kind"], "here": told["here"], "seq": told["seq"],
+                                  "refused": told["refused"] }] });
+    shops.ok(COURIER, "", "/outbox/told", told).await;
+    shops.say("there", 2).await;
+    let now = json!({ "date": shops.today(), "supplier": "Printer", "cancelled": true });
+    let why = shops.change("arrival", "lab-key-a", now.clone()).await;
+    assert!(why.unwrap_err().contains("changed_there"));
+    let done = shops.decide("arrival", "lab-key-a", true, now).await;
+    assert_eq!(done, Ok(1));
+    // Whoever tries it all again sends nothing old over the newer.
+    shops.ok(&shops.owner, "", "/outbox/again", json!({})).await;
+    assert_eq!(shops.outbox().await, Vec::<Value>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn this_server_says_for_which_change_everything_was_brought() {
+    let shops = Shops::followed().await;
+    let brought = async || {
+        let asked = shops.ask(COURIER, "", "GET", "/outbox", Value::Null).await;
+        let sides = asked.body["sides"].as_array().unwrap().clone();
+        let found = sides.iter().find(|one| one["kind"] == "arrivals").unwrap();
+        found["brought"].clone()
+    };
+    // Not while the work is here, not for a change that nobody told this server of.
+    for turn in [1, 2] {
+        let row = format!("B,arrivals,{turn}");
+        let why = shops.import("brought", &row).await.unwrap_err();
+        assert!(why.contains("does not know"), "{why}");
+    }
+    shops.say("there", 2).await;
+    assert!(shops.import("brought", "B,arrivals,2").await.is_err());
+    shops.say("closing", 3).await;
+    assert_eq!(brought().await, Value::Null);
+    assert_eq!(shops.import("brought", "B,arrivals,3").await, Ok(1));
+    assert_eq!(brought().await, 3);
+    let one = json!([{ "shop_id": 2, "kind": "arrivals", "side": "here", "turn": 3 }]);
+    let said = shops.put_sides(one).await;
+    let said = said.body.as_array().unwrap().clone();
+    assert_eq!(
+        said.iter().find(|one| one["kind"] == "arrivals").unwrap()["brought"],
+        3
+    );
+    // The same file again does no harm. The next time, it counts for nothing.
+    assert_eq!(shops.import("brought", "B,arrivals,3").await, Ok(1));
+    shops.say("closing", 5).await;
+    assert_ne!(brought().await, 5);
+    assert!(shops.import("brought", "B,arrivals,3").await.is_err());
+}

@@ -891,6 +891,9 @@ CREATE TABLE sides (
     -- This server was put back from a backup, and the other program has more of this work. It
     -- stays closed until the next change.
     lacks BOOLEAN NOT NULL DEFAULT false,
+    -- The change for which everything of the other program was brought over. It opens this side
+    -- only after that.
+    brought BIGINT,
     PRIMARY KEY (shop_id, kind)
 );
 -- Another number whenever this server stops being sure. An answer of the other program that was

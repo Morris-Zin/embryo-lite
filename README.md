@@ -30,6 +30,7 @@ The server listens on `127.0.0.1:8088`. Change that with `EMBRYO_BIND`. `EMBRYO_
 | `import debts <shop code> <file.csv>` | Adds what customers already owed one shop, a row for each unpaid voucher |
 | `import old-sales <shop code> <file.csv>` | Adds what one shop sold with the program it used before, only for looking up |
 | `import people\|attendance\|arrivals\|owed-goods\|photos <file.csv>` | Brings over what the shops still work with from the program they used before. The same file can come again |
+| `import changes\|brought <file.csv>` | For shops that went back to that program for a while and come here again |
 | `import old-purchases <shop code> <file.csv>` | The same for what the shop bought |
 | `import old-records <file.csv>` | The same for expenses, moved money and transfers of all shops |
 | `remove-old-sales\|remove-old-purchases <shop code> <from> <to>` | Takes out what files brought in for these days of a shop, such as after a file for the wrong shop |
