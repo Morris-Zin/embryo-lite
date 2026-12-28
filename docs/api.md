@@ -1393,6 +1393,8 @@ From `api` 36 on, `with_old=true` on `/sales`, `/returns`, `/purchases` and `/pu
 - A sale has `other_cents` too, which is in its `total_cents`. For a purchase the same is `freight_cents`, and `paid_cents` and `due_cents` are of the goods with it.
 - For a return, `refund_cents` or `received_cents` is the money that was given back.
 
+From `api` 38 on `/expenses` does the same with the [records from before](#records-from-before) of kind `ledger_expense`, for whoever has `can_see_all_vouchers` and `can_enter_expenses`. Their `id` is that of `GET /old-records/{id}`. `method` is the account the money was taken from. `number`, `category`, `method`, `entered_by` and `amount_cents` are `null` where the file did not tell them, and an amount below zero came back. What was deleted is not in the list.
+
 ## The next number
 
 `GET /next-numbers` gives the number that each kind of voucher would get now in the caller's shop. The owner can name another with `?shop_id=`, and has to after signing in without one.

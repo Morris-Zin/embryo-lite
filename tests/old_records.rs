@@ -419,3 +419,81 @@ async fn an_old_expense_without_an_amount_does_not_stop_the_profit_report() {
     let path = format!("/reports/profit?from={day}&to={day}&with_old=true");
     assert_eq!(t.get(&path).await["shops"][0]["expenses_cents"], 0);
 }
+
+#[tokio::test]
+async fn old_expenses_are_in_the_list_of_expenses_only_when_asked() {
+    let t = Shops::open().await;
+    let day = t.day(3);
+    let details = r#""{""number"":""X1"",""account"":""Small box"",""person"":""May""}""#;
+    let rows = [
+        format!("ledger_expense,1,A,{day},,50,Tea,,For guests,{details},"),
+        format!("ledger_expense,2,A,{day},,,,,,,"),
+        format!("ledger_expense,3,A,{day},,70,Taken back,,,,true"),
+        format!("ledger_expense,4,B,{},,60,Rent,,,,", t.day(2)),
+        format!("ledger_withdrawal,1,A,{day},,900,Drawn,,,,"),
+        format!("expense,1,A,{day},,-80,Another book,,,,"),
+    ];
+    t.import(&rows.join("\n")).await.unwrap();
+    let setup = Setup::new(&t.app, &t.db);
+    let inside = setup.login("owner", Some(1)).await;
+    let ice = json!({ "category": "Ice", "note": "", "amount_cents": 2_000, "method_id": 1 });
+    setup.ok(&inside, "POST", "/expenses", ice).await;
+
+    let path = format!("/expenses?from={day}");
+    let what = |list: &Value| -> Value {
+        let rows = list.as_array().unwrap().iter();
+        rows.map(|row| row["category"].clone()).collect()
+    };
+    assert_eq!(what(&t.get(&path).await), json!(["Ice"]));
+    let all = t.get(&format!("{path}&with_old=true")).await;
+    assert_eq!(what(&all), json!(["Ice", "Rent", null, "Tea"]));
+    let names = |row: &Value| -> Vec<String> {
+        let mut names: Vec<String> = row.as_object().unwrap().keys().cloned().collect();
+        names.retain(|name| name != "old_program");
+        names
+    };
+    assert_eq!(names(&all[0]), names(&all[3]));
+    let tea = &all[3];
+    let fields = [
+        "number",
+        "method",
+        "entered_by",
+        "note",
+        "amount_cents",
+        "shop",
+    ];
+    assert_eq!(
+        json!(fields.map(|name| &tea[name])),
+        json!(["X1", "Small box", "May", "For guests", 5_000, "Shop A"])
+    );
+    assert_eq!(all[2]["amount_cents"], Value::Null);
+
+    // One at a time, the same.
+    let (mut next, mut read) = (String::new(), Vec::new());
+    loop {
+        let page = t.get(&format!("{path}&with_old=true&limit=1{next}")).await;
+        let Some(last) = page.as_array().unwrap().last().cloned() else {
+            break;
+        };
+        let old = last["old_program"] == true;
+        next = format!("&before_id={}&before_old={old}", last["id"]);
+        read.push(last);
+    }
+    assert_eq!(json!(read), all);
+    for (words, found) in [("guests", "Tea"), ("x1", "Tea"), ("ic", "Ice")] {
+        let list = t.get(&format!("{path}&with_old=true&q={words}")).await;
+        assert_eq!(what(&list), json!([found]), "{words}");
+    }
+
+    // Nobody learns of them who doesn't see them in the list of old records.
+    for rights in [&["can_see_all_vouchers"][..], &["can_enter_expenses"]] {
+        let who = t.staff(rights[0], rights).await;
+        let (_, plain) = t.ask(&who, &path).await;
+        let (_, seen) = t.ask(&who, &format!("{path}&with_old=true")).await;
+        assert_eq!(seen, plain, "{rights:?}");
+    }
+    let both = ["can_see_all_vouchers", "can_enter_expenses"];
+    let deputy = t.staff("deputy", &both).await;
+    let (_, seen) = t.ask(&deputy, &format!("{path}&with_old=true")).await;
+    assert_eq!(what(&seen), json!(["Ice", null, "Tea"]));
+}

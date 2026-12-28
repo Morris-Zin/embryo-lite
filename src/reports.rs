@@ -443,7 +443,7 @@ pub async fn sales_profit(
             };
             let to = checked_date(filter.to.as_deref(), today)?;
             let most = filter.most();
-            let mixed = Mixed::start(db, "sales", older, to.clone(), &filter)?;
+            let mixed = Mixed::start(db, "sales", older.map(Before::table), to.clone(), &filter)?;
             let of = Of {
                 shop,
                 from: &from,

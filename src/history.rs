@@ -11,6 +11,7 @@ use crate::App;
 use crate::auth::Session;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
+use crate::old_records;
 use crate::old_sales::{Before, Side};
 use crate::purchases::unit_cost;
 use crate::rights::Right;
@@ -135,8 +136,15 @@ pub struct Kind {
     owed: Option<&'static str>,
     with: With<'static>,
     shows_costs: bool,
-    /// Where those from before are, and whether they are among the returns there.
-    old: Option<(Side, bool)>,
+    old: Option<Older>,
+}
+
+/// Where those from before are.
+#[derive(Clone, Copy)]
+enum Older {
+    /// And whether they are among the returns there.
+    Vouchers(Side, bool),
+    Expenses,
 }
 
 const RETURNS: Kind = Kind {
@@ -153,7 +161,7 @@ const RETURNS: Kind = Kind {
     owed: None,
     with: With::Customer("v.customer_id = $6"),
     shows_costs: false,
-    old: Some((Side::Sales, true)),
+    old: Some(Older::Vouchers(Side::Sales, true)),
 };
 
 const RECEIPTS: Kind = Kind {
@@ -198,7 +206,7 @@ pub const PURCHASES: Kind = Kind {
     owed: Some("NOT v.voided AND v.paid_cents + v.credited_cents < v.goods_cents"),
     with: With::Supplier("v.supplier_id = $6"),
     shows_costs: true,
-    old: Some((Side::Purchases, false)),
+    old: Some(Older::Vouchers(Side::Purchases, false)),
 };
 
 /// Goods that went back to suppliers.
@@ -216,7 +224,7 @@ pub const PURCHASE_RETURNS: Kind = Kind {
     owed: Some("NOT v.voided AND v.received_cents + v.credited_cents < v.total_cents"),
     with: With::Supplier("v.supplier_id = $6"),
     shows_costs: true,
-    old: Some((Side::Purchases, true)),
+    old: Some(Older::Vouchers(Side::Purchases, true)),
 };
 
 const SUPPLIER_PAYMENTS: Kind = Kind {
@@ -244,7 +252,7 @@ const EXPENSES: Kind = Kind {
     owed: None,
     with: With::Nobody,
     shows_costs: false,
-    old: None,
+    old: Some(Older::Expenses),
 };
 
 /// Turns a row into JSON using its column names.
@@ -305,12 +313,12 @@ impl Mixed {
     pub fn start(
         db: &Connection,
         new: &str,
-        older: Option<Before>,
+        older: Option<&'static str>,
         to: String,
         filter: &Filter,
     ) -> ApiResult<Self> {
         let old = older.filter(|_| filter.before_old && filter.before_id.is_some());
-        let Some(old) = old.map(Before::table) else {
+        let Some(old) = old else {
             let (day, new) = start(db, new, to, filter.before_id)?;
             let old = i64::MAX;
             return Ok(Self { day, new, old });
@@ -395,8 +403,14 @@ pub async fn list(
             let today = clock::text(clock::today());
             let from = checked_date(filter.from.as_deref(), today.clone())?;
             let to = checked_date(filter.to.as_deref(), today)?;
-            let older = kind.old.and_then(|(side, returns)| Before::beside(side, returns, &session, &filter));
-            let mixed = Mixed::start(db, kind.table, older, to.clone(), &filter)?;
+            let (mut older, mut spent) = (None, false);
+            match kind.old {
+                Some(Older::Vouchers(side, returns)) => older = Before::beside(side, returns, &session, &filter),
+                Some(Older::Expenses) => spent = filter.with_old && old_records::sees_expenses(&session),
+                None => {}
+            }
+            let table = older.map(Before::table).or(spent.then_some("old_records"));
+            let mixed = Mixed::start(db, kind.table, table, to.clone(), &filter)?;
             let once = Before::not_shown(older);
             let select = kind.select;
             let asked = filter.condition(kind.searched, kind.total, kind.owed, kind.with)?;
@@ -417,6 +431,9 @@ pub async fn list(
                 let mut rows = db.query(&sql, params![shop, from, mixed.day, mixed.new, filter.typed(), filter.party(), own, to], object)?;
                 if let Some(older) = older {
                     rows.extend(older.list(db, shop, &from, &mixed, &filter)?);
+                }
+                if spent {
+                    rows.extend(old_records::expenses(db, shop, &from, &mixed, &filter)?);
                 }
                 Ok(rows)
             })
