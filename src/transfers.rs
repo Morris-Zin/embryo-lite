@@ -18,10 +18,11 @@ use crate::activity::{Did, Name, Unusual};
 use crate::auth::Session;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
-use crate::history::{self, object};
+use crate::history::{self, Mixed, object};
 use crate::layers::Layers;
 use crate::links::{self, Holder};
 use crate::money;
+use crate::old_records;
 use crate::parties::{optional, required};
 use crate::rights::Right;
 use crate::sales::{check_lines, checked_date};
@@ -760,6 +761,12 @@ pub struct Filter {
     /// Only transfers that still need someone, however old.
     #[serde(default)]
     open: bool,
+    /// Also those of the program that the shops used before, all of them by date.
+    #[serde(default)]
+    with_old: bool,
+    /// `before_id` is of such an old one.
+    #[serde(default)]
+    before_old: bool,
 }
 
 fn select() -> String {
@@ -799,26 +806,60 @@ pub async fn list(
                 from = from.max(session.earliest_visible(db, shop)?);
             }
             let most = history::most(filter.limit);
-            let rows: Vec<Value> = db.query(
+            // Nothing from before still needs someone here.
+            let with_old = filter.with_old && !filter.open && old_records::sees_transfers(&session);
+            let mut last = filter.before_id.unwrap_or(i64::MAX);
+            let mut mixed = None;
+            let (mut place, mut order) = ("t.id < $4 AND $6::DATE IS NULL", "t.id DESC");
+            if with_old {
+                let (before, old) = (filter.before_id, filter.before_old);
+                let start = Mixed::start(
+                    db,
+                    "transfers",
+                    Some("old_records"),
+                    to.clone(),
+                    before,
+                    old,
+                )?;
+                last = start.new;
+                mixed = Some(start);
+                (place, order) = (
+                    "(t.business_date, t.id) < ($6, $4)",
+                    "t.business_date DESC, t.id DESC",
+                );
+            }
+            let mut rows: Vec<Value> = db.query(
                 &format!(
                     "{} WHERE ($1::BIGINT IS NULL OR t.shop_id = $1 OR t.to_shop_id = $1)
                        AND (t.business_date BETWEEN $2 AND $3 OR t.last_date BETWEEN $2 AND $3)
                        AND ($5::BIGINT IS NULL
                             OR t.to_shop_id = $5 AND ($1::BIGINT IS NULL OR t.shop_id = $1)
                             OR t.shop_id = $5 AND ($1::BIGINT IS NULL OR t.to_shop_id = $1))
-                       AND t.id < $4 {only_open}
-                     ORDER BY t.id DESC LIMIT {most}",
+                       AND {place} {only_open}
+                     ORDER BY {order} LIMIT {most}",
                     select()
                 ),
                 params![
                     shop,
                     from,
                     to,
-                    filter.before_id.unwrap_or(i64::MAX),
-                    filter.other_shop_id
+                    last,
+                    filter.other_shop_id,
+                    mixed.as_ref().map(|mixed| mixed.day.clone())
                 ],
                 object,
             )?;
+            if let Some(mixed) = mixed {
+                rows.extend(old_records::transfers(
+                    db,
+                    shop,
+                    filter.other_shop_id,
+                    &from,
+                    &mixed,
+                    most,
+                )?);
+                rows = history::by_day(rows, most);
+            }
             Ok(Json(json!(rows)))
         })
         .await

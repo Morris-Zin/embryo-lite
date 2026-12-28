@@ -497,3 +497,116 @@ async fn old_expenses_are_in_the_list_of_expenses_only_when_asked() {
     let (_, seen) = t.ask(&deputy, &format!("{path}&with_old=true")).await;
     assert_eq!(what(&seen), json!(["Ice", null, "Tea"]));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn old_transfers_are_in_the_list_of_transfers_of_both_shops_only_when_asked() {
+    let t = Shops::open().await;
+    let [early, day, today] = [3, 2, 0].map(|ago| t.day(ago));
+    let to = |shop: &str, number: &str| {
+        format!(r#""{{""to_shop"":""{shop}"",""number"":""{number}""}}""#)
+    };
+    let rows = [
+        format!(
+            "transfer,1,A,{early},,,A to B,,Two boxes,{},",
+            to("b", "X1")
+        ),
+        format!("transfer,2,B,{day},,,B to A,,,{},", to("A", "X2")),
+        format!("transfer,3,A,{day},,,A to C,,,{},", to("C", "X3")),
+        format!("transfer,4,A,{day},,,Taken back,,,{},true", to("B", "X4")),
+        format!("transfer,5,,{day},,,Of no shop,,,,"),
+        format!("transfer,6,A,{},,,Long ago,,,{},", t.day(40), to("B", "X6")),
+        format!("ledger_expense,1,A,{day},,50,Tea,,,,"),
+    ];
+    t.import(&rows.join("\n")).await.unwrap();
+    // Of this system: one on a day that also has old ones, one of today.
+    for (number, day) in [("N1", &day), ("N2", &today)] {
+        t.db.query(
+            &format!(
+                "INSERT INTO transfers (number, shop_id, to_shop_id, user_id, business_date,
+                                        last_date)
+                 VALUES ('{number}', 1, 2, 1, '{day}', '{day}') RETURNING id"
+            ),
+            |row| row.get::<_, i64>(0),
+        );
+    }
+
+    let path = format!("/transfers?from={early}");
+    let what = |list: &Value| -> Vec<String> {
+        let rows = list.as_array().unwrap().iter();
+        rows.map(|row| row["number"].as_str().unwrap_or("?").to_owned())
+            .collect()
+    };
+    assert_eq!(what(&t.get(&path).await), ["N2", "N1"]);
+    let all = t.get(&format!("{path}&with_old=true")).await;
+    assert_eq!(what(&all), ["N2", "N1", "?", "X3", "X2", "X1"]);
+    let names = |row: &Value| -> Vec<String> {
+        let mut names: Vec<String> = row.as_object().unwrap().keys().cloned().collect();
+        names.retain(|name| name != "old_program");
+        names
+    };
+    assert_eq!(names(&all[0]), names(&all[5]));
+    let ends = |row: &Value| {
+        json!([
+            row["from_shop_id"],
+            row["from_shop"],
+            row["to_shop_id"],
+            row["to_shop"],
+            row["status"]
+        ])
+    };
+    assert_eq!(ends(&all[5]), json!([1, "Shop A", 2, "Shop B", null]));
+    assert_eq!(ends(&all[3]), json!([1, "Shop A", null, "C", null]));
+
+    // One at a time, the same, for all shops and for one.
+    for shop in ["", "&shop_id=2"] {
+        let path = format!("{path}&with_old=true{shop}");
+        let (mut next, mut read) = (String::new(), Vec::new());
+        loop {
+            let page = t.get(&format!("{path}&limit=1{next}")).await;
+            let Some(last) = page.as_array().unwrap().last().cloned() else {
+                break;
+            };
+            let old = last["old_program"] == true;
+            next = format!("&before_id={}&before_old={old}", last["id"]);
+            read.push(last);
+        }
+        assert_eq!(json!(read), t.get(&path).await, "{shop}");
+    }
+    for (asked, found) in [
+        ("shop_id=2", &["N2", "N1", "X2", "X1"][..]),
+        ("other_shop_id=2", &["N2", "N1", "X2", "X1"]),
+        ("shop_id=1&other_shop_id=2", &["N2", "N1", "X2", "X1"]),
+        ("shop_id=2&other_shop_id=2", &[]),
+        (&format!("to={early}"), &["X1"]),
+    ] {
+        let list = t.get(&format!("{path}&with_old=true&{asked}")).await;
+        assert_eq!(what(&list), found, "{asked}");
+    }
+    // None of them waits for anybody.
+    let open = t.get("/transfers?open=true&with_old=true").await;
+    assert_eq!(open, json!([]));
+
+    // The shop that got the goods sees them too, within its days, and what was noted with them.
+    let setup = Setup::new(&t.app, &t.db);
+    let mut tokens = Vec::new();
+    for (name, everyones) in [("all", true), ("own", false)] {
+        let body = json!({ "username": name, "password": "long-password", "shop_ids": [2],
+                           "can_transfer": true, "can_see_all_vouchers": everyones });
+        setup.ok(&t.owner, "POST", "/staff", body).await;
+        tokens.push(setup.login(name, None).await);
+    }
+    let long = "/transfers?from=2026-01-01&with_old=true";
+    let (_, seen) = t.ask(&tokens[0], long).await;
+    assert_eq!(what(&seen), ["N2", "N1", "X2", "X1"]);
+    let (_, plain) = t.ask(&tokens[1], long).await;
+    assert_eq!(what(&plain), ["N2", "N1"]);
+    let record = |row: &Value| format!("/old-records/{}", row["id"]);
+    let (status, two_boxes) = t.ask(&tokens[0], &record(&all[5])).await;
+    assert_eq!((status, &two_boxes["note"]), (200, &json!("Two boxes")));
+    assert_eq!(t.ask(&tokens[0], &record(&all[3])).await.0, 404);
+    assert_eq!(t.ask(&tokens[1], &record(&all[5])).await.0, 403);
+    let whole = t.get("/transfers?from=2020-01-01&with_old=true").await;
+    assert_eq!(what(&whole).last().unwrap(), "X6");
+    let too_old = record(whole.as_array().unwrap().last().unwrap());
+    assert_eq!(t.ask(&tokens[0], &too_old).await.0, 404);
+}

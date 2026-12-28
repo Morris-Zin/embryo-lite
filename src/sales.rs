@@ -1060,7 +1060,7 @@ pub async fn list(
             let from = checked_date(filter.from.as_deref(), today.clone())?;
             let to = checked_date(filter.to.as_deref(), today)?;
             let older = Before::beside(Side::Sales, false, &session, &filter);
-            let mixed = Mixed::start(db, "sales", older.map(Before::table), to.clone(), &filter)?;
+            let mixed = Mixed::start(db, "sales", older.map(Before::table), to.clone(), filter.before_id, filter.before_old)?;
             let asked = filter.condition(
                 &["s.number", "o.number", "c.search_text", "c.phone", "s.remark"],
                 Some("s.total_cents"),

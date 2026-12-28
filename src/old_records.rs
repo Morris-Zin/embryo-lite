@@ -1,6 +1,7 @@
 //! What the shops wrote down in the programs they used before this one and that has no goods here:
 //! expenses, moved money and transfers. These records are only for looking up. No day, drawer,
-//! debt, stock or profit of this system counts them, so nothing else may read this table.
+//! debt or stock of this system counts them. Lists and the report of profit have them only for
+//! whoever asks `with_old=true`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -433,6 +434,47 @@ pub fn expenses(
     )?)
 }
 
+/// Whether this person may have the transfers from before in the list of transfers.
+pub fn sees_transfers(session: &Session) -> bool {
+    session.may(Right::SeeAllVouchers)
+}
+
+/// The shop that a transfer `v` from before went to, `d`. A file has only its code.
+const TO_SHOP: &str =
+    "LEFT JOIN shops d ON v.kind = 'transfer' AND d.code = UPPER(v.details->>'to_shop')";
+
+/// The transfers from before that a shop sent or received, or those of all shops, for the list
+/// that also has the transfers of this system. Each has the fields of the others there. Whether
+/// the goods arrived is not known.
+pub fn transfers(
+    db: &Connection,
+    shop: Option<i64>,
+    other: Option<i64>,
+    from: &str,
+    mixed: &Mixed,
+    most: usize,
+) -> ApiResult<Vec<Value>> {
+    let sql = format!(
+        "SELECT v.id, v.details->>'number' AS number, v.business_date AS date,
+                v.shop_id AS from_shop_id, h.name AS from_shop, d.id AS to_shop_id,
+                COALESCE(d.name, v.details->>'to_shop') AS to_shop, NULL AS status,
+                false AS recounted, true AS old_program
+         FROM old_records v LEFT JOIN shops h ON h.id = v.shop_id {TO_SHOP}
+         WHERE v.kind = 'transfer' AND NOT v.deleted
+           AND ($1::BIGINT IS NULL OR v.shop_id = $1 OR d.id = $1)
+           AND ($2::BIGINT IS NULL
+                OR d.id = $2 AND ($1::BIGINT IS NULL OR v.shop_id = $1)
+                OR v.shop_id = $2 AND ($1::BIGINT IS NULL OR d.id = $1))
+           AND v.business_date >= $3 AND (v.business_date, v.id) < ($4, $5)
+         ORDER BY v.business_date DESC, v.id DESC LIMIT {most}"
+    );
+    Ok(db.query(
+        &sql,
+        params![shop, other, from, mixed.day, mixed.old],
+        object,
+    )?)
+}
+
 /// One record with everything it said.
 pub async fn show(
     State(app): State<App>,
@@ -453,22 +495,33 @@ pub async fn show(
         .await
 }
 
-/// Refuses a record as "not found" if the list would not show it to this person.
+/// Refuses a record as "not found" if no list would show it to this person. A transfer is in the
+/// lists of both shops.
 pub fn check_seen(db: &Connection, session: &Session, id: i64) -> ApiResult<()> {
     session.require(Right::SeeAllVouchers)?;
-    let row: Option<(Option<i64>, String, String, bool)> = db.query_opt(
-        "SELECT shop_id, business_date, kind, deleted FROM old_records WHERE id = $1",
+    let row: Option<([Option<i64>; 2], String, String, bool)> = db.query_opt(
+        &format!(
+            "SELECT v.shop_id, d.id, v.business_date, v.kind, v.deleted
+             FROM old_records v {TO_SHOP} WHERE v.id = $1"
+        ),
         [id],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        |row| {
+            let ends = [row.get(0)?, row.get(1)?];
+            Ok((ends, row.get(2)?, row.get(3)?, row.get(4)?))
+        },
     )?;
     let seen = match row {
         None => false,
         Some(_) if session.is_owner() => true,
-        Some((None, ..) | (.., true)) => false,
-        Some((Some(shop), day, kind, _)) => {
-            session.readable_shop(Some(shop)).is_ok()
-                && kinds(session).contains(&kind)
-                && day >= session.earliest_visible(db, shop)?
+        Some((.., true)) => false,
+        Some((ends, day, kind, _)) => {
+            let mut ends = ends.into_iter().flatten();
+            match ends.find(|shop| session.readable_shop(Some(*shop)).is_ok()) {
+                None => false,
+                Some(shop) => {
+                    kinds(session).contains(&kind) && day >= session.earliest_visible(db, shop)?
+                }
+            }
         }
     };
     seen.then_some(()).ok_or_else(ApiError::not_found)

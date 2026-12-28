@@ -1395,6 +1395,8 @@ From `api` 36 on, `with_old=true` on `/sales`, `/returns`, `/purchases` and `/pu
 
 From `api` 38 on `/expenses` does the same with the [records from before](#records-from-before) of kind `ledger_expense`, for whoever has `can_see_all_vouchers` and `can_enter_expenses`. Their `id` is that of `GET /old-records/{id}`. `method` is the account the money was taken from. `number`, `category`, `method`, `entered_by` and `amount_cents` are `null` where the file did not tell them, and an amount below zero came back. What was deleted is not in the list.
 
+From `api` 39 on `/transfers` does the same with the old records of kind `transfer`, for whoever has `can_see_all_vouchers`. A shop gets those that it sent and those that it received. The receiving shop is the one whose code is in the `to_shop` of the `details`; if there is none with that code, `to_shop_id` is `null` and `to_shop` is that text. `status` is `null`, because nobody knows whether the goods were counted, so with `open=true` there are none. With `with_old=true` all transfers come by date. Read the goods, as far as somebody noted them, with `GET /old-records/{id}`, which the receiving shop may ask too.
+
 ## The next number
 
 `GET /next-numbers` gives the number that each kind of voucher would get now in the caller's shop. The owner can name another with `?shop_id=`, and has to after signing in without one.
