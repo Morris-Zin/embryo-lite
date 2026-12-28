@@ -440,6 +440,10 @@ impl Row {
         Ok(self.0.try_get::<_, Read<T>>(index)?.0)
     }
 
+    pub fn text(&self, index: usize) -> Result<&str> {
+        Ok(self.0.try_get(index)?)
+    }
+
     /// The name and type of every column.
     pub fn columns(&self) -> impl Iterator<Item = (&str, &Type)> {
         self.0
@@ -769,7 +773,7 @@ impl Connection {
     }
 
     /// Reads rows one by one, so that a long history never has to fit in memory. `read`
-    /// must not use this connection.
+    /// runs inside the connection’s runtime and must not start another blocking database call.
     pub fn stream(
         &self,
         sql: &str,
@@ -780,10 +784,12 @@ impl Connection {
         let values: Vec<Sent> = values.each().map(Sent).collect();
         let rows = self.wait(self.client.query_raw(&statement, values.iter()))?;
         let mut rows = std::pin::pin!(rows);
-        while let Some(row) = self.note(self.runtime.block_on(rows.try_next()))? {
-            read(&Row(row))?;
-        }
-        Ok(())
+        self.runtime.block_on(async {
+            while let Some(row) = self.note(rows.try_next().await)? {
+                read(&Row(row))?;
+            }
+            Ok(())
+        })
     }
 
     /// Runs `work` in one transaction. Any error undoes everything.

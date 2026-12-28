@@ -203,13 +203,19 @@ struct Parts {
     burmese: Vec<(Box<[u8]>, u32)>,
 }
 
-impl Shelf {
-    pub fn new<'a>(goods: impl IntoIterator<Item = Goods<'a>>) -> Self {
-        let mut shelf = Self::default();
-        let mut parts = Parts::default();
-        for goods in goods {
-            shelf.add(&goods, &mut parts);
-        }
+#[derive(Default)]
+pub struct Builder {
+    shelf: Shelf,
+    parts: Parts,
+}
+
+impl Builder {
+    pub fn push(&mut self, goods: Goods<'_>) {
+        self.shelf.add(&goods, &mut self.parts);
+    }
+
+    pub fn finish(self) -> Shelf {
+        let Self { mut shelf, parts } = self;
         shelf.numbers = Having::new(parts.numbers);
         shelf.makers = Having::new(parts.makers);
         shelf.initials = Having::new(parts.initials);
@@ -219,6 +225,17 @@ impl Shelf {
             .collect();
         shelf.keep_names(Having::new(parts.burmese));
         shelf
+    }
+}
+
+impl Shelf {
+    #[allow(dead_code, reason = "Used by web/search and tests")]
+    pub fn new<'a>(goods: impl IntoIterator<Item = Goods<'a>>) -> Self {
+        let mut builder = Builder::default();
+        for goods in goods {
+            builder.push(goods);
+        }
+        builder.finish()
     }
 
     fn add(&mut self, goods: &Goods, parts: &mut Parts) {
@@ -437,7 +454,7 @@ impl Shelf {
         }
         let mut plain = crate::text::words(typed);
         plain.truncate(MOST_WORDS);
-        if plain.is_empty() {
+        if plain.is_empty() || most == 0 {
             return Vec::new();
         }
         let code = plain.concat();
@@ -451,7 +468,7 @@ impl Shelf {
             .collect();
         let shown: Vec<bool> = (0..self.len()).map(shown).collect();
         let all = shown.iter().filter(|shown| **shown).count();
-        let mut sums = vec![0_i64; self.len()];
+        let mut sums = vec![0_i32; self.len()];
         // Numbers and single letters alone say too little.
         let mut told = vec![false; self.len()];
         let mut whole = 0;
@@ -467,45 +484,57 @@ impl Shelf {
             };
             whole += weight;
             let telling = asked.word.tells();
-            // Most goods have nothing of most words.
-            for (at, points) in earned.into_iter().enumerate().filter(|(_, it)| *it != 0) {
-                sums[at] += weight * i64::from(points);
-                told[at] |= telling && points > 0;
+            for ((sum, told), &points) in sums.iter_mut().zip(&mut told).zip(&earned) {
+                *sum += weight * points;
+                *told |= telling && points > 0;
             }
         }
         let mut traces = Traces::default();
         plain.iter().for_each(|word| traces.add(word));
         let whole = whole.max(1);
-        let mut found: Vec<(usize, i32)> = Vec::new();
+        let by_points = |one: &(usize, i32), other: &(usize, i32)| {
+            (other.1.cmp(&one.1)).then_with(|| order(one.0, other.0))
+        };
+        let mut found = Vec::with_capacity(most.min(self.len()));
+        let mut cutoff = None;
         for at in (0..self.len()).filter(|at| shown[*at]) {
-            let contained = self.traces[at].can_contain(&traces) && {
-                let text = self.texts.get(at);
-                plain.iter().all(|word| text.contains(word.as_str()))
-            };
-            if !contained && (!told[at] || sums[at] < 350 * whole) {
+            let qualifies = told[at] && sums[at] >= 350 * whole;
+            if !qualifies && !self.traces[at].can_contain(&traces) {
                 continue;
             }
-            let mut points = i32::try_from(sums[at] / whole).unwrap_or(0);
-            points -= self.beside(at, &grades);
-            if contained {
-                points = points.max(550);
+            let mut points = sums[at] / whole - self.beside(at, &grades);
+            if !qualifies || points < 550 {
+                let contained = self.traces[at].can_contain(&traces) && {
+                    let text = self.texts.get(at);
+                    plain.iter().all(|word| text.contains(word.as_str()))
+                };
+                if contained {
+                    points = points.max(550);
+                } else if !qualifies {
+                    continue;
+                }
             }
             if let Some(code) = &code
                 && self.codes.get(at).starts_with(code.as_str())
             {
                 points += FULL;
             }
+            if cutoff.is_some_and(|last| !by_points(&(at, points), &last).is_lt()) {
+                continue;
+            }
             found.push((at, points));
+            if found.len() == most.saturating_mul(2) {
+                let (_, last, _) = found.select_nth_unstable_by(most - 1, by_points);
+                cutoff = Some(*last);
+                found.truncate(most);
+            }
         }
         let best = found.iter().map(|(_, points)| *points).max().unwrap_or(0);
         found.retain(|(_, points)| *points * 2 > best.min(FULL));
-        let by_points = |one: &(usize, i32), other: &(usize, i32)| {
-            (other.1.cmp(&one.1)).then_with(|| order(one.0, other.0))
-        };
-        if most > 0 && found.len() > most {
+        if found.len() > most {
             found.select_nth_unstable_by(most, by_points);
+            found.truncate(most);
         }
-        found.truncate(most);
         found.sort_unstable_by(by_points);
         found
     }
@@ -522,9 +551,9 @@ impl Shelf {
 }
 
 /// How much a word tells: a lot if few products have it.
-fn rarity(all: usize, having: usize) -> i64 {
+fn rarity(all: usize, having: usize) -> i32 {
     let share = (all as f64 + 1.0) / (having.max(1) as f64 + 1.0);
-    ((share.ln() * 100.0) as i64).max(20)
+    ((share.ln() * 100.0) as i32).max(20)
 }
 
 fn small(number: usize) -> i32 {
@@ -1001,6 +1030,23 @@ mod tests {
             let points = if fits < 600 { 0 } else { fits * fits / FULL };
             let word = Burmese::new(word.to_vec());
             assert_eq!(Fitting::new(&word).near(&name, 0), points);
+        }
+    }
+
+    #[test]
+    fn a_short_list_has_the_same_scores_and_ties_as_the_full_list() {
+        let goods = GOODS.repeat(16);
+        let shelf = shelf(&goods);
+        let shown = |at: usize| !at.is_multiple_of(7);
+        let order = |a: usize, b: usize| b.cmp(&a);
+        let short = [("rb".to_owned(), "River Bend".to_owned())];
+        for typed in ["river", "rb 6", "math", "5", "rb000", "p", "ဘောပင်", "ပုံပြင်"]
+        {
+            let all = shelf.find(typed, &short, goods.len(), shown, order);
+            for most in [0, 1, 2, 5, 10, 30] {
+                let found = shelf.find(typed, &short, most, shown, order);
+                assert_eq!(found, all[..most.min(all.len())], "{typed}, {most}");
+            }
         }
     }
 
