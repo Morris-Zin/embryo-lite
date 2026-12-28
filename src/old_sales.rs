@@ -15,7 +15,7 @@ use crate::auth::Session;
 use crate::clock;
 use crate::db::{Connection, lock, params};
 use crate::error::{ApiError, ApiResult};
-use crate::history::{self, Filter, Mixed, With, object};
+use crate::history::{self, Filter, Mixed, RECENT, Scope, With, object};
 use crate::parties::normal_phone;
 use crate::reports::report_shop;
 use crate::rights::Right;
@@ -104,7 +104,7 @@ impl Side {
 
     /// Who made an old voucher is not known, so nobody has old vouchers of their own. What
     /// something was bought for is a cost.
-    fn check(self, session: &Session) -> ApiResult<()> {
+    pub fn check(self, session: &Session) -> ApiResult<()> {
         session.require(Right::SeeAllVouchers)?;
         match self {
             Self::Sales => Ok(()),
@@ -354,6 +354,51 @@ fn select(side: Side) -> String {
             true AS old_program
         FROM {vouchers} v"
     )
+}
+
+/// The latest sales of a product from before, in this scope and to this customer. For whoever may
+/// see old sales.
+pub fn recent_sales(
+    db: &Connection,
+    product: i64,
+    scope: &Scope,
+    customer: Option<i64>,
+) -> ApiResult<Vec<Value>> {
+    let shop_name = scope.shop_name;
+    Ok(db.query(
+        &format!(
+            "SELECT v.id AS sale_id, v.number, v.business_date AS date,
+                    NULLIF(v.customer, '') AS customer, l.qty, l.unit_price_cents, l.unit_price_cents = 0 AS foc,
+                    true AS old_program{shop_name}
+             FROM old_sale_lines l JOIN old_sales v ON v.id = l.old_sale_id
+             WHERE l.product_id = $1 AND NOT v.is_return AND ($2::BIGINT IS NULL OR v.shop_id = $2)
+               AND v.business_date >= $3 AND ($4::BIGINT IS NULL OR v.customer_id = $4)
+             ORDER BY v.business_date DESC, v.id DESC, l.place LIMIT {RECENT}"
+        ),
+        params![product, scope.shop, scope.earliest, customer],
+        object,
+    )?)
+}
+
+/// The same for what was bought. The program before had a code for each unit, so everything is in
+/// the unit that the product is sold in.
+pub fn recent_purchases(db: &Connection, product: i64, scope: &Scope) -> ApiResult<Vec<Value>> {
+    let shop_name = scope.shop_name;
+    Ok(db.query(
+        &format!(
+            "SELECT v.id AS purchase_id, v.number, v.business_date AS date, v.supplier, l.qty,
+                    p.sale_unit AS unit, l.qty AS stock_qty, p.sale_unit, l.unit_price_cents,
+                    l.unit_price_cents = 0 AS foc, l.cost_cents / NULLIF(l.qty, 0) AS landed_unit_cost_cents,
+                    true AS old_program{shop_name}
+             FROM old_purchase_lines l JOIN old_purchases v ON v.id = l.old_purchase_id
+             JOIN products p ON p.id = l.product_id
+             WHERE l.product_id = $1 AND NOT v.is_return AND ($2::BIGINT IS NULL OR v.shop_id = $2)
+               AND v.business_date >= $3
+             ORDER BY v.business_date DESC, v.id DESC, l.place LIMIT {RECENT}"
+        ),
+        params![product, scope.shop, scope.earliest],
+        object,
+    )?)
 }
 
 /// Vouchers from before for a list or a report that also has those of this system. Each has the

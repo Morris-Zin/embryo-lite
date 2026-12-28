@@ -1285,6 +1285,7 @@ CREATE TABLE old_sale_lines (
     cost_cents BIGINT,
     PRIMARY KEY (old_sale_id, place)
 );
+CREATE INDEX old_sale_lines_product ON old_sale_lines(product_id) WHERE product_id IS NOT NULL;
 
 -- What the shops bought with the program they used before. Like `old_sales`.
 CREATE TABLE old_purchases (
@@ -1323,6 +1324,8 @@ CREATE TABLE old_purchase_lines (
     cost_cents BIGINT,
     PRIMARY KEY (old_purchase_id, place)
 );
+CREATE INDEX old_purchase_lines_product ON old_purchase_lines(product_id)
+    WHERE product_id IS NOT NULL;
 
 -- What else the shops wrote down in a program they used before. Only for looking up: no day,
 -- drawer, debt or profit counts it.

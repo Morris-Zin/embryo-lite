@@ -1026,3 +1026,122 @@ async fn purchases_add_up_and_are_a_cost() {
         assert_eq!(new["totals"]["bought_cents"], 70_000, "{by}");
     }
 }
+
+/// Old lines of a product stand among the new ones by date, for those who may see them.
+#[tokio::test]
+async fn the_history_of_a_product_has_old_and_new_lines() {
+    let t = Shops::open().await;
+    let (far, near, today) = (t.day(9), t.day(2), t.day(0));
+    let old = format!(
+        "V1,sale,{far},09:30,Aye,0911111111,,,1000,1000,PEN,Pen,2,500,1000,600
+V2,sale,{near},10:00,,,,,400,400,PEN,Pen,1,400,400,300
+V2,sale,{near},10:00,,,,,400,400,GONE,Cup,1,0,0,
+R1,return,{near},,Aye,0911111111,,,500,500,PEN,Pen,1,500,500,300"
+    );
+    assert_eq!(t.import("A", &old).await, Ok(4));
+    let other = format!("W1,sale,{near},09:30,Aye,0911111111,,,450,450,PEN,Pen,1,450,450,300");
+    assert_eq!(t.import("B", &other).await, Ok(1));
+    let bought = format!(
+        "P1,sale,{near},09:30,Maker,0922222222,,50,1100,0,PEN,Pen,3,350,1050,1100,
+P1,sale,{near},09:30,Maker,0922222222,,50,1100,0,PEN,Pen,0,350,0,,"
+    )
+    .replace(",sale,", ",purchase,");
+    assert_eq!(t.import_bought("A", &bought).await, Ok(2));
+
+    let setup = Setup::new(&t.app, &t.db);
+    let all = ["can_see_all_vouchers", "can_see_costs", "can_purchase"];
+    let boss = t.staff("boss", &all).await;
+    let buyer = t
+        .staff("buyer", &["can_see_all_vouchers", "can_purchase"])
+        .await;
+    let clerk = t.staff("clerk", &[]).await;
+    let sale = json!({ "lines": [{ "product_id": 1, "qty": 1 }], "paid_cents": 100_000, "customer_id": 1 });
+    let new = setup.ok(&boss, "POST", "/sales", sale).await;
+    let new = new["number"].as_str().unwrap().to_owned();
+    let goods = json!({ "supplier_id": 1, "lines": [{ "product_id": 1, "qty": 1, "unit_price_cents": 40_000 }] });
+    let got = setup.ok(&boss, "POST", "/purchases", goods).await;
+    let got = got["number"].as_str().unwrap().to_owned();
+
+    let sales = "/products/1/recent-sales";
+    let joined = "/products/1/recent-sales?with_old=true";
+    assert_eq!(t.numbers(&boss, sales).await, [new.as_str()], "as before");
+    // V1 is further back than staff may look, and nobody sees what came back.
+    assert_eq!(t.numbers(&boss, joined).await, [new.as_str(), "V2"]);
+    assert_eq!(t.numbers(&clerk, joined).await, [] as [&str; 0]);
+    let everywhere = format!("{joined}&all_shops=true");
+    let rows = t.get(&everywhere).await;
+    let shown = |row: &Value| {
+        let (qty, price) = (row["qty"].as_i64(), row["unit_price_cents"].as_i64());
+        format!("{} {} {qty:?} {price:?}", row["number"], row["shop"]).replace(['"', '\\'], "")
+    };
+    let mut lines: Vec<String> = rows.as_array().unwrap().iter().map(shown).collect();
+    lines[1..3].sort();
+    assert_eq!(
+        lines,
+        [
+            format!("{new} Shop A Some(1) Some(100000)"),
+            "V2 Shop A Some(1) Some(40000)".to_owned(),
+            "W1 Shop B Some(1) Some(45000)".to_owned(),
+            "V1 Shop A Some(2) Some(50000)".to_owned(),
+        ]
+    );
+    assert_eq!(rows[0]["date"], today.as_str());
+    assert_eq!(rows[0].get("old_program"), None);
+    assert_eq!(rows[3]["old_program"], true);
+    assert_eq!(rows[3]["customer"], "Aye");
+    let walk_in = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["number"] == "V2");
+    assert_eq!(walk_in.unwrap()["customer"], Value::Null);
+    assert_eq!(walk_in.unwrap()["foc"], false);
+    let free = format!("F1,sale,{far},09:30,,,,,0,0,PEN,Pen,1,0,0,300");
+    assert_eq!(t.import("B", &free).await, Ok(1));
+    let (_, all) = t.ask(&t.owner, &everywhere).await;
+    let given = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["number"] == "F1");
+    assert_eq!(given.unwrap()["foc"], true);
+    let his = format!("{everywhere}&customer_id=1");
+    assert_eq!(t.numbers(&t.owner, &his).await, [new.as_str(), "W1", "V1"]);
+
+    let purchases = "/products/1/recent-purchases?with_old=true";
+    assert_eq!(
+        t.numbers(&boss, purchases).await,
+        [got.as_str(), "P1", "P1"]
+    );
+    // What something was bought for is a cost, so without that right it is only the own ones.
+    assert_eq!(t.numbers(&buyer, purchases).await, [] as [&str; 0]);
+    assert_eq!(t.numbers(&clerk, purchases).await, [] as [&str; 0]);
+    let (_, rows) = t.ask(&boss, purchases).await;
+    assert_eq!(rows[1]["supplier"], "Maker");
+    assert_eq!(rows[1]["unit"], "pcs");
+    assert_eq!(rows[1]["unit_price_cents"], 35_000);
+    assert_eq!(rows[1]["landed_unit_cost_cents"], 36_666);
+    assert_eq!(rows[2]["landed_unit_cost_cents"], Value::Null);
+    t.adds_up();
+}
+
+/// Thirty lines are the newest thirty of both.
+#[tokio::test]
+async fn a_long_history_of_a_product_is_cut_after_both_were_joined() {
+    let t = Shops::open().await;
+    let day = t.day(1);
+    let rows: Vec<String> = (10..50)
+        .map(|n| format!("V{n},sale,{day},09:30,,,,,500,500,PEN,Pen,1,500,500,300"))
+        .collect();
+    assert_eq!(t.import("A", &rows.join("\n")).await, Ok(40));
+    let boss = t.staff("boss", &["can_see_all_vouchers"]).await;
+    let setup = Setup::new(&t.app, &t.db);
+    let sale = json!({ "lines": [{ "product_id": 1, "qty": 1 }], "paid_cents": 100_000 });
+    let new = setup.ok(&boss, "POST", "/sales", sale).await;
+    let found = t
+        .numbers(&boss, "/products/1/recent-sales?with_old=true")
+        .await;
+    assert_eq!(found.len(), 30);
+    assert_eq!(found[0], new["number"].as_str().unwrap());
+    assert_eq!((found[1].as_str(), found[29].as_str()), ("V49", "V21"));
+}

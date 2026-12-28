@@ -16,11 +16,11 @@ use crate::clock;
 use crate::debts::{self, Credit, Debt};
 use crate::error::{ApiError, ApiResult};
 use crate::guesses::Lookups;
-use crate::history::{self, Filter, Mixed, Shops, With, object};
+use crate::history::{self, Filter, Mixed, RECENT, Shops, With, object};
 use crate::layers::Layers;
 use crate::links::{Code, Holder};
 use crate::money;
-use crate::old_sales::{Before, Side};
+use crate::old_sales::{self, Before, Side};
 use crate::orders;
 use crate::parked;
 use crate::parties::optional;
@@ -1131,7 +1131,7 @@ pub async fn recent_of_product(
     Query(shops): Query<Shops>,
 ) -> ApiResult<Json<Value>> {
     // The owner sees all days, so a customer who never bought it means reading its whole history.
-    let long = session.is_owner() && buyer.customer_id.is_some();
+    let long = shops.with_old || session.is_owner() && buyer.customer_id.is_some();
     app.db
         .read_or_list(long, move |db| {
             let scope = shops.scope(db, &session)?;
@@ -1147,14 +1147,18 @@ pub async fn recent_of_product(
                 Some(shop) if !session.is_owner() => first_sold(db, shop, &scope.earliest)?,
                 _ => Some(0),
             };
+            let mut before = match shops.with_old && Side::Sales.check(&session).is_ok() {
+                true => old_sales::recent_sales(db, product, &scope, buyer.customer_id)?,
+                false => Vec::new(),
+            };
             let Some(first) = first else {
-                return Ok(Json(json!([])));
+                return Ok(Json(json!(before)));
             };
             db.plan_each_time();
             // Read from the newest back, so a busy product's old sales are not touched.
             // PostgreSQL takes l.product_id = $1 for a rare match, although only linked codes can
             // differ, and would read them all. The CASE keeps it from guessing.
-            let rows: Vec<Value> = db.query(
+            let mut rows: Vec<Value> = db.query(
                 &format!(
                     "SELECT v.id AS sale_id, v.number, v.business_date AS date, c.name AS customer,
                             l.qty, l.unit_price_cents, l.foc{shop_name}
@@ -1165,7 +1169,7 @@ pub async fn recent_of_product(
                        AND CASE WHEN l.product_id = $1 THEN TRUE ELSE FALSE END
                        AND m.business_date >= $3 AND ($4::BIGINT IS NULL OR v.customer_id = $4)
                        AND ($6::BIGINT IS NULL OR v.user_id = $6) AND m.id >= $7
-                     ORDER BY m.id DESC LIMIT 30"
+                     ORDER BY m.id DESC LIMIT {RECENT}"
                 ),
                 params![
                     product,
@@ -1178,6 +1182,10 @@ pub async fn recent_of_product(
                 ],
                 object,
             )?;
+            if !before.is_empty() {
+                rows.append(&mut before);
+                rows = history::by_day(rows, RECENT);
+            }
             Ok(Json(json!(rows)))
         })
         .await

@@ -12,7 +12,7 @@ use crate::auth::Session;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::old_records;
-use crate::old_sales::{Before, Side};
+use crate::old_sales::{self, Before, Side};
 use crate::purchases::unit_cost;
 use crate::rights::Right;
 use crate::sales::checked_date;
@@ -588,6 +588,9 @@ pub async fn show_purchase(
 pub struct Shops {
     #[serde(default)]
     all_shops: bool,
+    /// Those from before stand among the others.
+    #[serde(default)]
+    pub with_old: bool,
 }
 
 /// The caller's shop, or `None` for all, the first day they may see, and the name of the shop
@@ -617,6 +620,9 @@ impl Shops {
     }
 }
 
+/// The latest sales or purchases of one product, at most this many.
+pub const RECENT: usize = 30;
+
 /// What the shop paid for one product before, the newest first. Shows the purchases that the
 /// caller also finds in the list.
 pub async fn recent_purchases(
@@ -627,7 +633,7 @@ pub async fn recent_purchases(
 ) -> ApiResult<Json<Value>> {
     session.require(Right::Purchase)?;
     app.db
-        .read(move |db| {
+        .read_or_list(shops.with_old, move |db| {
             let scope = shops.scope(db, &session)?;
             let shop_name = scope.shop_name;
             let mut rows: Vec<Value> = db.query(
@@ -645,7 +651,7 @@ pub async fn recent_purchases(
                  WHERE l.product_id = $1 AND ($2::BIGINT IS NULL OR v.shop_id = $2)
                    AND NOT v.voided
                    AND v.business_date >= $3 AND ($4::BIGINT IS NULL OR v.user_id = $4)
-                 ORDER BY l.id DESC LIMIT 30"),
+                 ORDER BY l.id DESC LIMIT {RECENT}"),
                 params![
                     product,
                     scope.shop,
@@ -663,6 +669,10 @@ pub async fn recent_purchases(
                 if let (Some(units), Some(pieces), Some(landed)) = parts {
                     row["landed_unit_cost_cents"] = json!(unit_cost(landed, pieces, units));
                 }
+            }
+            if shops.with_old && Side::Purchases.check(&session).is_ok() {
+                rows.extend(old_sales::recent_purchases(db, product, &scope)?);
+                rows = by_day(rows, RECENT);
             }
             Ok(Json(json!(rows)))
         })
