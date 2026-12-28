@@ -15,7 +15,7 @@ use crate::carried;
 use crate::clock;
 use crate::db::{self, Connection, lock, params};
 use crate::error::{ApiError, ApiResult};
-use crate::history::{self, object};
+use crate::history::{self, Filter, Mixed, With, object};
 use crate::ops::signed_kyat;
 use crate::parties::optional;
 use crate::rights::Right;
@@ -397,6 +397,40 @@ pub async fn list(
             Ok(Json(json!(rows)))
         })
         .await
+}
+
+/// Whether this person may have what was spent before in the list of expenses.
+pub fn sees_expenses(session: &Session) -> bool {
+    session.may(Right::SeeAllVouchers) && session.may(Right::EnterExpenses)
+}
+
+/// What a shop spent with the program from before, for the list that also has the expenses of
+/// this system. Each has the fields of the others there. Nothing deleted is in it.
+pub fn expenses(
+    db: &Connection,
+    shop: i64,
+    from: &str,
+    mixed: &Mixed,
+    filter: &Filter,
+) -> ApiResult<Vec<Value>> {
+    let asked = filter.condition(&["v.search_text"], None, None, With::Nobody)?;
+    let sql = format!(
+        "SELECT v.id, v.details->>'number' AS number, v.business_date AS date,
+                NULLIF(v.title, '') AS category, v.note, v.amount_cents,
+                v.details->>'account' AS method, NULL AS late, false AS voided,
+                v.details->>'person' AS entered_by, true AS old_program
+         FROM old_records v
+         WHERE v.shop_id = $1 AND v.kind = 'ledger_expense' AND NOT v.deleted
+           AND v.business_date >= $2 AND (v.business_date, v.id) < ($3, $4) AND {asked}
+         ORDER BY v.business_date DESC, v.id DESC LIMIT {}",
+        filter.most()
+    );
+    let (typed, party) = (filter.typed(), filter.party());
+    Ok(db.query(
+        &sql,
+        params![shop, from, mixed.day, mixed.old, typed, party],
+        object,
+    )?)
 }
 
 /// One record with everything it said.
