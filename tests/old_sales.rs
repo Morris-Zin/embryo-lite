@@ -731,6 +731,42 @@ R1,return,{today},10:00,Aye,0911111111,,50,550,300,PEN,Pen,1,500,500,300"
     t.adds_up();
 }
 
+/// Most old vouchers have no debt. Those are found by a new name or phone as well.
+#[tokio::test]
+async fn an_old_voucher_without_a_debt_is_found_by_the_name_of_today() {
+    let t = Shops::open().await;
+    let day = t.day(3);
+    let row = |number: &str, kind: &str, who: &str| {
+        format!("{number},{kind},{day},,{who},,,500,500,PEN,Pen,1,500,500,")
+    };
+    let sold = [("V1", "sale"), ("R1", "return")];
+    let sold = sold.map(|(number, kind)| row(number, kind, "Aye,0911111111"));
+    let other = row("V2", "sale", "Somebody,0944444444");
+    t.import("A", &(sold.join("\n") + "\n" + &other))
+        .await
+        .unwrap();
+    let bought = [("P1", "purchase"), ("B1", "return")];
+    let bought = bought.map(|(number, kind)| row(number, kind, "Maker,0922222222") + ",");
+    t.import_bought("A", &bought.join("\n")).await.unwrap();
+    for table in ["customers", "suppliers"] {
+        t.db.run(&format!(
+            "UPDATE {table} SET name = 'Mya', search_text = 'mya', phone = '0933333333' WHERE id = 1"
+        ));
+    }
+    for (list, found, before) in [
+        ("sales", "V1", "aye"),
+        ("returns", "R1", "aye"),
+        ("purchases", "P1", "maker"),
+        ("purchase-returns", "B1", "maker"),
+    ] {
+        for words in ["mya", "0933333333", before] {
+            let path = format!("/{list}?from={day}&to={day}&with_old=true&q={words}");
+            assert_eq!(t.numbers(&t.owner, &path).await, [found], "{list} {words}");
+        }
+    }
+    t.adds_up();
+}
+
 /// The day of a debt is typed, so it can be another one than that of the old voucher. Whichever
 /// days are asked for, the debt is there, and never twice.
 #[tokio::test]

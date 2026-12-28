@@ -174,6 +174,71 @@ pub struct Period {
     shop_id: Option<i64>,
     from: Option<String>,
     to: Option<String>,
+    /// Also what the shops sold and spent with the program they used before.
+    #[serde(default)]
+    with_old: bool,
+}
+
+/// What a shop sold and spent with the program from before.
+#[derive(Default)]
+struct OldEarned {
+    /// After returns, without transport and whatever else was added to the goods.
+    sales: i64,
+    cost: i64,
+    gross: i64,
+    /// The part of the sales that nobody knows the cost of.
+    without_cost: i64,
+    expenses: i64,
+}
+
+impl OldEarned {
+    /// Of each shop that has some.
+    fn between(
+        db: &Connection,
+        shop: Option<i64>,
+        from: &str,
+        to: &str,
+    ) -> ApiResult<HashMap<i64, Self>> {
+        let of = "($1::BIGINT IS NULL OR v.shop_id = $1) AND v.business_date BETWEEN $2 AND $3";
+        let rows: Vec<(i64, Self)> = db.query(
+            &format!(
+                "SELECT shop_id, COALESCE(SUM(sales), 0)::BIGINT, COALESCE(SUM(cost), 0)::BIGINT,
+                        COALESCE(SUM(gross), 0)::BIGINT, COALESCE(SUM(without_cost), 0)::BIGINT,
+                        COALESCE(SUM(expenses), 0)::BIGINT
+                 FROM (SELECT v.shop_id, SUM(g.goods) AS sales, SUM(v.cost_cents * d.sign) AS cost,
+                              SUM(g.goods - v.cost_cents * d.sign) AS gross,
+                              SUM(g.goods) FILTER (WHERE v.cost_cents IS NULL) AS without_cost,
+                              0::NUMERIC AS expenses
+                       FROM old_sales v
+                       CROSS JOIN LATERAL (SELECT CASE WHEN v.is_return THEN -1 ELSE 1 END) d(sign)
+                       CROSS JOIN LATERAL (SELECT (v.total_cents - v.other_cents) * d.sign) g(goods)
+                       WHERE {of} GROUP BY v.shop_id
+                       UNION ALL
+                       SELECT v.shop_id, 0, 0, 0, 0, SUM(v.amount_cents) FROM old_records v
+                       WHERE {of} AND v.kind = 'ledger_expense' AND NOT v.deleted
+                         AND v.shop_id IS NOT NULL
+                       GROUP BY v.shop_id
+                       UNION ALL
+                       SELECT DISTINCT v.shop_id, 0, 0, 0, 0, 0 FROM old_purchases v
+                       WHERE {of}) o
+                 GROUP BY shop_id"
+            ),
+            params![shop, from, to],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    Self {
+                        sales: row.get(1)?,
+                        cost: row.get(2)?,
+                        gross: row.get(3)?,
+                        without_cost: row.get(4)?,
+                        expenses: row.get(5)?,
+                    },
+                ))
+            },
+        )?;
+        Ok(rows.into_iter().collect())
+    }
 }
 
 /// The owner sees every shop unless they name one. Others only see their own.
@@ -289,6 +354,7 @@ pub async fn profit(
 ) -> ApiResult<Json<Value>> {
     session.require(Right::SeeProfit)?;
     let only = report_shop(&session, period.shop_id)?;
+    let with_old = period.with_old && session.may(Right::SeeAllVouchers);
     app.db
         .report(move |db| {
             let today = clock::text(clock::today());
@@ -299,29 +365,52 @@ pub async fn profit(
                 [only],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
+            let mut before = match with_old {
+                true => OldEarned::between(db, only, &from, &to)?,
+                false => HashMap::new(),
+            };
             let mut rows = Vec::with_capacity(shops.len());
             for (shop, name) in shops {
+                let old = before.remove(&shop);
+                let has_old = old.is_some();
+                let old = old.unwrap_or_default();
                 let t = Totals::between(db, Some(shop), &from, &to)?;
-                let net_sales = t.sales - t.returns;
-                let cost = t.sold_cost - t.returned_cost;
-                let gross = net_sales - cost;
-                rows.push(json!({
+                let net_sales = t.sales - t.returns + old.sales;
+                let cost = t.sold_cost - t.returned_cost + old.cost;
+                let gross = t.sales - t.returns - t.sold_cost + t.returned_cost + old.gross;
+                let expenses = t.expenses + old.expenses;
+                let mut row = json!({
                     "shop_id": shop,
                     "shop": name,
                     "net_sales_cents": net_sales,
                     "cost_of_goods_cents": cost,
                     "gross_profit_cents": gross,
-                    "expenses_cents": t.expenses,
+                    "expenses_cents": expenses,
                     "stock_count_changes_cents": t.counts,
                     "cost_corrections_cents": t.corrections,
                     "supplier_returns_cents": t.supplier_returns,
                     "net_profit_cents":
-                        gross - t.expenses + t.counts + t.corrections + t.supplier_returns,
+                        gross - expenses + t.counts + t.corrections + t.supplier_returns,
                     "net_received_cents": t.receipts - t.refunds,
                     "paid_to_suppliers_cents": suppliers::paid(db, shop, &from, &to)?,
                     "received_from_suppliers_cents": suppliers::refunded(db, shop, &from, &to)?,
                     "freight_paid_cents": suppliers::freight_paid(db, shop, &from, &to)?,
-                }));
+                });
+                if with_old {
+                    row["without_cost_cents"] = json!(old.without_cost);
+                }
+                if has_old {
+                    // On which days its money came and went is not known.
+                    for field in [
+                        "net_received_cents",
+                        "paid_to_suppliers_cents",
+                        "received_from_suppliers_cents",
+                        "freight_paid_cents",
+                    ] {
+                        row[field] = Value::Null;
+                    }
+                }
+                rows.push(row);
             }
             Ok(Json(json!({ "from": from, "to": to, "shops": rows })))
         })

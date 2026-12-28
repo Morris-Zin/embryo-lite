@@ -510,19 +510,30 @@ impl Before {
         };
         // Somebody can have another name or phone since then, and is still found by it. A receipt
         // has the number of the debt, and the list of debts what was owed at first.
+        let known = format!(
+            "IN (SELECT c.id FROM {parties} c
+                 WHERE STRPOS(LOWER(REPLACE(c.search_text, ' ', '')), $5) > 0
+                    OR STRPOS(LOWER(REPLACE(c.phone, ' ', '')), $5) > 0)"
+        );
         let debt = format!(
             "(STRPOS(LOWER(REPLACE(d.number, ' ', '')), $5) > 0
-                 OR (d.{owed} % 100 = 0 AND (d.{owed} / 100)::TEXT = $5) OR d.{party_id} IN (SELECT c.id FROM {parties} c
-                 WHERE STRPOS(LOWER(REPLACE(c.search_text, ' ', '')), $5) > 0
-                    OR STRPOS(LOWER(REPLACE(c.phone, ' ', '')), $5) > 0))"
+                 OR (d.{owed} % 100 = 0 AND (d.{owed} / 100)::TEXT = $5) OR d.{party_id} {known})"
         );
+        let by_party = format!("CASE WHEN v.{party_id} {known} THEN $5 END");
         let by_debt = format!("CASE WHEN v.id IN ({}) THEN $5 END", self.owed("$1", &debt));
         let note = match self.side {
             Side::Sales => "NULL",
             Side::Purchases => "v.note",
         };
         let asked = filter.condition(
-            &["v.number", "v.search_text", "v.phone", note, &by_debt],
+            &[
+                "v.number",
+                "v.search_text",
+                "v.phone",
+                note,
+                &by_party,
+                &by_debt,
+            ],
             Some("v.total_cents"),
             Some(&unpaid),
             with,
