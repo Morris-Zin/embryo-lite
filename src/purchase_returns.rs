@@ -85,8 +85,8 @@ struct Bought {
     /// What went back is taken to have given this much: what it did give, or for an agreed price
     /// what it would have given without it. Nobody gets the difference back with other pieces.
     counted: i64,
-    /// Its code became a packing code after these goods came in, and its stock pieces.
-    became_pieces: bool,
+    /// The original receipt movement if its stock was converted to pieces later.
+    before_link: Option<i64>,
 }
 
 struct Line {
@@ -100,19 +100,22 @@ struct Line {
 impl Bought {
     /// Where the goods are now. They still have as many pieces as when they came, and went along
     /// if the code that held them was linked to another one.
-    fn holder(&self, codes: &HashMap<i64, Code>) -> ApiResult<Holder> {
+    fn holder(&self, db: &Connection, codes: &HashMap<i64, Code>) -> ApiResult<Holder> {
         let then = self.stored.unwrap_or(self.product);
         let now = codes
             .get(&then)
             .ok_or_else(|| ApiError::unknown_product(then))?
             .holder;
-        if now.id == then && self.became_pieces {
-            // The link is gone again, and nobody knows what the pieces belong to.
-            return Err(linked_since(then));
-        }
+        let holder = match self.before_link {
+            Some(_) if now.id == then => return Err(linked_since(then)),
+            Some(movement) => {
+                links::converted(db, then, movement)?.ok_or_else(|| linked_since(then))?
+            }
+            None => now,
+        };
         Ok(Holder {
-            id: now.id,
-            units: money::check_qty(self.units.saturating_mul(now.units))?,
+            id: holder.id,
+            units: holder.pieces(self.units)?,
         })
     }
 
@@ -168,10 +171,10 @@ fn bought(
     let lines = db.query(
         "SELECT id, product_id, stock_product_id, units, stock_qty / purchase_qty, stock_qty,
                 amount_cents,
-                EXISTS (SELECT 1 FROM stock_moves m JOIN products p ON p.id = m.product_id
-                        WHERE m.kind = 'purchase' AND m.ref_id = $1
-                          AND m.product_id = COALESCE(l.stock_product_id, l.product_id)
-                          AND m.id <= p.linked_after_move)
+                (SELECT MIN(m.id) FROM stock_moves m JOIN products p ON p.id = m.product_id
+                 WHERE m.kind = 'purchase' AND m.ref_id = $1
+                   AND m.product_id = COALESCE(l.stock_product_id, l.product_id)
+                   AND m.id <= p.linked_after_move)
          FROM purchase_lines l WHERE purchase_id = $1",
         [purchase],
         |row| {
@@ -185,7 +188,7 @@ fn bought(
                 returned_qty: 0,
                 returned: 0,
                 counted: 0,
-                became_pieces: row.get(7)?,
+                before_link: row.get(7)?,
             };
             Ok((row.get(0)?, line))
         },
@@ -262,7 +265,7 @@ fn lines(
                     Line {
                         purchase_line: Some(id),
                         product: from.product,
-                        holder: from.holder(&codes)?,
+                        holder: from.holder(db, &codes)?,
                         stock_qty,
                         amount: from.give_back(id, stock_qty, asked)?,
                     }
@@ -320,17 +323,17 @@ fn post(db: &Connection, session: &Session, input: &NewReturn) -> ApiResult<Valu
         .or(from)
         .ok_or_else(|| ApiError::invalid("supplier_required"))?;
     lock::suppliers(db, &[supplier])?;
-    let bought = match input.purchase_id {
-        Some(id) => {
-            lock::row(db, "purchases", id)?;
-            Some(bought(db, session, shop, id)?)
-        }
-        None => None,
-    };
+    if let Some(id) = input.purchase_id {
+        lock::row(db, "purchases", id)?;
+    }
+    lock::keep_links(db)?;
+    let bought = input
+        .purchase_id
+        .map(|id| bought(db, session, shop, id))
+        .transpose()?;
     if from.is_some_and(|from| from != supplier) {
         return Err(ApiError::invalid("another_supplier"));
     }
-    lock::keep_links(db)?;
     let remark = optional(input.remark.as_deref(), 500)?;
     let lines = lines(db, input, bought)?;
     let total = money::sum(lines.iter().map(|line| line.amount))?;

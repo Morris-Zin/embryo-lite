@@ -20,7 +20,7 @@ use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::history::{Filter, object};
 use crate::layers::Layers;
-use crate::links::Holder;
+use crate::links::{self, Holder};
 use crate::money;
 use crate::parties::optional;
 use crate::rights::Right;
@@ -77,16 +77,10 @@ pub async fn checked(
                 from = from.max(session.earliest_visible(db, session.shop()?)?);
             }
             let to = checked_date(filter.to.as_deref(), today)?;
-            // As in put_back, each decision gets the difference of two running shares.
-            // Count earlier pieces even outside this page. Multiply in NUMERIC before
-            // integer division because a valid line cost times its quantity can overflow.
+            // Count earlier decisions even outside this page.
             let mut rows: Vec<Value> = db.query(
-                "SELECT c.id, c.business_date AS date, c.outcome, c.qty, c.note,
-                            r.number AS return_number, r.shop_id, h.name AS shop, l.product_id,
-                            p.code, p.name, p.sale_unit AS unit, c.to_shop_id,
-                            u.username AS checked_by, t.username AS taken_by,
-                            (div(part.cost * (part.prior + c.qty), s.qty)
-                             - div(part.cost * part.prior, s.qty))::BIGINT AS cost_cents
+                "SELECT row_to_json(details), s.qty, COALESCE(x.cost_cents,s.cost_cents),
+                        s.units, part.prior, COALESCE(x.return_layers,'{}'), c.qty
                      FROM broken_checks c JOIN sale_return_lines l ON l.id = c.return_line_id
                      JOIN sale_returns r ON r.id = l.return_id JOIN shops h ON h.id = r.shop_id
                      JOIN products p ON p.id = l.product_id JOIN users u ON u.id = c.user_id
@@ -94,8 +88,13 @@ pub async fn checked(
                      LEFT JOIN sale_lines s ON s.id = l.sale_line_id
                      LEFT JOIN right_costs x ON x.sale_line_id = s.id
                      CROSS JOIN LATERAL (
-                         SELECT COALESCE(x.cost_cents, s.cost_cents)::NUMERIC AS cost,
-                                (SELECT COALESCE(SUM(e.qty), 0) FROM sale_return_lines e
+                         SELECT c.id, c.business_date AS date, c.outcome, c.qty, c.note,
+                            r.number AS return_number, r.shop_id, h.name AS shop, l.product_id,
+                            p.code, p.name, p.sale_unit AS unit, c.to_shop_id,
+                            u.username AS checked_by, t.username AS taken_by
+                     ) details
+                     CROSS JOIN LATERAL (
+                         SELECT (SELECT COALESCE(SUM(e.qty), 0) FROM sale_return_lines e
                                  WHERE e.sale_line_id = s.id AND e.id < l.id)
                               + (SELECT COALESCE(SUM(e.qty), 0) FROM broken_checks e
                                  WHERE e.return_line_id = l.id AND e.id < c.id) AS prior
@@ -109,7 +108,11 @@ pub async fn checked(
                     filter.shop_id,
                     filter.before_id.unwrap_or(i64::MAX)
                 ],
-                object,
+                |row| {
+                    let mut value: Value = row.get(0)?;
+                    value["cost_cents"] = json!(decision_cost(row, row.get(6)?)?);
+                    Ok(value)
+                },
             )?;
             for fields in rows.iter_mut().filter_map(Value::as_object_mut) {
                 if !session.is_owner() {
@@ -218,6 +221,24 @@ fn decide(db: &Connection, session: &Session, id: i64, input: &Check) -> ApiResu
     Ok(json!({ "id": id, "left_qty": left - qty }))
 }
 
+/// Shared projection of the sale and prior decisions for checking and reporting.
+fn decision_cost(row: &crate::db::Row, qty: i64) -> crate::db::Result<Option<i64>> {
+    let Some(sold) = row.get::<Option<i64>>(1)? else {
+        return Ok(None);
+    };
+    let cost: i64 = row.get(2)?;
+    let units: i64 = row.get(3)?;
+    let before: i64 = row.get(4)?;
+    let basis = crate::costs::Basis::from_numbers(&row.get::<Vec<i64>>(5)?);
+    Ok(Some(crate::costs::return_cost(
+        Some(&basis),
+        cost,
+        sold * units,
+        before * units,
+        qty * units,
+    )))
+}
+
 /// Puts goods into stock at their part of what the sale cost, or like a return without a
 /// voucher if the sale is not known. `costs` plays this again.
 fn put_back(
@@ -228,41 +249,35 @@ fn put_back(
     line: i64,
     qty: i64,
 ) -> ApiResult<()> {
-    let (from, sold_as): (i64, Option<i64>) = db.query_one(
+    let (from, sold_as, last_conversion): (i64, Option<i64>, i64) = db.query_one(
         "SELECT COALESCE(l.stock_product_id, l.product_id),
-                COALESCE(s.stock_product_id, s.product_id)
+                COALESCE(s.stock_product_id, s.product_id), l.last_conversion_id
          FROM sale_return_lines l LEFT JOIN sale_lines s ON s.id = l.sale_line_id
          WHERE l.id = $1",
         [line],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
-    // The code may have become a packing code since.
-    let now = Holder::of(db, from)?;
+    // Start with the pieces received, even for a return without a sale.
+    let now = links::converted_since(db, from, 0, last_conversion)?
+        .unwrap_or(Holder { id: from, units: 1 });
     // A purchase being voided changes what these goods cost, so their stock is locked first.
     let products = BTreeSet::from_iter(sold_as.into_iter().chain([now.id]));
     let mut stock = Stock::lock(db, session.user_id, date, &[source.shop], products)?;
-    let (units, before, sold): (i64, i64, Option<(i64, i64)>) = db.query_one(
-        "SELECT l.units,
+    let (units, sold): (i64, Option<i64>) = db.query_one(
+        "SELECT l.units, s.qty, COALESCE(x.cost_cents, s.cost_cents), s.units,
                 l.qty - l.broken_left
                     + (SELECT COALESCE(SUM(e.qty), 0) FROM sale_return_lines e
                        WHERE e.sale_line_id = s.id AND e.id < l.id),
-                s.qty, COALESCE(x.cost_cents, s.cost_cents)
+                COALESCE(x.return_layers,'{}')
          FROM sale_return_lines l LEFT JOIN sale_lines s ON s.id = l.sale_line_id
          LEFT JOIN right_costs x ON x.sale_line_id = s.id
          WHERE l.id = $1",
         [line],
-        |row| {
-            let sold: Option<i64> = row.get(2)?;
-            let cost: Option<i64> = row.get(3)?;
-            Ok((row.get(0)?, row.get(1)?, sold.zip(cost)))
-        },
+        |row| Ok((row.get(0)?, decision_cost(row, qty)?)),
     )?;
     let pieces = now.pieces(money::check_qty(qty.saturating_mul(units))?)?;
     let cost = match sold {
-        // Differences of running totals, so several parts add up to the whole.
-        Some((sold, cost)) => {
-            money::share(cost, before + qty, sold) - money::share(cost, before, sold)
-        }
+        Some(cost) => cost,
         None if !stock.has_known_cost(now.id) => 0,
         None => stock.return_value(now.id, pieces)?,
     };
