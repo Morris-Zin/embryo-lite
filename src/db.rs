@@ -33,7 +33,7 @@ use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::unflushed::Unflushed;
 
-pub const SCHEMA_VERSION: i64 = 40;
+pub const SCHEMA_VERSION: i64 = 41;
 
 /// Vouchers saved at the same time. Fewer keep two processor cores and the disk busy, but on a
 /// busy day several wait for goods that another voucher is just taking, and they must not keep a
@@ -1224,6 +1224,12 @@ pub mod lock {
     /// rests on every change of stock taking `keep_links` first.
     pub fn change_links(db: &Connection) -> Result<()> {
         exclusive(db, LINKS)
+    }
+
+    /// Different prices may be saved together. A product edit must not get
+    /// its revision between a price getting its number and becoming visible.
+    pub fn keep_product_list(db: &Connection) -> Result<()> {
+        db.later("SELECT pg_advisory_xact_lock_shared($1)", [PRODUCT_LIST])
     }
 
     /// One change to the product list at a time, so that its newest version always tells

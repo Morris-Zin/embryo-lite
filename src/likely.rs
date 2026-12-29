@@ -119,7 +119,7 @@ impl<T> Default for Having<T> {
 }
 
 impl<T> Having<T> {
-    fn goods(&self, place: usize) -> impl Iterator<Item = usize> {
+    fn goods(&self, place: usize) -> impl ExactSizeIterator<Item = usize> {
         let start = place.checked_sub(1).map_or(0, |before| self.ends[before]);
         let goods = &self.goods[start..self.ends[place]];
         goods.iter().map(|goods| *goods as usize)
@@ -159,7 +159,7 @@ impl<T: Ord> Having<T> {
 #[derive(Clone, Copy, Default)]
 struct Traces {
     single: u64,
-    pairs: u128,
+    pairs: [u64; 2],
 }
 
 impl Traces {
@@ -168,13 +168,16 @@ impl Traces {
         for c in text.chars().map(u32::from) {
             self.single |= 1 << (c % 64);
             if let Some(before) = before.replace(c) {
-                self.pairs |= 1 << (before.wrapping_mul(37).wrapping_add(c) % 128);
+                let bit = before.wrapping_mul(37).wrapping_add(c) % 128;
+                self.pairs[(bit / 64) as usize] |= 1 << (bit % 64);
             }
         }
     }
 
     fn can_contain(&self, other: &Self) -> bool {
-        self.single & other.single == other.single && self.pairs & other.pairs == other.pairs
+        self.single & other.single == other.single
+            && self.pairs[0] & other.pairs[0] == other.pairs[0]
+            && self.pairs[1] & other.pairs[1] == other.pairs[1]
     }
 }
 
@@ -339,6 +342,7 @@ impl Shelf {
     /// What each product earns for a word. A short name counts like the words it stands for, on
     /// average.
     fn earned(&self, asked: &Asked, scores: &mut Scores) {
+        scores.earned.resize(self.len(), 0);
         self.points(&asked.word, &mut scores.earned);
         if asked.meaning.is_empty() {
             return;
@@ -384,21 +388,15 @@ impl Shelf {
     }
 
     fn with_number(&self, wanted: u32, points: &mut [i32]) {
-        let initial = self
-            .grades
-            .iter()
-            .zip(&self.numbered)
-            .map(|(grade, numbered)| {
+        for (point, &numbered) in points.iter_mut().zip(&self.numbered) {
+            *point = if numbered { -300 } else { 0 };
+        }
+        if wanted <= HIGHEST_GRADE {
+            for (point, grade) in points.iter_mut().zip(&self.grades) {
                 if grade.is_some_and(|own| u32::from(own) == wanted) {
-                    FULL
-                } else if *numbered {
-                    -300
-                } else {
-                    0
+                    *point = FULL;
                 }
-            });
-        for (out, value) in points.iter_mut().zip(initial) {
-            *out = value;
+            }
         }
         self.numbers.with(&wanted).for_each(|at| points[at] = FULL);
     }
@@ -523,12 +521,42 @@ impl Shelf {
         let all = scores.shown.iter().filter(|shown| **shown).count();
         scores.sums.clear();
         scores.sums.resize(self.len(), 0);
-        scores.earned.resize(self.len(), 0);
         // Numbers and single letters alone say too little.
         scores.told.clear();
         scores.told.resize(self.len(), false);
         let mut whole = 0;
+        let mut common = 0;
+        let mut all_told = false;
+        let mut number_penalty = 0;
         for asked in &asked {
+            // A number above the grades can only occur in the number
+            // index. Credit those entries now and apply the common penalty
+            // in the final pass, instead of scoring every product twice.
+            if let Word::Number(number) = asked.word
+                && number > HIGHEST_GRADE
+            {
+                whole += 200;
+                number_penalty += 200 * 300;
+                for at in self.numbers.with(&number) {
+                    scores.sums[at] += 200 * (FULL + 300);
+                }
+                continue;
+            }
+            // When every product has the word (often the same brand), none
+            // can earn more than the exact match. Add it once for the shelf.
+            if let Word::English(word) = &asked.word
+                && let Ok(place) = self
+                    .english
+                    .things
+                    .binary_search_by(|own| (**own).cmp(word))
+                && self.english.goods(place).len() == self.len()
+            {
+                let weight = rarity(all, all);
+                whole += weight;
+                common += weight * FULL;
+                all_told |= asked.word.tells();
+                continue;
+            }
             self.earned(asked, scores);
             let earned = &scores.earned;
             let weight = match asked.word {
@@ -558,11 +586,12 @@ impl Shelf {
             shown, sums, told, ..
         } = scores;
         for at in (0..self.len()).filter(|at| shown[*at]) {
-            let qualifies = told[at] && sums[at] >= 350 * whole;
+            let sum = sums[at] + common - i32::from(self.numbered[at]) * number_penalty;
+            let qualifies = (all_told || told[at]) && sum >= 350 * whole;
             if !qualifies && !self.traces[at].can_contain(&traces) {
                 continue;
             }
-            let mut points = sums[at] / whole - self.beside(at, &grades);
+            let mut points = sum / whole - self.beside(at, &grades);
             if !qualifies || points < 550 {
                 let contained = self.traces[at].can_contain(&traces) && {
                     let text = self.texts.get(at);
@@ -977,6 +1006,29 @@ mod tests {
         .into_iter()
         .map(|(at, _)| GOODS[at].0)
         .collect()
+    }
+
+    #[test]
+    fn a_word_on_every_product_counts_the_same_as_on_every_visible_product() {
+        let common = shelf(&GOODS[..4]);
+        let mixed = shelf(&GOODS);
+        let short = [("river".to_owned(), "math".to_owned())];
+        let shown = |at| at < 4;
+        let order = |one: usize, other| one.cmp(&other);
+        for typed in [
+            "river",
+            "6 river",
+            "river bend science",
+            "river 21",
+            "river ဘော",
+        ] {
+            let expected = mixed.find(typed, &short, 30, shown, order);
+            assert_eq!(
+                common.find(typed, &short, 30, shown, order),
+                expected,
+                "{typed}"
+            );
+        }
     }
 
     #[test]

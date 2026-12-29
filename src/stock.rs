@@ -417,16 +417,14 @@ impl<'a> Stock<'a> {
     }
 }
 
-/// Which change of the quantity was the newest for each of these products in one shop. Those
-/// that were never there are left out.
-pub fn newest_moves(
-    db: &Connection,
-    shop: i64,
-    products: impl IntoIterator<Item = i64>,
-) -> ApiResult<HashMap<i64, i64>> {
-    let products: Vec<i64> = products.into_iter().collect();
+/// The newest change to the quantity here or to the meaning of the scanned
+/// code. Both use stock_changes. A link can change even on an empty shelf.
+pub fn count_marks(db: &Connection, shop: i64, products: &[i64]) -> ApiResult<HashMap<i64, i64>> {
     let found = db.query(
-        "SELECT product_id, last_move FROM stock WHERE product_id = ANY($1) AND shop_id = $2",
+        "SELECT p.id, GREATEST(p.count_from, s.last_move)
+         FROM products p LEFT JOIN stock s
+           ON s.product_id = COALESCE(p.base_product_id, p.id) AND s.shop_id = $2
+         WHERE p.id = ANY($1)",
         params![products, shop],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;

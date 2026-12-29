@@ -72,6 +72,7 @@ pub fn set_prices(
     }
     ids.sort_unstable();
     ids.dedup();
+    lock::keep_product_list(db)?;
     let (goods, mut own) = lock_prices(db, &ids)?;
     // What becomes of each price of its own, and what the price history says.
     let mut wanted: BTreeMap<(i64, i64), Option<i64>> = BTreeMap::new();
@@ -97,11 +98,10 @@ pub fn set_prices(
                 None => own.remove(&(product, level)),
             };
             let new = price.or(follows);
-            if new != old {
-                history.push((product, level, old, new));
-            }
-            // Also when it costs the same for now, but no longer has a price of its own.
+            // The change number also tells copies and editors when a pack starts
+            // following its piece, even if the amount happens to be the same today.
             if price != before {
+                history.push((product, level, old, new));
                 wanted.insert((product, level), price);
                 changed.push(
                     json!({ "product": name, "level": level, "old_cents": old, "new_cents": new }),
@@ -414,7 +414,14 @@ pub async fn update(
                     new.photo_url
                 ],
             )?;
-            let changed = set_prices(db, session, &[(id, &prices)])?;
+            let changed = set_prices(db, session, &[(id, &prices)]);
+            // A displayed pack price can exceed the limit for an explicit
+            // price. After a resize, tell the editor to reload the stale
+            // form before asking them to correct an amount they never set.
+            if let Err(error) = &changed && error.code == "invalid_amount" {
+                replaced.require_current()?;
+            }
+            let changed = changed?;
             let did = Did::new("product_change")
                 .called(Name::Product(id))
                 .unusual(Unusual::PriceChanged, !changed.is_empty());
@@ -435,7 +442,8 @@ pub async fn price_history(
             let rows: Vec<Value> = db.query(
                 "SELECT c.level, c.old_cents, c.new_cents, u.username, c.created_at
                      FROM price_changes c JOIN users u ON u.id = c.user_id
-                     WHERE c.product_id = $1 ORDER BY c.id DESC LIMIT 100",
+                     WHERE c.product_id = $1 AND c.old_cents IS DISTINCT FROM c.new_cents
+                     ORDER BY c.id DESC LIMIT 100",
                 [id],
                 object,
             )?;
@@ -498,15 +506,14 @@ pub async fn search(
                 db.keep_plans();
             }
             let session = asks.ask(db)?;
-            let exact = if browses || query.ids.is_some() {
-                None
+            let lookup = !browses && query.ids.is_none();
+            // With several words a scan rarely hits. Pipeline a small exact
+            // lookup with sign-in. Codes containing spaces still win outright.
+            let scan = lookup && query.stock.is_none() && !query.q.contains(char::is_whitespace);
+            let exact = if lookup && !scan {
+                Some(ask_list(db, EXACT_CODE, [text::code(&query.q)])?)
             } else {
-                Some(ask_list(
-                    db,
-                    "WHERE LOWER(code) = LOWER($1) OR LOWER(barcode) = LOWER($1)
-                              ORDER BY name, id",
-                    [text::code(&query.q)],
-                )?)
+                None
             };
             let session = session.done()?;
             let everywhere = match query.stock.as_deref() {
@@ -516,13 +523,26 @@ pub async fn search(
             };
             let (products, exact) = match (&query.ids, exact) {
                 (Some(ids), _) => (in_order(db, &numbers(ids)?)?, None),
-                (None, None) => (browse(db, &session, &query, None, SHOWN)?, None),
-                (None, Some(exact)) => {
-                    let scanned = exact.all()?;
+                (None, None) if browses => (browse(db, &session, &query, None, SHOWN)?, None),
+                (None, exact) => {
+                    let scanned = if let Some(exact) = exact {
+                        exact.all()?
+                    } else {
+                        let found = display::at_till(db, &session, &query, None)?;
+                        if !found.is_empty() {
+                            return Ok(Json(found));
+                        }
+                        Vec::new()
+                    };
                     if scanned.is_empty() {
                         let mut names = catalog.reader(session.may(Right::ChangePrices));
                         let ranked = names.find(db, &query.q, SHOWN)?;
                         let ids: Vec<_> = ranked.into_iter().map(|(id, _)| id).collect();
+                        // Indexed reads per card are cheaper for a few hits.
+                        // For a full page, batch the prices, labels and stock.
+                        if !everywhere && ids.len() <= 4 {
+                            return display::at_till(db, &session, &query, Some(&ids)).map(Json);
+                        }
                         (in_order(db, &ids)?, Some(false))
                     } else {
                         (scanned, Some(true))
@@ -774,38 +794,47 @@ impl Product {
     }
 }
 
+const EXACT_CODE: &str = "WHERE LOWER(code) = LOWER($1) OR LOWER(barcode) = LOWER($1)
+                          ORDER BY name, id";
+
+static FIELDS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "id, code, barcode, name, brand, product_group, subgroup, sale_unit,
+         purchase_unit, units_per_purchase_unit, active, photo_url, {PRODUCT_VERSION} AS version,
+         base_product_id, base_units"
+    )
+});
+
+fn read_product(row: &db::Row) -> db::Result<Product> {
+    let id = row.get(0)?;
+    Ok(Product {
+        id,
+        code: row.get(1)?,
+        barcode: row.get(2)?,
+        name: row.get(3)?,
+        brand: row.get(4)?,
+        group: row.get(5)?,
+        subgroup: row.get(6)?,
+        sale_unit: row.get(7)?,
+        purchase_unit: row.get(8)?,
+        units_per_purchase_unit: row.get(9)?,
+        active: row.get(10)?,
+        photo_url: row.get(11)?,
+        version: row.get(12)?,
+        holder: Holder {
+            id: row.get::<Option<i64>>(13)?.unwrap_or(id),
+            units: row.get(14)?,
+        },
+    })
+}
+
 fn ask_list<'a>(
     db: &'a Connection,
     clause: &str,
     args: impl Params,
 ) -> ApiResult<Asked<'a, Product>> {
-    let sql = format!(
-        "SELECT id, code, barcode, name, brand, product_group, subgroup, sale_unit,
-                purchase_unit, units_per_purchase_unit, active, photo_url, {PRODUCT_VERSION},
-                COALESCE(base_product_id, id), base_units
-         FROM products {clause}"
-    );
-    Ok(db.ask(&sql, args, |row| {
-        Ok(Product {
-            id: row.get(0)?,
-            code: row.get(1)?,
-            barcode: row.get(2)?,
-            name: row.get(3)?,
-            brand: row.get(4)?,
-            group: row.get(5)?,
-            subgroup: row.get(6)?,
-            sale_unit: row.get(7)?,
-            purchase_unit: row.get(8)?,
-            units_per_purchase_unit: row.get(9)?,
-            active: row.get(10)?,
-            photo_url: row.get(11)?,
-            version: row.get(12)?,
-            holder: Holder {
-                id: row.get(13)?,
-                units: row.get(14)?,
-            },
-        })
-    })?)
+    let sql = format!("SELECT {} FROM products {clause}", *FIELDS);
+    Ok(db.ask(&sql, args, read_product)?)
 }
 
 fn by_id(db: &Connection, ids: &[i64]) -> ApiResult<Vec<Product>> {

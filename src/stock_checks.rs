@@ -4,7 +4,7 @@
 //! adjustment, or accepts it. Sales go on meanwhile, so what counts is the difference at the
 //! moment of the count, not the number.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -29,7 +29,7 @@ use crate::people::scanned;
 use crate::photos::{self, Kind};
 use crate::rights::Right;
 use crate::sales::checked_date;
-use crate::stock::newest_moves;
+use crate::stock::count_marks;
 use crate::vouchers::{parse, post_once};
 
 const MOST_LINES: usize = 200;
@@ -86,11 +86,13 @@ pub async fn create(
             session.require(Right::CheckStock)?;
             let shop = session.shop()?;
             lock::keep_links(db)?;
-            let counted = in_pieces(db, &input.lines)?;
+            let ids: Vec<i64> = input.lines.iter().map(|line| line.product_id).collect();
+            let codes = links::codes(db, &ids)?;
+            let counted = in_pieces(&codes, &input.lines)?;
             let products: Vec<i64> = counted.keys().copied().collect();
             // Nothing moves these goods between reading what should be there and saving.
             lock::stock(db, products.iter().copied())?;
-            not_moved(db, shop, &input.lines, &products)?;
+            not_moved(db, shop, &input.lines, &ids)?;
             let mut people = BTreeSet::new();
             for badge in &badges {
                 people.insert(scanned(db, session, Some(badge), None)?.0);
@@ -157,16 +159,10 @@ pub async fn create(
 }
 
 /// Goods that were sold or came in while someone counted would look like a difference.
-fn not_moved(db: &Connection, shop: i64, lines: &[Counted], held: &[i64]) -> ApiResult<()> {
-    let products: Vec<i64> = lines.iter().map(|line| line.product_id).collect();
-    let codes = links::codes(db, &products)?;
-    let newest = newest_moves(db, shop, held.iter().copied())?;
+fn not_moved(db: &Connection, shop: i64, lines: &[Counted], ids: &[i64]) -> ApiResult<()> {
+    let newest = count_marks(db, shop, ids)?;
     let moved: BTreeSet<i64> = (lines.iter())
-        .filter(|line| {
-            let holder = codes.get(&line.product_id).map(|code| code.holder.id);
-            let now = holder.and_then(|id| newest.get(&id)).copied();
-            now.unwrap_or(0) != line.last_move
-        })
+        .filter(|line| newest.get(&line.product_id) != Some(&line.last_move))
         .map(|line| line.product_id)
         .collect();
     match moved.is_empty() {
@@ -176,9 +172,10 @@ fn not_moved(db: &Connection, shop: i64, lines: &[Counted], held: &[i64]) -> Api
 }
 
 /// What was counted, by the code that holds the stock. Boxes and pieces are added up.
-fn in_pieces(db: &Connection, lines: &[Counted]) -> ApiResult<BTreeMap<i64, i64>> {
-    let products: Vec<i64> = lines.iter().map(|line| line.product_id).collect();
-    let codes = links::codes(db, &products)?;
+fn in_pieces(
+    codes: &HashMap<i64, links::Code>,
+    lines: &[Counted],
+) -> ApiResult<BTreeMap<i64, i64>> {
     let mut counted = BTreeMap::new();
     for line in lines {
         let code = codes

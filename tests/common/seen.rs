@@ -98,10 +98,10 @@ pub fn look(db: &Database, method: &str, path: &str, body: &mut Value) {
 pub fn version(db: &Database, table: &str, id: i64) -> Option<i64> {
     let sql = match table {
         "products" => format!(
-            "SELECT p.version + SUM(COALESCE((SELECT MAX(c.id) FROM price_changes c
-                                              WHERE c.product_id = priced), 0))::BIGINT
-             FROM products p, UNNEST(ARRAY[p.id, p.base_product_id]) priced
-             WHERE p.id = {id} GROUP BY p.version"
+            "SELECT p.version
+                + COALESCE((SELECT MAX(id) FROM price_changes WHERE product_id = p.id), 0)
+                + GREATEST(p.version, (SELECT MAX(id) FROM price_changes WHERE product_id = p.base_product_id))
+             FROM products p WHERE p.id = {id}"
         ),
         _ => format!("SELECT version FROM {table} WHERE id = {id}"),
     };
@@ -114,9 +114,10 @@ pub fn look_at_shelf(db: &Database, shop: i64, body: &mut Value) {
         let product = line["product_id"].as_i64().unwrap_or(0);
         let newest = db.query(
             &format!(
-                "SELECT m.last_move FROM stock m
-                 WHERE m.shop_id = {shop} AND m.product_id =
-                     (SELECT COALESCE(base_product_id, id) FROM products WHERE id = {product})"
+                "SELECT GREATEST(m.last_move, p.count_from)
+                 FROM products p LEFT JOIN stock m ON m.shop_id = {shop}
+                     AND m.product_id = COALESCE(p.base_product_id, p.id)
+                 WHERE p.id = {product}"
             ),
             |row| row.get::<_, i64>(0),
         );

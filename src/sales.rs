@@ -158,10 +158,7 @@ pub async fn create(
     match create_by(&app, caller.clone(), headers, body).await {
         Err(error) => Err(caller.refusal(&app, error).await),
         Ok(saved) => {
-            let look = async |id| {
-                let session = caller.session(&app).await?;
-                show(State(app), session, Path(id)).await
-            };
+            let look = async |id| show_for(&app, caller, id).await;
             Ok(then.show(saved, look).await)
         }
     }
@@ -941,22 +938,26 @@ impl Sale {
 
     /// A sale outside what the caller may see looks the same as one that does not exist.
     fn visible(db: &Connection, session: &Session, id: i64) -> ApiResult<Self> {
-        let shop: i64 = db
-            .query_opt("SELECT shop_id FROM sales WHERE id = $1", [id], |row| {
-                row.get(0)
-            })?
-            .ok_or_else(ApiError::not_found)?;
-        session
-            .readable_shop(Some(shop))
-            .map_err(|_| ApiError::not_found())?;
+        // Only staff have a history limit. For them the shop is known before
+        // looking at the voucher, and must match in the same query.
+        let shop = if session.is_owner() {
+            None
+        } else {
+            Some(session.shop().map_err(|_| ApiError::not_found())?)
+        };
+        let from = match shop {
+            Some(shop) => session.earliest_visible(db, shop)?,
+            None => clock::FIRST_DAY.to_owned(),
+        };
         let sql = format!(
             "{} WHERE s.id = $1 AND s.business_date >= $2
-                 AND ($3::BIGINT IS NULL OR s.user_id = $3)",
+                 AND ($3::BIGINT IS NULL OR s.user_id = $3)
+                 AND ($4::BIGINT IS NULL OR s.shop_id = $4)",
             Self::SELECT
         );
         db.query_opt(
             &sql,
-            params![id, session.earliest_visible(db, shop)?, only_own(session)],
+            params![id, from, only_own(session), shop],
             Self::from_row,
         )?
         .ok_or_else(ApiError::not_found)
@@ -1257,10 +1258,16 @@ pub async fn show(
     session: Session,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
+    show_for(&app, Caller::Known(session), id).await
+}
+
+async fn show_for(app: &App, caller: Caller, id: i64) -> ApiResult<Json<Value>> {
     app.db
         .read(move |db| {
-            // All lookups here use one voucher number.
+            // Check the current session again after posting, in the same
+            // snapshot as the voucher. A retry may be from another till.
             db.keep_plans();
+            let session = caller.ask(db)?.done()?;
             with_lines(db, &session, &Sale::visible(db, &session, id)?).map(Json)
         })
         .await

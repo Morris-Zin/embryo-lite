@@ -592,7 +592,9 @@ impl Plan {
             for at in 0..LEVELS {
                 let (old, new) = (price(&before, id, at), price(&after, id, at));
                 let follows = after[&id].own[at] == code.own[at];
-                if old != new {
+                // A restored copy can add or remove an override with the same
+                // amount. Include it in the preview and the product's revision.
+                if old != new || !follows {
                     differences.push(Difference {
                         product: id,
                         at,
