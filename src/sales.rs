@@ -1385,7 +1385,7 @@ struct ReturnLine {
     holder: Holder,
     amount: i64,
     /// Known for goods from a sale. Otherwise worked out as the goods go in.
-    cost: Option<i64>,
+    goods: Option<Layers>,
     broken: bool,
 }
 
@@ -1498,6 +1498,8 @@ pub fn post_linked_return(
         |row| row.get(0),
     )?;
     lock::stock(db, holders)?;
+    let ids: Vec<i64> = lines.iter().map(|line| line.sale_line_id).collect();
+    let mut early = crate::costs::early_costs(db, sale_id, sale.shop_id, &ids)?;
     let mut returned: Vec<ReturnLine> = Vec::with_capacity(lines.len());
     for line in lines {
         let qty = money::check_qty(line.qty)?;
@@ -1563,18 +1565,40 @@ pub fn post_linked_return(
             .filter(|it| it.sale_line == Some(line.sale_line_id));
         let given = given + here.map(|it| it.amount).sum::<i64>();
         let after = before + qty;
+        let holder = Holder {
+            id: now.id,
+            units: from.units * now.units,
+        };
+        let mut goods = match early.get_mut(&from.id) {
+            Some(sales) if !line.broken => sales.returned(
+                line.sale_line_id,
+                (sold * from.units, cost),
+                before * from.units,
+                qty * from.units,
+            ),
+            _ => Layers::one(
+                qty * from.units,
+                money::share(cost, after, sold) - money::share(cost, before, sold),
+            ),
+        };
+        if now.id != from.id {
+            // A pack returned as pieces can cover another line on this same return.
+            goods = Layers::one(holder.pieces(qty)?, goods.value());
+            if !line.broken
+                && let Some(sales) = early.get_mut(&now.id)
+            {
+                sales.cover(&goods);
+            }
+        }
         returned.push(ReturnLine {
             sale_line: Some(line.sale_line_id),
             product,
             qty,
-            holder: Holder {
-                id: now.id,
-                units: from.units * now.units,
-            },
+            holder,
             // What all pieces so far are worth, less what was given for them, so that part
             // returns add up to the full line.
             amount: worth(amount, after, sold, given),
-            cost: Some(money::share(cost, after, sold) - money::share(cost, before, sold)),
+            goods: Some(goods),
             broken: line.broken,
         });
     }
@@ -1642,7 +1666,7 @@ fn post_unlinked_return(
             qty,
             holder,
             amount: money::times(money::check_cents(line.unit_price_cents)?, qty)?,
-            cost: None,
+            goods: None,
             broken: line.broken,
         });
     }
@@ -1720,11 +1744,16 @@ fn save_return(
     let mut returned_cost = 0_i64;
     for ((line, line_id), pieces) in lines.iter().zip(ids).zip(pieces) {
         // Broken goods stay part of what the sale cost, so the shop has lost their value.
-        let cost = match line.cost {
-            _ if line.broken => 0,
-            Some(cost) => cost,
-            None => stock.return_value(line.holder.id, pieces)?,
+        let loose;
+        let goods = match &line.goods {
+            _ if line.broken => &Layers::default(),
+            Some(goods) => goods,
+            None => {
+                loose = Layers::one(pieces, stock.return_value(line.holder.id, pieces)?);
+                &loose
+            }
         };
+        let cost = goods.value();
         returned_cost = returned_cost
             .checked_add(cost)
             .filter(|value| (0..=money::MAX_STOCK_CENTS).contains(value))
@@ -1737,8 +1766,7 @@ fn save_return(
                 line: Some(line_id),
                 adjustment: None,
             };
-            let goods = Layers::one(pieces, cost);
-            stock.put_layers(source, line.holder.id, &goods, false)?;
+            stock.put_layers(source, line.holder.id, goods, false)?;
         }
         db.execute(
             "INSERT INTO sale_return_lines (id, return_id, sale_line_id, product_id, qty, amount_cents,

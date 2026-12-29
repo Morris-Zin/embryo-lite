@@ -4194,6 +4194,241 @@ async fn long_searches_and_letter_case_are_handled() {
 }
 
 #[tokio::test]
+async fn covered_sale_returns_and_corrections_restore_the_actual_cost() {
+    for (qty, correct) in [(1, false), (2, false), (1, true), (2, true)] {
+        let t = Shops::open().await;
+        let pad = t.product("PAD", json!({ "1": 800 })).await;
+        let supplier = t.party("suppliers", "09222222").await;
+        let other = t.login("owner", "owner-password", Some(t.wholesale)).await;
+        let here = t.login("owner", "owner-password", Some(t.retail)).await;
+        let buy = |qty: i64, price: i64| {
+            json!({ "supplier_id": supplier,
+            "lines": [{ "product_id": pad, "qty": qty, "unit_price_cents": price }] })
+        };
+        t.ok("POST", "/purchases", &other, buy(3, 250)).await;
+        let sale = json!({ "lines": [{ "product_id": pad, "qty": 2 }], "paid_cents": 1_600 });
+        let sale = t.ok("POST", "/sales", &here, sale).await["id"].clone();
+        let line = t.number("SELECT id FROM sale_lines");
+        t.ok("POST", "/purchases", &here, buy(5, 400)).await;
+        assert_eq!(profits(&t).await, [800, 0]);
+        let back = json!([{ "sale_line_id": line, "qty": qty }]);
+        if correct {
+            let ask = json!({ "sale_id": sale, "reason": "changed_mind", "less": back });
+            let id = t.ok("POST", "/corrections", &here, ask).await["id"].clone();
+            let approve = format!("/corrections/{id}/approve");
+            t.ok(
+                "POST",
+                &approve,
+                &here,
+                json!({ "seen_refund_cents": qty * 800 }),
+            )
+            .await;
+        } else {
+            let request = json!({ "sale_id": sale, "lines": back });
+            t.ok("POST", "/returns", &here, request).await;
+        }
+        assert_eq!(t.number("SELECT returned_qty FROM sale_lines"), qty);
+        assert_eq!(
+            t.number("SELECT cost_cents FROM sale_return_lines"),
+            400 * qty
+        );
+        assert_eq!(t.number("SELECT cost_cents FROM sale_lines"), 500);
+        let report = t.ok("GET", "/reports/profit", &t.owner, Value::Null).await;
+        let shop = &report["shops"][0];
+        assert_eq!(shop["cost_corrections_cents"], -300);
+        assert_eq!(shop["net_sales_cents"], (2 - qty) * 800);
+        assert_eq!(shop["net_profit_cents"], (2 - qty) * 400);
+        assert_eq!(t.stock(pad, t.retail).await, 3 + qty);
+        assert_eq!(
+            t.number("SELECT value_cents FROM stock WHERE shop_id = 1"),
+            (3 + qty) * 400
+        );
+        assert_eq!(
+            t.number("SELECT value_cents FROM stock WHERE shop_id = 2"),
+            750
+        );
+        assert_adds_up(&t);
+    }
+}
+
+#[tokio::test]
+async fn covered_sales_keep_fifo_order_and_share_the_last_cent() {
+    let t = Shops::open().await;
+    let pad = t.product("PAD", json!({ "1": 800 })).await;
+    let supplier = t.party("suppliers", "09222222").await;
+    let here = t.login("owner", "owner-password", Some(t.retail)).await;
+    let sell =
+        |qty: i64| json!({ "lines": [{ "product_id": pad, "qty": qty }], "paid_cents": 800 * qty });
+    let buy = |qty: i64, price: i64| {
+        json!({ "supplier_id": supplier,
+        "lines": [{ "product_id": pad, "qty": qty, "unit_price_cents": price }] })
+    };
+    // No known cost. The first sale takes 101 and 100. The next takes the remaining
+    // 100 and two at 51. Returning these three one at a time must restore 202 exactly.
+    let first = t.ok("POST", "/sales", &here, sell(2)).await["id"].clone();
+    let next = t.ok("POST", "/sales", &here, sell(3)).await["id"].clone();
+    t.ok("POST", "/purchases", &here, buy(1, 101)).await;
+    t.ok("POST", "/purchases", &here, buy(2, 100)).await;
+    t.ok("POST", "/purchases", &here, buy(2, 51)).await;
+    let line = t.number("SELECT MAX(id) FROM sale_lines");
+    for cost in [67, 67, 68] {
+        let back = json!({ "sale_id": next, "lines": [{ "sale_line_id": line, "qty": 1 }] });
+        t.ok("POST", "/returns", &here, back).await;
+        assert_eq!(
+            t.number("SELECT cost_cents FROM sale_return_lines ORDER BY id DESC LIMIT 1"),
+            cost
+        );
+        assert_adds_up(&t);
+    }
+    let line = t.number("SELECT MIN(id) FROM sale_lines");
+    let back = json!({ "sale_id": first, "lines": [{ "sale_line_id": line, "qty": 2 }] });
+    t.ok("POST", "/returns", &here, back).await;
+    assert_eq!(t.number("SELECT value_cents FROM stock"), 403);
+    assert_eq!(profits(&t).await, [0, 0]);
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn covered_sale_keeps_the_cost_already_returned_before_cover() {
+    let t = Shops::open().await;
+    let pad = t.product("PAD", json!({ "1": 800 })).await;
+    let supplier = t.party("suppliers", "09222222").await;
+    let here = t.login("owner", "owner-password", Some(t.retail)).await;
+    t.opening(t.retail, pad, 1, 250).await;
+    let sale = json!({ "lines": [{ "product_id": pad, "qty": 3 }], "paid_cents": 2_400 });
+    let sale = t.ok("POST", "/sales", &here, sale).await["id"].clone();
+    let line = t.number("SELECT id FROM sale_lines");
+    let back = json!({ "sale_id": sale, "lines": [{ "sale_line_id": line, "qty": 1 }] });
+    t.ok("POST", "/returns", &here, back.clone()).await;
+    let buy = json!({ "supplier_id": supplier,
+        "lines": [{ "product_id": pad, "qty": 5, "unit_price_cents": 400 }] });
+    t.ok("POST", "/purchases", &here, buy).await;
+    assert_eq!(profits(&t).await, [950, 0]);
+    assert_eq!(t.number("SELECT value_cents FROM stock"), 1_600);
+    // The first return kept 250. The other two now share 250 + 400.
+    for profit in [475, 0] {
+        t.ok("POST", "/returns", &here, back.clone()).await;
+        assert_eq!(profits(&t).await, [profit, 0]);
+        assert_adds_up(&t);
+    }
+    assert_eq!(t.number("SELECT value_cents FROM stock"), 2_250);
+    assert_eq!(
+        t.number("SELECT SUM(cost_cents) FROM sale_return_lines"),
+        900
+    );
+}
+
+#[tokio::test]
+async fn covered_sale_cancels_missing_pieces_before_putting_goods_back() {
+    for split in [false, true] {
+        let t = Shops::open().await;
+        let pad = t.product("PAD", json!({ "1": 800 })).await;
+        let supplier = t.party("suppliers", "09222222").await;
+        let here = t.login("owner", "owner-password", Some(t.retail)).await;
+        t.opening(t.wholesale, pad, 3, 250).await;
+        let lines = if split {
+            json!([{ "product_id": pad, "qty": 1 }, { "product_id": pad, "qty": 1 }])
+        } else {
+            json!([{ "product_id": pad, "qty": 2 }])
+        };
+        let sale = json!({ "lines": lines, "paid_cents": 1_600 });
+        let sale = t.ok("POST", "/sales", &here, sale).await["id"].clone();
+        let buy = json!({ "supplier_id": supplier,
+            "lines": [{ "product_id": pad, "qty": 1, "unit_price_cents": 400 }] });
+        t.ok("POST", "/purchases", &here, buy).await;
+        let lines = if split {
+            json!([{ "sale_line_id": 1, "qty": 1 }, { "sale_line_id": 2, "qty": 1 }])
+        } else {
+            json!([{ "sale_line_id": 1, "qty": 2 }])
+        };
+        t.ok(
+            "POST",
+            "/returns",
+            &here,
+            json!({ "sale_id": sale, "lines": lines }),
+        )
+        .await;
+        assert_eq!(
+            t.number("SELECT value_cents FROM stock WHERE shop_id = 1"),
+            400
+        );
+        assert_eq!(profits(&t).await, [0, 0]);
+        assert_adds_up(&t);
+    }
+}
+
+#[tokio::test]
+async fn covered_sale_uses_the_replacement_purchase_even_after_another_delivery() {
+    let t = Shops::open().await;
+    let pad = t.product("PAD", json!({ "1": 800 })).await;
+    let supplier = t.party("suppliers", "09222222").await;
+    let here = t.login("owner", "owner-password", Some(t.retail)).await;
+    t.opening(t.wholesale, pad, 2, 500).await;
+    let sale = json!({ "lines": [{ "product_id": pad, "qty": 2 }], "paid_cents": 1_600 });
+    let sale = t.ok("POST", "/sales", &here, sale).await["id"].clone();
+    let line = t.number("SELECT id FROM sale_lines");
+    let buy = |qty: i64, price: i64| {
+        json!({ "supplier_id": supplier,
+        "lines": [{ "product_id": pad, "qty": qty, "unit_price_cents": price }] })
+    };
+    let wrong = t.ok("POST", "/purchases", &here, buy(2, 600)).await["id"].clone();
+    t.ok("POST", "/purchases", &here, buy(2, 350)).await;
+    t.ok(
+        "POST",
+        &format!("/purchases/{wrong}/void"),
+        &t.owner,
+        json!({ "reason": "typo" }),
+    )
+    .await;
+    t.ok("POST", "/purchases", &here, buy(1, 700)).await;
+    let mut back = json!({ "sale_id": sale, "lines": [{ "sale_line_id": line, "qty": 2 }] });
+    seen::look(&t.db, "POST", "/returns", &mut back);
+    for _ in 0..2 {
+        let (status, body) = t
+            .send(
+                "POST",
+                "/returns",
+                &here,
+                "return-after-cover",
+                back.clone(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    assert_eq!(t.number("SELECT cost_cents FROM sale_return_lines"), 700);
+    assert_eq!(
+        t.number("SELECT value_cents FROM stock WHERE shop_id = 1"),
+        1_400
+    );
+    assert_eq!(profits(&t).await, [0, 0]);
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn covered_sale_can_receive_pieces_from_a_pack_on_the_same_return() {
+    let t = Shops::open().await;
+    let pack = t.product("PACK", json!({ "1": 800 })).await;
+    let piece = t.product("PIECE", json!({ "1": 400 })).await;
+    let here = t.login("owner", "owner-password", Some(t.retail)).await;
+    t.opening(t.retail, pack, 1, 600).await;
+    let sale = json!({ "lines": [{ "product_id": pack, "qty": 1 },
+        { "product_id": piece, "qty": 2 }], "paid_cents": 1_600 });
+    let sale = t.ok("POST", "/sales", &here, sale).await["id"].clone();
+    let supplier = t.party("suppliers", "09222222").await;
+    let buy = json!({ "supplier_id": supplier, "lines": [{ "product_id": piece, "qty": 1, "unit_price_cents": 400 }] });
+    t.ok("POST", "/purchases", &here, buy).await;
+    let link = json!({ "base_product_id": piece, "units": 2 });
+    t.ok("PUT", &format!("/products/{pack}/link"), &here, link)
+        .await;
+    let back = json!({ "sale_id": sale,
+        "lines": [{ "sale_line_id": 1, "qty": 1 }, { "sale_line_id": 2, "qty": 2 }] });
+    t.ok("POST", "/returns", &here, back).await;
+    assert_eq!(t.number("SELECT SUM(value_cents) FROM stock"), 1_000);
+    assert_eq!(profits(&t).await, [0, 0]);
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
 async fn goods_the_computer_does_not_know_can_be_sold_until_the_owner_says_no() {
     let t = Shops::open().await;
     let pen = t.product("PEN", json!({ "1": 1_000 })).await;
