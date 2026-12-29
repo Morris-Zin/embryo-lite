@@ -128,3 +128,59 @@ Each column gives the median of three runs per build, alternating which ran firs
 There were 20,000 products. Every tenth code was a pack of six of the previous one. Pieces had five prices and 50 units in each shop. Packs had one price of their own. The names combined a grade, River, one of seven colours, Math and the product number. Searches used `river math` with or without a number. Starting at 1, each request advanced 47 places modulo 19,000. Batches used consecutive numbers, so successive orders could overlap. The repeated order used numbers 0 through 19. All orders asked for up to ten results per line.
 
 On warm requests PostgreSQL logged 103 → 7 SELECTs for 100 codes and 205 → 9 for the repeated order, including sign-in checks. A single piece scan went from four to five SELECTs. The extra query travels with the other lookups. Scan throughput was effectively unchanged.
+
+## Staff workflows on 29 December
+
+This compares release builds of `d2b74fe` and the changes to sales, search and stock copies. The client, server and PostgreSQL 18.7 shared a four-core quota on one machine. Each run started a new server and its own copy of the same database, with 512 MiB of PostgreSQL shared buffers and disk synchronization on. The synthetic data used the 20,000 products and six shops above, 10,000 customers, 108,000 opening stock balances and 130 sales. A staff account in one shop could see stock in all shops, its own sales and no costs.
+
+The first two tables and the checkout figures use medians from six paired runs for timing and resident memory. The two builds took turns going first. Each refresh and price change was measured twice per run. For the first table and checkout, clients sent requests back to back on persistent connections after eight warm-ups each. CPU time comes from the server and its PostgreSQL connections, sampled from Linux process counters in 10 ms ticks. Small differences can fall within run-to-run variation. These are local measurements with short histories. A busy shop with years of sales and a slower disk can see different results.
+
+**Checkout.** Six tills each rang up 150 baskets per run. For each basket they scanned three codes, searched for two products by name, checked stock for 30 products, looked up a customer by name or phone and posted the five items with the voucher shown. Every fifth basket included a look at the last 100 sales. Throughput went from 78.1 to 84.7 baskets a second, median time from 70.6 to 66.9 ms and the 95th percentile from 116.8 to 103.7 ms. CPU time per basket went from 34.0 to 31.8 ms and peak server memory from 34.8 to 30.9 MiB. CPU time per basket fell in all six pairs. Five of the six processed more baskets per second.
+
+| Request | Clients | Requests | Requests/s | Median ms | 95th percentile ms | CPU ms/request | Change in bytes allocated |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Scan a code | 6 | 3,000 | 2,212.2 → 2,085.9 | 2.24 → 2.39 | 5.37 → 5.84 | 1.21 → 1.23 | −5% |
+| Stock of 30 products in six shops | 4 | 850 | 1,033.5 → 1,162.5 | 3.12 → 3.17 | 6.87 → 6.65 | 2.34 → 2.38 | −20% |
+| Search by product name | 4 | 800 | 970.6 → 1,009.5 | 3.03 → 3.42 | 8.41 → 7.65 | 2.50 → 2.35 | −37% |
+| Match 100 different names | 1 | 22 | 25.7 → 23.8 | 34.98 → 38.32 | 56.10 → 57.60 | 40.91 → 43.86 | −78% |
+| Last 100 sales | 4 | 500 | 603.5 → 750.5 | 5.71 → 4.66 | 12.26 → 10.18 | 4.28 → 3.57 | −59% |
+| Last 1,000 sales | 2 | 80 | 68.5 → 124.8 | 26.66 → 12.84 | 48.07 → 26.61 | 26.38 → 14.94 | – |
+| Open a one-line sale | 4 | 1,250 | 1,194.1 → 1,134.9 | 2.90 → 2.76 | 6.20 → 6.50 | 2.11 → 1.93 | +1% |
+| Open a 100-line sale | 3 | 450 | 478.0 → 657.2 | 5.39 → 3.85 | 11.03 → 8.53 | 4.17 → 3.09 | −39% |
+| Find a customer by name | 3 | 540 | 493.2 → 451.4 | 5.09 → 5.81 | 11.30 → 11.45 | 4.59 → 4.99 | −33% |
+| Find a customer by phone | 3 | 510 | 493.2 → 541.7 | 5.43 → 4.89 | 10.12 → 9.56 | 5.08 → 4.29 | −9% |
+| Post one line | 4 | 600 | 289.6 → 295.1 | 11.01 → 11.53 | 28.39 → 26.64 | 5.45 → 5.26 | −4% |
+| Post five lines and show | 4 | 400 | 190.5 → 175.1 | 17.38 → 19.27 | 41.71 → 42.84 | 9.45 → 10.40 | −11% |
+| Post 100 lines and show | 2 | 90 | 36.7 → 36.0 | 51.00 → 53.33 | 74.13 → 68.99 | 37.11 → 36.72 | −25% |
+| Check for changes while fresh | 4 | 1,250 | 1,739.8 → 2,802.7 | 1.69 → 0.91 | 4.24 → 3.16 | 0.91 → 0.53 | – |
+
+In the individual tests, product numbers advanced by 47 modulo 19,000, beginning at 1. Batches took consecutive numbers. Each line of a sale took one at the first price. The five-line and 100-line sales asked for the saved voucher with `show=true`. The client checked for a voucher in every such reply. The 1,000-sale list came after the sale posts, once there were enough sales. Each database passed `check` afterwards.
+
+**Stock and prices.** The first computer fetched all of `/copy` in 39 pages. A second started from scratch while the same copy was still fresh. Then the first checked for changes, twice after five seconds with no changes and twice five seconds after a price edit that also affected a pack. Times cover the whole fetch and exclude the wait.
+
+| Fetch | Elapsed ms | CPU ms | MB allocated |
+|---|---:|---:|---:|
+| First computer | 1142.4 → 427.0 | 1230 → 475 | 311.9 → 103.0 |
+| Second computer | 106.6 → 55.3 | 85 → 40 | 258.3 → 39.3 |
+| No change after five seconds | 80.9 → 69.1 | 110 → 105 | 28.0 → 18.1 |
+| One price changed | 796.7 → 311.9 | 890 → 390 | 52.3 → 34.9 |
+
+Peak resident memory of the server alone across the individual workloads, through the last price change, went from 99.5 to 67.7 MiB. The server keeps a position per product and stock row to find the next page. It shares unchanged product data and usually needs only two stock buffers during a refresh.
+
+The allocation columns count bytes requested from the system allocator, including the full size of resized buffers, in a separate single-client run. They measure work over the request. Only some of that memory is in use at once. Matching 100 different names went from 25.5 to 5.5 MB per request. The server's peak live heap tracked in this run went from 31.5 to 24.2 MiB. A dash means no allocation count was taken.
+
+**How much did the timing vary?** Some smaller requests looked slower in the first table. So both servers stayed up on separate copies of the database for a second test. The client alternated builds after each batch of one request type, reversing their order each round. It advanced through the product numbers between batches. These are medians of 12 rounds, with the same client counts as above.
+
+| Request | Requests per batch | Requests/s | Median ms | CPU ms/request |
+|---|---:|---:|---:|---:|
+| Scan | 1,950 | 1,763 → 1,875 | 2.73 → 2.55 | 1.43 → 1.34 |
+| Stock of 30 products | 540 | 838 → 874 | 3.89 → 3.94 | 2.81 → 2.74 |
+| Search by product name | 670 | 860 → 812 | 3.95 → 4.10 | 2.63 → 2.69 |
+| Match 100 different names | 26 | 36.5 → 38.3 | 24.59 → 23.70 | 24.23 → 25.00 |
+| Open a one-line sale | 1,040 | 743 → 989 | 4.51 → 3.39 | 2.85 → 2.12 |
+| Find a customer by name | 480 | 387 → 407 | 6.91 → 6.34 | 5.76 → 5.71 |
+| Post one line | 340 | 241 → 266 | 14.01 → 12.74 | 6.54 → 5.88 |
+| Post five lines and show | 245 | 179 → 201 | 18.71 → 17.19 | 10.53 → 9.06 |
+| Post 100 lines and show | 48 | 54.6 → 57.7 | 34.33 → 31.15 | 27.50 → 24.69 |
+
+Scans, customer name searches and posting five lines changed direction between tests. Product name searches took slightly longer at the median in both tests. Peak server memory for these shorter batches went from 44.5 to 45.4 MiB. The clearest savings were for the 1,000-sale list and full catalogue downloads, which used less CPU and finished sooner in every pair.

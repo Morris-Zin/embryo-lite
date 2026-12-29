@@ -4,6 +4,7 @@ use crate::db::{self, Asked, Connection, Row, lock, params};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::LazyLock;
@@ -318,7 +319,7 @@ impl Goods {
         let products: Vec<i64> = input.lines.iter().map(|line| line.product_id).collect();
         let mut codes = HashMap::with_capacity(products.len());
         let mut prices: HashMap<i64, BTreeMap<i64, i64>> = HashMap::with_capacity(products.len());
-        db.query(
+        db.stream(
             &format!(
                 "SELECT p.id, COALESCE(p.base_product_id, p.id), p.base_units, p.active,
                         p.units_per_purchase_unit, price.level, price.price_cents
@@ -795,6 +796,41 @@ struct Sale {
     salesperson: Option<String>,
 }
 
+/// A sale as the caller may see it. A list from just one shop can send these
+/// straight to the till, without making a JSON object for every row.
+#[derive(Serialize)]
+struct ShownSale<'a> {
+    id: i64,
+    number: &'a str,
+    customer_id: Option<i64>,
+    customer: Option<&'a str>,
+    customer_phone: Option<&'a str>,
+    sold_by: Option<&'a str>,
+    remark: Option<&'a str>,
+    date: &'a str,
+    created_at: i64,
+    subtotal_cents: i64,
+    discount_cents: i64,
+    total_cents: i64,
+    returned_cents: i64,
+    paid_cents: i64,
+    credited_cents: i64,
+    due_cents: i64,
+    offline_number: Option<&'a str>,
+    old_debt: bool,
+    steps: Option<Value>,
+    salesperson: Option<&'a str>,
+    salesperson_id: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct Listed<'a> {
+    #[serde(flatten)]
+    sale: ShownSale<'a>,
+    shop_id: i64,
+    shop: &'a str,
+}
+
 impl Sale {
     const SELECT: &str = "SELECT s.id, s.number, s.customer_id, c.name, s.business_date,
                                  s.total_cents, s.returned_cents, s.paid_cents, c.phone, u.username, s.discount_cents,
@@ -870,25 +906,37 @@ impl Sale {
         lookups.count(session.user_id).err().unwrap_or(error)
     }
 
+    fn shown(&self, session: &Session) -> ShownSale<'_> {
+        let open = !self.is_closed_to(session);
+        ShownSale {
+            id: self.id,
+            number: &self.number,
+            customer_id: self.customer_id,
+            customer: self.customer.as_deref(),
+            customer_phone: self.customer_phone.as_deref(),
+            sold_by: open.then_some(&self.sold_by),
+            remark: self.remark.as_deref(),
+            date: &self.date,
+            created_at: self.created_at,
+            subtotal_cents: self.total + self.discount,
+            discount_cents: self.discount,
+            total_cents: self.total,
+            returned_cents: self.returned,
+            paid_cents: self.paid,
+            credited_cents: self.credited,
+            due_cents: self.due(),
+            offline_number: self.offline_number.as_deref(),
+            old_debt: self.old_debt,
+            steps: open
+                .then(|| serde_json::from_str(&self.steps).ok())
+                .flatten(),
+            salesperson: self.salesperson.as_deref().filter(|_| open),
+            salesperson_id: self.salesperson_id.filter(|_| open),
+        }
+    }
+
     fn json(&self, session: &Session) -> Value {
-        let closed = self.is_closed_to(session);
-        let sold_by = (!closed).then_some(&self.sold_by);
-        let salesperson = (!closed).then_some(&self.salesperson);
-        let steps: Option<Value> = (!closed)
-            .then(|| serde_json::from_str(&self.steps).ok())
-            .flatten();
-        json!({
-            "id": self.id, "number": self.number, "customer_id": self.customer_id,
-            "customer": self.customer, "customer_phone": self.customer_phone,
-            "sold_by": sold_by, "remark": self.remark, "date": self.date,
-            "created_at": self.created_at, "subtotal_cents": self.total + self.discount,
-            "discount_cents": self.discount, "total_cents": self.total,
-            "returned_cents": self.returned, "paid_cents": self.paid,
-            "credited_cents": self.credited, "due_cents": self.due(),
-            "offline_number": self.offline_number, "old_debt": self.old_debt,
-            "steps": steps, "salesperson": salesperson,
-            "salesperson_id": (!closed).then_some(self.salesperson_id),
-        })
+        json!(self.shown(session))
     }
 
     /// A sale outside what the caller may see looks the same as one that does not exist.
@@ -1051,7 +1099,7 @@ pub async fn list(
     State(app): State<App>,
     caller: Caller,
     Query(filter): Query<Filter>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Response> {
     app.db
         .read_or_list(filter.takes_long(), move |db| {
             let session = caller.ask(db)?.done()?;
@@ -1075,17 +1123,30 @@ pub async fn list(
                  ORDER BY s.business_date DESC, s.id DESC LIMIT {most}",
                 Sale::SELECT
             );
+            let read = |shop, from: &str| -> ApiResult<Vec<Sale>> {
+                let own = only_own(&session);
+                Ok(db.ask(&sql, params![shop, from, mixed.day, mixed.new, filter.typed(), filter.party(), own, to], Sale::from_row)?.all()?)
+            };
+            // Already ordered and limited by the database. Only a mix of shops or
+            // old and new vouchers needs to be sorted together.
+            if let [(shop, name)] = shops.as_slice() && older.is_none() {
+                let from = from.max(session.earliest_visible(db, *shop)?);
+                let sales = read(*shop, &from)?;
+                let page: Vec<_> = sales.iter().map(|sale| Listed {
+                    sale: sale.shown(&session),
+                    shop_id: *shop,
+                    shop: name,
+                }).collect();
+                return Ok(Json(page).into_response());
+            }
             history::newest(shops, most, |shop| {
                 let from = from.clone().max(session.earliest_visible(db, shop)?);
-                let own = only_own(&session);
-                let mut rows = db.query(&sql, params![shop, from, mixed.day, mixed.new, filter.typed(), filter.party(), own, to], |row| {
-                    Sale::from_row(row).map(|sale| sale.json(&session))
-                })?;
+                let mut rows: Vec<_> = read(shop, &from)?.iter().map(|sale| sale.json(&session)).collect();
                 if let Some(older) = older {
                     rows.extend(older.list(db, shop, &from, &mixed, &filter)?);
                 }
                 Ok(rows)
-            })
+            }).map(IntoResponse::into_response)
         })
         .await
 }
@@ -1152,7 +1213,7 @@ pub async fn recent_of_product(
                 false => Vec::new(),
             };
             let Some(first) = first else {
-                return Ok(Json(json!(before)));
+                return Ok(Json(Value::Array(before)));
             };
             db.plan_each_time();
             // Read from the newest back, so a busy product's old sales are not touched.
@@ -1186,7 +1247,7 @@ pub async fn recent_of_product(
                 rows.append(&mut before);
                 rows = history::by_day(rows, RECENT);
             }
-            Ok(Json(json!(rows)))
+            Ok(Json(Value::Array(rows)))
         })
         .await
 }
@@ -1197,12 +1258,16 @@ pub async fn show(
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
     app.db
-        .read(move |db| with_lines(db, &session, &Sale::visible(db, &session, id)?).map(Json))
+        .read(move |db| {
+            // All lookups here use one voucher number.
+            db.keep_plans();
+            with_lines(db, &session, &Sale::visible(db, &session, id)?).map(Json)
+        })
         .await
 }
 
 fn with_lines(db: &Connection, session: &Session, sale: &Sale) -> ApiResult<Value> {
-    let lines: Vec<Value> = db.query(
+    let lines = db.ask(
         "SELECT l.id, l.product_id, p.code, p.name, p.product_group AS \"group\", p.subgroup,
                     p.sale_unit AS unit, l.qty, l.price_level, l.unit_price_cents, l.foc,
                     l.discount_cents, l.voucher_discount_cents, l.returned_qty,
@@ -1214,9 +1279,7 @@ fn with_lines(db: &Connection, session: &Session, sale: &Sale) -> ApiResult<Valu
         [sale.id],
         object,
     )?;
-    let mut result = sale.json(session);
-    result["lines"] = json!(lines);
-    let mut payments: Vec<Value> = db.query(
+    let payments = db.ask(
         "SELECT r.id, r.number, r.business_date AS date, r.method_id, m.name AS method,
                 p.amount_cents, r.amount_cents AS receipt_cents
          FROM receipt_parts p JOIN receipts r ON r.id = p.receipt_id
@@ -1225,23 +1288,29 @@ fn with_lines(db: &Connection, session: &Session, sale: &Sale) -> ApiResult<Valu
         [sale.id],
         object,
     )?;
-    if !session.may(Right::CollectDebts) {
+    let credits = if session.may(Right::CollectDebts) {
+        Some(db.ask(
+            "SELECT v.id AS return_id, v.number, v.business_date AS date, c.amount_cents
+         FROM sale_credits c JOIN sale_returns v ON v.id = c.return_id
+         WHERE c.sale_id = $1 ORDER BY v.id",
+            [sale.id],
+            object,
+        )?)
+    } else {
+        None
+    };
+    let mut result = sale.json(session);
+    result["lines"] = Value::Array(lines.all()?);
+    let mut payments = payments.all()?;
+    if let Some(credits) = credits {
+        result["credits"] = Value::Array(credits.all()?);
+    } else {
         // The rest of a payment may be for sales that they do not see.
         for payment in payments.iter_mut().filter_map(Value::as_object_mut) {
             payment.remove("receipt_cents");
         }
-        result["payments"] = json!(payments);
-        return Ok(result);
     }
-    result["payments"] = json!(payments);
-    let credits: Vec<Value> = db.query(
-        "SELECT v.id AS return_id, v.number, v.business_date AS date, c.amount_cents
-         FROM sale_credits c JOIN sale_returns v ON v.id = c.return_id
-         WHERE c.sale_id = $1 ORDER BY v.id",
-        [sale.id],
-        object,
-    )?;
-    result["credits"] = json!(credits);
+    result["payments"] = Value::Array(payments);
     Ok(result)
 }
 

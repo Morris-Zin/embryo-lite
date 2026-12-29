@@ -1,6 +1,7 @@
 //! What each shop holds, and the movements that change it.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 
 use serde_json::json;
 
@@ -316,9 +317,15 @@ impl<'a> Stock<'a> {
                 quantities.push(shelf.held.qty());
                 values.push(shelf.held.value());
                 // As text, because the lists in one array cannot differ in length.
-                let numbers = shelf.held.layers.numbers();
-                let numbers: Vec<String> = numbers.iter().map(i64::to_string).collect();
-                layers.push(format!("{{{}}}", numbers.join(",")));
+                let mut text = String::from("{");
+                for (qty, value) in shelf.held.layers.iter() {
+                    if text.len() > 1 {
+                        text.push(',');
+                    }
+                    write!(text, "{qty},{value}").map_err(ApiError::internal)?;
+                }
+                text.push('}');
+                layers.push(text);
             }
         }
         if shops.is_empty() {

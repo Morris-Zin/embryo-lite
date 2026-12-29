@@ -444,6 +444,10 @@ impl Row {
         Ok(self.0.try_get(index)?)
     }
 
+    pub fn optional_text(&self, index: usize) -> Result<Option<&str>> {
+        Ok(self.0.try_get(index)?)
+    }
+
     /// The name and type of every column.
     pub fn columns(&self) -> impl Iterator<Item = (&str, &Type)> {
         self.0
@@ -454,35 +458,53 @@ impl Row {
 }
 
 /// A value that is ready to travel, for statements that are sent now and answered later.
-struct Packed(Option<Vec<u8>>);
+struct Packed {
+    bytes: BytesMut,
+    /// The end of each value in bytes. A missing end sends SQL NULL, even next to
+    /// an empty string or byte array.
+    ends: Vec<Option<usize>>,
+}
 
 impl Packed {
-    fn all(statement: &Statement, values: &impl Params) -> Result<Vec<Self>> {
-        let mut out = BytesMut::new();
-        statement
-            .params()
-            .iter()
-            .zip(values.each())
-            .map(|(ty, value)| {
-                out.clear();
-                match value.send(ty, &mut out).map_err(Error::Value)? {
-                    IsNull::Yes => Ok(Self(None)),
-                    IsNull::No => Ok(Self(Some(out.to_vec()))),
+    fn all(statement: &Statement, values: &impl Params) -> Result<Self> {
+        let mut bytes = BytesMut::new();
+        let mut ends = Vec::with_capacity(statement.params().len());
+        for (ty, value) in statement.params().iter().zip(values.each()) {
+            let start = bytes.len();
+            match value.send(ty, &mut bytes).map_err(Error::Value)? {
+                IsNull::Yes => {
+                    bytes.truncate(start);
+                    ends.push(None);
                 }
-            })
-            .collect()
+                IsNull::No => ends.push(Some(bytes.len())),
+            }
+        }
+        Ok(Self { bytes, ends })
+    }
+
+    fn each(&self) -> impl ExactSizeIterator<Item = Encoded<'_>> {
+        let mut start = 0;
+        self.ends.iter().map(move |end| {
+            Encoded(end.map(|end| {
+                let part = &self.bytes[start..end];
+                start = end;
+                part
+            }))
+        })
     }
 }
 
-impl fmt::Debug for Packed {
+struct Encoded<'a>(Option<&'a [u8]>);
+
+impl fmt::Debug for Encoded<'_> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.write_str("a value")
     }
 }
 
-impl ToSql for Packed {
+impl ToSql for Encoded<'_> {
     fn to_sql(&self, _: &Type, out: &mut BytesMut) -> std::result::Result<IsNull, BoxedError> {
-        Ok(match &self.0 {
+        Ok(match self.0 {
             Some(bytes) => {
                 out.extend_from_slice(bytes);
                 IsNull::No
@@ -606,13 +628,13 @@ impl Connection {
     /// Reads the answers that nobody has looked at yet. The first failure counts, because
     /// it makes PostgreSQL refuse everything after it.
     fn settle(&self) -> Result<()> {
-        let unread = std::mem::take(&mut *self.unread.borrow_mut());
+        let mut unread = self.unread.borrow_mut();
         if unread.is_empty() {
             return Ok(());
         }
         let first = self.runtime.block_on(async {
             let mut first = Ok(());
-            for answer in unread {
+            for answer in unread.drain(..) {
                 first = first.and(answer.await);
             }
             first
@@ -641,9 +663,9 @@ impl Connection {
 
     fn rows(&self, sql: &str, values: impl Params) -> Result<Vec<tokio_postgres::Row>> {
         let statement = self.prepared(sql)?;
-        let values: Vec<Sent> = values.each().map(Sent).collect();
+        let values = values.each().map(Sent);
         self.wait(async {
-            let rows = self.client.query_raw(&statement, values.iter()).await?;
+            let rows = self.client.query_raw(&statement, values).await?;
             rows.try_collect().await
         })
     }
@@ -651,8 +673,8 @@ impl Connection {
     /// Runs a statement and returns how many rows it changed.
     pub fn execute(&self, sql: &str, values: impl Params) -> Result<u64> {
         let statement = self.prepared(sql)?;
-        let values: Vec<Sent> = values.each().map(Sent).collect();
-        self.wait(self.client.execute_raw(&statement, values.iter()))
+        let values = values.each().map(Sent);
+        self.wait(self.client.execute_raw(&statement, values))
     }
 
     /// Runs a statement whose answer nobody needs. It leaves with the next one, and if it
@@ -661,13 +683,18 @@ impl Connection {
         let statement = self.prepared(sql)?;
         let values = Packed::all(&statement, &values)?;
         let client = self.client.clone();
-        self.send(async move { client.execute_raw(&statement, &values).await.map(drop) });
+        self.send(async move {
+            client
+                .execute_raw(&statement, values.each())
+                .await
+                .map(drop)
+        });
         Ok(())
     }
 
     /// Asks for rows that are only needed after other questions. It leaves with the next
     /// statement that is waited for.
-    pub fn ask<T>(
+    pub fn ask<T: Send + 'static>(
         &self,
         sql: &str,
         values: impl Params,
@@ -676,19 +703,26 @@ impl Connection {
         let statement = self.prepared(sql)?;
         let values = Packed::all(&statement, &values)?;
         let client = self.client.clone();
-        let rows = Arc::new(Mutex::new(Vec::new()));
+        let rows = Arc::new(Mutex::new(Ok(Vec::new())));
         let found = rows.clone();
         self.send(async move {
-            let answer = client.query_raw(&statement, &values).await?;
-            let answer: Vec<_> = answer.try_collect().await?;
-            *found.lock().unwrap_or_else(PoisonError::into_inner) = answer;
+            let answer = client.query_raw(&statement, values.each()).await?;
+            // Decode while receiving. Keep the first conversion error for the caller,
+            // and still drain every row so a database error takes precedence.
+            let mut answer = std::pin::pin!(answer);
+            let mut decoded = Ok(Vec::new());
+            while let Some(row) = answer.try_next().await? {
+                if let Ok(rows) = &mut decoded {
+                    match read(&Row(row)) {
+                        Ok(value) => rows.push(value),
+                        Err(error) => decoded = Err(error),
+                    }
+                }
+            }
+            *found.lock().unwrap_or_else(PoisonError::into_inner) = decoded;
             Ok(())
         });
-        Ok(Asked {
-            db: self,
-            rows,
-            read,
-        })
+        Ok(Asked { db: self, rows })
     }
 
     /// Lets PostgreSQL plan each statement once instead of for every use, until this
@@ -781,8 +815,8 @@ impl Connection {
         mut read: impl FnMut(&Row) -> ApiResult<()>,
     ) -> ApiResult<()> {
         let statement = self.prepared(sql)?;
-        let values: Vec<Sent> = values.each().map(Sent).collect();
-        let rows = self.wait(self.client.query_raw(&statement, values.iter()))?;
+        let values = values.each().map(Sent);
+        let rows = self.wait(self.client.query_raw(&statement, values))?;
         let mut rows = std::pin::pin!(rows);
         self.runtime.block_on(async {
             while let Some(row) = self.note(rows.try_next().await)? {
@@ -886,15 +920,14 @@ const FLUSH_HERE: &str = "SELECT pg_logical_emit_message(false, '', '', true)::T
 #[must_use]
 pub struct Asked<'a, T> {
     db: &'a Connection,
-    rows: Arc<Mutex<Vec<tokio_postgres::Row>>>,
-    read: fn(&Row) -> Result<T>,
+    rows: Arc<Mutex<Result<Vec<T>>>>,
 }
 
 impl<T> Asked<'_, T> {
     pub fn all(self) -> Result<Vec<T>> {
         self.db.settle()?;
-        let rows = std::mem::take(&mut *self.rows.lock().unwrap_or_else(PoisonError::into_inner));
-        rows.into_iter().map(|row| (self.read)(&Row(row))).collect()
+        let mut rows = self.rows.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::replace(&mut *rows, Ok(Vec::new()))
     }
 
     /// The first row, which must be there.
@@ -1442,6 +1475,54 @@ mod tests {
         assert_eq!(kept(true), 0);
         // Without it one plan is kept, and what is asked next is not touched by the setting.
         assert!(kept(false) > 0);
+    }
+
+    #[test]
+    fn queued_answers_keep_empty_values_and_report_errors_in_order() {
+        let address = std::env::var("EMBRYO_TEST_DB")
+            .unwrap_or_else(|_| "postgresql://embryo@localhost/postgres".to_owned());
+        let db = Connection::open_with(&address, "", true).unwrap();
+        let values = || {
+            db.ask(
+                "SELECT $1::TEXT, $2::TEXT, $3::TEXT, $4::BIGINT[], $5::TEXT, $6::BIGINT",
+                params![
+                    "a",
+                    None::<String>,
+                    "",
+                    [1_i64, 2, 3].as_slice(),
+                    "က",
+                    -9_i64
+                ],
+                |row| {
+                    assert_eq!(row.text(0)?, "a");
+                    assert_eq!(row.get::<Option<String>>(1)?, None);
+                    assert_eq!(row.text(2)?, "");
+                    assert_eq!(row.get::<Vec<i64>>(3)?, [1, 2, 3]);
+                    assert_eq!(row.text(4)?, "က");
+                    row.get::<i64>(5)
+                },
+            )
+            .unwrap()
+        };
+        let wrong = || {
+            db.ask("SELECT i FROM GENERATE_SERIES(1, 10000) i", (), |row| {
+                row.get::<bool>(0)
+            })
+            .unwrap()
+        };
+        // Once both are prepared the answers come together, in the opposite order
+        // to the one in which the caller needs them.
+        for _ in 0..2 {
+            let bad = wrong();
+            let good = values();
+            assert_eq!(good.one().unwrap(), -9);
+            assert!(bad.all().is_err());
+        }
+        // A database failure still takes precedence over a conversion error.
+        let fail = "SELECT 1 / (i - 10000) FROM GENERATE_SERIES(1, 10000) i";
+        let bad = db.ask(fail, (), |row| row.get::<bool>(0)).unwrap();
+        assert!(bad.all().unwrap_err().state().is_some());
+        assert_eq!(values().one().unwrap(), -9);
     }
 
     fn numeric(weight: i16, sign: i16, digits: &[i16]) -> Vec<u8> {

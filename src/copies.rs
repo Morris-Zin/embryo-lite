@@ -32,7 +32,7 @@ use tokio::time::{Instant, timeout};
 use crate::App;
 use crate::auth::Session;
 use crate::clock;
-use crate::db::{Connection, params};
+use crate::db::Connection;
 use crate::error::{ApiError, ApiResult};
 use crate::rights::Right;
 use crate::short_names;
@@ -73,8 +73,12 @@ struct Held {
     #[serde(default)]
     since: i64,
     last: u64,
-    products: Vec<Product>,
+    products: Arc<[Product]>,
     stock: Vec<Stock>,
+    /// Positions in products followed by stock, in the order a computer must hear of them.
+    /// Rebuilt from the rows after a restart. Never written into the file.
+    #[serde(skip)]
+    order: Vec<usize>,
     #[serde(skip)]
     shops: Arc<[Shop]>,
     short_names: Vec<ShortName>,
@@ -95,7 +99,7 @@ struct Held {
 struct Product {
     id: i64,
     change: u64,
-    shown: Box<RawValue>,
+    shown: Arc<RawValue>,
 }
 
 /// What one shop has of a product, in the units its stock is held in.
@@ -148,7 +152,7 @@ pub struct Answer {
     /// All of them, whenever one has changed.
     #[serde(skip_serializing_if = "Option::is_none")]
     short_names: Option<Vec<ShortName>>,
-    products: Vec<Box<RawValue>>,
+    products: Vec<Arc<RawValue>>,
     /// Product, shop, quantity, and what is on its way there. Zero when left out.
     stock: Vec<[i64; 4]>,
 }
@@ -246,7 +250,12 @@ pub async fn changes(
         let listed = held.listed.filter(|listed| listed.elapsed() < LISTED);
         let marks = listed.map(|_| held.marks.clone());
         let as_of = clock::now();
-        let news = app.db.report(move |db| read(db, marks.as_ref())).await?;
+        let places = held.stock.len();
+        let before = held.products.clone();
+        let news = app
+            .db
+            .report(move |db| read(db, marks.as_ref(), places, &before))
+            .await?;
         if news.products.is_some() {
             held.listed = Some(began);
         }
@@ -257,7 +266,12 @@ pub async fn changes(
     Ok(Json(held.answer(&asked.after, only)))
 }
 
-fn read(db: &Connection, known: Option<&Marks>) -> ApiResult<News> {
+fn read(
+    db: &Connection,
+    known: Option<&Marks>,
+    places: usize,
+    before: &[Product],
+) -> ApiResult<News> {
     let marks = db.query_one(
         "SELECT (SELECT COALESCE(MAX(version), 0) FROM products),
                 (SELECT MD5(STRING_AGG(id::TEXT, ',')) FROM
@@ -272,11 +286,12 @@ fn read(db: &Connection, known: Option<&Marks>) -> ApiResult<News> {
     )?;
     let products = match known == Some(&marks) {
         true => None,
-        false => Some(products(db)?),
+        false => Some(products(db, before)?),
     };
     let coming = transfers::all_on_the_way(db)?;
     let mut coming: HashMap<(i64, i64), i64> = coming.all()?.into_iter().collect();
-    let mut stock = Vec::new();
+    // Leave room for a few new places without doubling the allocation.
+    let mut stock = Vec::with_capacity(places + places / 64);
     db.stream("SELECT product_id, shop_id, qty FROM stock", (), |row| {
         let (product, shop) = (row.get(0)?, row.get(1)?);
         stock.push(Stock {
@@ -313,49 +328,125 @@ fn read(db: &Connection, known: Option<&Marks>) -> ApiResult<News> {
 }
 
 /// Every product as `GET /products` shows it, without the stock and without empty fields.
-fn products(db: &Connection) -> ApiResult<Vec<Product>> {
-    let mut products = Vec::new();
+/// Borrow the text straight from the row. Only the final JSON lives beyond it.
+#[derive(Serialize)]
+struct Shown<'a> {
+    id: i64,
+    code: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    barcode: Option<&'a str>,
+    name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    brand: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    subgroup: Option<&'a str>,
+    sale_unit: &'a str,
+    purchase_unit: &'a str,
+    units_per_purchase_unit: i64,
+    active: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    photo_url: Option<&'a str>,
+    search_text: &'a str,
+    prices: &'a RawValue,
+    packs: &'a RawValue,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    own_prices: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base: Option<&'a RawValue>,
+}
+
+fn products(db: &Connection, before: &[Product]) -> ApiResult<Vec<Product>> {
+    let mut products = Vec::with_capacity(before.len());
+    let mut old = before.iter().peekable();
+    let mut bytes = Vec::new();
+    // Use plain JSON for the lists. Only packs have two sets of prices to merge.
     db.stream(
         "WITH own AS (
-             SELECT product_id, JSONB_OBJECT_AGG(level, price_cents) AS prices,
-                    JSONB_AGG(level ORDER BY level) AS levels
+             SELECT product_id, JSON_OBJECT_AGG(level, price_cents ORDER BY level) AS prices,
+                    JSON_AGG(level ORDER BY level) AS levels
              FROM prices GROUP BY product_id
          ), pack AS (
-             SELECT base_product_id, JSONB_AGG(JSONB_BUILD_OBJECT('id', id, 'code', code,
+             SELECT base_product_id, JSON_AGG(JSON_BUILD_OBJECT('id', id, 'code', code,
                         'name', name, 'sale_unit', sale_unit, 'units', base_units)
                     ORDER BY base_units, id) AS packs
              FROM products WHERE base_product_id IS NOT NULL GROUP BY base_product_id
          )
-         SELECT p.id, JSONB_STRIP_NULLS(JSONB_BUILD_OBJECT(
-             'id', p.id, 'code', p.code, 'barcode', p.barcode, 'name', p.name, 'brand', p.brand,
-             'group', p.product_group, 'subgroup', p.subgroup, 'sale_unit', p.sale_unit,
-             'purchase_unit', p.purchase_unit,
-             'units_per_purchase_unit', p.units_per_purchase_unit,
-             'active', p.active, 'photo_url', p.photo_url, 'search_text', p.search_text,
-             'prices', COALESCE(own.prices, '{}') || CASE WHEN b.id IS NULL THEN '{}' ELSE
-                 (SELECT COALESCE(JSONB_OBJECT_AGG(r.level, r.price_cents * p.base_units), '{}')
-                  FROM prices r WHERE r.product_id = b.id AND NOT EXISTS
-                      (SELECT 1 FROM prices o WHERE o.product_id = p.id AND o.level = r.level)) END,
-             'packs', COALESCE(pack.packs, '[]'),
-             'own_prices', CASE WHEN b.id IS NOT NULL THEN COALESCE(own.levels, '[]') END,
-             'base', CASE WHEN b.id IS NOT NULL THEN JSONB_BUILD_OBJECT('id', b.id,
-                 'code', b.code, 'name', b.name, 'sale_unit', b.sale_unit, 'units', p.base_units) END
-         ))::TEXT
+         SELECT p.id, p.code, p.barcode, p.name, p.brand, p.product_group, p.subgroup, p.sale_unit,
+                p.purchase_unit, p.units_per_purchase_unit, p.active, p.photo_url, p.search_text,
+                CASE WHEN b.id IS NULL THEN COALESCE(own.prices, '{}')::TEXT ELSE
+                    (COALESCE(own.prices, '{}')::JSONB ||
+                     (SELECT COALESCE(JSONB_OBJECT_AGG(r.level, r.price_cents * p.base_units), '{}')
+                      FROM prices r WHERE r.product_id = b.id AND NOT EXISTS
+                         (SELECT 1 FROM prices o WHERE o.product_id = p.id AND o.level = r.level)))::TEXT END,
+                COALESCE(pack.packs, '[]')::TEXT,
+                CASE WHEN b.id IS NOT NULL THEN COALESCE(own.levels, '[]')::TEXT END,
+                CASE WHEN b.id IS NOT NULL THEN JSON_BUILD_OBJECT('id', b.id, 'code', b.code,
+                     'name', b.name, 'sale_unit', b.sale_unit, 'units', p.base_units)::TEXT END
          FROM products p LEFT JOIN own ON own.product_id = p.id
          LEFT JOIN pack ON pack.base_product_id = p.id
          LEFT JOIN products b ON b.id = p.base_product_id
          ORDER BY p.id",
-        params![],
+        (),
         |row| {
-            products.push(Product {
+            let raw = |text| serde_json::from_str(text).map_err(ApiError::internal);
+            let shown = Shown {
                 id: row.get(0)?,
-                change: 0,
-                shown: RawValue::from_string(row.get(1)?).map_err(ApiError::internal)?,
-            });
+                code: row.text(1)?,
+                barcode: row.optional_text(2)?,
+                name: row.text(3)?,
+                brand: row.optional_text(4)?,
+                group: row.optional_text(5)?,
+                subgroup: row.optional_text(6)?,
+                sale_unit: row.text(7)?,
+                purchase_unit: row.text(8)?,
+                units_per_purchase_unit: row.get(9)?,
+                active: row.get(10)?,
+                photo_url: row.optional_text(11)?,
+                search_text: row.text(12)?,
+                prices: raw(row.text(13)?)?,
+                packs: raw(row.text(14)?)?,
+                own_prices: row.optional_text(15)?.map(raw).transpose()?,
+                base: row.optional_text(16)?.map(raw).transpose()?,
+            };
+            // A single price edit should not leave two full catalogues in memory.
+            // Compare the actual bytes, even for products whose own version did not
+            // change: a different code can supply a price or a pack label.
+            bytes.clear();
+            serde_json::to_writer(&mut bytes, &shown).map_err(ApiError::internal)?;
+            while old.next_if(|p| p.id < shown.id).is_some() {}
+            let same = old.next_if(|p| p.id == shown.id)
+                .filter(|p| p.shown.get().as_bytes() == bytes);
+            let value = match same {
+                Some(p) => p.shown.clone(),
+                None => serde_json::from_slice::<Box<RawValue>>(&bytes)
+                    .map_err(ApiError::internal)?.into(),
+            };
+            products.push(Product { id: shown.id, change: 0, shown: value });
             Ok(())
         },
     )?;
     Ok(products)
+}
+
+impl Product {
+    /// A file from a previous release may have different spaces and field order.
+    /// Do not resend the whole price list on a slow line just for that.
+    fn same_as(&self, other: &Self, restarting: bool) -> bool {
+        if Arc::ptr_eq(&self.shown, &other.shown) {
+            return true;
+        }
+        let (before, now) = (self.shown.get(), other.shown.get());
+        if before == now {
+            return true;
+        }
+        if !restarting {
+            return false;
+        }
+        let parse = serde_json::from_str::<serde_json::Value>;
+        matches!((parse(before), parse(now)), (Ok(a), Ok(b)) if a == b)
+    }
 }
 
 impl Stock {
@@ -372,8 +463,11 @@ impl Held {
     /// The sum makes sure that a file that is cut off, or that two servers wrote at the same
     /// time, is not used.
     fn pack(&self) -> io::Result<Vec<u8>> {
-        let held = serde_json::to_vec(self)?;
-        Ok([sum(&held).as_bytes(), &held].concat())
+        let mut bytes = vec![0; 64];
+        serde_json::to_writer(&mut bytes, self)?;
+        let (prefix, held) = bytes.split_at_mut(64);
+        prefix.copy_from_slice(sum(held).as_bytes());
+        Ok(bytes)
     }
 
     fn unpack(bytes: &[u8]) -> Option<Self> {
@@ -403,6 +497,7 @@ impl Held {
     }
 
     fn take(&mut self, news: News) {
+        let previous = self.last;
         let last = &mut self.last;
         let mut next = || {
             *last += 1;
@@ -418,14 +513,14 @@ impl Held {
                 }
                 let same = old
                     .next_if(|old| old.id == product.id)
-                    .filter(|old| old.shown.get() == product.shown.get());
+                    .filter(|old| old.same_as(product, self.read.is_none()));
                 product.change = same.map_or_else(&mut next, |old| old.change);
             }
             // An older backup was restored. No answer can take a product away again.
             if gone || old.next().is_some() {
                 self.earlier.clear();
             }
-            self.products = products;
+            self.products = products.into();
         }
         if self.short_names != news.short_names {
             self.named = next();
@@ -434,6 +529,25 @@ impl Held {
         self.stock = compare(&self.stock, news.stock, next);
         self.shops = news.shops.into();
         self.marks = news.marks;
+
+        // Between changes the same order serves every page of every computer. A restored
+        // backup can lose products without advancing the change number.
+        let count = self.products.len() + self.stock.len();
+        if previous != self.last || self.order.len() != count {
+            let mut order = mem::take(&mut self.order);
+            order.clear();
+            order.extend(0..count);
+            order.sort_unstable_by_key(|&at| self.change(at));
+            self.order = order;
+        }
+    }
+
+    fn change(&self, at: usize) -> u64 {
+        if let Some(product) = self.products.get(at) {
+            product.change
+        } else {
+            self.stock[at - self.products.len()].change
+        }
     }
 
     /// The number in `after`, if it means the same here and was given to somebody with this sight.
@@ -458,63 +572,61 @@ impl Held {
         let sight = only.map_or_else(|| "all".to_owned(), |shop| shop.to_string());
         let known = self.known(after, &sight);
         let (from, begun) = known.unwrap_or((0, self.last));
-        let products = self.products.iter().enumerate();
-        let stock = self.stock.iter().enumerate();
-        let mut found: Vec<(u64, bool, usize)> = products
-            .filter(|(_, product)| product.change > from)
-            .map(|(at, product)| (product.change, true, at))
-            .chain(
-                stock
-                    .filter(|(_, stock)| stock.change > from)
-                    .filter(|(_, stock)| only.is_none_or(|shop| shop == stock.shop))
-                    // A new copy already takes a missing quantity for zero.
-                    .filter(|(_, stock)| stock.change > begun || stock.holds() != (0, 0))
-                    .map(|(at, stock)| (stock.change, false, at)),
-            )
-            .collect();
-        found.sort_unstable();
+        let mut products = Vec::new();
+        let mut stock = Vec::new();
         let mut room = PAGE;
-        let fits = found.iter().take_while(|(_, is_product, _)| {
-            let taken = if *is_product { PRODUCT } else { 1 };
-            let left = room.checked_sub(taken);
-            room = left.unwrap_or(0);
-            left.is_some()
-        });
-        let fits = fits.count();
-        let more = fits < found.len();
-        found.truncate(fits);
-        let reached = match more {
-            true => found.last().map_or(from, |(change, ..)| *change),
-            false => self.last,
-        };
+        let mut reached = from;
+        let mut more = false;
+        let first = self.order.partition_point(|&at| self.change(at) <= from);
+        for &at in &self.order[first..] {
+            if let Some(product) = self.products.get(at) {
+                if room < PRODUCT {
+                    more = true;
+                    break;
+                }
+                room -= PRODUCT;
+                products.push(product.shown.clone());
+                reached = product.change;
+            } else {
+                let row = &self.stock[at - self.products.len()];
+                // A new copy already takes a missing quantity for zero. A later change
+                // to zero must reach it, even halfway through the first fetch.
+                if only.is_some_and(|shop| shop != row.shop)
+                    || (row.change <= begun && row.holds() == (0, 0))
+                {
+                    continue;
+                }
+                if room == 0 {
+                    more = true;
+                    break;
+                }
+                room -= 1;
+                stock.push([row.product, row.shop, row.qty, row.coming]);
+                reached = row.change;
+            }
+        }
+        if !more {
+            reached = self.last;
+        }
         let mut after = format!("{}-{sight}-{reached}", self.start);
         if begun > reached {
             after += &format!("-{begun}");
         }
-        let mut answer = Answer {
+        Answer {
             after,
             more,
             anew: known.is_none(),
             as_of: self.as_of,
-            shops: self.shops.iter().cloned().collect(),
+            shops: self
+                .shops
+                .iter()
+                .filter(|shop| only.is_none_or(|id| id == shop.id))
+                .cloned()
+                .collect(),
             short_names: (known.is_none() || self.named > from).then(|| self.short_names.clone()),
-            products: Vec::new(),
-            stock: Vec::new(),
-        };
-        answer
-            .shops
-            .retain(|shop| only.is_none_or(|only| only == shop.id));
-        for (_, is_product, at) in found {
-            if is_product {
-                answer.products.push(self.products[at].shown.clone());
-            } else {
-                let stock = self.stock[at];
-                answer
-                    .stock
-                    .push([stock.product, stock.shop, stock.qty, stock.coming]);
-            }
+            products,
+            stock,
         }
-        answer
     }
 }
 
@@ -529,7 +641,20 @@ fn sum(held: &[u8]) -> String {
 
 /// `new` with the change numbers of `old` where nothing changed. A place that is gone now holds
 /// nothing. Both are in the order of their places.
-fn compare(old: &[Stock], new: Vec<Stock>, mut next: impl FnMut() -> u64) -> Vec<Stock> {
+fn compare(old: &[Stock], mut new: Vec<Stock>, mut next: impl FnMut() -> u64) -> Vec<Stock> {
+    // A sale normally changes quantities without adding a place. Keep the incoming
+    // buffer instead of allocating a third copy of the stock of every shop.
+    if old.is_empty()
+        || (old.len() == new.len() && old.iter().zip(&new).all(|(a, b)| a.place() == b.place()))
+    {
+        for (at, row) in new.iter_mut().enumerate() {
+            row.change = old
+                .get(at)
+                .filter(|before| before.holds() == row.holds())
+                .map_or_else(&mut next, |before| before.change);
+        }
+        return new;
+    }
     let mut merged = Vec::with_capacity(new.len().max(old.len()));
     let (mut old, mut new) = (old.iter().peekable(), new.into_iter().peekable());
     loop {
@@ -696,6 +821,40 @@ mod tests {
         held
     }
 
+    #[test]
+    fn changing_the_json_layout_at_restart_does_not_resend_every_product() {
+        let take = |server: &mut Held, text: &str| {
+            server.take(News {
+                short_names: Vec::new(),
+                marks: Marks::default(),
+                products: Some(vec![Product {
+                    id: 1,
+                    change: 0,
+                    shown: RawValue::from_string(text.to_owned()).unwrap().into(),
+                }]),
+                stock: Vec::new(),
+                shops: Vec::new(),
+            });
+        };
+        let mut server = held();
+        take(
+            &mut server,
+            r#"{"id": 1, "name": "Pen", "prices": {"1": 40}}"#,
+        );
+        let after = server.answer("", None).after;
+        let file = server.pack().unwrap();
+        let mut next = began(Some(&file));
+        take(&mut next, r#"{"name":"Pen","id":1,"prices":{"1":40}}"#);
+        let same = next.answer(&after, None);
+        assert!(!same.anew);
+        assert!(same.products.is_empty());
+        let mut changed = began(Some(&file));
+        take(&mut changed, r#"{"name":"Pen","id":1,"prices":{"1":41}}"#);
+        let news = changed.answer(&after, None);
+        assert!(!news.anew);
+        assert_eq!(news.products.len(), 1);
+    }
+
     /// Servers stop, crash, go on after they wrote their file, share a file or find one from long
     /// ago or from another database. Computers ask now and then, and stop between two pages.
     /// Each must end with exactly what the database holds.
@@ -746,7 +905,9 @@ mod tests {
             let products = prices.iter().map(|(id, price)| Product {
                 id: *id,
                 change: 0,
-                shown: RawValue::from_string(format!(r#"{{"id":{id},"price":{price}}}"#)).unwrap(),
+                shown: RawValue::from_string(format!(r#"{{"id":{id},"price":{price}}}"#))
+                    .unwrap()
+                    .into(),
             });
             // Restoring a backup starts the server anew.
             if server.products.last().map(|old| old.id) > prices.keys().last().copied() {

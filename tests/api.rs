@@ -407,6 +407,41 @@ async fn a_saved_voucher_comes_back_as_its_page_shows_it() {
     assert_eq!(shown["lines"][0]["product_id"], pen);
 }
 
+#[tokio::test]
+async fn the_sales_page_agrees_with_one_voucher_and_the_list_of_all_shops() {
+    let t = Shops::open().await;
+    let item = t.product("PEN", json!({ "1": 100 })).await;
+    t.opening(t.retail, item, 20, 60).await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    let other = t.staff("b", &[t.retail], false).await;
+    let customer = t.party("customers", "09111111").await;
+    let sale = json!({ "customer_id": customer, "paid_cents": 150, "due_cents": 50,
+        "remark": "စာအုပ်", "lines": [{ "product_id": item, "qty": 2 }] });
+    for who in [&staff, &other, &staff] {
+        t.ok("POST", "/sales", who, sale.clone()).await;
+    }
+    let page = t.ok("GET", "/sales", &staff, Value::Null).await;
+    let all = t.ok("GET", "/sales", &t.owner, Value::Null).await;
+    assert_eq!(all.as_array().unwrap().len(), 3);
+    assert_eq!(page, json!([all[0], all[2]]));
+    let first = t.ok("GET", "/sales?limit=1", &staff, Value::Null).await;
+    assert_eq!(first, json!([page[0]]));
+    let next = format!("/sales?before_id={}", page[0]["id"]);
+    assert_eq!(
+        t.ok("GET", &next, &staff, Value::Null).await,
+        json!([page[1]])
+    );
+    let path = format!("/sales/{}", page[0]["id"]);
+    let mut detail = t.ok("GET", &path, &staff, Value::Null).await;
+    let fields = detail.as_object_mut().unwrap();
+    for extra in ["payments", "credits", "lines"] {
+        fields.remove(extra);
+    }
+    detail["shop"] = json!("Shop A");
+    detail["shop_id"] = json!(t.retail);
+    assert_eq!(detail, page[0]);
+}
+
 /// The till hears that a sale is saved even if the voucher cannot be shown, and soon.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_saved_voucher_that_cannot_be_shown_is_still_saved() {

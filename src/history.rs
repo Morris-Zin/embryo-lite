@@ -260,10 +260,10 @@ pub fn object(row: &Row) -> db::Result<Value> {
     let mut fields = Map::new();
     for (index, (name, ty)) in row.columns().enumerate() {
         let value = match *ty {
-            Type::BOOL => json!(row.get::<Option<bool>>(index)?),
+            Type::BOOL => Value::from(row.get::<Option<bool>>(index)?),
             Type::JSON => row.get::<Option<Value>>(index)?.unwrap_or(Value::Null),
-            Type::INT4 | Type::INT8 | Type::NUMERIC => json!(row.get::<Option<i64>>(index)?),
-            _ => json!(row.get::<Option<String>>(index)?),
+            Type::INT4 | Type::INT8 | Type::NUMERIC => Value::from(row.get::<Option<i64>>(index)?),
+            _ => Value::from(row.get::<Option<String>>(index)?),
         };
         fields.insert(name.to_owned(), value);
     }
@@ -379,16 +379,20 @@ pub fn newest(
             rows.push(row);
         }
     }
-    Ok(Json(json!(by_day(rows, most))))
+    Ok(Json(Value::Array(by_day(rows, most))))
 }
 
 /// The newest of these, at most this many. Those from before come last on their day.
 pub fn by_day(mut rows: Vec<Value>, most: usize) -> Vec<Value> {
-    let place = |row: &Value| {
-        let day = row["date"].as_str().map(str::to_owned);
-        (day, row["old_program"] != true, row["id"].as_i64())
-    };
-    rows.sort_by_cached_key(|row| std::cmp::Reverse(place(row)));
+    fn place(row: &Value) -> (Option<&str>, bool, Option<i64>) {
+        (
+            row["date"].as_str(),
+            row["old_program"] != true,
+            row["id"].as_i64(),
+        )
+    }
+    // Usually one shop, already in order. Compare dates without copying them.
+    rows.sort_by(|a, b| place(b).cmp(&place(a)));
     rows.truncate(most);
     rows
 }
@@ -517,7 +521,7 @@ pub fn visible(db: &Connection, session: &Session, kind: &Kind, id: i64) -> ApiR
 
 pub fn lines(db: &Connection, sql: &str, id: i64) -> ApiResult<Value> {
     let rows: Vec<Value> = db.query(sql, [id], object)?;
-    Ok(json!(rows))
+    Ok(Value::Array(rows))
 }
 
 pub async fn show_purchase(

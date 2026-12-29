@@ -15,7 +15,7 @@ hex = "0.4"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["server-graceful", "tokio"] }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
 time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
