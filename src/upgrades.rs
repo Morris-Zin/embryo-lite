@@ -34,6 +34,7 @@ const STEPS: &[&str] = &[
          WHERE product_id IS NOT NULL;
      CREATE INDEX old_purchase_lines_product ON old_purchase_lines(product_id)
          WHERE product_id IS NOT NULL",
+    "ALTER TABLE sides ADD COLUMN brought BIGINT",
 ];
 
 const _: () = assert!(

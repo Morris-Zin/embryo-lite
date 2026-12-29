@@ -24,6 +24,8 @@ use crate::people;
 use crate::photos::{self, Kind, Picture};
 use crate::text;
 
+mod changes;
+
 /// Letters in what the program before called something.
 const OUTSIDE_ID: usize = 100;
 /// Photos saved together. Reading them takes the time, not saving them.
@@ -85,8 +87,8 @@ struct OwedRow {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PhotoRow {
-    /// `person`, `came`, `left`, `arrival`, `owed`, or `old` with the kind of the record, such as
-    /// `old payment`.
+    /// `person`, `came`, `left`, `arrival`, `owed`, `expense`, `payment`, or `old` with the kind of
+    /// the record, such as `old payment`.
     r#for: String,
     id: String,
     /// Beside the list.
@@ -123,6 +125,8 @@ pub fn import(
             |row: &OwedRow| &row.id,
             |row| owed(db, owner, row),
         ),
+        "changes" => changes::import(db, owner, bytes),
+        "brought" => changes::brought(db, bytes),
         _ => return None,
     })
 }
@@ -205,12 +209,12 @@ pub fn moment(value: &str) -> Result<(String, i64), String> {
 
 /// What this was given here, if it came in before.
 fn known(db: &Connection, kind: &str, id: &str) -> Result<Option<i64>, String> {
-    db.query_opt(
-        "SELECT id FROM carried WHERE kind = $1 AND outside_id = $2",
-        [kind, id],
-        |row| row.get(0),
-    )
-    .map_err(told)
+    known_here(db, kind, id).map_err(told)
+}
+
+fn known_here(db: &Connection, kind: &str, id: &str) -> ApiResult<Option<i64>> {
+    let sql = "SELECT id FROM carried WHERE kind = $1 AND outside_id = $2";
+    Ok(db.query_opt(sql, [kind, id.trim()], |row| row.get(0))?)
 }
 
 fn remember(db: &Connection, kind: &str, id: &str, here: i64) -> Result<bool, String> {
@@ -281,24 +285,9 @@ fn attendance(db: &Connection, owner: &Session, row: &AttendanceRow) -> Result<b
     }
     let person = known(db, "person", outside_id(&row.person)?)?
         .ok_or_else(|| format!("{id}: person {} did not come in", row.person))?;
-    let (date, shop) = (day(&row.date)?, shop(db, &row.shop)?);
-    let came = filled(row.came.as_ref()).map(moment).transpose()?;
-    let left = filled(row.left.as_ref()).map(moment).transpose()?;
-    if came.as_ref().is_some_and(|(day, _)| *day != date) {
-        return Err(format!("{id}: they came on another day than {date}"));
-    }
-    let came = came.map(|(_, at)| at);
-    let left = left.map(|(_, at)| at);
-    if left.is_some() && (came.is_none() || left < came) {
-        return Err(format!("{id}: they left before they came"));
-    }
-    if let Some(left) = left
-        && !people::ends(&date, left).map_err(told)?
-    {
-        return Err(format!(
-            "{id}: they left later than in the night after {date}"
-        ));
-    }
+    let shop = shop(db, &row.shop)?;
+    let (date, came, left) = times(&row.date, row.came.as_ref(), row.left.as_ref())
+        .map_err(|error| format!("{id}: {error}"))?;
     // Whoever was there on a day had joined by then. No other record can be before that day.
     db.execute(
         "UPDATE people SET joined = $2 WHERE id = $1 AND joined > $2::DATE",
@@ -321,6 +310,29 @@ fn attendance(db: &Connection, owner: &Session, row: &AttendanceRow) -> Result<b
         people::tell(db, owner, there, kind, at, shop, "").map_err(told)?;
     }
     remember(db, "attendance", id, there)
+}
+
+/// The day, and when somebody came and left.
+type Times = (String, Option<i64>, Option<i64>);
+
+fn times(date: &str, came: Option<&String>, left: Option<&String>) -> Result<Times, String> {
+    let date = day(date)?;
+    let came = filled(came).map(moment).transpose()?;
+    let left = filled(left).map(moment).transpose()?;
+    if came.as_ref().is_some_and(|(day, _)| *day != date) {
+        return Err(format!("they came on another day than {date}"));
+    }
+    let came = came.map(|(_, at)| at);
+    let left = left.map(|(_, at)| at);
+    if left.is_some() && (came.is_none() || left < came) {
+        return Err("they left before they came".to_owned());
+    }
+    if let Some(left) = left
+        && !people::ends(&date, left).map_err(told)?
+    {
+        return Err(format!("they left later than in the night after {date}"));
+    }
+    Ok((date, came, left))
 }
 
 fn arrival(db: &Connection, owner: &Session, row: &ArrivalRow) -> Result<bool, String> {
@@ -357,7 +369,8 @@ fn owed(db: &Connection, owner: &Session, row: &OwedRow) -> Result<bool, String>
     }
     let customer = match row.here {
         Some(here) => here,
-        None => customer(db, row)?,
+        None => customer(db, &row.customer, row.phone.as_ref())
+            .map_err(|error| format!("{id}: {error}"))?,
     };
     let (date, at) = moment(&row.at)?;
     let here = db
@@ -376,28 +389,28 @@ fn owed(db: &Connection, owner: &Session, row: &OwedRow) -> Result<bool, String>
             ],
         )
         .map_err(|error| format!("{id}: {}", told(error)))?;
+    // It was finished, and is open again.
+    changes::forget(db, "owed", id)?;
     remember(db, "owed", id, here)
 }
 
 /// The one customer with this name, and with this phone if there is one.
-fn customer(db: &Connection, row: &OwedRow) -> Result<i64, String> {
-    let phone = filled(row.phone.as_ref()).map(normal_phone);
+fn customer(db: &Connection, name: &str, phone: Option<&String>) -> Result<i64, String> {
+    let phone = filled(phone).map(normal_phone);
     let found: Vec<i64> = db
         .query(
             "SELECT id FROM customers
              WHERE search_text = $1 AND ($2::TEXT IS NULL OR phone = $2) ORDER BY id LIMIT 2",
-            params![text::search_text([&*row.customer]), phone],
+            params![text::search_text([name]), phone],
             |row| row.get(0),
         )
         .map_err(told)?;
     match found[..] {
         [customer] => Ok(customer),
         _ => Err(format!(
-            "{}: {} customers here are called {} with this phone. Write the number of the right \
+            "{} customers here are called {name} with this phone. Write the number of the right \
              one in the column \"here\"",
-            row.id,
             if found.is_empty() { "no" } else { "several" },
-            row.customer
         )),
     }
 }
@@ -487,16 +500,29 @@ fn photo_of(db: &Connection, row: &PhotoRow) -> ApiResult<Option<(Kind, i64)>> {
         let id = db.query_opt(sql, [kind, row.id.trim()], |row| row.get(0))?;
         return Ok(id.map(|id| (Kind::OldRecord, id)));
     }
-    let (kind, carried, id) = match &*row.r#for {
-        "person" => (Kind::Person, "person", "c.id"),
-        "arrival" => (Kind::Arrival, "arrival", "c.id"),
-        "owed" => (Kind::Owed, "owed", "c.id"),
-        "came" | "left" => (
-            Kind::Attendance,
-            "attendance",
-            "(SELECT MIN(id) FROM attendance_events WHERE attendance_id = c.id AND kind = $3)",
-        ),
+    let (kind, carried) = match &*row.r#for {
+        "person" => (Kind::Person, "person"),
+        "arrival" => (Kind::Arrival, "arrival"),
+        "owed" => (Kind::Owed, "owed"),
+        "expense" => (Kind::Expense, "expense"),
+        "payment" => (Kind::NotedPayment, "payment"),
+        "came" | "left" => (Kind::Attendance, "attendance"),
         _ => return Ok(None),
+    };
+    if row.r#for == "expense" && known_here(db, "expense", &row.id)?.is_none() {
+        // It still waits for the owner.
+        let late = known_here(db, "late_expense", &row.id)?;
+        return Ok(late.map(|id| (Kind::LateEntry, id)));
+    }
+    let id = match kind {
+        // What happened at the door, and else what was written down about it later.
+        Kind::Attendance => {
+            "(SELECT e.id FROM attendance_events e
+              WHERE e.attendance_id = c.id AND e.kind IN ($3, 'late_' || $3, 'corrected_' || $3,
+                  CASE $3 WHEN 'left' THEN 'asked' END)
+              ORDER BY e.kind LIKE 'corrected%', e.id LIMIT 1)"
+        }
+        _ => "c.id",
     };
     let sql = format!(
         "SELECT {id} FROM carried c WHERE c.kind = $1 AND c.outside_id = $2 AND $3::TEXT <> ''"

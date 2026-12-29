@@ -313,7 +313,7 @@ pub async fn set_sides(
                 )?;
             }
             let rows: Vec<Value> = db.query(
-                "SELECT shop_id, kind, side, turn, sure FROM sides ORDER BY shop_id, kind",
+                "SELECT shop_id, kind, side, turn, sure, brought FROM sides ORDER BY shop_id, kind",
                 (),
                 object,
             )?;
@@ -650,7 +650,7 @@ pub async fn outbox(State(app): State<App>, _: Courier) -> ApiResult<Json<Value>
                 },
             )?;
             let sides: Vec<Value> =
-                db.query("SELECT shop_id, kind, side, turn FROM sides", (), object)?;
+                db.query("SELECT shop_id, kind, side, turn, brought FROM sides", (), object)?;
             Ok(Json(json!({
                 "seq": seq, "waiting": waiting, "ask": ask, "asked": asked, "look": look, "sides": sides,
                 "records": records,

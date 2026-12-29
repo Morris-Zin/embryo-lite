@@ -352,6 +352,11 @@ async fn void(
     .await
 }
 
+/// The program before does not have this expense any more as it was written down here.
+pub fn expense_gone(db: &Connection, owner: &Session, id: i64, reason: &str) -> ApiResult<()> {
+    mark_voided(db, owner, Kind::Expense, id, reason)
+}
+
 fn mark_voided(
     db: &Connection,
     session: &Session,
