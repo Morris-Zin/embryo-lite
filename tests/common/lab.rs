@@ -1924,6 +1924,14 @@ fn whole_book(client: &mut Client) -> String {
         if !internal && !LEFT_OUT.contains(&column.as_str()) {
             let shown = match column.as_str() {
                 time if TIMES.contains(&time) => format!("{time} IS NULL"),
+                // A cut after nextval burns a number even when the save rolls
+                // back. Compare the initial marks exactly and, for a later
+                // link, which shops have moved the goods since that link.
+                "count_from" => "ROW(LEAST(count_from, 1), ARRAY(
+                    SELECT s.shop_id FROM stock s
+                    WHERE s.product_id = COALESCE(products.base_product_id, products.id)
+                      AND s.last_move > products.count_from ORDER BY s.shop_id))"
+                    .to_owned(),
                 // Who it is, because a try that broke off uses up a number of a new customer.
                 "customer_id" => format!(
                     "(SELECT ROW(c.name, c.phone)::TEXT FROM customers c
