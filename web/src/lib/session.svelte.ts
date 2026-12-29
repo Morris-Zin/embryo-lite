@@ -6,6 +6,7 @@ import { dayAgo, now } from './show.ts'
 
 export type Me = {
   user_id: number
+  channels?: { shops: number[]; revision: string }
   username: string
   owner: boolean
   shop_id: number | null

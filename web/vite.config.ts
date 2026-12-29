@@ -38,6 +38,7 @@ function onePage(): Plugin {
         `script-src ${hash(script)} 'wasm-unsafe-eval'`,
         `style-src ${hash(style)}`,
         "img-src 'self' https: blob:",
+        "media-src 'self'",
         "connect-src 'self'",
         "manifest-src 'self'",
         "worker-src 'self'",
