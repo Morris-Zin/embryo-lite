@@ -1480,6 +1480,100 @@ async fn money_that_changed_at_the_other_side_counts_once() {
     assert_eq!(shops.outbox().await, Vec::<Value>::new());
 }
 
+/// The shops can come here one after another, and people work in all of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_moves_into_a_shop_that_writes_it_down_here() {
+    let shops = Shops::followed().await;
+    let (owner, clerk) = (&shops.owner, &shops.clerk);
+    let person = json!({ "name": "Mya", "shop_id": 2, "joined": "2026-01-01" });
+    let person = shops.ok(owner, "p", "/people", person).await["id"].clone();
+    let scan = json!({ "action": "come", "person_id": person });
+    shops.ok(clerk, "s", "/attendance/scan", scan).await;
+    let waiting = shops.outbox().await;
+    let named = |kind: &str| {
+        let found = waiting.iter().find(|one| one["kind"] == kind).unwrap();
+        found["record"]["id"].as_str().unwrap().to_owned()
+    };
+    shops.take(&waiting).await;
+    let sides = async |of_a: &str, turn: i64| {
+        let one = |shop: i64, side: &str, turn: i64| json!({ "shop_id": shop, "kind": "attendance", "side": side, "turn": turn });
+        let both = json!([one(1, of_a, turn), one(2, "there", 2)]);
+        let answer = shops.put_sides(both).await;
+        assert_eq!(answer.status, 200, "{answer:?}");
+    };
+    let changes = [
+        (
+            "person",
+            named("person"),
+            json!({ "name": "Mya", "shop": "A", "joined": "2026-01-01", "active": true }),
+        ),
+        (
+            "attendance",
+            named("attendance"),
+            json!({ "date": shops.today(), "shop": "A" }),
+        ),
+    ];
+    let places =
+        "SELECT CONCAT_WS(' ', (SELECT shop_id FROM people), (SELECT shop_id FROM attendance))";
+    sides("here", 1).await;
+    for (kind, id, record) in &changes {
+        let why = shops.change(kind, id, record.clone()).await;
+        assert!(
+            why.is_err_and(|why| why.contains("writes it down itself")),
+            "{kind}"
+        );
+    }
+    assert_eq!(shops.text(places), "2 2");
+    sides("there", 2).await;
+    for (kind, id, record) in &changes {
+        assert_eq!(
+            shops.change(kind, id, record.clone()).await,
+            Ok(1),
+            "{kind}"
+        );
+    }
+    assert_eq!(shops.text(places), "1 1");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_photo_of_a_person_stays_when_the_same_file_comes_again() {
+    let shops = Shops::followed().await;
+    let person = json!({ "name": "Mya", "shop_id": 2, "joined": "2026-01-01" });
+    shops.ok(&shops.owner, "p", "/people", person).await;
+    let folder = tempfile::tempdir().unwrap();
+    let id = shops.outbox().await[0]["record"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    shops.take(&shops.outbox().await).await;
+    shops.say("there", 2).await;
+    let photo = async |name: &str, shade: u8| {
+        let picture = RgbImage::from_pixel(8, 8, Rgb([shade, 10, 10]));
+        picture
+            .save(folder.path().join(format!("{name}.jpg")))
+            .unwrap();
+        let list = folder.path().join(format!("{name}.csv"));
+        std::fs::write(&list, format!("for,id,file\nperson,{id},{name}.jpg\n")).unwrap();
+        ops::import(&shops.state, "photos", None, &list)
+            .await
+            .unwrap();
+        let bytes = std::fs::read(folder.path().join(format!("{name}.jpg"))).unwrap();
+        hex::encode(Sha256::digest(bytes))
+    };
+    let shown =
+        "SELECT STRING_AGG(p.hash, ' ') FROM photo_links l JOIN photos p ON p.id = l.photo_id";
+    let first = photo("first", 200).await;
+    assert_eq!(shops.text(shown), first);
+    let change = json!({ "name": "Mya", "shop": "B", "joined": "2026-01-01", "active": true,
+                         "old_photos": [first] });
+    assert_eq!(shops.change("person", &id, change.clone()).await, Ok(1));
+    let second = photo("second", 90).await;
+    assert_ne!(first, second);
+    assert_eq!(shops.text(shown), second);
+    assert_eq!(shops.change("person", &id, change).await, Ok(1));
+    assert_eq!(shops.text(shown), second);
+}
+
 /// Both programs changed it, and the other one did not take what this one has.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_both_changed_waits_for_a_person() {

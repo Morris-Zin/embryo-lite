@@ -1463,14 +1463,14 @@ These files bring over what the shops still work with when they leave the progra
 Shops that went [back to the other program](#another-program-that-stands-by) for a while can come here again, from `api` 42 on. Only that program wrote anything down meanwhile, so what it has now counts. Bring `people`, then `changes`, then the others, `brought` last.
 
 - `changes` has a row for each thing that this server has and that is different there. `kind` is `person`, `attendance`, `late_scan`, `arrival`, `owed`, `expense` or `payment`, `id` what the other program calls it, and `record` how it is there now, as JSON. Every field has to be there unless it is optional below:
-  - `person`: `name`, `shop`, `joined`, `active`, optional `monthly_pay`, and `new_photo`: `true` if another photo of them comes with `photos`
+  - `person`: `name`, `shop`, `joined`, `active`, optional `monthly_pay`, and `old_photos`: the SHA-256 of each photo they have here, if another one comes with `photos` and takes their place
   - `attendance`: `date`, `shop`, optional `came`, `left`, and `now`, if that program calls this day something else from now on
   - `late_scan`: `accepted`, `answered`
   - `arrival`: `date`, `cancelled`, optional `supplier`, `note`, `brought_by`
   - `owed`: `note`, `receipt_back`, `cancelled`, optional `delivered` and `customer` with `name`, `phone` and `here`, if it is another one now
   - `expense` and `payment`: `{}`. It is undone here, and comes in as an old record as it is there, so it counts once
   - `old` with a kind, such as `old bank`: `{}`. That program does not have this old record any more
-- The file is refused while the work is written down here, while the other program was not told yet what changed here, if both changed the same thing, if an expense was counted in the drawer here, and if cancelled goods were entered as a purchase. In the last three cases, and only there, `decided` can be `true` once somebody has looked at it. Without `record`, that says that nothing has to change here.
+- The file is refused while the work is written down here, also in the shop that something moves to, while the other program was not told yet what changed here, if both changed the same thing, if an expense was counted in the drawer here, and if cancelled goods were entered as a purchase. In the last three cases, and only there, `decided` can be `true` once somebody has looked at it. Without `record`, that says that nothing has to change here.
 - `old-records` refuses what this server still counts or still has open.
 - `brought` says that everything is here for this `turn` of the work of a shop. The other program opens this side only after that.
 

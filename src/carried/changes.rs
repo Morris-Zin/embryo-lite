@@ -43,9 +43,10 @@ struct Person {
     joined: String,
     monthly_pay: Option<String>,
     active: bool,
-    /// They got another photo there. It comes in with the photos.
+    /// The SHA-256 of each photo they had here, if they got another one there. That comes in with
+    /// the photos, and stays when this file comes again.
     #[serde(default)]
-    new_photo: bool,
+    old_photos: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -180,12 +181,16 @@ fn closed(db: &Connection, kind: &str, here: i64) -> Result<(), String> {
         _ => return Err("nothing can change this".to_owned()),
     };
     lock::row(db, table, here).map_err(told)?;
+    let sql = format!("SELECT shop_id FROM {table} WHERE id = $1");
+    let shop = db.query_one(&sql, [here], |row| row.get(0)).map_err(told)?;
+    closed_in(db, work, shop)
+}
+
+/// Also where something moves to. A shop that nobody named writes nothing down here.
+fn closed_in(db: &Connection, work: &str, shop: i64) -> Result<(), String> {
     let open = db.query_opt(
-        &format!(
-            "SELECT s.side = 'here' FROM sides s JOIN {table} v ON v.shop_id = s.shop_id
-             WHERE v.id = $1 AND s.kind = $2 FOR SHARE OF s"
-        ),
-        params![here, work],
+        "SELECT side = 'here' FROM sides WHERE shop_id = $1 AND kind = $2 FOR SHARE",
+        params![shop, work],
         |row| row.get(0),
     );
     match open.map_err(told)? {
@@ -214,6 +219,8 @@ fn agreed(db: &Connection, kind: &str, here: i64, decided: bool) -> Result<(), S
 
 fn person(db: &Connection, here: i64, now: &Person) -> Result<(), String> {
     let pay = filled(now.monthly_pay.as_ref()).map(kyat).transpose()?;
+    let place = shop(db, &now.shop)?;
+    closed_in(db, "attendance", place)?;
     db.execute(
         "UPDATE people SET name = $2, shop_id = $3, active = $4,
              monthly_pay_cents = COALESCE($5, monthly_pay_cents),
@@ -223,25 +230,25 @@ fn person(db: &Connection, here: i64, now: &Person) -> Result<(), String> {
         params![
             here,
             required(&now.name, "name_required").map_err(told)?,
-            shop(db, &now.shop)?,
+            place,
             now.active,
             pay,
             day(&now.joined)?
         ],
     )
     .map_err(told)?;
-    if now.new_photo {
-        db.execute(
-            "DELETE FROM photo_links WHERE kind = 'person' AND of_id = $1",
-            [here],
-        )
-        .map_err(told)?;
-    }
-    Ok(())
+    db.execute(
+        "DELETE FROM photo_links l USING photos p
+         WHERE l.kind = 'person' AND l.of_id = $1 AND p.id = l.photo_id AND p.hash = ANY($2)",
+        params![here, now.old_photos],
+    )
+    .map(drop)
+    .map_err(told)
 }
 
 fn attendance(db: &Connection, owner: &Session, here: i64, now: &Attendance) -> Result<(), String> {
     let place = shop(db, &now.shop)?;
+    closed_in(db, "attendance", place)?;
     let (date, came, left) = times(&now.date, now.came.as_ref(), now.left.as_ref())?;
     let (person, was_shop, was_came, was_left, asked): (
         i64,
