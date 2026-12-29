@@ -11,10 +11,14 @@ Requests and replies are JSON. Amounts are whole cents (`150000` is 1,500 kyat).
 | Route | Notes |
 |---|---|
 | `GET /health` | Answers `ok` while this server can serve the shops. No sign-in needed. With two servers, [standby.md](standby.md) says how an app uses the number in the `reign` header. The header `api` says what an app can rely on: it goes up with every change that a newer app needs. The header `oldest` is the lowest number an app may have been written for. An older one has to be updated before it can save anything |
+| `POST /badge-login/begin` | Send the scanned `badge`. Returns a single-use `challenge` and `left` (true for the person's left, false for right), valid for 60 seconds on this server. No token yet |
+| `POST /badge-login/verify` | Send the `challenge`, `front` and `turned` (hex-encoded unmirrored 320 × 240 JPEGs). One face must look forward and then turn as requested. Returns the same session as login in the first allowed shop plus `shop_ids`. For several shops, ask which one before opening the till and use `/switch-shop`. Start over after any failure |
 | `POST /logout` | Answers 204 with no body |
 | `POST /switch-shop` | `{"shop_id"}`. Goes on in another shop the person may work in, without the password. Answers like `/login`. The old token stops working at once, so sign in again if the answer got lost. The owner can send `null` for no shop |
 | `GET /me` | Who is signed in, their shop and rights, and `today`, the business date |
 | `PUT /password` | Owner only, because several people can share a sign-in. `{"current_password", "password"}` for the own one, `{"user_id", "password"}` for someone else. Signs that person out everywhere, this session included |
+
+Only enable a badge on a trusted counter and treat the QR as a password. **Anyone with a copy can turn their own head.** This check deters a single still photo. It does not establish identity, camera authenticity or resist a recording. The server checks the images in memory and saves neither. A five-minute in-memory check rejects reuse of an identical approved front frame. A sign-in makes no attendance entry.
 
 ## Errors
 
@@ -37,7 +41,7 @@ These are the ones staff can meet. Others point to a mistake in the app.
 
 | Code | When | `detail` |
 |---|---|---|
-| `wrong_login` | Wrong name or password, or the account is switched off | |
+| `wrong_login` | Wrong name or password, account switched off, unlinked badge, expired challenge or rejected pictures | |
 | `forbidden` | Not allowed | `right`, if the owner can give it |
 | `not_enough_stock` | The shop holds too little. For sales, only where `sell_without_stock` is `false` | `product_id`, `on_hand` |
 | `total_changed` | A price changed while selling | `total_cents` |
@@ -1259,6 +1263,7 @@ These are for the owner, except `GET /shops` and the vouchers' heading.
 | `GET /shops`, `POST /shops`, `PUT /shops/{id}` | `code`, `name`, `history_days`, `default_price_level`, `scan_asks_qty`, `sell_without_stock`, `takes_all_payments`, `uses_customer_prices`, `cash_difference_cents`, `opening_cash_cents`, `sells_offline`, `returns_without_voucher`, `slip`. Only the owner gets the two amounts |
 | `PUT /shops/{id}/slip` | `name`, `address`, `phones`, `footer`, `version`. Also for staff with `can_change_slip`, in the shop they signed in to |
 | `GET /staff`, `POST /staff` | `username`, `password`, `shop_ids`, and the rights below |
+| Badge access | `GET /staff` includes nullable `badge_person_id`. On `PUT /staff`, the owner may link an active worker's current card by sending `badge_person_id` with `badge_person_version` from `/people`. Zero unlinks it. Omission preserves it. A changed or missing card gives `check_badge`, a second link gives `already_exists`. Replacing or unlinking the card or disabling either record removes access and ends the badge sessions |
 | `PUT /staff` | `user_id`, `shop_ids`, `active`, `version`, and all the rights. `can_see_ledger` and `can_change_slip` stay as they are when they are left out |
 
 `scan_asks_qty` tells the till what a scan does: `true` asks for the quantity, `false` adds one at once. New shops start with `true`, and so does `sell_without_stock`. `takes_all_payments` and `uses_customer_prices` start with `false`. `PUT` needs `version` and every field up to `uses_customer_prices`. The two amounts are explained in [Counting the drawer](#counting-the-drawer) and start with `0`. `sells_offline` starts with `false`, see [Selling while the server cannot be reached](#selling-while-the-server-cannot-be-reached), and so does `returns_without_voucher`, see [Returns](#returns). Left out of a `PUT`, these four stay as they are, and so does `slip`.

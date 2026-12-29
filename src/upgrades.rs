@@ -35,6 +35,7 @@ const STEPS: &[&str] = &[
      CREATE INDEX old_purchase_lines_product ON old_purchase_lines(product_id)
          WHERE product_id IS NOT NULL",
     "ALTER TABLE sides ADD COLUMN brought BIGINT",
+    include_str!("upgrades/badge.sql"),
 ];
 
 const _: () = assert!(
