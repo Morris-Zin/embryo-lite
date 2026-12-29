@@ -101,7 +101,7 @@ Undoing a purchase from the start of the three years, of a product with 403,529 
 - A scan, a search and a sale only find rows by their numbers, so PostgreSQL plans their queries once per connection (`keep_plans` in `src/db.rs`). Planning took longer than looking. Don't use it for a query with optional conditions, or one through a long history.
 - Undoing a purchase plays the product's history again before it locks anything (`src/costs.rs`).
 - The app is usually far from the server, so one request should bring everything a page needs: `ids=` and `stock=all` in `GET /products`.
-- A sale takes five trips to the database, with finding out who asks. What needs no answer is sent along with the next question (`later` and `ask` in `src/db.rs`).
+- An ordinary new sale takes six trips to the database with prepared statements, including the check for a saved reply. What needs no answer is sent along with the next question (`later` and `ask` in `src/db.rs`).
 - No product stays locked while the disk writes. A voucher is saved first and confirmed only once it is on the disk. Whoever could have seen it earlier waits for the same moment (`src/unflushed.rs`), so nothing shown can disappear in a power cut.
 - PostgreSQL guesses how many rows a step finds, and a wrong guess can turn milliseconds into seconds. It happened right after many rows were added (`look_again` in `src/bank.rs`) and with two conditions that nearly always agree (`recent_of_product` in `src/sales.rs`). Try new queries on a product with tens of thousands of sales, and once before `ANALYZE`.
 - Reports, scans, vouchers and lists that take long have their own connections (`Db` in `src/db.rs`), so neither a report nor four people who write orders make a till wait for one. What reads a long history or many goods belongs to `list`, not `read`.
@@ -128,3 +128,51 @@ Each column gives the median of three runs per build, alternating which ran firs
 There were 20,000 products. Every tenth code was a pack of six of the previous one. Pieces had five prices and 50 units in each shop. Packs had one price of their own. The names combined a grade, River, one of seven colours, Math and the product number. Searches used `river math` with or without a number. Starting at 1, each request advanced 47 places modulo 19,000. Batches used consecutive numbers, so successive orders could overlap. The repeated order used numbers 0 through 19. All orders asked for up to ten results per line.
 
 On warm requests PostgreSQL logged 103 → 7 SELECTs for 100 codes and 205 → 9 for the repeated order, including sign-in checks. A single piece scan went from four to five SELECTs. The extra query travels with the other lookups. Scan throughput was effectively unchanged.
+
+## Many tills asking together
+
+Compared release builds of `2512df7` and the changes to copies, sales and session lookups. PostgreSQL 18.7, the server and a local HTTP client shared a four-core quota. PostgreSQL had 128 MiB of shared buffers and disk synchronization on. Each run began with a fresh copy of the same made-up database with 20,000 products, five prices apiece and 120,000 stock rows across six shops.
+
+Each number is the median of three runs per build, alternating which went first. Clients used persistent connections and one signed-in owner. Peak memory is the server process alone, measured from its start through that row. The three copy rows shared a server after fetching all 40 pages once. The scan ran on the same server as `/me`. Each sale row had its own server.
+
+| Request | Clients | Requests per run | Requests/s before → after | Median ms | 99th percentile ms | Peak MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Check a copy already up to date | 256 | 2,048 | 892 → 1,444 | 273 → 134 | 644 → 270 | 39.6 → 30.9 |
+| Fetch the first page | 128 | 512 | 309 → 860 | 339 → 57 | 1,008 → 463 | 53.6 → 31.8 |
+| Fetch pages in turn across all 40 cursors | 128 | 512 | 487 → 1,048 | 237 → 98 | 337 → 195 | 53.9 → 38.7 |
+| Retry one saved 500-line sale | 200 | 200 | 73 → 82 | 1,463 → 1,621 | 2,718 → 2,430 | 109.9 → 51.4 |
+| Ask who is signed in (`/me`) | 2,000 | 4,000 | 1,449 → 3,008 | 967 → 561 | 1,688 → 727 | 52.3 → 52.2 |
+| Scan different product codes | 256 | 3,072 | 1,159 → 2,111 | 166 → 116 | 670 → 246 | 53.3 → 53.6 |
+| Post different 10-line sales | 200 | 1,200 | 99 → 143 | 1,748 → 1,295 | 2,784 → 2,006 | 28.4 → 26.7 |
+
+Timing varied considerably, even for scans, whose lookup did not change. The middle retry took longer. The clearest result for retries is memory. A separate burst of 500 retries per build also fell from 217.2 to 73.1 MiB. All replies in these runs succeeded. Every retry matched the original reply byte for byte. After each run the database had exactly 1,200 additional sales and request keys, 12,000 new lines, 12,000 fewer units and 1,200,000 more cents sold and paid.
+
+To check the timing results, eight clients repeated each copy workload 1,024 times in total per run. Median CPU time per request across the server threads and their PostgreSQL connections fell from 4.35 to 1.18 ms for the first page and from 1.91 to 1.05 ms for an up-to-date copy. Each of the three runs after the change used less CPU than any of the three before for both requests. The unchanged scan varied from 1.20 to 2.30 ms across all six runs of 4,096 scans each. Small differences are hard to distinguish on this machine.
+
+The server keeps one position per product and stock row (eight bytes each on this machine) so it can go straight to the next changes. It shares up to four encoded pages of at most 512 KiB each, for the same cursor and shop access, until the next refresh. Different pages still take turns being encoded. A waiting sale keeps the original request as compact JSON for comparison when retried.
+
+A separate test used 3,000 different staff accounts across six shops, signing in 24 at a time. With 3,000 connections open, five rounds checked identity, product matches and shop visibility on a smaller catalogue of 3,000 products. All 15,000 reads passed. The server reached 199.1 MiB. This test measured neither simultaneous sign-ins nor 3,000 simultaneous sales.
+
+## Selling while other tills retry
+
+This comparison starts at the **after** version of the preceding test. For an ordinary sale the server now asks about the key with the session. A saved reply still requires the caller's shop and the original request fingerprint. A miss still has to win the unique key inside the transaction. A new sale takes one extra trip. It writes the locked shelves before taking the shop's voucher counter, then attaches the sale and line IDs to the movements. A refusal rolls everything back.
+
+On the same four-core setup with disk synchronization on, each build ran four times, reversing which went first for each pair. Each run began from the same six-shop fixture with 1,201 sales. Each workload started a fresh server, signed in an owner and used persistent connections. The table gives medians across runs. Memory is peak resident memory of the server process. Timing varied enough that the small differences for new sales alone are inconclusive.
+
+| Workload | Clients | Requests per run | Requests/s before → after | Median ms | 99th percentile ms | Peak MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Retry one saved 500-line sale | 200 | 200 | 100 → 296 | 1,263 → 504 | 1,950 → 668 | 51.5 → 31.8 |
+| Sell 10 lines in one shop | 200 | 1,200 | 136 → 137 | 1,325 → 1,226 | 2,155 → 2,382 | 26.8 → 25.5 |
+| Sell 10 lines across six shops | 200 | 1,200 | 278 → 291 | 661 → 621 | 1,081 → 1,166 | 27.4 → 29.6 |
+| Sell the same 10 products in one shop | 100 | 600 | 111 → 120 | 795 → 776 | 1,388 → 1,113 | 23.5 → 22.9 |
+| Mix new sales with large retries in one shop | 200 | 800 | 113 → 153 | 1,547 → 1,147 | 3,048 → 2,013 | 46.5 → 29.9 |
+
+In the last row, 150 clients each posted four new 10-line sales and 50 each repeated the saved 500-line sale four times. Counting only new sales over the whole run, throughput rose from 85 to 115 per second. Their median fell from 1,531 to 1,167 ms and their 99th percentile from 3,017 to 2,007 ms. In every run the retries returned the original bytes. The database checks covered sales, amounts, receipts, keys, activity, stock and the movements for individual lines.
+
+### 3,000 staff in six shops
+
+A separate release run used 3,000 distinct staff accounts and 3,000 open connections. Sign-ins were staged 24 at a time. Each shop opened with 5,000 units of each of 240 products through stock adjustments. Each of 16 rounds sent one request per person. Groups rotated between sales of two to nine lines, expenses, returns, retries, deliberately changed requests, scans, identity checks, reports and reading back sales. All 48,000 requests gave the expected results, including 3,000 conflicts for changed bodies. None received `busy`.
+
+Next all 3,000 posted a new one-line sale together. There were 937 `busy` replies. The clients retried with the same keys and all 3,000 sales finished in 8.15 seconds including those retries. Replaying all 3,000 again took 1.54 seconds. Across the mixed and burst rounds there were 54,000 logical requests in 61 seconds and the server peaked at 153.1 MiB. These are local measurements with a six-second queue timeout. They do not guarantee a production capacity.
+
+The independent tally matched 9,000 sales, 35,928 sale lines, 71,862 units sold, 7,186,200 cents paid, 3,000 refunds and 3,000 expenses. It also checked each shop's totals and each product's remaining quantity and value, the stored answers, and the line IDs and costs of stock movements. The server's `check` printed `everything adds up`.

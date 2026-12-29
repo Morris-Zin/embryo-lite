@@ -315,22 +315,19 @@ fn rights(role: Role) -> &'static [&'static str] {
 struct Setup {
     line: Line,
     token: String,
-    next: u64,
 }
 
 impl Setup {
     fn new(port: u16, token: &str) -> Self {
         let line = Line::new(address(port));
         let token = token.to_owned();
-        Self {
-            line,
-            token,
-            next: 0,
-        }
+        Self { line, token }
     }
 
     fn ok(&mut self, method: &str, path: &str, body: &Value) -> Value {
-        self.next += 1;
+        // Several shops can open on the same clock tick. Their requests need distinct keys.
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let next = NEXT.fetch_add(1, Ordering::Relaxed);
         let since = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos();
         let bytes = match body {
             Value::Null => Vec::new(),
@@ -340,7 +337,7 @@ impl Setup {
             method,
             path,
             token: &self.token,
-            key: &format!("setup-{since}-{}", self.next),
+            key: &format!("setup-{since}-{next}"),
             content: "application/json",
             body: &bytes,
         };

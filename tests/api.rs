@@ -314,6 +314,119 @@ async fn a_failed_sale_leaves_nothing_behind() {
 }
 
 #[tokio::test]
+async fn a_sale_retry_matches_the_body_saved_by_earlier_servers() {
+    use sha2::{Digest, Sha256};
+
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100 })).await;
+    t.opening(t.retail, pen, 5, 60).await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    let mut sale = json!({
+        "lines": [{"qty": 1, "product_id": pen}], "paid_cents": 100,
+        "remark": "စာအုပ် \"A\"\n", "customer_id": null
+    });
+    let key = "earlier-sale";
+    let old = format!("sale\nSome({})\n{sale}", t.retail);
+    let (status, _) = t.send("POST", "/sales", &staff, key, sale.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let fingerprints = t.db.query(
+        "SELECT fingerprint FROM requests WHERE key = 'earlier-sale'",
+        |row| row.get::<_, String>(0),
+    );
+    assert_eq!(fingerprints, [hex::encode(Sha256::digest(old))]);
+    sale["discount_cents"] = json!(0);
+    let (status, answer) = t.send("POST", "/sales", &staff, key, sale).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(answer["error"], "idempotency_key_reused");
+    assert_eq!(t.stock(pen, t.retail).await, 4);
+}
+
+#[tokio::test]
+async fn a_saved_sale_does_not_wait_for_somebody_moving_its_goods() {
+    use std::time::Duration;
+
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100 })).await;
+    t.opening(t.retail, pen, 5, 60).await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    let colleague = t.staff("b", &[t.retail], false).await;
+    let other = t.staff("c", &[t.wholesale], false).await;
+    let sale = json!({ "lines": [{ "product_id": pen, "qty": 1 }], "paid_cents": 100 });
+    let send = |who, body| t.send("POST", "/sales", who, "moving-goods", body);
+    let saved = send(&staff, sale.clone()).await;
+    assert_eq!(saved.0, StatusCode::OK);
+
+    t.db.run(&format!(
+        "BEGIN; SELECT pg_advisory_xact_lock({pen}::BIGINT)"
+    ));
+    let replies = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut changed = sale.clone();
+        changed["discount_cents"] = json!(0);
+        tokio::join!(
+            send(&colleague, sale.clone()),
+            send(&other, sale.clone()),
+            send(&staff, changed),
+            send("nobody", sale.clone())
+        )
+    })
+    .await;
+    t.db.run("ROLLBACK");
+    let (again, wrong_shop, wrong_body, unknown) = replies.unwrap();
+    assert_eq!(again, saved);
+    for (status, body) in [wrong_shop, wrong_body] {
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "idempotency_key_reused");
+    }
+    assert_eq!(unknown.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(t.stock(pen, t.retail).await, 4);
+}
+
+#[tokio::test]
+async fn a_late_refusal_restores_the_shelves_and_two_tills_can_retry_once() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100 })).await;
+    t.opening(t.retail, pen, 5, 60).await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    let other = t.staff("b", &[t.retail], false).await;
+    let sale = json!({ "lines": [{ "product_id": pen, "qty": 1 },
+                                 { "product_id": pen, "qty": 2 }], "paid_cents": 300 });
+    let send = |who, body| t.send("POST", "/sales", who, "late-photo", body);
+    let mut missing = sale.clone();
+    missing["photos"] = json!([999]);
+    let (_, refused) = send(&staff, missing).await;
+    assert_eq!(refused["error"], "unknown_photo");
+    assert_eq!(t.stock(pen, t.retail).await, 5);
+    assert_eq!(
+        t.number("SELECT COUNT(*) FROM requests WHERE key = 'late-photo'"),
+        0
+    );
+    assert_eq!(t.number("SELECT COUNT(*) FROM sales"), 0);
+    assert_eq!(
+        t.number("SELECT COUNT(*) FROM stock_moves WHERE kind = 'sale'"),
+        0
+    );
+    let (first, second) = tokio::join!(send(&staff, sale.clone()), send(&other, sale));
+    assert_eq!(first, second);
+    assert_eq!(first.0, StatusCode::OK);
+    assert_eq!(first.1["number"], "A-S-000001");
+    assert_eq!(t.stock(pen, t.retail).await, 2);
+    assert_eq!(t.number("SELECT COUNT(*) FROM receipts"), 1);
+    assert_eq!(
+        t.number("SELECT COUNT(*) FROM activity WHERE kind = 'sale'"),
+        1
+    );
+    assert_eq!(
+        t.number(
+            "SELECT COUNT(*) FROM stock_moves m JOIN sale_lines l
+                         ON l.id = m.line_id AND l.sale_id = m.ref_id
+                         WHERE m.kind = 'sale' AND l.product_id = m.product_id
+                           AND l.qty = -m.qty AND l.cost_cents = -m.value_cents"
+        ),
+        2
+    );
+}
+
+#[tokio::test]
 async fn retrying_a_lost_reply_posts_once() {
     let t = Shops::open().await;
     let pen = t.product("PEN", json!({ "1": 100 })).await;

@@ -179,21 +179,28 @@ async fn create_by(
             move |db: &Connection, session: &Session| post_sale(db, session, &input, &When::now());
         return post_once(app, session, &headers, "sale", body, work).await;
     }
-    // The usual sale. Nothing locks a voucher that others work with, so everything that can be
-    // asked before the answers are known is asked at once.
     check_lines(&input.lines)?;
+    let key = Sent::key(&headers)?.to_owned();
+    drop(headers);
+    let json = serde_json::to_vec(&body).map_err(ApiError::internal)?;
+    drop(body);
     app.db
         .write(move |db| {
             activity::told(db, || {
                 db.keep_plans();
                 let session = caller.ask(db)?;
-                let goods = Goods::read(db, &input)?;
+                // Ask with the session. A committed retry needs neither prices nor stock locks.
+                let saved = Sent::ask_saved(db, &key)?;
                 let session = session.done()?;
-                let sent = Sent::new(&headers, "sale", session.shop().ok(), &body)?;
+                let sent = Sent::from_json(&key, "sale", Some(session.shop()?), &json);
+                if let Some(saved) = saved.all()?.pop() {
+                    return saved.reply(db, &sent).map(|(answer, _)| Json(answer));
+                }
                 let first = sent.ask_first(db)?;
-                let when = When::now();
-                let ready = goods.lock(db, &session, &input, &when)?;
+                let goods = Goods::read(db, &input)?;
                 sent.if_first(db, first, || {
+                    let when = When::now();
+                    let ready = goods.lock(db, &session, &input, &when)?;
                     told(db, &session, post(db, &session, &input, &when, ready)?)
                 })
                 .map(Json)
@@ -311,8 +318,6 @@ struct Ready<'a> {
 }
 
 impl Goods {
-    // This travels with the session query. Finish reading both before queuing
-    // the retry key, so the key can travel with the settings and stock locks.
     fn read(db: &Connection, input: &NewSale) -> ApiResult<Self> {
         lock::keep_links(db)?;
         let products: Vec<i64> = input.lines.iter().map(|line| line.product_id).collect();
@@ -427,6 +432,40 @@ fn post(
         due,
     } = add_up(input, &priced)?;
 
+    // Different products can be taken in parallel, even at the same shop. Save their
+    // shelves before taking the counter. The sale and movement IDs stay in number order.
+    let there: Vec<i64> = (priced.iter().map(|line| line.holder.id))
+        .filter(|holder| stock.on_hand(shop, *holder) >= 0)
+        .collect();
+    let mut costs = Vec::with_capacity(priced.len());
+    for line in &priced {
+        let source = Source {
+            shop,
+            kind: "sale",
+            ref_id: None,
+            line: None,
+            adjustment: None,
+        };
+        let pieces = line.holder.pieces(line.qty)?;
+        let taken = match settings.below_zero {
+            true => stock.take_below_zero(source, line.holder.id, pieces)?,
+            false => stock.take(source, line.holder.id, pieces)?,
+        };
+        costs.push(taken.value());
+    }
+    // Free goods and prices typed below the list are a discount too.
+    let full: i64 = (priced.iter().enumerate())
+        .map(|(place, line)| {
+            let settled = when.full.get(place).copied();
+            let price = settled.unwrap_or_else(|| line.full(when));
+            price.saturating_mul(line.qty)
+        })
+        .fold(0, i64::saturating_add);
+    let discount = full.saturating_sub(total);
+    // Only the first time, or goods that are never counted would hide everything else.
+    let below_zero = there.iter().any(|holder| stock.on_hand(shop, *holder) < 0);
+    stock.save_shelves()?;
+
     // From here on the shop's next sale waits, so everything else travels in one go.
     let ids = db.ask_ids("sale_lines", priced.len())?;
     let numbers = ask_numbers(db, shop, &[("S", 1), ("R", parts.len())])?;
@@ -456,41 +495,11 @@ fn post(
             input.salesperson_id
         ],
     )?;
-    let there: Vec<i64> = (priced.iter().map(|line| line.holder.id))
-        .filter(|holder| stock.on_hand(shop, *holder) >= 0)
-        .collect();
-    let mut costs = Vec::with_capacity(priced.len());
-    for (line, id) in priced.iter().zip(&ids) {
-        let source = Source {
-            shop,
-            kind: "sale",
-            ref_id: Some(sale),
-            line: Some(*id),
-            adjustment: None,
-        };
-        let pieces = line.holder.pieces(line.qty)?;
-        let taken = match settings.below_zero {
-            true => stock.take_below_zero(source, line.holder.id, pieces)?,
-            false => stock.take(source, line.holder.id, pieces)?,
-        };
-        costs.push(taken.value());
-    }
     if let Some(order) = input.order_id {
         sent::join(db, order, sale)?;
     }
     save_lines(db, sale, &ids, &priced, &shares, &costs)?;
-    stock.save()?;
-    // Free goods and prices typed below the list are a discount too.
-    let full: i64 = (priced.iter().enumerate())
-        .map(|(place, line)| {
-            let settled = when.full.get(place).copied();
-            let price = settled.unwrap_or_else(|| line.full(when));
-            price.saturating_mul(line.qty)
-        })
-        .fold(0, i64::saturating_add);
-    let discount = full.saturating_sub(total);
-    // Only the first time, or goods that are never counted would hide everything else.
-    let below_zero = there.iter().any(|holder| stock.on_hand(shop, *holder) < 0);
+    stock.finish_sale(sale, &ids)?;
     let did = Did::new("sale")
         .of(sale)
         .numbered(&number)
