@@ -1347,9 +1347,12 @@ async fn work_that_went_on_at_the_other_side_goes_on_here_as_it_is_there() {
     let why = shops.change("arrival", "lab-key-x", cancelled.clone());
     assert!(why.await.unwrap_err().contains("not here"));
 
-    shops
-        .db
-        .run("SET embryo.carrying = 'on'; UPDATE attendance_events SET at = at - 7200; UPDATE attendance SET came_at = came_at - 7200, business_date = ((now() - INTERVAL '2 hours') AT TIME ZONE 'Asia/Yangon')::DATE");
+    // The day of the new time, which can be the day before.
+    shops.db.run(&format!(
+        "SET embryo.carrying = 'on'; UPDATE attendance_events SET at = at - 7200;
+         UPDATE attendance SET came_at = came_at - 7200,
+             business_date = (TO_TIMESTAMP({came} - 7000) AT TIME ZONE 'Asia/Yangon')::DATE"
+    ));
     let at = |ago: i64| {
         shops.text(&format!("SELECT TO_CHAR(TO_TIMESTAMP({came} - {ago}) AT TIME ZONE 'Asia/Yangon', 'YYYY-MM-DD HH24:MI:SS')"))
     };
@@ -1533,6 +1536,48 @@ async fn nothing_moves_into_a_shop_that_writes_it_down_here() {
         );
     }
     assert_eq!(shops.text(places), "1 1");
+}
+
+/// Photos are looked for by day.
+#[tokio::test(flavor = "multi_thread")]
+async fn photos_go_to_the_new_day_with_what_they_show() {
+    let shops = Shops::followed().await;
+    let clerk = &shops.clerk;
+    let person = json!({ "name": "Mya", "shop_id": 2, "joined": "2026-01-01" });
+    let person = shops.ok(&shops.owner, "p", "/people", person).await["id"].clone();
+    let came = shops.ok(
+        clerk,
+        "s",
+        "/attendance/scan",
+        json!({ "action": "come", "person_id": person }),
+    );
+    let came = came.await["event_id"].clone();
+    let goods = shops.ok(clerk, "a", "/arrivals", arrival()).await["id"].clone();
+    shops
+        .photo(clerk, &format!("?for=attendance&of={came}"))
+        .await;
+    shops
+        .photo(clerk, &format!("?for=arrival&of={goods}"))
+        .await;
+    let waiting = shops.outbox().await;
+    let day = waiting
+        .iter()
+        .find(|one| one["kind"] == "attendance")
+        .unwrap();
+    let day = day["record"]["id"].as_str().unwrap().to_owned();
+    shops.take(&waiting).await;
+    shops.say("there", 2).await;
+    let before = "2026-01-05";
+    let now = json!({ "date": before, "supplier": "Printer", "cancelled": false });
+    assert_eq!(shops.change("arrival", "lab-key-a", now).await, Ok(1));
+    let now = json!({ "date": before, "shop": "B", "came": format!("{before} 08:00") });
+    assert_eq!(shops.change("attendance", &day, now).await, Ok(1));
+    let days =
+        "SELECT STRING_AGG(kind || ' ' || business_date, ', ' ORDER BY kind) FROM photo_links";
+    assert_eq!(
+        shops.text(days),
+        format!("arrival {before}, attendance {before}")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

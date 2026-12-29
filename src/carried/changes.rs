@@ -276,6 +276,7 @@ fn attendance(db: &Connection, owner: &Session, here: i64, now: &Attendance) -> 
         params![person, date],
     )
     .map_err(told)?;
+    photos_go_to(db, "attendance", here, &date)?;
     db.execute(
         "UPDATE attendance SET business_date = $2, shop_id = $3, came_at = $4, left_at = $5,
                                asked_at = NULL
@@ -317,6 +318,27 @@ fn attendance(db: &Connection, owner: &Session, here: i64, now: &Attendance) -> 
     Ok(())
 }
 
+/// Photos are looked for by day. One that was taken on a later day stays there.
+fn photos_go_to(db: &Connection, table: &str, here: i64, date: &str) -> Result<(), String> {
+    let (kind, of) = match table {
+        "attendance" => (
+            "attendance",
+            "IN (SELECT id FROM attendance_events WHERE attendance_id = v.id)",
+        ),
+        _ => ("arrival", "= v.id"),
+    };
+    db.execute(
+        &format!(
+            "UPDATE photo_links l SET business_date = $2 FROM {table} v
+             WHERE v.id = $1 AND l.kind = '{kind}' AND l.of_id {of}
+                 AND l.business_date = v.business_date"
+        ),
+        params![here, date],
+    )
+    .map(drop)
+    .map_err(told)
+}
+
 fn arrival(
     db: &Connection,
     owner: &Session,
@@ -354,6 +376,8 @@ fn arrival(
         None => None,
         Some(id) => Some(known(db, "person", id)?.ok_or("nobody here brought it")?),
     };
+    let date = day(&now.date)?;
+    photos_go_to(db, "arrivals", here, &date)?;
     db.execute(
         "UPDATE arrivals SET business_date = $2, note = $3, brought_by = $4,
              purchase_id = CASE WHEN $5 THEN NULL ELSE purchase_id END,
@@ -362,7 +386,7 @@ fn arrival(
          WHERE id = $1",
         params![
             here,
-            day(&now.date)?,
+            date,
             note(now.note.as_ref())?.unwrap_or_default(),
             brought_by,
             now.cancelled,
