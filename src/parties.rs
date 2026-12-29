@@ -535,6 +535,31 @@ fn find_with_debts(
     Ok(db.query(&sql, args, object)?)
 }
 
+/// A name must contain every word. Prefer one with a distinguishing
+/// number. A phone can match either spelling. Each alternative needs a triple
+/// of its own, or we must use the original search alone.
+fn indexed(clause: String, words: usize, args: &[String]) -> String {
+    let long = |s: &String| s.chars().nth(2).is_some();
+    let word = args[..words]
+        .iter()
+        .position(|s| long(s) && s.bytes().any(|b| b.is_ascii_digit()))
+        .or_else(|| args[..words].iter().rposition(long));
+    let Some(word) = word else {
+        return clause;
+    };
+    if !args[words..].iter().all(long) {
+        return clause;
+    }
+    let triples = std::iter::once(word + 1)
+        .chain(words + 1..=args.len())
+        .map(|n| format!("RIGHT(${n}, 3)"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    // Ask for the keys once, independently of the row. This keeps even a common
+    // key from making PostgreSQL rebuild the triples for every name in a scan.
+    format!("party_triples(search_text || phone) && (SELECT ARRAY[{triples}]) AND ({clause})")
+}
+
 pub async fn search(
     State(app): State<App>,
     session: Session,
@@ -559,6 +584,7 @@ pub async fn search(
             let phone = normal_phone(&query.q);
             // "Shop 5" is a name. Searching phones for "5" would bury the right customer.
             let (mut clause, mut args) = text::contains_all(&query.q);
+            let words = args.len();
             if !phone.is_empty() && !query.q.chars().any(char::is_alphabetic) {
                 // Part of a number may look like a whole one, so the typed digits count too.
                 let typed = text::latin_digits(&query.q).replace(|c: char| !c.is_ascii_digit(), "");
@@ -574,6 +600,7 @@ pub async fn search(
                 let rows = find_with_debts(db, shop, kind, &clause, None, most, args)?;
                 return Ok(Json(Value::Array(rows)));
             }
+            let clause = indexed(clause, words, &args);
             // Enter takes the first one, and often only 30 come. So the very name that was typed is
             // on top, and names that begin with it are next.
             args.push(text::search_text([&*query.q]));

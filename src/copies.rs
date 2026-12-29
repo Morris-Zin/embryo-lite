@@ -2,8 +2,9 @@
 //! goods up while the line or the server is down.
 //!
 //! The server holds the newest state in memory and gives every change a number. A computer
-//! names the last number it has and gets what changed since. Changes are found by reading the
-//! database again and comparing, never by being told, so none can be missed.
+//! names the last number it has and gets what changed since. PostgreSQL marks the places and
+//! prices to compare again, in the same transaction that changes them. A new catalogue revision,
+//! a restart or ten minutes since the last complete comparison makes us check everything.
 //!
 //! A server that stops leaves what it holds in a file, and the next one goes on from there. So
 //! a restart does not make every computer fetch everything again over a slow line. The next one
@@ -11,10 +12,12 @@
 //! restored. It must only be true to the numbers in it: see `Held::earlier`. Once a week a restart
 //! brings everything anew all the same.
 
+mod texts;
+
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, BufReader, BufWriter, ErrorKind, Read, Seek, Write};
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -32,7 +35,7 @@ use tokio::time::{Instant, timeout};
 use crate::App;
 use crate::auth::Session;
 use crate::clock;
-use crate::db::Connection;
+use crate::db::{Connection, params};
 use crate::error::{ApiError, ApiResult};
 use crate::rights::Right;
 use crate::short_names;
@@ -73,7 +76,8 @@ struct Held {
     #[serde(default)]
     since: i64,
     last: u64,
-    products: Arc<[Product]>,
+    #[serde(with = "texts")]
+    products: Vec<Product>,
     stock: Vec<Stock>,
     /// Positions in products followed by stock, in the order a computer must hear of them.
     /// Rebuilt from the rows after a restart. Never written into the file.
@@ -95,11 +99,10 @@ struct Held {
     listed: Option<Instant>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
 struct Product {
     id: i64,
     change: u64,
-    shown: Arc<RawValue>,
+    shown: texts::Text,
 }
 
 /// What one shop has of a product, in the units its stock is held in.
@@ -122,9 +125,11 @@ struct Shop {
 #[derive(Clone, Default, PartialEq)]
 struct Marks {
     revision: i64,
-    /// The newest price changes. Two of them can be saved in the other order than their
-    /// numbers, so the newest one alone would not do.
-    prices: Option<String>,
+    /// Oldest transaction that might still commit a change not in this snapshot.
+    since: String,
+    /// A transfer may disappear without affecting the quantity at its destination.
+    coming: Vec<(i64, i64)>,
+    partial: bool,
 }
 
 /// The word and what it stands for.
@@ -152,7 +157,7 @@ pub struct Answer {
     /// All of them, whenever one has changed.
     #[serde(skip_serializing_if = "Option::is_none")]
     short_names: Option<Vec<ShortName>>,
-    products: Vec<Arc<RawValue>>,
+    products: Vec<Box<RawValue>>,
     /// Product, shop, quantity, and what is on its way there. Zero when left out.
     stock: Vec<[i64; 4]>,
 }
@@ -179,12 +184,12 @@ impl Copies {
         if held.read.is_none() {
             return Ok(());
         }
-        let bytes = held.pack()?;
+        let restart = new_name().map_err(|error| io::Error::other(error.to_string()))?;
+        let part = file.with_extension("part");
+        let written = write(&part, &held).and_then(|()| fs::rename(&part, file));
         // Whoever is still answered after this gets numbers that the next server does not know.
         // Under the old name it could take them for its own.
-        held.start = new_name().map_err(|error| io::Error::other(error.to_string()))?;
-        let part = file.with_extension("part");
-        let written = write(&part, &bytes).and_then(|()| fs::rename(&part, file));
+        held.start = restart;
         if written.is_err() {
             let _ = fs::remove_file(&part);
         }
@@ -199,21 +204,21 @@ fn new_name() -> Result<String, getrandom::Error> {
 }
 
 /// Only this server's own user may read it, because it holds the price list.
-fn write(part: &Path, bytes: &[u8]) -> io::Result<()> {
+fn write(part: &Path, held: &Held) -> io::Result<()> {
     let mut options = OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut part: File = options.open(part)?;
-    part.write_all(bytes)?;
+    held.write_to(&mut part)?;
     part.sync_all()
 }
 
 /// What an earlier server left, or `None` to begin with nothing. It stays there, because it is
 /// as good after a crash of this server as it is now.
 async fn pick_up(file: PathBuf) -> Option<Held> {
-    let read = spawn_blocking(move || match fs::read(&file) {
-        Ok(bytes) => Held::unpack(&bytes).ok_or_else(|| "it is damaged or too old".to_owned()),
+    let read = spawn_blocking(move || match File::open(&file) {
+        Ok(file) => Held::read_from(file).ok_or_else(|| "it is damaged or too old".to_owned()),
         Err(error) if error.kind() == ErrorKind::NotFound => Err(String::new()),
         Err(error) => Err(error.to_string()),
     });
@@ -251,12 +256,11 @@ pub async fn changes(
         let marks = listed.map(|_| held.marks.clone());
         let as_of = clock::now();
         let places = held.stock.len();
-        let before = held.products.clone();
         let news = app
             .db
-            .report(move |db| read(db, marks.as_ref(), places, &before))
+            .report(move |db| read(db, marks.as_ref(), places))
             .await?;
-        if news.products.is_some() {
+        if !news.marks.partial {
             held.listed = Some(began);
         }
         held.take(news);
@@ -266,51 +270,91 @@ pub async fn changes(
     Ok(Json(held.answer(&asked.after, only)))
 }
 
-fn read(
-    db: &Connection,
-    known: Option<&Marks>,
-    places: usize,
-    before: &[Product],
-) -> ApiResult<News> {
-    let marks = db.query_one(
-        "SELECT (SELECT COALESCE(MAX(version), 0) FROM products),
-                (SELECT MD5(STRING_AGG(id::TEXT, ',')) FROM
-                     (SELECT id FROM price_changes ORDER BY id DESC LIMIT 5000) newest)",
+fn read(db: &Connection, known: Option<&Marks>, places: usize) -> ApiResult<News> {
+    // Use a full transaction ID, never the largest ID seen. An older writer can
+    // still be in flight. The lower bound and all rows come from one snapshot.
+    // After a restart (including a restore) always compare the complete database.
+    let (revision, since): (i64, String) = db.query_one(
+        "SELECT COALESCE(MAX(version), 0), pg_snapshot_xmin(pg_current_snapshot())::TEXT
+         FROM products",
         (),
-        |row| {
-            Ok(Marks {
-                revision: row.get(0)?,
-                prices: row.get(1)?,
-            })
-        },
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let products = match known == Some(&marks) {
-        true => None,
-        false => Some(products(db, before)?),
+    let known = known.filter(|old| old.revision == revision);
+    let mut coming: HashMap<_, _> = transfers::all_on_the_way(db)?.all()?.into_iter().collect();
+    let marks = Marks {
+        revision,
+        since,
+        coming: coming.keys().copied().collect(),
+        partial: known.is_some(),
     };
-    let coming = transfers::all_on_the_way(db)?;
-    let mut coming: HashMap<(i64, i64), i64> = coming.all()?.into_iter().collect();
-    // Leave room for a few new places without doubling the allocation.
-    let mut stock = Vec::with_capacity(places + places / 64);
-    db.stream("SELECT product_id, shop_id, qty FROM stock", (), |row| {
-        let (product, shop) = (row.get(0)?, row.get(1)?);
-        stock.push(Stock {
+    let mut stock = Vec::new();
+    let products = if let Some(old) = known {
+        // Look again at both ends of a change to incoming goods, even if a
+        // destination has never held any. A deleted balance also becomes zero.
+        let (goods, shops): (Vec<i64>, Vec<i64>) =
+            old.coming.iter().chain(&marks.coming).copied().unzip();
+        db.stream(
+            "SELECT u.product_id, u.shop_id, COALESCE(s.qty, 0)
+             FROM (SELECT product_id, shop_id FROM copy_updates
+                   WHERE transaction_id >= $1::TEXT::XID8 AND shop_id IS NOT NULL
+                   UNION SELECT * FROM UNNEST($2::BIGINT[], $3::BIGINT[])) u
+             LEFT JOIN stock s USING (product_id, shop_id)",
+            params![old.since, goods, shops],
+            |row| {
+                let (product, shop) = (row.get(0)?, row.get(1)?);
+                stock.push(Stock {
+                    product,
+                    shop,
+                    qty: row.get(2)?,
+                    coming: coming.remove(&(product, shop)).unwrap_or(0),
+                    change: 0,
+                });
+                Ok(())
+            },
+        )?;
+        // A piece's price may also be the price of any of its packing codes.
+        let mut ids = Vec::new();
+        db.stream(
+            "WITH changed AS (SELECT product_id FROM copy_updates
+                 WHERE transaction_id >= $1::TEXT::XID8 AND shop_id IS NULL)
+             SELECT product_id FROM changed UNION
+             SELECT id FROM products WHERE base_product_id IN (SELECT product_id FROM changed)",
+            [&old.since],
+            |row| {
+                ids.push(row.get::<i64>(0)?);
+                Ok(())
+            },
+        )?;
+        if ids.is_empty() {
+            None
+        } else {
+            db.plan_each_time();
+            Some(products(db, Some(&ids))?)
+        }
+    } else {
+        let products = products(db, None)?;
+        stock.reserve(places + places / 64);
+        db.stream("SELECT product_id, shop_id, qty FROM stock", (), |row| {
+            let (product, shop) = (row.get(0)?, row.get(1)?);
+            stock.push(Stock {
+                product,
+                shop,
+                qty: row.get(2)?,
+                coming: coming.remove(&(product, shop)).unwrap_or(0),
+                change: 0,
+            });
+            Ok(())
+        })?;
+        stock.extend(coming.into_iter().map(|((product, shop), coming)| Stock {
             product,
             shop,
-            qty: row.get(2)?,
-            coming: coming.remove(&(product, shop)).unwrap_or(0),
+            qty: 0,
+            coming,
             change: 0,
-        });
-        Ok(())
-    })?;
-    // Goods on their way to a shop that never had any.
-    stock.extend(coming.into_iter().map(|((product, shop), coming)| Stock {
-        product,
-        shop,
-        qty: 0,
-        coming,
-        change: 0,
-    }));
+        }));
+        Some(products)
+    };
     stock.sort_unstable_by_key(Stock::place);
     let shops = db.query("SELECT id, name FROM shops ORDER BY id", (), |row| {
         Ok(Shop {
@@ -357,21 +401,21 @@ struct Shown<'a> {
     base: Option<&'a RawValue>,
 }
 
-fn products(db: &Connection, before: &[Product]) -> ApiResult<Vec<Product>> {
-    let mut products = Vec::with_capacity(before.len());
-    let mut old = before.iter().peekable();
+fn products(db: &Connection, ids: Option<&[i64]>) -> ApiResult<Vec<Product>> {
+    let mut products = texts::Builder::default();
     let mut bytes = Vec::new();
     // Use plain JSON for the lists. Only packs have two sets of prices to merge.
     db.stream(
         "WITH own AS (
              SELECT product_id, JSON_OBJECT_AGG(level, price_cents ORDER BY level) AS prices,
                     JSON_AGG(level ORDER BY level) AS levels
-             FROM prices GROUP BY product_id
+             FROM prices WHERE $1::BIGINT[] IS NULL OR product_id = ANY($1) GROUP BY product_id
          ), pack AS (
              SELECT base_product_id, JSON_AGG(JSON_BUILD_OBJECT('id', id, 'code', code,
                         'name', name, 'sale_unit', sale_unit, 'units', base_units)
                     ORDER BY base_units, id) AS packs
-             FROM products WHERE base_product_id IS NOT NULL GROUP BY base_product_id
+             FROM products WHERE base_product_id IS NOT NULL
+               AND ($1 IS NULL OR base_product_id = ANY($1)) GROUP BY base_product_id
          )
          SELECT p.id, p.code, p.barcode, p.name, p.brand, p.product_group, p.subgroup, p.sale_unit,
                 p.purchase_unit, p.units_per_purchase_unit, p.active, p.photo_url, p.search_text,
@@ -387,8 +431,8 @@ fn products(db: &Connection, before: &[Product]) -> ApiResult<Vec<Product>> {
          FROM products p LEFT JOIN own ON own.product_id = p.id
          LEFT JOIN pack ON pack.base_product_id = p.id
          LEFT JOIN products b ON b.id = p.base_product_id
-         ORDER BY p.id",
-        (),
+         WHERE $1 IS NULL OR p.id = ANY($1) ORDER BY p.id",
+        params![ids],
         |row| {
             let raw = |text| serde_json::from_str(text).map_err(ApiError::internal);
             let shown = Shown {
@@ -410,43 +454,26 @@ fn products(db: &Connection, before: &[Product]) -> ApiResult<Vec<Product>> {
                 own_prices: row.optional_text(15)?.map(raw).transpose()?,
                 base: row.optional_text(16)?.map(raw).transpose()?,
             };
-            // A single price edit should not leave two full catalogues in memory.
-            // Compare the actual bytes, even for products whose own version did not
-            // change: a different code can supply a price or a pack label.
             bytes.clear();
             serde_json::to_writer(&mut bytes, &shown).map_err(ApiError::internal)?;
-            while old.next_if(|p| p.id < shown.id).is_some() {}
-            let same = old.next_if(|p| p.id == shown.id)
-                .filter(|p| p.shown.get().as_bytes() == bytes);
-            let value = match same {
-                Some(p) => p.shown.clone(),
-                None => serde_json::from_slice::<Box<RawValue>>(&bytes)
-                    .map_err(ApiError::internal)?.into(),
-            };
-            products.push(Product { id: shown.id, change: 0, shown: value });
+            products.push(shown.id, 0, &bytes);
             Ok(())
         },
     )?;
-    Ok(products)
+    Ok(products.finish())
 }
 
-impl Product {
-    /// A file from a previous release may have different spaces and field order.
-    /// Do not resend the whole price list on a slow line just for that.
-    fn same_as(&self, other: &Self, restarting: bool) -> bool {
-        if Arc::ptr_eq(&self.shown, &other.shown) {
-            return true;
-        }
-        let (before, now) = (self.shown.get(), other.shown.get());
-        if before == now {
-            return true;
-        }
-        if !restarting {
-            return false;
-        }
-        let parse = serde_json::from_str::<serde_json::Value>;
-        matches!((parse(before), parse(now)), (Ok(a), Ok(b)) if a == b)
+/// A file from a previous release may have different spaces and field order.
+/// Do not resend the whole price list on a slow line just for that.
+fn same_product(before: &[u8], now: &[u8], restarting: bool) -> bool {
+    if before == now {
+        return true;
     }
+    if !restarting {
+        return false;
+    }
+    let parse = serde_json::from_slice::<serde_json::Value>;
+    matches!((parse(before), parse(now)), (Ok(a), Ok(b)) if a == b)
 }
 
 impl Stock {
@@ -462,20 +489,38 @@ impl Stock {
 impl Held {
     /// The sum makes sure that a file that is cut off, or that two servers wrote at the same
     /// time, is not used.
-    fn pack(&self) -> io::Result<Vec<u8>> {
-        let mut bytes = vec![0; 64];
-        serde_json::to_writer(&mut bytes, self)?;
-        let (prefix, held) = bytes.split_at_mut(64);
-        prefix.copy_from_slice(sum(held).as_bytes());
-        Ok(bytes)
+    fn write_to(&self, mut out: impl Write + Seek) -> io::Result<()> {
+        // Leave space for the checksum. Buffer outside the hasher, so that
+        // neither it nor the filesystem sees each JSON character separately.
+        out.write_all(&[0; 64])?;
+        let mut writer = BufWriter::new(Checked::new(out));
+        serde_json::to_writer(&mut writer, self)?;
+        let mut checked = writer.into_inner().map_err(|error| error.into_error())?;
+        checked.inner.rewind()?;
+        checked
+            .inner
+            .write_all(hex::encode(checked.sum.finalize()).as_bytes())
     }
 
+    fn read_from(mut file: impl Read) -> Option<Self> {
+        let mut expected = [0; 64];
+        file.read_exact(&mut expected).ok()?;
+        let mut reader = BufReader::new(Checked::new(file));
+        let held = serde_json::from_reader(&mut reader).ok()?;
+        let actual = hex::encode(reader.into_inner().sum.finalize());
+        (actual.as_bytes() == expected).then_some(held)
+    }
+
+    #[cfg(test)]
+    fn pack(&self) -> io::Result<Vec<u8>> {
+        let mut out = io::Cursor::new(Vec::new());
+        self.write_to(&mut out)?;
+        Ok(out.into_inner())
+    }
+
+    #[cfg(test)]
     fn unpack(bytes: &[u8]) -> Option<Self> {
-        let (sum_then, held) = bytes.split_at_checked(64)?;
-        if sum(held).as_bytes() != sum_then {
-            return None;
-        }
-        serde_json::from_slice(held).ok()
+        Self::read_from(bytes)
     }
 
     /// Before the first answer. The database is still to be read and compared with it.
@@ -503,30 +548,68 @@ impl Held {
             *last += 1;
             *last
         };
-        if let Some(mut products) = news.products {
+        let partial = news.marks.partial;
+        let mut changed = Vec::new();
+        if partial {
+            // A new code or a change in the links advances the catalogue
+            // revision and forces a complete read. Only prices can differ here.
+            if let Some(products) = news.products {
+                let held = &mut self.products;
+                let mut earlier = texts::Reader::default();
+                let mut latest = texts::Reader::default();
+                for mut product in products {
+                    let at = held
+                        .binary_search_by_key(&product.id, |p| p.id)
+                        .expect("unchanged product list");
+                    if earlier.get(&held[at].shown) != latest.get(&product.shown) {
+                        product.change = next();
+                        changed.push(at);
+                    } else {
+                        product.change = held[at].change;
+                    }
+                    // Adopt the whole block. Keeping just one new entry and
+                    // all its old neighbours would pin both compressed blocks
+                    // on every poll while an older transaction stays open.
+                    held[at] = product;
+                }
+            }
+        } else if let Some(mut products) = news.products {
             // Products are never deleted, so both lists only differ in what was added.
             let mut old = self.products.iter().peekable();
             let mut gone = false;
+            let mut earlier = texts::Reader::default();
+            let mut latest = texts::Reader::default();
             for product in &mut products {
                 while old.next_if(|old| old.id < product.id).is_some() {
                     gone = true;
                 }
-                let same = old
-                    .next_if(|old| old.id == product.id)
-                    .filter(|old| old.same_as(product, self.read.is_none()));
+                let same = old.next_if(|old| old.id == product.id).filter(|old| {
+                    same_product(
+                        earlier.get(&old.shown),
+                        latest.get(&product.shown),
+                        self.read.is_none(),
+                    )
+                });
                 product.change = same.map_or_else(&mut next, |old| old.change);
             }
             // An older backup was restored. No answer can take a product away again.
             if gone || old.next().is_some() {
                 self.earlier.clear();
             }
-            self.products = products.into();
+            self.products = products;
         }
         if self.short_names != news.short_names {
             self.named = next();
             self.short_names = news.short_names;
         }
-        self.stock = compare(&self.stock, news.stock, next);
+        if partial {
+            update_stock(&mut self.stock, news.stock, |at| {
+                changed.push(self.products.len() + at);
+                next()
+            });
+        } else {
+            self.stock = compare(&self.stock, news.stock, next);
+        }
         self.shops = news.shops.into();
         self.marks = news.marks;
 
@@ -535,9 +618,16 @@ impl Held {
         let count = self.products.len() + self.stock.len();
         if previous != self.last || self.order.len() != count {
             let mut order = mem::take(&mut self.order);
-            order.clear();
-            order.extend(0..count);
-            order.sort_unstable_by_key(|&at| self.change(at));
+            if partial && order.len() == count {
+                // No positions moved. The edited rows belong at the end,
+                // in exactly the order in which we numbered them.
+                order.retain(|&at| self.change(at) <= previous);
+                order.extend(changed);
+            } else {
+                order.clear();
+                order.extend(0..count);
+                order.sort_unstable_by_key(|&at| self.change(at));
+            }
             self.order = order;
         }
     }
@@ -574,6 +664,7 @@ impl Held {
         let (from, begun) = known.unwrap_or((0, self.last));
         let mut products = Vec::new();
         let mut stock = Vec::new();
+        let mut reader = texts::Reader::default();
         let mut room = PAGE;
         let mut reached = from;
         let mut more = false;
@@ -585,7 +676,10 @@ impl Held {
                     break;
                 }
                 room -= PRODUCT;
-                products.push(product.shown.clone());
+                products.push(
+                    serde_json::from_slice(reader.get(&product.shown))
+                        .expect("stored product JSON"),
+                );
                 reached = product.change;
             } else {
                 let row = &self.stock[at - self.products.len()];
@@ -630,13 +724,64 @@ impl Held {
     }
 }
 
-fn sum(held: &[u8]) -> String {
-    hex::encode(
-        Sha256::new()
-            .chain_update(FORM)
-            .chain_update(held)
-            .finalize(),
-    )
+/// Keep the same checksummed file across releases without another copy of
+/// every product and stock row in memory at startup and shutdown.
+struct Checked<T> {
+    inner: T,
+    sum: Sha256,
+}
+
+impl<T> Checked<T> {
+    fn new(inner: T) -> Self {
+        Self {
+            inner,
+            sum: Sha256::new().chain_update(FORM),
+        }
+    }
+}
+
+impl<T: Write> Write for Checked<T> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(bytes)?;
+        self.sum.update(&bytes[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl<T: Read> Read for Checked<T> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(bytes)?;
+        self.sum.update(&bytes[..n]);
+        Ok(n)
+    }
+}
+
+/// Replace existing balances in place. Only an entirely new location needs
+/// the sorted lists to be merged. Both inputs have unique places.
+fn update_stock(held: &mut Vec<Stock>, rows: Vec<Stock>, mut next: impl FnMut(usize) -> u64) {
+    let mut added = false;
+    let original = held.len();
+    for mut row in rows {
+        match held[..original].binary_search_by_key(&row.place(), Stock::place) {
+            Ok(at) if held[at].holds() == row.holds() => continue,
+            Ok(at) => {
+                row.change = next(at);
+                held[at] = row;
+            }
+            Err(_) => {
+                row.change = next(held.len());
+                held.push(row);
+                added = true;
+            }
+        }
+    }
+    if added {
+        held.sort_unstable_by_key(Stock::place);
+    }
 }
 
 /// `new` with the change numbers of `old` where nothing changed. A place that is gone now holds

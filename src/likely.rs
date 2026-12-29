@@ -7,11 +7,16 @@
 //! too, put the goods in the same order as the server.
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
 use unicode_normalization::UnicodeNormalization;
 
 /// What a word earns at most.
 const FULL: i32 = 1000;
+/// Numbers carry the same weight even when they are common.
+const NUMBER_WEIGHT: i32 = 200;
+const OTHER_NUMBER: i32 = -300;
+const MINIMUM: i32 = 350;
 /// School books start with their grade, and kindergarten is 0.
 const HIGHEST_GRADE: u32 = 12;
 /// Longer texts are cut, because every word is compared with all goods.
@@ -32,11 +37,20 @@ pub struct Goods<'a> {
     pub text: &'a str,
 }
 
-/// Working room for one search at a time. Reuse it for every line of an order.
-/// No points or visibility decisions carry over to the next line.
+/// Working room for one order, bound to one shelf, visibility and set of short names.
+/// The reader discards it with the database snapshot.
 #[derive(Default)]
 pub struct Scores {
     shown: Vec<bool>,
+    all: usize,
+    short_names: Vec<(Piece, String)>,
+    /// Points for the words other than a varying product number.
+    previous: Vec<Asked>,
+    weight: i32,
+    common: i32,
+    all_told: bool,
+    number_penalty: i32,
+    matching: Vec<u64>,
     sums: Vec<i32>,
     told: Vec<bool>,
     earned: Vec<i32>,
@@ -51,7 +65,7 @@ pub struct Shelf {
     /// See `Goods`.
     texts: Texts,
     /// The same, to see quickly what a text cannot contain.
-    traces: Vec<Traces>,
+    traces: Vec<[u64; 192]>,
     codes: Texts,
     grades: Vec<Option<u8>>,
     /// Points that goods lose for a long name and for each number in it.
@@ -174,11 +188,24 @@ impl Traces {
         }
     }
 
-    fn can_contain(&self, other: &Self) -> bool {
-        self.single & other.single == other.single
-            && self.pairs[0] & other.pairs[0] == other.pairs[0]
-            && self.pairs[1] & other.pairs[1] == other.pairs[1]
+    /// The low 64 positions represent single letters and the next 128 pairs.
+    fn bits(&self) -> impl Iterator<Item = usize> {
+        [self.single, self.pairs[0], self.pairs[1]]
+            .into_iter()
+            .enumerate()
+            .flat_map(|(block, bits)| set_bits(bits).map(move |bit| block * 64 + bit))
     }
+}
+
+fn set_bits(mut bits: u64) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        if bits == 0 {
+            return None;
+        }
+        let bit = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        Some(bit)
+    })
 }
 
 #[derive(PartialEq)]
@@ -188,6 +215,7 @@ enum Piece {
     Burmese(Vec<u8>),
 }
 
+#[derive(PartialEq)]
 enum Word {
     Grade(u32),
     Number(u32),
@@ -196,11 +224,13 @@ enum Word {
 }
 
 /// A word that was typed, and what else it can stand for.
+#[derive(PartialEq)]
 struct Asked {
     word: Word,
     meaning: Vec<Word>,
 }
 
+#[derive(PartialEq)]
 struct Burmese {
     letters: Vec<u8>,
     /// At most `LONGEST`.
@@ -213,13 +243,44 @@ struct Burmese {
     volume: Option<u32>,
 }
 
+/// Group repeated words while reading. Even a maker on every product
+/// needs just one string, rather than a copy per product before sorting.
+#[derive(Default)]
+struct Words(BTreeMap<Box<str>, Vec<u32>>);
+
+impl Words {
+    fn add(&mut self, word: String, at: u32) {
+        if let Some(goods) = self.0.get_mut(word.as_str()) {
+            if goods.last() != Some(&at) {
+                goods.push(at);
+            }
+        } else {
+            self.0.insert(word.into(), vec![at]);
+        }
+    }
+
+    fn finish(self) -> Having<Box<str>> {
+        let mut found = Having {
+            things: Vec::with_capacity(self.0.len()),
+            goods: Vec::with_capacity(self.0.values().map(Vec::len).sum()),
+            ends: Vec::with_capacity(self.0.len()),
+        };
+        for (word, goods) in self.0 {
+            found.things.push(word);
+            found.goods.extend(goods);
+            found.ends.push(found.goods.len());
+        }
+        found
+    }
+}
+
 /// What goods have, each with the place of the goods, until it is sorted.
 #[derive(Default)]
 struct Parts {
     numbers: Vec<(u32, u32)>,
-    english: Vec<(Box<str>, u32)>,
-    makers: Vec<(Box<str>, u32)>,
-    initials: Vec<(Box<str>, u32)>,
+    english: Words,
+    makers: Words,
+    initials: Words,
     burmese: Vec<(Box<[u8]>, u32)>,
 }
 
@@ -236,16 +297,7 @@ impl Builder {
 
     pub fn finish(self) -> Shelf {
         let Self { mut shelf, parts } = self;
-        shelf.numbers = Having::new(parts.numbers);
-        shelf.makers = Having::new(parts.makers);
-        shelf.initials = Having::new(parts.initials);
-        shelf.english = Having::new(parts.english);
-        shelf.letters = (shelf.english.things.iter())
-            .map(|word| letters_in(word))
-            .collect();
-        shelf.keep_names(Having::new(parts.burmese));
-        // Nothing is appended once a shelf goes into service. Give back spare
-        // capacity before it stays in the server (and in each till) for hours.
+        // Give back spare capacity before allocating the posting lists.
         for texts in [&mut shelf.texts, &mut shelf.codes] {
             texts.all.shrink_to_fit();
             texts.ends.shrink_to_fit();
@@ -254,6 +306,14 @@ impl Builder {
         shelf.grades.shrink_to_fit();
         shelf.long.shrink_to_fit();
         shelf.numbered.shrink_to_fit();
+        shelf.numbers = Having::new(parts.numbers);
+        shelf.makers = parts.makers.finish();
+        shelf.initials = parts.initials.finish();
+        shelf.english = parts.english.finish();
+        shelf.letters = (shelf.english.things.iter())
+            .map(|word| letters_in(word))
+            .collect();
+        shelf.keep_names(Having::new(parts.burmese));
         shelf.names.shrink_to_fit();
         shelf
     }
@@ -273,7 +333,15 @@ impl Shelf {
         let at = self.grades.len() as u32;
         let mut traces = Traces::default();
         traces.add(goods.text);
-        self.traces.push(traces);
+        // Keep each trace bit for 64 neighbouring products together. Intersecting
+        // these masks rules out entire groups without looking at individual texts.
+        if at.is_multiple_of(64) {
+            self.traces.push([0; 192]);
+        }
+        let group = &mut self.traces[at as usize / 64];
+        for bit in traces.bits() {
+            group[bit] |= 1 << (at % 64);
+        }
         self.texts.push(goods.text);
         let code = goods.code.to_lowercase();
         self.codes.push(&code);
@@ -300,7 +368,7 @@ impl Shelf {
                     let first = word.chars().next();
                     english += word.len() + 1 + first.map_or(0, char::len_utf8);
                     initials.extend(first);
-                    parts.english.push((word.into(), at));
+                    parts.english.add(word, at);
                 }
                 Piece::Burmese(word) => burmese.extend(word),
             }
@@ -309,10 +377,10 @@ impl Shelf {
         self.numbered.push(numbers > 0);
         self.grades.push(grade);
         if maker.len() > 1 {
-            parts.makers.push((maker.into(), at));
+            parts.makers.add(maker, at);
         }
         if !initials.is_empty() {
-            parts.initials.push((initials.into(), at));
+            parts.initials.add(initials, at);
         }
         if !burmese.is_empty() {
             parts.burmese.push((burmese.into(), at));
@@ -389,7 +457,7 @@ impl Shelf {
 
     fn with_number(&self, wanted: u32, points: &mut [i32]) {
         for (point, &numbered) in points.iter_mut().zip(&self.numbered) {
-            *point = if numbered { -300 } else { 0 };
+            *point = if numbered { OTHER_NUMBER } else { 0 };
         }
         if wanted <= HIGHEST_GRADE {
             for (point, grade) in points.iter_mut().zip(&self.grades) {
@@ -479,7 +547,8 @@ impl Shelf {
         )
     }
 
-    pub fn find_with(
+    #[allow(dead_code, reason = "Used by web/search and tests")]
+    fn find_with(
         &self,
         typed: &str,
         short_names: &[(String, String)],
@@ -488,11 +557,51 @@ impl Shelf {
         order: impl Fn(usize, usize) -> Ordering,
         scores: &mut Scores,
     ) -> Vec<(usize, i32)> {
+        self.begin(short_names, shown, scores);
+        self.in_order(typed, most, order, scores)
+    }
+
+    pub fn order(&self, short_names: &[(String, String)], shown: impl Fn(usize) -> bool) -> Scores {
+        let mut scores = Scores::default();
+        self.begin(short_names, shown, &mut scores);
+        scores
+    }
+
+    fn begin(
+        &self,
+        short_names: &[(String, String)],
+        shown: impl Fn(usize) -> bool,
+        scores: &mut Scores,
+    ) {
+        scores.previous.clear();
+        scores.weight = 0;
+        scores.sums.clear();
+        scores.shown.clear();
+        scores.shown.extend((0..self.len()).map(shown));
+        scores.all = scores.shown.iter().filter(|v| **v).count();
+        // Compare the normalized forms in their original order. Different
+        // spellings can mean the same thing, and the first still wins.
+        scores.short_names.clear();
+        for (short, means) in short_names {
+            let mut words = pieces(short).into_iter();
+            if let (Some(word), None) = (words.next(), words.next()) {
+                scores.short_names.push((word, means.clone()));
+            }
+        }
+    }
+
+    pub fn in_order(
+        &self,
+        typed: &str,
+        most: usize,
+        order: impl Fn(usize, usize) -> Ordering,
+        scores: &mut Scores,
+    ) -> Vec<(usize, i32)> {
         let typed: String = typed.chars().take(MOST_LETTERS).collect();
         let typed = typed.as_str();
         let mut asked: Vec<Asked> = words(typed)
             .into_iter()
-            .map(|word| Asked::new(word, short_names))
+            .map(|word| Asked::new(word, &scores.short_names))
             .collect();
         // Nobody types so many short names at once. Without this they would take long to compare.
         let mut meant = 0;
@@ -516,29 +625,140 @@ impl Shelf {
                 _ => None,
             })
             .collect();
-        scores.shown.clear();
-        scores.shown.extend((0..self.len()).map(shown));
-        let all = scores.shown.iter().filter(|shown| **shown).count();
+        let (whole, numbered) = self.line(asked, scores);
+        let mut traces = Traces::default();
+        plain.iter().for_each(|word| traces.add(word));
+        let by_points = |one: &(usize, i32), other: &(usize, i32)| {
+            (other.1.cmp(&one.1)).then_with(|| order(one.0, other.0))
+        };
+        let mut found = Vec::with_capacity(most.min(self.len()));
+        let mut cutoff = None;
+        let bits: Vec<_> = traces.bits().collect();
+        // Each word can contribute at most FULL. For common words with
+        // little weight, nothing without the number can qualify by points.
+        // Exact text matches are still considered regardless of points.
+        let need_number = scores.weight * FULL < whole * MINIMUM;
+        for (group, mask) in self.traces.iter().enumerate() {
+            let mut possible = !0;
+            for bit in &bits {
+                possible &= mask[*bit];
+                if possible == 0 {
+                    break;
+                }
+            }
+            let matched = if numbered { scores.matching[group] } else { 0 };
+            let candidates = if need_number { possible | matched } else { !0 };
+            for bit in set_bits(candidates) {
+                let at = group * 64 + bit;
+                if at >= self.len() || !scores.shown[at] {
+                    continue;
+                }
+                let mut sum = scores.sums[at] + scores.common
+                    - i32::from(self.numbered[at]) * scores.number_penalty;
+                if numbered {
+                    if matched & (1 << bit) != 0 {
+                        sum += NUMBER_WEIGHT * FULL;
+                    } else if self.numbered[at] {
+                        sum += NUMBER_WEIGHT * OTHER_NUMBER;
+                    }
+                }
+                let qualifies = (scores.all_told || scores.told[at]) && sum >= MINIMUM * whole;
+                let can_contain = possible & (1 << bit) != 0;
+                if !qualifies && !can_contain {
+                    continue;
+                }
+                let mut points = sum / whole - self.beside(at, &grades);
+                if !qualifies || points < 550 {
+                    let contained = can_contain && {
+                        let text = self.texts.get(at);
+                        plain.iter().all(|word| text.contains(word.as_str()))
+                    };
+                    if contained {
+                        points = points.max(550);
+                    } else if !qualifies {
+                        continue;
+                    }
+                }
+                if let Some(code) = &code
+                    && self.codes.get(at).starts_with(code.as_str())
+                {
+                    points += FULL;
+                }
+                if cutoff.is_some_and(|last| !by_points(&(at, points), &last).is_lt()) {
+                    continue;
+                }
+                found.push((at, points));
+                if found.len() == most.saturating_mul(2) {
+                    let (_, last, _) = found.select_nth_unstable_by(most - 1, by_points);
+                    cutoff = Some(*last);
+                    found.truncate(most);
+                }
+            }
+        }
+        let best = found.iter().map(|(_, points)| *points).max().unwrap_or(0);
+        found.retain(|(_, points)| *points * 2 > best.min(FULL));
+        if found.len() > most {
+            found.select_nth_unstable_by(most, by_points);
+            found.truncate(most);
+        }
+        found.sort_unstable_by(by_points);
+        found
+    }
+
+    /// Total weight of this line, and whether one number was scored separately.
+    fn line(&self, mut asked: Vec<Asked>, scores: &mut Scores) -> (i32, bool) {
+        // A number above the highest grade is worth FULL on products
+        // listed under it, -300 on other numbered products and zero elsewhere.
+        // Leave it out of the shared work so a series of titles differing
+        // only by number needs only one pass over the vocabulary.
+        let number = asked
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(at, a)| match a.word {
+                Word::Number(n) if n > HIGHEST_GRADE => Some((at, n)),
+                _ => None,
+            });
+        if let Some((at, _)) = number {
+            asked.remove(at);
+        }
+        if scores.previous != asked || scores.sums.len() != self.len() {
+            self.score(&asked, scores);
+            scores.previous = asked;
+        }
+        let mut whole = scores.weight;
+        if let Some((_, n)) = number {
+            whole += NUMBER_WEIGHT;
+            scores.matching.clear();
+            scores.matching.resize(self.traces.len(), 0);
+            for at in self.numbers.with(&n) {
+                scores.matching[at / 64] |= 1 << (at % 64);
+            }
+        }
+        (whole.max(1), number.is_some())
+    }
+
+    fn score(&self, asked: &[Asked], scores: &mut Scores) {
         scores.sums.clear();
         scores.sums.resize(self.len(), 0);
         // Numbers and single letters alone say too little.
         scores.told.clear();
         scores.told.resize(self.len(), false);
         let mut whole = 0;
-        let mut common = 0;
-        let mut all_told = false;
-        let mut number_penalty = 0;
-        for asked in &asked {
-            // A number above the grades can only occur in the number
+        scores.common = 0;
+        scores.all_told = false;
+        scores.number_penalty = 0;
+        for asked in asked {
+            // Any further number above the grades can only occur in the number
             // index. Credit those entries now and apply the common penalty
             // in the final pass, instead of scoring every product twice.
             if let Word::Number(number) = asked.word
                 && number > HIGHEST_GRADE
             {
-                whole += 200;
-                number_penalty += 200 * 300;
+                whole += NUMBER_WEIGHT;
+                scores.number_penalty -= NUMBER_WEIGHT * OTHER_NUMBER;
                 for at in self.numbers.with(&number) {
-                    scores.sums[at] += 200 * (FULL + 300);
+                    scores.sums[at] += NUMBER_WEIGHT * (FULL - OTHER_NUMBER);
                 }
                 continue;
             }
@@ -551,20 +771,23 @@ impl Shelf {
                     .binary_search_by(|own| (**own).cmp(word))
                 && self.english.goods(place).len() == self.len()
             {
-                let weight = rarity(all, all);
+                let weight = rarity(scores.all, scores.all);
                 whole += weight;
-                common += weight * FULL;
-                all_told |= asked.word.tells();
+                scores.common += weight * FULL;
+                scores.all_told |= asked.word.tells();
                 continue;
             }
             self.earned(asked, scores);
             let earned = &scores.earned;
             let weight = match asked.word {
                 Word::Grade(_) => 300,
-                Word::Number(_) => 200,
+                Word::Number(_) => NUMBER_WEIGHT,
                 _ => {
                     let having = |(points, shown): &(&i32, &bool)| **points > 600 && **shown;
-                    rarity(all, earned.iter().zip(&scores.shown).filter(having).count())
+                    rarity(
+                        scores.all,
+                        earned.iter().zip(&scores.shown).filter(having).count(),
+                    )
                 }
             };
             whole += weight;
@@ -574,58 +797,7 @@ impl Shelf {
                 *told |= telling && points > 0;
             }
         }
-        let mut traces = Traces::default();
-        plain.iter().for_each(|word| traces.add(word));
-        let whole = whole.max(1);
-        let by_points = |one: &(usize, i32), other: &(usize, i32)| {
-            (other.1.cmp(&one.1)).then_with(|| order(one.0, other.0))
-        };
-        let mut found = Vec::with_capacity(most.min(self.len()));
-        let mut cutoff = None;
-        let Scores {
-            shown, sums, told, ..
-        } = scores;
-        for at in (0..self.len()).filter(|at| shown[*at]) {
-            let sum = sums[at] + common - i32::from(self.numbered[at]) * number_penalty;
-            let qualifies = (all_told || told[at]) && sum >= 350 * whole;
-            if !qualifies && !self.traces[at].can_contain(&traces) {
-                continue;
-            }
-            let mut points = sum / whole - self.beside(at, &grades);
-            if !qualifies || points < 550 {
-                let contained = self.traces[at].can_contain(&traces) && {
-                    let text = self.texts.get(at);
-                    plain.iter().all(|word| text.contains(word.as_str()))
-                };
-                if contained {
-                    points = points.max(550);
-                } else if !qualifies {
-                    continue;
-                }
-            }
-            if let Some(code) = &code
-                && self.codes.get(at).starts_with(code.as_str())
-            {
-                points += FULL;
-            }
-            if cutoff.is_some_and(|last| !by_points(&(at, points), &last).is_lt()) {
-                continue;
-            }
-            found.push((at, points));
-            if found.len() == most.saturating_mul(2) {
-                let (_, last, _) = found.select_nth_unstable_by(most - 1, by_points);
-                cutoff = Some(*last);
-                found.truncate(most);
-            }
-        }
-        let best = found.iter().map(|(_, points)| *points).max().unwrap_or(0);
-        found.retain(|(_, points)| *points * 2 > best.min(FULL));
-        if found.len() > most {
-            found.select_nth_unstable_by(most, by_points);
-            found.truncate(most);
-        }
-        found.sort_unstable_by(by_points);
-        found
+        scores.weight = whole;
     }
 
     /// Points lost for what the name has beside the words that were typed.
@@ -682,10 +854,10 @@ impl Word {
 }
 
 impl Asked {
-    fn new(word: Word, short_names: &[(String, String)]) -> Self {
-        let same = |short: &str| match (&word, &pieces(short)[..]) {
-            (Word::English(word), [Piece::English(short)]) => word == short,
-            (Word::Burmese(word), [Piece::Burmese(short)]) => word.letters == *short,
+    fn new(word: Word, short_names: &[(Piece, String)]) -> Self {
+        let same = |short: &Piece| match (&word, short) {
+            (Word::English(word), Piece::English(short)) => word == short,
+            (Word::Burmese(word), Piece::Burmese(short)) => word.letters == *short,
             _ => false,
         };
         let meaning = short_names.iter().find(|(short, _)| same(short));
@@ -1060,6 +1232,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn numbered_lines_keep_exact_scores_codes_and_ties_across_groups() {
+        // Matches just before and after group boundaries, including a hidden
+        // product. A number can also be part of another number or a code.
+        let mut goods = [("RB999", "6 River Math 999", ""); 131];
+        for at in [0, 63, 64, 128] {
+            goods[at].1 = "6 River Math 13";
+        }
+        for at in [65, 127] {
+            goods[at] = ("RB13", "6 River Math 14", "");
+        }
+        goods[130] = ("RB130", "6 River Math 130", "");
+        let shelf = shelf(&goods);
+        let short = [
+            ("rm".to_owned(), "River Math".to_owned()),
+            ("ＲＭ".to_owned(), "science".to_owned()),
+        ];
+        let mut scores = shelf.order(&short, |at| at != 64);
+        let reverse = |a: usize, b: usize| b.cmp(&a);
+        let mut line = |typed| shelf.in_order(typed, 10, reverse, &mut scores);
+        let thirteen = [
+            (128, 944),
+            (63, 944),
+            (0, 944),
+            (130, 550),
+            (127, 550),
+            (65, 550),
+        ];
+        assert_eq!(line("river math 13"), thirteen);
+        assert_eq!(line("river math 14"), [(127, 944), (65, 944)]);
+        assert_eq!(line("river math 130"), [(130, 944)]);
+        assert!(line("river math 12").is_empty());
+        assert_eq!(line("13"), thirteen);
+        assert_eq!(line("13 14"), [(127, 550), (65, 550)]);
+        assert_eq!(line("RM ၁၄"), [(127, 944), (65, 944)]);
+        assert_eq!(line("rm 13"), thirteen);
+        assert_eq!(
+            line("rb13"),
+            [
+                (130, 1550),
+                (127, 1550),
+                (65, 1550),
+                (128, 944),
+                (63, 944),
+                (0, 944),
+            ]
+        );
     }
 
     #[test]

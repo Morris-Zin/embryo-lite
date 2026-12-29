@@ -3449,6 +3449,48 @@ async fn the_name_that_was_typed_comes_first() {
 }
 
 #[tokio::test]
+async fn parts_of_a_name_or_phone_find_only_the_whole_match() {
+    let t = Shops::open().await;
+    for kind in ["customers", "suppliers"] {
+        let path = format!("/parties/{kind}");
+        for (name, phone) in [
+            ("A 12345", "09003"),
+            ("B12", "345"),
+            ("C", "09123456789"),
+            ("A 123 45", "09888"),
+            ("မြန်မာ", "09444"),
+        ] {
+            let person = json!({ "name": name, "phone": phone });
+            t.ok("POST", &path, &t.owner, person).await;
+        }
+        // B12 and 345 together have the same triples as 12345. The two names
+        // spelled alike are in name order before a match by phone.
+        let ids = async |text: &str| {
+            let search = format!("{path}?q={text}");
+            let found = t.ok("GET", &search, &t.owner, Value::Null).await;
+            found
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["id"].as_i64().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids("12345").await, [4, 1, 3]);
+        assert_eq!(ids("A+123+45").await, [4, 1]);
+        assert_eq!(ids("1+2+345").await, [4, 1, 3]);
+        assert_eq!(ids("%2B959123456789").await, [3]);
+        assert_eq!(ids("%2B95003").await, [1]);
+        assert_eq!(ids("%E1%81%89%E1%81%81%E1%81%82%E1%81%83").await, [3]); // ၉၁၂၃
+        assert_eq!(ids("%E1%80%99%E1%80%BC%E1%80%94").await, [5]); // မြန
+        assert_eq!(ids("B1").await, [2]);
+        let edit = json!({"name":"D","phone":"07777","address":"","version":1});
+        t.ok("PUT", &format!("{path}/3"), &t.owner, edit).await;
+        assert_eq!(ids("12345").await, [4, 1]);
+        assert_eq!(ids("7777").await, [3]);
+    }
+}
+
+#[tokio::test]
 async fn a_page_can_ask_for_everybody() {
     let t = Shops::open().await;
     for kind in ["customers", "suppliers"] {
@@ -7007,6 +7049,82 @@ async fn a_shops_copy_holds_what_the_product_pages_show() {
         (&nothing["products"], &nothing["stock"]),
         (&json!([]), &json!([]))
     );
+}
+
+#[tokio::test]
+async fn a_copy_notices_an_override_removed_at_the_same_amount_and_a_late_commit() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({"1": 103})).await;
+    let six = t.product("SIX", json!({"1": 600})).await;
+    let other = t.product("OTHER", json!({"1": 101})).await;
+    let link = json!({"base_product_id": pen, "units": 6});
+    t.ok("PUT", &format!("/products/{six}/link"), &t.owner, link)
+        .await;
+    t.ok(
+        "PUT",
+        &format!("/products/{pen}/prices"),
+        &t.owner,
+        json!({"1": 100}),
+    )
+    .await;
+
+    // This transaction is already open when the first copy is read, but
+    // commits after a second writer. Its ID is lower than that writer's.
+    t.sql(&format!(
+        "BEGIN; UPDATE prices SET price_cents = 108 WHERE product_id = {other}"
+    ));
+    let first = fetch_copy(&t, &t.owner, "").await;
+    assert_eq!(first["products"][1]["own_prices"], json!([1]));
+    assert_eq!(first["products"][2]["prices"]["1"], 101);
+    t.ok(
+        "PUT",
+        &format!("/products/{six}/prices"),
+        &t.owner,
+        json!({"1": null}),
+    )
+    .await;
+    let clerk = t.staff("seller", &[t.retail], false).await;
+    t.opening(t.retail, pen, 12, 61).await;
+    let send = json!({"to_shop_id": t.wholesale, "lines": [{"product_id": pen, "qty": 7}]});
+    let transfer = t.ok("POST", "/transfers", &clerk, send).await["id"].clone();
+    later().await;
+    let next = fetch_copy(&t, &t.owner, first["after"].as_str().unwrap()).await;
+    assert_eq!(next["products"].as_array().unwrap().len(), 1);
+    assert_eq!(next["products"][0]["id"], six);
+    assert_eq!(next["products"][0]["prices"]["1"], 600);
+    assert_eq!(next["products"][0]["own_prices"], json!([]));
+    let full = fetch_copy(&t, &t.owner, "").await;
+    // The changed pack now follows both unchanged products in change order.
+    assert_eq!(
+        full["products"],
+        json!([
+            first["products"][0],
+            first["products"][2],
+            next["products"][0]
+        ])
+    );
+    assert_eq!(
+        next["stock"],
+        json!([[pen, t.retail, 5, 0], [pen, t.wholesale, 0, 7]])
+    );
+
+    t.sql("COMMIT");
+    let buyer = t.login("owner", "owner-password", Some(t.wholesale)).await;
+    let lines = json!({"lines": [{"product_id": pen, "qty": 7}]});
+    t.ok(
+        "POST",
+        &format!("/transfers/{transfer}/count"),
+        &buyer,
+        lines,
+    )
+    .await;
+    later().await;
+    let last = fetch_copy(&t, &t.owner, next["after"].as_str().unwrap()).await;
+    assert_eq!(last["products"].as_array().unwrap().len(), 1);
+    assert_eq!(last["products"][0]["id"], other);
+    assert_eq!(last["products"][0]["prices"]["1"], 108);
+    assert_eq!(last["stock"], json!([[pen, t.wholesale, 7, 0]]));
+    assert_eq!(ops::check(&t.db.address).unwrap(), Vec::<String>::new());
 }
 
 #[tokio::test]
