@@ -561,7 +561,7 @@ pub async fn approve(
         check_recent(session, &sale.date)?;
         let less = less_of(db, id)?;
         still_possible(db, &asked, &less, input.seen_refund_cents)?;
-        lock_goods(db, &asked)?;
+        lock_goods(db, &asked, &less)?;
         hold_numbers(db, sale.shop, &["R", "RT", "S"])?;
         let poster = session.allowing(asked.asker, sale.shop).with(&[
             Right::Sell,
@@ -657,9 +657,9 @@ fn write_not_found(db: &Connection, id: i64, shop: i64, moment: &Moment) -> ApiR
     db.execute(
         "INSERT INTO not_found_goods (correction_id, shop_id, product_id, stock_product_id, qty,
                                       business_date, created_at)
-         SELECT $1, $2, l.product_id, COALESCE(l.stock_product_id, l.product_id), b.qty, $3, $4
-         FROM correction_lines b JOIN sale_lines l ON l.id = b.sale_line_id
-         WHERE b.correction_id = $1 AND b.qty > 0 ORDER BY l.id",
+         SELECT $1, $2, l.product_id, COALESCE(l.stock_product_id, l.product_id), l.qty, $3, $4
+         FROM corrections c JOIN sale_return_lines l ON l.return_id = c.return_id
+         WHERE c.id = $1 ORDER BY l.id",
         params![id, shop, moment.date, moment.at],
     )?;
     Ok(())
@@ -678,18 +678,17 @@ pub fn counted(db: &Connection, shop: i64, products: &[i64]) -> ApiResult<()> {
 }
 
 /// The stock of everything that comes back and is sold, before the number of either voucher.
-fn lock_goods(db: &Connection, asked: &Asked) -> ApiResult<()> {
+fn lock_goods(db: &Connection, asked: &Asked, less: &[LinkedLine]) -> ApiResult<()> {
     let added = asked.added.iter().flat_map(|added| &added.sale.lines);
     let added: Vec<i64> = added.map(|line| line.product_id).collect();
     let holders: Vec<i64> = db.query(
         "SELECT UNNEST(ARRAY[p.id, COALESCE(p.base_product_id, p.id)]) FROM products p
-         WHERE p.id = ANY($2)
-            OR p.id IN (SELECT COALESCE(stock_product_id, product_id) FROM sale_lines
-                        WHERE sale_id = $1)",
-        params![asked.sale_id, added],
+         WHERE p.id = ANY($1)",
+        [added],
         |row| row.get(0),
     )?;
-    Ok(lock::stock(db, holders)?)
+    sales::lock_return_stock(db, asked.sale_id, less, holders)?;
+    Ok(())
 }
 
 fn name_of(db: &Connection, user: i64) -> ApiResult<String> {

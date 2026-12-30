@@ -20,7 +20,7 @@ use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::history::{Filter, object};
 use crate::layers::Layers;
-use crate::links::Holder;
+use crate::links;
 use crate::money;
 use crate::parties::optional;
 use crate::rights::Right;
@@ -228,16 +228,16 @@ fn put_back(
     line: i64,
     qty: i64,
 ) -> ApiResult<()> {
-    let (from, sold_as): (i64, Option<i64>) = db.query_one(
+    let (from, sold_as, last): (i64, Option<i64>, i64) = db.query_one(
         "SELECT COALESCE(l.stock_product_id, l.product_id),
-                COALESCE(s.stock_product_id, s.product_id)
+                COALESCE(s.stock_product_id, s.product_id), l.last_conversion_id
          FROM sale_return_lines l LEFT JOIN sale_lines s ON s.id = l.sale_line_id
          WHERE l.id = $1",
         [line],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     // The code may have become a packing code since.
-    let now = Holder::of(db, from)?;
+    let now = links::back_to(db, from, 0, last)?;
     // A purchase being voided changes what these goods cost, so their stock is locked first.
     let products = BTreeSet::from_iter(sold_as.into_iter().chain([now.id]));
     let mut stock = Stock::lock(db, session.user_id, date, &[source.shop], products)?;

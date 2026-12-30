@@ -12,7 +12,7 @@
 //! newest known cost. When goods come in, the ones already sold take their real cost and the
 //! difference is posted that day. Posting and playing again both use `layers` for this.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use crate::db::{self, Asked, Connection, Row, params};
 use crate::error::{ApiError, ApiResult};
@@ -57,9 +57,89 @@ enum Kind {
 struct Shop {
     booked: Cost,
     right: Held,
+    early: EarlySales,
     /// Cost received from other shops minus cost sent to them.
     booked_transfers: i64,
     right_transfers: i64,
+}
+
+struct Short {
+    line: Option<i64>,
+    qty: i64,
+    assumed: i64,
+}
+
+/// One shop and product. Track who is still waiting for goods separately from
+/// the aggregate estimate in Held, which determines the day's correction.
+#[derive(Default)]
+pub struct EarlySales {
+    waiting: VecDeque<Short>,
+    missing: i64,
+    /// Pieces whose actual cost is known, including any on hand at the sale.
+    covered: HashMap<i64, Cost>,
+}
+
+impl EarlySales {
+    pub fn cover(&mut self, goods: &Layers) {
+        if self.missing == 0 {
+            return;
+        }
+        // Take exactly the prefix that Held::put uses, including any last cent.
+        let mut cover = goods.clone().take(self.missing);
+        self.missing -= cover.qty();
+        while !cover.is_empty() {
+            let short = self.waiting.front_mut().unwrap();
+            let actual = cover.take(short.qty);
+            let qty = actual.qty();
+            if let Some(line) = short.line {
+                let cost = self.covered.get_mut(&line).unwrap();
+                cost.0 += qty;
+                cost.1 += actual.value();
+            }
+            short.assumed -= money::share(short.assumed, qty, short.qty);
+            short.qty -= qty;
+            if short.qty == 0 {
+                self.waiting.pop_front();
+            }
+        }
+    }
+
+    /// Cancels up to `qty` pieces that this line is still waiting for, at their estimate.
+    fn cancel(&mut self, line: i64, qty: i64) -> Layers {
+        let mut goods = Layers::default();
+        if let Some(index) = self.waiting.iter().position(|s| s.line == Some(line)) {
+            let short = &mut self.waiting[index];
+            let cancel = qty.min(short.qty);
+            let estimate = money::share(short.assumed, cancel, short.qty);
+            goods.add((cancel, estimate));
+            short.qty -= cancel;
+            short.assumed -= estimate;
+            self.missing -= cancel;
+            if short.qty == 0 {
+                self.waiting.remove(index);
+            }
+        }
+        goods
+    }
+
+    /// Cancel the line's own unfilled pieces first. Keep them separate: if a return
+    /// crosses zero, only the pieces with a real cost will go on the shelf.
+    pub fn returned(&mut self, line: i64, sold: Cost, before: i64, qty: i64) -> Layers {
+        let mut goods = self.cancel(line, qty);
+        let rest = qty - goods.qty();
+        if rest > 0 {
+            let (pieces, cost) = self.covered.get(&line).copied().unwrap_or(sold);
+            // Pieces that this return cancels were not cancelled before it.
+            let cancelled = sold.0 - pieces - goods.qty();
+            let prior = (before - cancelled).max(0);
+            let value =
+                money::share(cost, prior + rest, pieces) - money::share(cost, prior, pieces);
+            let back = Layers::one(rest, value);
+            self.cover(&back);
+            goods.join(&back);
+        }
+        goods
+    }
 }
 
 /// One product's movements played again from the first one on.
@@ -93,6 +173,11 @@ struct Sold {
     booked: i64,
     /// Pieces that came back earlier.
     returned_before: i64,
+    /// Pieces of the sale that come back now. The movement has another number of them if the
+    /// codes were linked while broken goods waited, and the link was turned round.
+    returned: i64,
+    /// They came back before returns took the real cost of goods that were sold too early.
+    old_rule: bool,
 }
 
 fn missing() -> ApiError {
@@ -142,8 +227,26 @@ impl History {
     fn goods_out(&mut self, step: &Move) -> ApiResult<i64> {
         let known = self.known_cost(step);
         let shop = self.shops.entry(step.shop).or_default();
+        let before = shop.right.missing();
         let taken = shop.right.take(-step.qty, || known)?;
         let cost = taken.value();
+        let after = shop.right.missing();
+        if after.0 > before.0 {
+            let qty = after.0 - before.0;
+            let assumed = after.1 - before.1;
+            // A void can leave a transfer or count short, too.
+            let line = if step.kind == Kind::Sale {
+                let line = step.line()?;
+                shop.early
+                    .covered
+                    .insert(line, (-step.qty - qty, cost - assumed));
+                Some(line)
+            } else {
+                None
+            };
+            shop.early.missing += qty;
+            shop.early.waiting.push_back(Short { line, qty, assumed });
+        }
         if step.kind == Kind::Transfer {
             shop.right_transfers -= cost;
             let goods = self.on_the_way.entry(step.voucher()?).or_default();
@@ -159,6 +262,8 @@ impl History {
         let known = self.known_cost(step);
         let shop = self.shops.entry(step.shop).or_default();
         let one = |value| Layers::one(step.qty, value);
+        let linked =
+            step.kind == Kind::Return && sold.as_ref().is_some_and(|s| s.product == product);
         let arrived = match step.kind {
             Kind::Transfer => {
                 let goods = self.on_the_way.entry(step.voucher()?).or_default();
@@ -179,13 +284,30 @@ impl History {
                 Some(sold) => {
                     let cost = self.changed.get(&sold.line).copied().unwrap_or(sold.booked);
                     let before = sold.returned_before;
-                    one(money::share(cost, before + step.qty, sold.pieces)
-                        - money::share(cost, before, sold.pieces))
+                    let part = one(money::share(cost, before + sold.returned, sold.pieces)
+                        - money::share(cost, before, sold.pieces));
+                    if step.kind != Kind::Return {
+                        part
+                    } else if sold.old_rule {
+                        // Its own missing pieces wait no longer here either. The others cover
+                        // what other sales wait for, at the cost that is in the books.
+                        let own = shop.early.cancel(sold.line, step.qty).qty();
+                        let mut others = part.clone();
+                        others.take(own);
+                        shop.early.cover(&others);
+                        part
+                    } else {
+                        shop.early
+                            .returned(sold.line, (sold.pieces, cost), before, step.qty)
+                    }
                 }
                 None => one(known.map_or(Ok(step.value), |known| scale(known, step.qty))?),
             },
             _ => one(step.value),
         };
+        if !linked {
+            shop.early.cover(&arrived);
+        }
         shop.right.put(&arrived);
         let entered = step.kind == Kind::Entered && step.value > 0 && !step.free;
         if entered || !self.last_in_known {
@@ -254,7 +376,8 @@ fn moves(which: &str) -> String {
                      WHERE e.sale_line_id = s.id AND e.id < r.id)
                     + (SELECT COALESCE(SUM(e.qty), 0) FROM broken_checks e
                        WHERE e.return_line_id = r.id AND e.id < b.id)) ELSE 0 END AS returned_before,
-                m.product_id, m.line_id
+                m.product_id, m.line_id, COALESCE(r.old_rule, false) AS old_rule,
+                COALESCE(s.units * COALESCE(b.qty, r.qty), 0) AS returned
          FROM stock_moves m
          LEFT JOIN broken_checks b ON m.kind = 'count' AND b.id = m.line_id
          LEFT JOIN sale_return_lines r
@@ -311,7 +434,49 @@ fn sold_row(row: &Row) -> db::Result<Option<Sold>> {
         pieces: row.get(11)?,
         booked: row.get(12)?,
         returned_before: row.get(13)?,
+        old_rule: row.get(16)?,
+        returned: row.get(17)?,
     }))
+}
+
+/// With the stock locked, work backwards from today's quantity to see which lines
+/// went below zero. Only those products need their FIFO history for a linked return.
+/// A void removes its purchase from the whole history, even before the sale.
+pub fn early_costs(
+    db: &Connection,
+    sale: i64,
+    shop: i64,
+    lines: &[i64],
+) -> ApiResult<HashMap<i64, EarlySales>> {
+    let products: Vec<i64> = db.query(
+        "SELECT DISTINCT s.product_id FROM stock_moves s
+         JOIN stock t ON t.product_id = s.product_id AND t.shop_id = s.shop_id
+         WHERE s.kind = 'sale' AND s.ref_id = $1 AND s.line_id = ANY($2)
+           AND t.qty < (SELECT COALESCE(SUM(m.qty), 0) FROM stock_moves m
+                       WHERE m.product_id = s.product_id AND m.shop_id = s.shop_id AND m.id > s.id
+                         AND m.kind <> 'void' AND NOT (m.kind = 'purchase' AND EXISTS
+                             (SELECT 1 FROM purchases p WHERE p.id = m.ref_id AND p.voided)))",
+        params![sale, lines],
+        |row| row.get(0),
+    )?;
+    let mut costs = HashMap::new();
+    for product in products {
+        let last_void = db.query_one(
+            "SELECT COALESCE(MAX(id), 0) FROM stock_moves WHERE product_id = $1 AND kind = 'void'",
+            [product],
+            |row| row.get(0),
+        )?;
+        let mut history = History {
+            last_void,
+            first: first_cost(db, product, 0, last_void)?,
+            ..History::default()
+        };
+        play(db, product, 0, &mut history)?;
+        if let Some(state) = history.shops.remove(&shop) {
+            costs.insert(product, state.early);
+        }
+    }
+    Ok(costs)
 }
 
 /// One product of a purchase that is being voided.
@@ -361,6 +526,12 @@ impl Undo {
         if voided_since || first_since {
             self = Self::prepare(db, product, purchase)?;
         }
+        self.post(db, user, date)
+    }
+
+    /// Plays what is left and posts the difference to the books.
+    fn post(mut self, db: &Connection, user: i64, date: &str) -> ApiResult<()> {
+        let (product, purchase) = (self.product, self.purchase);
         play(db, product, purchase, &mut self.history)?;
         save_right_costs(db, &mut self.history)?;
 
@@ -412,6 +583,41 @@ impl Undo {
         }
         Ok(())
     }
+}
+
+/// Corrects what programs before database version 45 booked when a purchase was voided after
+/// broken goods had been found good under a link that was turned round meanwhile. They took the
+/// pieces of the movement for pieces of the sale. The difference is posted today, as part of the
+/// last void of the product. Any other wrong value is left for the check to find.
+pub fn correct_turned_links(db: &Connection, date: &str) -> ApiResult<()> {
+    let voids: Vec<(i64, i64, i64, i64)> = db.query(
+        "SELECT DISTINCT ON (v.product_id) v.product_id, v.id, v.ref_id, v.user_id
+         FROM stock_moves v
+         WHERE v.kind = 'void' AND v.product_id IN (
+             SELECT m.product_id FROM broken_checks b
+             JOIN stock_moves m ON m.kind = 'count' AND m.line_id = b.id
+             JOIN sale_return_lines r ON r.id = b.return_line_id
+             JOIN sale_lines s ON s.id = r.sale_line_id
+             WHERE COALESCE(s.stock_product_id, s.product_id) = m.product_id
+               AND m.qty <> s.units * b.qty)
+         ORDER BY v.product_id, v.id DESC",
+        (),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    for (product, last_void, purchase, user) in voids {
+        let history = History {
+            last_void,
+            first: first_cost(db, product, 0, last_void)?,
+            ..History::default()
+        };
+        let undo = Undo {
+            product,
+            purchase,
+            history,
+        };
+        undo.post(db, user, date)?;
+    }
+    Ok(())
 }
 
 /// Goods returned from now on come back at their right cost.
@@ -537,7 +743,8 @@ pub fn disagreements(db: &Connection) -> ApiResult<usize> {
                     false AS undone, false AS found_good, m.line_id AS line,
                     m.product_id AS sold_product, -m.qty AS pieces,
                     COALESCE(c.cost_cents, -m.value_cents) AS booked, 0::BIGINT AS returned_before,
-                    m.product_id, m.line_id AS move_line
+                    m.product_id, m.line_id AS move_line, false AS old_rule,
+                    0::BIGINT AS returned
              FROM stock_moves m LEFT JOIN right_costs c ON c.sale_line_id = m.line_id
              WHERE m.kind = 'sale'
              UNION ALL {}) m
