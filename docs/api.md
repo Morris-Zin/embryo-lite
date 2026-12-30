@@ -172,7 +172,7 @@ Two people can work on the same thing without knowing of each other. So whoever 
 | `POST /price-list/typed`, on every price | `seen_cents` | The price in the list, or `null` | `price_changed`, with `seen_cents` |
 | `POST /price-list/changes` | `seen` | `POST /price-list/preview` | `prices_changed` |
 
-A new price also changes the `version` of the product, and of the packing codes that follow its price. `last_move` changes when the quantity does, not when only the cost is corrected.
+A new price also changes the `version` of the product, and of the packing codes that follow its price. Send `last_move` back unchanged, including when it is negative or zero. A change in quantity, pack size or link can require a fresh count. Correcting only the cost keeps the count valid.
 
 `PUT /products/{id}/prices` needs no version, because it only changes the levels it names. The answer for someone else's sale leaves the new value out.
 
@@ -650,7 +650,7 @@ Who sells a product:
 `PUT /products/{id}/link` with `{"base_product_id": 7, "units": 12}` makes a code a packing code: one dozen is 12 of product 7. The body `null` takes the link away. Needs `can_change_prices`.
 
 - Stock is held in pieces only. Sales, returns, purchases, transfers and stock adjustments accept either code. `stock_here` and `qty` of a packing code are the full packs its pieces make.
-- A packing code can have its own prices, such as a dozen that is cheaper than twelve pieces. At a price number it has none for, it costs as much as its pieces and changes with them. `prices` holds both kinds, and `own_prices` lists the numbers of its own ones. Setting a price to `null` makes it follow the piece again. Setting one to what it already is changes nothing, so a form can send all five back.
+- A packing code can have its own prices, such as a dozen that is cheaper than twelve pieces. At a price number it has none for, it costs as much as its pieces and changes with them. `prices` holds both kinds, and `own_prices` lists the numbers of its own ones. Setting a price to `null` makes it follow the piece again. Changing whether a pack follows its piece changes its version and reaches the next copy even when the amount stays the same. A price list preview counts that change. The price history shows only changes in the amount. Setting one to what it already is changes nothing, so a form can send all five back.
 - Stock the code still held becomes pieces at the same cost. Its earlier purchases can no longer be voided.
 - Products show `base` with `id`, `code`, `name`, `sale_unit`, `units` and `stock_here`, or `null`, and `packs` with the codes linked to them.
 - `GET /products/{id}/stock` of a packing code adds `loose_qty` and `base_qty`.

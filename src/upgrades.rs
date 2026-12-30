@@ -52,6 +52,10 @@ const STEPS: &[&str] = &[
      INSERT INTO product_conversions (product_id, linked_after_move, base_product_id, units)
      SELECT id, linked_after_move, base_product_id, base_units
      FROM products WHERE base_product_id IS NOT NULL",
+    // Existing shops may have a zero mark outstanding, even on an unlinked
+    // product. Its first link after the upgrade must take a fresh number.
+    "ALTER TABLE products ADD COLUMN count_from BIGINT NOT NULL DEFAULT 0;
+     ALTER TABLE products ALTER COLUMN count_from SET DEFAULT -1",
 ];
 
 const _: () = assert!(

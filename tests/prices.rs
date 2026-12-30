@@ -911,3 +911,71 @@ async fn a_correction_that_is_just_being_saved_brings_nothing_back() {
     });
     assert_eq!(shop.sold("supplier_id=1").await, [PEN, DOZEN, BOOK]);
 }
+
+#[tokio::test]
+async fn dropping_a_matching_pack_price_reaches_the_till_without_changing_the_amount() {
+    let shop = Shop::open().await;
+    shop.ok("PUT", "/products/2/prices", json!({"1": 1_200_000}))
+        .await;
+    let copy = shop.ok("GET", "/copy", Value::Null).await;
+    let history = shop.ok("GET", "/products/2/prices", Value::Null).await;
+    let old = shop.ok("GET", "/products/2", Value::Null).await;
+    assert_eq!(old["own_prices"], json!([1]));
+
+    shop.ok("PUT", "/products/2/prices", json!({"1": null}))
+        .await;
+    let now = shop.ok("GET", "/products/2", Value::Null).await;
+    assert_eq!(now["own_prices"], json!([]));
+    assert_eq!(now["prices"], old["prices"]);
+    assert_eq!(
+        shop.ok("GET", "/products/2/prices", Value::Null).await,
+        history
+    );
+    assert_ne!(now["version"], old["version"]);
+    shop.ok("PUT", "/products/2/prices", json!({"1": 0})).await;
+    assert_eq!(shop.ok("GET", "/products/2", Value::Null).await, now);
+
+    tokio::time::sleep(std::time::Duration::from_millis(5_100)).await;
+    let after = copy["after"].as_str().unwrap();
+    let delta = shop
+        .ok("GET", &format!("/copy?after={after}"), Value::Null)
+        .await;
+    assert_eq!(delta["anew"], false);
+    assert_eq!(delta["products"].as_array().unwrap().len(), 1);
+    assert_eq!(delta["products"][0]["id"], DOZEN);
+    assert_eq!(delta["products"][0]["own_prices"], json!([]));
+    let fresh = shop.ok("GET", "/copy", Value::Null).await;
+    let pack = fresh["products"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == DOZEN)
+        .unwrap();
+    assert_eq!(pack, &delta["products"][0]);
+}
+
+#[tokio::test]
+async fn a_copy_restores_a_matching_pack_price_and_undo_restores_the_link() {
+    let shop = Shop::open().await;
+    shop.ok("PUT", "/products/2/prices", json!({"1": 1_200_000}))
+        .await;
+    let copy = shop.ok("POST", COPIES, json!({"name": "Box"})).await;
+    shop.ok("PUT", "/products/2/prices", json!({"1": null}))
+        .await;
+    let before = shop.ok("GET", "/products/2", Value::Null).await;
+    let change = json!({"products":[DOZEN], "levels":[1], "copy_id":copy["id"]});
+    let (preview, made) = shop.change(change).await;
+    assert_eq!(preview["changed_prices"], 1);
+    assert_eq!(made["changed_products"], 1);
+    let own = shop.ok("GET", "/products/2", Value::Null).await;
+    assert_eq!(own["own_prices"], json!([1]));
+    assert_ne!(before["version"], own["version"]);
+    let undo = json!({"products":[DOZEN], "levels":[1], "copy_id":made["copy_id"]});
+    shop.change(undo).await;
+    let after = shop.ok("GET", "/products/2", Value::Null).await;
+    assert_eq!(after["own_prices"], json!([]));
+    assert_ne!(own["version"], after["version"]);
+    shop.ok("PUT", "/products/1/prices", json!({"1": 101_000}))
+        .await;
+    assert_eq!(shop.price(DOZEN, 1).await, 1_212_000);
+}

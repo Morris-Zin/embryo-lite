@@ -402,7 +402,8 @@ pub fn told<T>(db: &Connection, work: impl FnOnce() -> ApiResult<T>) -> ApiResul
 pub fn differences(before: &Value, after: &Value) -> Value {
     let hidden = |name: &str| name.ends_with("_id") || name.ends_with("_ids");
     let left_out = |name: &str| {
-        name.ends_with("_hash") || ["id", "search_text", "linked_after_move"].contains(&name)
+        name.ends_with("_hash")
+            || ["id", "search_text", "linked_after_move", "count_from"].contains(&name)
     };
     let (Some(old), Some(new)) = (before.as_object(), after.as_object()) else {
         return Value::Null;

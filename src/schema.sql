@@ -216,7 +216,10 @@ CREATE TABLE products (
     -- Grows with every change to any product. The newest one tells whether the names held in
     -- memory are still right.
     version BIGINT NOT NULL DEFAULT 0,
-    photo_url TEXT
+    photo_url TEXT,
+    -- Count in the same units that were scanned. A new loose code starts
+    -- at -1, its first link at 0. Further changes use the stock sequence.
+    count_from BIGINT NOT NULL DEFAULT -1
 );
 -- Codes are the same in capital and small letters.
 CREATE UNIQUE INDEX products_code_key ON products(LOWER(code));

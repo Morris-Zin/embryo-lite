@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use axum::Json;
 use axum::extract::{Path, State};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::{Product, SellingPrices, ask_own_prices, price_lists};
 use crate::App;
@@ -32,7 +32,7 @@ pub struct Shown {
     stock: Option<Vec<InShop>>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Label {
     id: i64,
     code: String,
@@ -40,7 +40,7 @@ struct Label {
     sale_unit: String,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 struct Pack {
     #[serde(flatten)]
     label: Label,
@@ -53,6 +53,111 @@ struct Base {
     label: Label,
     units: i64,
     stock_here: Option<i64>,
+}
+
+/// A scan or a name search needs only one shop. Fetch everything on the
+/// product card in the same statement, including any piece or pack labels.
+/// Larger lists and all-shop quantities use the batched queries below.
+pub(super) fn at_till(
+    db: &Connection,
+    session: &Session,
+    query: &super::Search,
+    ranked: Option<&[i64]>,
+) -> ApiResult<Vec<Shown>> {
+    use super::{EXACT_CODE, FIELDS, read_product};
+    use std::sync::LazyLock;
+
+    fn cards(filter: &str, order: &str) -> String {
+        // Read level/amount pairs straight from each price list. For short
+        // lists this avoids joining each level and sorting the merged rows.
+        format!(
+            "SELECT p.*, s.qty, GREATEST(p.count_from, s.last_move), b.code, b.name, b.sale_unit,
+                ARRAY(SELECT UNNEST(ARRAY[level, price_cents]) FROM prices WHERE product_id = p.id),
+                CASE WHEN p.base_product_id IS NOT NULL THEN
+                    ARRAY(SELECT UNNEST(ARRAY[level, price_cents * p.base_units])
+                          FROM prices WHERE product_id = p.base_product_id)
+                END,
+                (SELECT JSON_AGG(JSON_BUILD_OBJECT('id', id, 'code', code, 'name', name,
+                        'sale_unit', sale_unit, 'units', base_units) ORDER BY base_units, id)::TEXT
+                 FROM products WHERE base_product_id = p.id)
+            FROM (SELECT {}, count_from FROM products {filter}) p
+            LEFT JOIN stock s ON s.product_id = COALESCE(p.base_product_id, p.id) AND s.shop_id = $2
+            LEFT JOIN products b ON b.id = p.base_product_id
+            {order}",
+            *FIELDS
+        )
+    }
+    static SCAN: LazyLock<String> = LazyLock::new(|| cards(EXACT_CODE, "ORDER BY p.name, p.id"));
+    static FOUND: LazyLock<String> = LazyLock::new(|| cards("WHERE id = ANY($1)", ""));
+
+    let shop = session.shop().ok();
+    if query.counting {
+        session.shop()?;
+    }
+    let read = |row: &crate::db::Row, exact| {
+        let product = read_product(row)?;
+        let holder = product.holder;
+        let qty = shop
+            .map(|_| row.get::<Option<i64>>(16))
+            .transpose()?
+            .map(Option::unwrap_or_default);
+        let base = if product.id != holder.id {
+            Some(Base {
+                label: Label {
+                    id: holder.id,
+                    code: row.get(18)?,
+                    name: row.get(19)?,
+                    sale_unit: row.get(20)?,
+                },
+                units: holder.units,
+                stock_here: qty,
+            })
+        } else {
+            None
+        };
+        let mut prices = std::collections::BTreeMap::new();
+        for &[level, price] in row.get::<Vec<i64>>(21)?.as_chunks::<2>().0 {
+            prices.insert(level, price);
+        }
+        let own_prices = base.as_ref().map(|_| prices.keys().copied().collect());
+        if base.is_some() {
+            for &[level, price] in row.get::<Vec<i64>>(22)?.as_chunks::<2>().0 {
+                prices.entry(level).or_insert(price);
+            }
+        }
+        let packs = row
+            .optional_text(23)?
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| crate::db::Error::Value(Box::new(e)))?
+            .unwrap_or_default();
+        Ok(Shown {
+            product,
+            selling: SellingPrices { prices, own_prices },
+            stock_here: qty.map(|q| q.div_euclid(holder.units)),
+            base,
+            packs,
+            exact: Some(exact),
+            last_move: query.counting.then_some(row.get(17)?),
+            stock: None,
+        })
+    };
+    let Some(ids) = ranked else {
+        return Ok(
+            db.query(&SCAN, params![crate::text::code(&query.q), shop], |row| {
+                read(row, true)
+            })?,
+        );
+    };
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut rows: HashMap<_, _> = db
+        .query(&FOUND, params![ids, shop], |row| read(row, false))?
+        .into_iter()
+        .map(|row| (row.product.id, row))
+        .collect();
+    Ok(ids.iter().filter_map(|id| rows.remove(id)).collect())
 }
 
 pub(super) fn complete(
@@ -78,6 +183,11 @@ pub(super) fn complete(
             bases.push(product.holder.id);
         }
     }
+    let marks = if counting {
+        Some(crate::stock::count_marks(db, session.shop()?, &ids)?)
+    } else {
+        None
+    };
     let packs = db.ask(
         "SELECT id, code, name, sale_unit, base_units, base_product_id FROM products
          WHERE base_product_id = ANY($1) ORDER BY base_units, id",
@@ -119,7 +229,7 @@ pub(super) fn complete(
     for product in products {
         let holder = product.holder;
         let id = product.id;
-        let (qty, last_move) = stock.here(holder);
+        let qty = stock.here(holder);
         let selling = product.selling_prices(&prices)?;
         let mut base = None;
         if id != holder.id {
@@ -139,7 +249,7 @@ pub(super) fn complete(
             base,
             packs: packs_of.remove(&id).unwrap_or_default(),
             exact: None,
-            last_move: counting.then_some(last_move),
+            last_move: marks.as_ref().and_then(|marks| marks.get(&id).copied()),
             stock: everywhere.then(|| stock.shops(id, holder)).transpose()?,
         });
     }
@@ -174,7 +284,7 @@ pub struct InShop {
 struct Availability {
     here: Option<i64>,
     shops: Vec<(i64, String)>,
-    held: HashMap<(i64, i64), (i64, i64)>,
+    held: HashMap<(i64, i64), i64>,
     coming: HashMap<(i64, i64), i64>,
     costs: Option<HashMap<i64, Cost>>,
 }
@@ -189,10 +299,8 @@ impl Availability {
         let here = session.shop().ok();
         let all = everywhere && session.may(Right::SeeOtherShopsStock);
         let held = if all || here.is_some() {
-            let read =
-                |row: &crate::db::Row| Ok(((row.get(0)?, row.get(1)?), (row.get(2)?, row.get(3)?)));
-            let sql =
-                "SELECT product_id, shop_id, qty, last_move FROM stock WHERE product_id = ANY($1)";
+            let read = |row: &crate::db::Row| Ok(((row.get(0)?, row.get(1)?), row.get(2)?));
+            let sql = "SELECT product_id, shop_id, qty FROM stock WHERE product_id = ANY($1)";
             Some(if all {
                 db.ask(sql, params![holders], read)?
             } else {
@@ -237,16 +345,13 @@ impl Availability {
         Ok(stock)
     }
 
-    fn here(&self, holder: Holder) -> (Option<i64>, i64) {
-        let Some(shop) = self.here else {
-            return (None, 0);
-        };
-        let (qty, newest) = self
-            .held
-            .get(&(holder.id, shop))
-            .copied()
-            .unwrap_or_default();
-        (Some(qty), newest)
+    fn here(&self, holder: Holder) -> Option<i64> {
+        self.here.map(|shop| {
+            self.held
+                .get(&(holder.id, shop))
+                .copied()
+                .unwrap_or_default()
+        })
     }
 
     fn shops(&self, product: i64, holder: Holder) -> ApiResult<Vec<InShop>> {
@@ -263,7 +368,7 @@ impl Availability {
         let mut rows = Vec::with_capacity(self.shops.len());
         for (shop_id, name) in &self.shops {
             let key = (holder.id, *shop_id);
-            let (qty, _) = self.held.get(&key).copied().unwrap_or_default();
+            let qty = self.held.get(&key).copied().unwrap_or_default();
             let coming = self.coming.get(&key).copied().unwrap_or(0);
             rows.push(InShop {
                 shop_id: *shop_id,

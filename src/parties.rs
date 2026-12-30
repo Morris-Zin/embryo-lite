@@ -562,7 +562,8 @@ pub async fn search(
             if !phone.is_empty() && !query.q.chars().any(char::is_alphabetic) {
                 // Part of a number may look like a whole one, so the typed digits count too.
                 let typed = text::latin_digits(&query.q).replace(|c: char| !c.is_ascii_digit(), "");
-                for part in [phone, typed] {
+                let other = (typed != phone).then_some(typed);
+                for part in std::iter::once(phone).chain(other) {
                     args.push(part);
                     clause += &format!(" OR STRPOS(phone, ${}) > 0", args.len());
                 }
@@ -571,7 +572,7 @@ pub async fn search(
                 session.require(kind.debts_right())?;
                 let shop = session.shop().ok();
                 let rows = find_with_debts(db, shop, kind, &clause, None, most, args)?;
-                return Ok(Json(json!(rows)));
+                return Ok(Json(Value::Array(rows)));
             }
             // Enter takes the first one, and often only 30 come. So the very name that was typed is
             // on top, and names that begin with it are next.
@@ -587,7 +588,7 @@ pub async fn search(
                 }
                 false => find(db, kind, &clause, &order, most, args)?,
             };
-            Ok(Json(json!(rows)))
+            Ok(Json(Value::Array(rows)))
         })
         .await
 }

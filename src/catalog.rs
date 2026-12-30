@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::db::Connection;
 use crate::error::{ApiError, ApiResult};
-use crate::likely::{Builder, Goods, Shelf};
+use crate::likely::{Builder, Goods, Scores, Shelf};
 use crate::short_names;
 
 #[derive(Default)]
@@ -24,7 +24,7 @@ struct Names {
     revision: i64,
     shelf: Shelf,
     /// Their numbers, and whether they are still sold.
-    products: Vec<(i64, bool)>,
+    products: Box<[(i64, bool)]>,
     recent: Mutex<Recent>,
 }
 
@@ -48,6 +48,7 @@ pub struct Reader<'a> {
     catalog: &'a Catalog,
     with_inactive: bool,
     names: Option<Arc<Names>>,
+    scores: Scores,
     short_names: Vec<(String, String)>,
 }
 
@@ -69,7 +70,13 @@ impl Reader<'_> {
                 self.names.insert(names)
             }
         };
-        Ok(names.find(typed, &self.short_names, self.with_inactive, limit))
+        Ok(names.find(
+            typed,
+            &self.short_names,
+            self.with_inactive,
+            limit,
+            &mut self.scores,
+        ))
     }
 }
 
@@ -79,6 +86,7 @@ impl Catalog {
             catalog: self,
             with_inactive,
             names: None,
+            scores: Scores::default(),
             short_names: Vec::new(),
         }
     }
@@ -139,7 +147,7 @@ impl Names {
             revision,
             shelf: builder.finish(),
             recent: Mutex::default(),
-            products,
+            products: products.into_boxed_slice(),
         })
     }
 
@@ -149,11 +157,12 @@ impl Names {
         short_names: &[(String, String)],
         with_inactive: bool,
         limit: usize,
+        scores: &mut Scores,
     ) -> Vec<(i64, i32)> {
         const KEEP: usize = 128;
         // Bound both the key and its answer. Long queries are still ranked as usual.
         if typed.len() > 256 || limit > 30 {
-            return self.rank(typed, short_names, with_inactive, limit);
+            return self.rank(typed, short_names, with_inactive, limit, scores);
         }
         let same =
             |r: &Ranking| r.with_inactive == with_inactive && r.limit == limit && r.typed == typed;
@@ -167,7 +176,7 @@ impl Names {
         }
         // Never hold the lock while scoring. Two snapshots may have different
         // abbreviations even when the product revision is the same.
-        let matches = self.rank(typed, short_names, with_inactive, limit);
+        let matches = self.rank(typed, short_names, with_inactive, limit, scores);
         let mut recent = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
         if recent.short_names != short_names {
             recent.rankings.clear();
@@ -194,6 +203,7 @@ impl Names {
         short_names: &[(String, String)],
         with_inactive: bool,
         limit: usize,
+        scores: &mut Scores,
     ) -> Vec<(i64, i32)> {
         let shown = |at: usize| with_inactive || self.products[at].1;
         if crate::text::words(typed).is_empty() {
@@ -203,9 +213,14 @@ impl Names {
         }
         // They are in the order of their names already.
         (self.shelf)
-            .find(typed, short_names, limit, shown, |one, other| {
-                one.cmp(&other)
-            })
+            .find_with(
+                typed,
+                short_names,
+                limit,
+                shown,
+                |one, other| one.cmp(&other),
+                scores,
+            )
             .into_iter()
             .map(|(at, points)| (self.products[at].0, points))
             .collect()
