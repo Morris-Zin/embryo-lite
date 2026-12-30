@@ -217,6 +217,7 @@ pub async fn allow(
                 ],
             )?;
                 Did::new("sign_in")
+                    .with("how", "password")
                     .with("for_assistant", true)
                     .save_for(db, account.id, shop_id)
             })

@@ -262,7 +262,7 @@ impl AskedSession<'_> {
 }
 
 impl Session {
-    fn load(db: &Connection, token_hash: String) -> ApiResult<Self> {
+    pub(crate) fn load(db: &Connection, token_hash: String) -> ApiResult<Self> {
         AskedSession::Coming(Self::ask(db, &token_hash)?, token_hash).done()
     }
 
@@ -649,7 +649,9 @@ pub async fn login(
                 if created == 0 {
                     return Err(ApiError::unauthorized());
                 }
-                Did::new("sign_in").save_for(db, account.id, shop_id)?;
+                Did::new("sign_in")
+                    .with("how", "password")
+                    .save_for(db, account.id, shop_id)?;
                 Ok(shop_id)
             })
         })

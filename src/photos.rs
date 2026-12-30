@@ -82,6 +82,7 @@ pub enum Kind {
     Person,
     OldRecord,
     NotedPayment,
+    SignIn,
 }
 
 /// Whose vouchers somebody sees.
@@ -277,6 +278,12 @@ const RULES: &[Rule] = &[
         "noted_payments",
         &[Right::CollectDebts],
     ),
+    // The face of whoever signed in with a card, by the line of the history. Only the owner.
+    Rule {
+        day: "NULL",
+        title: "v.about",
+        ..work(Kind::SignIn, "sign_in", "activity", &[])
+    },
 ];
 
 /// Something that has photos, as far as this person may see it.
@@ -340,6 +347,12 @@ impl Kind {
         if self == Self::NotedPayment && session.agent.is_some() {
             return Err(ApiError::forbidden());
         }
+        if self == Self::SignIn {
+            session.require_owner()?;
+            if session.agent.is_some() {
+                return Err(ApiError::forbidden());
+            }
+        }
         let rule = self.rule();
         if let [first, ..] = rule.rights
             && !rule.rights.iter().any(|right| session.may(*right))
@@ -395,6 +408,8 @@ impl Kind {
             Self::NewBook => new_books::require_any(session)?,
             // Nobody changes what the program before said.
             Self::OldRecord => return Err(ApiError::not_found()),
+            // Taken by the sign-in itself, or not at all.
+            Self::SignIn => return Err(ApiError::not_found()),
             // Whoever scans may not see the list of who came when, but the camera belongs to
             // the scan.
             Self::Attendance | Self::LateScan if !session.may(Right::ManagePeople) => {
@@ -751,6 +766,14 @@ pub fn attach_to_number(
     attach(db, session, kind, id, photos)
 }
 
+/// Keeps the face of whoever is signing in with a card, and says so in the line that `did` is.
+pub fn signed_in(db: &Connection, session: &Session, did: Did, face: &Picture) -> ApiResult<()> {
+    let photo = keep(db, session, new_number()?, face)?;
+    did.with("photo", photo).save(db, session)?;
+    let line = activity::last_line(db)?;
+    attach(db, session, Kind::SignIn, line, &[photo])
+}
+
 /// How many photos it has.
 fn linked(db: &Connection, kind: Kind, id: i64) -> ApiResult<i64> {
     db.query_one(
@@ -903,7 +926,7 @@ fn show(mut row: Value, session: &Session) -> Value {
         let may = match kind {
             Some(Kind::Product) => session.may(Right::ChangePrices),
             Some(Kind::Person) => session.may(Right::ManagePeople),
-            Some(Kind::OldRecord | Kind::NotedPayment) => false,
+            Some(Kind::OldRecord | Kind::NotedPayment | Kind::SignIn) => false,
             _ => own || session.is_owner(),
         };
         let there = fields["removed_at"].is_null();
@@ -1049,7 +1072,7 @@ pub async fn recent(
             let to = checked_date(filter.to.as_deref(), "9999-12-31".to_owned())?;
             let sql = format!(
                 "{SHOWN} WHERE l.removed_at IS NULL AND l.id < $3
-                   AND (l.kind = $4 OR $4::TEXT IS NULL AND l.kind <> 'old_record')
+                   AND (l.kind = $4 OR $4::TEXT IS NULL AND l.kind NOT IN ('old_record', 'sign_in'))
                    AND ($5::BIGINT IS NULL OR l.shop_id = $5 OR l.kind = 'product'
                         OR l.kind = 'transfer' AND EXISTS (SELECT 1 FROM transfers t
                                WHERE t.id = l.of_id AND t.to_shop_id = $5)
@@ -1210,7 +1233,7 @@ pub async fn remove(
         match kind {
             Kind::Product => session.require(Right::ChangePrices)?,
             Kind::Person => session.require(Right::ManagePeople)?,
-            Kind::OldRecord => return Err(ApiError::not_found()),
+            Kind::OldRecord | Kind::SignIn => return Err(ApiError::not_found()),
             _ if own_today => {}
             _ => session.require_owner()?,
         }
