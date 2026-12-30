@@ -1,6 +1,6 @@
 //! What each shop holds, and the movements that change it.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 use serde_json::json;
@@ -42,7 +42,6 @@ struct Move {
     qty: i64,
     value: i64,
     guessed: bool,
-    carried: String,
 }
 
 /// Some products in some shops. Nobody else can move these products until the voucher is
@@ -57,7 +56,6 @@ pub struct Stock<'a> {
     shelves: BTreeMap<(i64, i64), Shelf>,
     known: BTreeMap<i64, Known>,
     moves: Vec<Move>,
-    covering: BTreeSet<i64>,
 }
 
 impl<'a> Stock<'a> {
@@ -100,7 +98,6 @@ impl<'a> Stock<'a> {
             shelves: BTreeMap::new(),
             known: BTreeMap::new(),
             moves: Vec::new(),
-            covering: BTreeSet::new(),
         };
         for &product in &products {
             for &shop in shops {
@@ -210,15 +207,11 @@ impl<'a> Stock<'a> {
     ) -> ApiResult<()> {
         let (qty, value) = (goods.qty(), goods.value());
         let shelf = self.shelf(source.shop, product)?;
-        let covering = shelf.held.qty() < 0;
         let difference = shelf.held.put(goods);
         shelf.changed = true;
         // Keeps every total far inside 64 bits.
         if shelf.held.value() > money::MAX_STOCK_CENTS {
             return Err(ApiError::invalid("invalid_amount"));
-        }
-        if covering {
-            self.covering.insert(product);
         }
         self.record(source, product, qty, value);
         if difference != 0 {
@@ -261,33 +254,10 @@ impl<'a> Stock<'a> {
     pub fn take_below_zero(&mut self, source: Source, product: i64, qty: i64) -> ApiResult<Layers> {
         let known = self.known(product)?.latest;
         let shelf = self.shelf(source.shop, product)?;
-        let on_hand = shelf.held.qty();
         let taken = shelf.held.take(qty, || known)?;
         shelf.changed = true;
-        if source.kind == "sale" && on_hand > 0 && qty > on_hand {
-            self.covering.insert(product);
-        }
         self.record(source, product, -qty, -taken.value());
         Ok(taken)
-    }
-
-    /// Move the outstanding sale pieces along with a negative pack balance.
-    pub fn convert_shortage(
-        &mut self,
-        source: Source,
-        product: i64,
-        qty: i64,
-        base: i64,
-        units: i64,
-    ) -> ApiResult<()> {
-        let data = crate::costs::pack(self.db, product, source.shop, units)?;
-        let first = self.moves.len();
-        let taken = self.take_below_zero(source, base, qty * units)?;
-        self.moves[first].carried = data;
-        self.covering.insert(base);
-        self.put(source, product, qty, taken.value())?;
-        self.moves[first + 1].carried = "[]".to_owned();
-        Ok(())
     }
 
     /// Only the movement. `replace` has to follow.
@@ -298,7 +268,6 @@ impl<'a> Stock<'a> {
             qty,
             value,
             guessed: false,
-            carried: String::new(),
         });
     }
 
@@ -335,17 +304,7 @@ impl<'a> Stock<'a> {
     pub fn save(&mut self) -> ApiResult<()> {
         self.save_shelves()?;
         self.save_known()?;
-        self.finish()
-    }
-
-    /// Every way of saving ends here, or a sale below zero would keep a cost that does not
-    /// follow from its history.
-    fn finish(&mut self) -> ApiResult<()> {
-        self.save_moves()?;
-        for product in std::mem::take(&mut self.covering) {
-            crate::costs::cover(self.db, self.user, self.date, product)?;
-        }
-        Ok(())
+        self.save_moves()
     }
 
     /// The shelves of this sale have already been written in this transaction. Each
@@ -358,7 +317,7 @@ impl<'a> Stock<'a> {
             step.source.ref_id = Some(sale);
             step.source.line = Some(line);
         }
-        self.finish()
+        self.save_moves()
     }
 
     pub(crate) fn save_shelves(&mut self) -> ApiResult<()> {
@@ -444,13 +403,13 @@ impl<'a> Stock<'a> {
         self.db.later(
             "INSERT INTO stock_moves (shop_id, product_id, business_date, kind, ref_id, line_id,
                                       qty, value_cents, user_id, guessed, created_at,
-                                      adjustment_id, carried_sales)
+                                      adjustment_id)
              SELECT m.shop, m.product, $8, m.kind, m.ref, m.line, m.qty, m.value, $9, m.guessed,
-                    $11, m.adjustment, NULLIF(m.carried,'')
+                    $11, m.adjustment
              FROM UNNEST($1::BIGINT[], $2::BIGINT[], $3::TEXT[], $4::BIGINT[], $5::BIGINT[],
                          $6::BIGINT[], $7::BIGINT[], $10::BOOLEAN[],
-                         $12::BIGINT[], $13::TEXT[]) WITH ORDINALITY
-                 AS m(shop, product, kind, ref, line, qty, value, guessed, adjustment, carried, position)
+                         $12::BIGINT[]) WITH ORDINALITY
+                 AS m(shop, product, kind, ref, line, qty, value, guessed, adjustment, position)
              ORDER BY m.position",
             params![
                 numbers(|step| step.source.shop),
@@ -464,8 +423,7 @@ impl<'a> Stock<'a> {
                 self.user,
                 moves.iter().map(|step| step.guessed).collect::<Vec<bool>>(),
                 self.at,
-                maybe(|step| step.source.adjustment),
-                moves.iter().map(|s|s.carried.as_str()).collect::<Vec<_>>()
+                maybe(|step| step.source.adjustment)
             ],
         )?;
         Ok(())

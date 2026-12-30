@@ -225,11 +225,7 @@ impl Cost {
 }
 
 /// By the code that holds the stock: its newest purchase in any shop, free goods included.
-/// Current links choose which receipt to show. As in links::converted, follow each
-/// line from the code that held it on arrival. When those goods reached today's
-/// holder, count the pieces they became, even if the pack was changed since.
-/// Keep the quantity in NUMERIC until the final sum. Beyond i64::MAX every
-/// allowed unit cost already rounds down to zero.
+/// Goods that were bought under a packing code before it was linked count as its pieces now.
 fn costs(db: &Connection, mut holders: Vec<i64>) -> ApiResult<HashMap<i64, Cost>> {
     holders.sort_unstable();
     holders.dedup();
@@ -239,9 +235,8 @@ fn costs(db: &Connection, mut holders: Vec<i64>) -> ApiResult<HashMap<i64, Cost>
          LEFT JOIN known_costs k ON k.product_id = h.id
          LEFT JOIN LATERAL (
              SELECT newest.business_date,
-                    LEAST(SUM(o.stock_qty * COALESCE(history.units,
-                        CASE WHEN o.stock_product_id = h.id THEN o.units ELSE code.base_units END)),
-                        $2::BIGINT)::BIGINT AS pieces,
+                    SUM(o.stock_qty * CASE WHEN o.stock_product_id = h.id THEN o.units
+                                           ELSE code.base_units END)::BIGINT AS pieces,
                     SUM(o.amount_cents)::BIGINT AS goods, SUM(o.freight_cents)::BIGINT AS freight
              FROM (SELECT v.id, v.business_date
                    FROM (SELECT h.id UNION ALL
@@ -252,27 +247,8 @@ fn costs(db: &Connection, mut holders: Vec<i64>) -> ApiResult<HashMap<i64, Cost>
              JOIN purchase_lines o ON o.purchase_id = newest.id
              JOIN products code ON code.id = o.product_id
                   AND h.id IN (code.id, code.base_product_id)
-             LEFT JOIN LATERAL (
-                 WITH RECURSIVE held(product_id, units, movement, conversion) AS (
-                     SELECT m.product_id, o.units::NUMERIC, m.id, 0::BIGINT
-                     FROM stock_moves m
-                     WHERE m.kind = 'purchase' AND m.ref_id = o.purchase_id
-                       AND m.product_id = COALESCE(o.stock_product_id, o.product_id)
-                       AND EXISTS (SELECT 1 FROM product_conversions WHERE product_id = m.product_id)
-                     UNION ALL
-                     SELECT c.base_product_id, a.units * c.units, a.movement, c.id
-                     FROM held a CROSS JOIN LATERAL (
-                         SELECT base_product_id, units, id FROM product_conversions
-                         WHERE product_id = a.product_id AND linked_after_move >= a.movement
-                           AND id > a.conversion
-                         ORDER BY linked_after_move, id LIMIT 1
-                     ) c
-                 )
-                 SELECT CASE WHEN product_id = h.id THEN units END AS units
-                 FROM held ORDER BY conversion DESC LIMIT 1
-             ) history ON true
              GROUP BY newest.business_date) b ON true",
-        params![holders, i64::MAX],
+        params![holders],
         |row| {
             let bought = match row.get::<Option<String>>(1)? {
                 Some(date) => Some((date, row.get(2)?, row.get(3)?, row.get(4)?)),

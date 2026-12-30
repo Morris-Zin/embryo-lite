@@ -40,13 +40,6 @@ enum Kind {
     SupplierRefund,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct SupplierSettlement {
-    supplier: i64,
-    shop: i64,
-    first_purchase: Option<i64>,
-}
-
 impl Kind {
     fn name(self) -> &'static str {
         match self {
@@ -81,7 +74,7 @@ impl Kind {
     }
 
     /// The supplier and shop that a voucher is about, if it changes what one owes the other.
-    fn between(self, db: &Connection, id: i64) -> ApiResult<Option<SupplierSettlement>> {
+    fn between(self, db: &Connection, id: i64) -> ApiResult<Option<(i64, i64)>> {
         let from = match self {
             Self::Purchase => "purchases v WHERE v.id = $1",
             Self::PurchaseReturn => "purchase_returns v WHERE v.id = $1",
@@ -93,18 +86,8 @@ impl Kind {
             }
             Self::Expense | Self::Receipt | Self::CashMove => return Ok(None),
         };
-        let first = match self {
-            Self::SupplierRefund => "v.purchase_id",
-            _ => "NULL::BIGINT",
-        };
-        let sql = format!("SELECT v.supplier_id, v.shop_id, {first} FROM {from}");
-        Ok(db.query_opt(&sql, [id], |row| {
-            Ok(SupplierSettlement {
-                supplier: row.get(0)?,
-                shop: row.get(1)?,
-                first_purchase: row.get(2)?,
-            })
-        })?)
+        let sql = format!("SELECT v.supplier_id, v.shop_id FROM {from}");
+        Ok(db.query_opt(&sql, [id], |row| Ok((row.get(0)?, row.get(1)?)))?)
     }
 }
 
@@ -310,8 +293,8 @@ async fn void(
     let route = format!("void/{}/{id}", kind.name());
     post_once(&app, session, headers, &route, body, move |db, session| {
         let between = kind.between(db, id)?;
-        if let Some(account) = between {
-            lock::suppliers(db, &[account.supplier])?;
+        if let Some((supplier, _)) = between {
+            lock::suppliers(db, &[supplier])?;
             // A correction can move a payment to a purchase from another supplier.
             if kind.between(db, id)? != between {
                 return Err(ApiError::changed_meanwhile());
@@ -339,8 +322,8 @@ async fn void(
             }
             _ => mark_voided(db, session, kind, id, &reason)?,
         }
-        if let Some(account) = between {
-            suppliers::settle(db, account.supplier, account.shop, account.first_purchase)?;
+        if let Some((supplier, shop)) = between {
+            suppliers::settle(db, supplier, shop, None)?;
         }
         let sql = format!(
             "SELECT v.shop_id, v.{}, v.business_date, u.username
@@ -356,7 +339,7 @@ async fn void(
             .of(id)
             .at(shop)
             .called(Name::Number(kind.table(), id))
-            .about(between.map(|account| Name::Supplier(account.supplier)))
+            .about(between.map(|(supplier, _)| Name::Supplier(supplier)))
             .worth(amount)
             .with("of", kind.name())
             .with("date", date)
