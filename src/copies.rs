@@ -20,8 +20,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::Json;
+use axum::body::Bytes;
 use axum::extract::{Query, State};
+use axum::http::header::CONTENT_TYPE;
+use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
@@ -75,6 +77,11 @@ struct Held {
     last: u64,
     products: Vec<Product>,
     stock: Vec<Stock>,
+    /// Positions in products followed by stock, ordered by change number.
+    #[serde(skip)]
+    by_change: Vec<usize>,
+    #[serde(skip)]
+    pages: Vec<Page>,
     #[serde(skip)]
     shops: Arc<[Shop]>,
     short_names: Vec<ShortName>,
@@ -135,7 +142,7 @@ struct News {
 }
 
 #[derive(Serialize)]
-pub struct Answer {
+struct Answer<'a> {
     /// To be sent with the next question.
     after: String,
     /// There is more to fetch at once.
@@ -144,13 +151,19 @@ pub struct Answer {
     anew: bool,
     /// When all of this was read, in seconds since 1970.
     as_of: i64,
-    shops: Vec<Shop>,
+    shops: Vec<&'a Shop>,
     /// All of them, whenever one has changed.
     #[serde(skip_serializing_if = "Option::is_none")]
-    short_names: Option<Vec<ShortName>>,
-    products: Vec<Box<RawValue>>,
+    short_names: Option<&'a [ShortName]>,
+    products: Vec<&'a RawValue>,
     /// Product, shop, quantity, and what is on its way there. Zero when left out.
     stock: Vec<[i64; 4]>,
+}
+
+struct Page {
+    only: Option<i64>,
+    after: String,
+    bytes: Bytes,
 }
 
 #[derive(Deserialize)]
@@ -179,6 +192,7 @@ impl Copies {
         // Whoever is still answered after this gets numbers that the next server does not know.
         // Under the old name it could take them for its own.
         held.start = new_name().map_err(|error| io::Error::other(error.to_string()))?;
+        held.pages.clear();
         let part = file.with_extension("part");
         let written = write(&part, &bytes).and_then(|()| fs::rename(&part, file));
         if written.is_err() {
@@ -226,7 +240,7 @@ pub async fn changes(
     State(app): State<App>,
     session: Session,
     Query(asked): Query<Asked>,
-) -> ApiResult<Json<Answer>> {
+) -> ApiResult<Response> {
     // The owner can be signed in without a shop, and sees every one of them.
     let only = match session.may(Right::SeeOtherShopsStock) {
         true => None,
@@ -254,7 +268,8 @@ pub async fn changes(
         held.as_of = as_of;
         held.read = Some(began);
     }
-    Ok(Json(held.answer(&asked.after, only)))
+    let bytes = held.page(asked.after, only)?;
+    Ok(([(CONTENT_TYPE, "application/json")], bytes).into_response())
 }
 
 fn read(db: &Connection, known: Option<&Marks>) -> ApiResult<News> {
@@ -372,8 +387,11 @@ impl Held {
     /// The sum makes sure that a file that is cut off, or that two servers wrote at the same
     /// time, is not used.
     fn pack(&self) -> io::Result<Vec<u8>> {
-        let held = serde_json::to_vec(self)?;
-        Ok([sum(&held).as_bytes(), &held].concat())
+        let mut bytes = vec![0; 64];
+        serde_json::to_writer(&mut bytes, self)?;
+        let (checksum, held) = bytes.split_at_mut(64);
+        checksum.copy_from_slice(sum(held).as_bytes());
+        Ok(bytes)
     }
 
     fn unpack(bytes: &[u8]) -> Option<Self> {
@@ -403,6 +421,8 @@ impl Held {
     }
 
     fn take(&mut self, news: News) {
+        self.pages.clear();
+        let previous = self.last;
         let last = &mut self.last;
         let mut next = || {
             *last += 1;
@@ -434,6 +454,44 @@ impl Held {
         self.stock = compare(&self.stock, news.stock, next);
         self.shops = news.shops.into();
         self.marks = news.marks;
+        let count = self.products.len() + self.stock.len();
+        if self.last != previous || self.by_change.len() != count {
+            let mut order = mem::take(&mut self.by_change);
+            order.clear();
+            order.extend(0..count);
+            order.sort_unstable_by_key(|&at| self.change(at));
+            self.by_change = order;
+        }
+    }
+
+    fn change(&self, at: usize) -> u64 {
+        match self.products.get(at) {
+            Some(product) => product.change,
+            None => self.stock[at - self.products.len()].change,
+        }
+    }
+
+    fn page(&mut self, after: String, only: Option<i64>) -> ApiResult<Bytes> {
+        if let Some(page) = self
+            .pages
+            .iter()
+            .find(|p| p.only == only && p.after == after)
+        {
+            return Ok(page.bytes.clone());
+        }
+        let answer = self.answer(&after, only);
+        let bytes = Bytes::from(serde_json::to_vec(&answer).map_err(ApiError::internal)?);
+        if after.len() <= 128 && bytes.len() <= 512 * 1024 {
+            if self.pages.len() == 4 {
+                self.pages.remove(0);
+            }
+            self.pages.push(Page {
+                only,
+                after,
+                bytes: bytes.clone(),
+            });
+        }
+        Ok(bytes)
     }
 
     /// The number in `after`, if it means the same here and was given to somebody with this sight.
@@ -453,68 +511,65 @@ impl Held {
     }
 
     /// What changed after the number in `after`, for all shops or `only` one.
-    fn answer(&self, after: &str, only: Option<i64>) -> Answer {
+    fn answer(&self, after: &str, only: Option<i64>) -> Answer<'_> {
         // Somebody who may see less than before, or other shops, starts again.
         let sight = only.map_or_else(|| "all".to_owned(), |shop| shop.to_string());
         let known = self.known(after, &sight);
         let (from, begun) = known.unwrap_or((0, self.last));
-        let products = self.products.iter().enumerate();
-        let stock = self.stock.iter().enumerate();
-        let mut found: Vec<(u64, bool, usize)> = products
-            .filter(|(_, product)| product.change > from)
-            .map(|(at, product)| (product.change, true, at))
-            .chain(
-                stock
-                    .filter(|(_, stock)| stock.change > from)
-                    .filter(|(_, stock)| only.is_none_or(|shop| shop == stock.shop))
-                    // A new copy already takes a missing quantity for zero.
-                    .filter(|(_, stock)| stock.change > begun || stock.holds() != (0, 0))
-                    .map(|(at, stock)| (stock.change, false, at)),
-            )
-            .collect();
-        found.sort_unstable();
         let mut room = PAGE;
-        let fits = found.iter().take_while(|(_, is_product, _)| {
-            let taken = if *is_product { PRODUCT } else { 1 };
-            let left = room.checked_sub(taken);
-            room = left.unwrap_or(0);
-            left.is_some()
-        });
-        let fits = fits.count();
-        let more = fits < found.len();
-        found.truncate(fits);
-        let reached = match more {
-            true => found.last().map_or(from, |(change, ..)| *change),
-            false => self.last,
-        };
+        let mut reached = from;
+        let mut more = false;
+        let mut products = Vec::new();
+        let mut stock = Vec::new();
+        let first = self
+            .by_change
+            .partition_point(|&at| self.change(at) <= from);
+        for &at in &self.by_change[first..] {
+            if let Some(product) = self.products.get(at) {
+                if room < PRODUCT {
+                    more = true;
+                    break;
+                }
+                room -= PRODUCT;
+                products.push(product.shown.as_ref());
+                reached = product.change;
+            } else {
+                let row = self.stock[at - self.products.len()];
+                if only.is_some_and(|shop| shop != row.shop)
+                    || (row.change <= begun && row.holds() == (0, 0))
+                {
+                    continue;
+                }
+                if room == 0 {
+                    more = true;
+                    break;
+                }
+                room -= 1;
+                stock.push([row.product, row.shop, row.qty, row.coming]);
+                reached = row.change;
+            }
+        }
+        if !more {
+            reached = self.last;
+        }
         let mut after = format!("{}-{sight}-{reached}", self.start);
         if begun > reached {
             after += &format!("-{begun}");
         }
-        let mut answer = Answer {
+        Answer {
             after,
             more,
             anew: known.is_none(),
             as_of: self.as_of,
-            shops: self.shops.iter().cloned().collect(),
-            short_names: (known.is_none() || self.named > from).then(|| self.short_names.clone()),
-            products: Vec::new(),
-            stock: Vec::new(),
-        };
-        answer
-            .shops
-            .retain(|shop| only.is_none_or(|only| only == shop.id));
-        for (_, is_product, at) in found {
-            if is_product {
-                answer.products.push(self.products[at].shown.clone());
-            } else {
-                let stock = self.stock[at];
-                answer
-                    .stock
-                    .push([stock.product, stock.shop, stock.qty, stock.coming]);
-            }
+            shops: self
+                .shops
+                .iter()
+                .filter(|shop| only.is_none_or(|id| id == shop.id))
+                .collect(),
+            short_names: (known.is_none() || self.named > from).then_some(&self.short_names),
+            products,
+            stock,
         }
-        answer
     }
 }
 
@@ -529,7 +584,23 @@ fn sum(held: &[u8]) -> String {
 
 /// `new` with the change numbers of `old` where nothing changed. A place that is gone now holds
 /// nothing. Both are in the order of their places.
-fn compare(old: &[Stock], new: Vec<Stock>, mut next: impl FnMut() -> u64) -> Vec<Stock> {
+fn compare(old: &[Stock], mut new: Vec<Stock>, mut next: impl FnMut() -> u64) -> Vec<Stock> {
+    if old.is_empty() {
+        for row in &mut new {
+            row.change = next();
+        }
+        return new;
+    }
+    if old.len() == new.len() && old.iter().zip(&new).all(|(a, b)| a.place() == b.place()) {
+        for (before, row) in old.iter().zip(&mut new) {
+            row.change = if before.holds() == row.holds() {
+                before.change
+            } else {
+                next()
+            };
+        }
+        return new;
+    }
     let mut merged = Vec::with_capacity(new.len().max(old.len()));
     let (mut old, mut new) = (old.iter().peekable(), new.into_iter().peekable());
     loop {
@@ -629,6 +700,42 @@ mod tests {
         truth.retain(|_, qty| *qty != 0);
         assert_eq!(copy, truth);
         assert!(held.answer(&answer.after, None).stock.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_page_is_shared_only_for_the_same_shops_cursor_and_snapshot() {
+        let copies = Copies::new().unwrap();
+        let mut held = copies.0.lock().await;
+        let news = |qty| News {
+            short_names: vec![],
+            marks: Marks::default(),
+            products: None,
+            stock: stock(&BTreeMap::from([((1, 1), qty), ((1, 2), 6)])),
+            shops: vec![],
+        };
+        held.take(news(5));
+        let page = held.page(String::new(), None).unwrap();
+        let same = held.page(String::new(), None).unwrap();
+        assert_eq!(page.as_ptr(), same.as_ptr());
+        for shop in [1, 2] {
+            let own = held.page(String::new(), Some(shop)).unwrap();
+            let answer: serde_json::Value = serde_json::from_slice(&own).unwrap();
+            assert_eq!(answer["stock"], serde_json::json!([[1, shop, 4 + shop, 0]]));
+        }
+        let cursor = held.answer("", None).after;
+        let empty = held.page(cursor.clone(), None).unwrap();
+        held.take(news(0));
+        let now = held.page(cursor, None).unwrap();
+        assert_ne!(empty, now);
+        let answer: serde_json::Value = serde_json::from_slice(&now).unwrap();
+        assert_eq!(answer["stock"], serde_json::json!([[1, 1, 0, 0]]));
+        let before = held.page(String::new(), None).unwrap();
+        held.read = Some(Instant::now());
+        drop(held);
+        let dir = tempfile::tempdir().unwrap();
+        copies.put_down(&dir.path().join("copies")).await.unwrap();
+        let mut held = copies.0.lock().await;
+        assert_ne!(held.page(String::new(), None).unwrap(), before);
     }
 
     #[test]
@@ -912,18 +1019,20 @@ mod tests {
         take(&mut held, &rows);
         let first = held.answer("", None);
         assert!(first.more);
+        let (first_len, after) = (first.stock.len(), first.after);
         // One that was sent already sells out, and so does one that was not.
         rows.extend([((1, 1), 0), ((19_999, 1), 0)]);
         take(&mut held, &rows);
-        let second = held.answer(&first.after, None);
+        let second = held.answer(&after, None);
         assert!(!second.more);
-        assert_eq!(first.stock.len() + second.stock.len(), 10_001);
+        assert_eq!(first_len + second.stock.len(), 10_001);
         let none: Vec<_> = second.stock.iter().filter(|row| row[2] == 0).collect();
         assert_eq!(none, [&[1, 1, 0, 0], &[19_999, 1, 0, 0]]);
         // From now on it hears of everything.
+        let after = second.after;
         rows.insert((3, 1), 0);
         take(&mut held, &rows);
-        let third = held.answer(&second.after, None);
+        let third = held.answer(&after, None);
         assert!(!third.anew);
         assert_eq!(third.stock, [[3, 1, 0, 0]]);
     }

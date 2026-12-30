@@ -128,6 +128,7 @@ where
     F: Fn(&Connection, &Session) -> ApiResult<Value> + Send + 'static,
 {
     let sent = Sent::new(headers, route, session.shop().ok(), &body)?;
+    drop(body);
     let route = route.to_owned();
     app.write_as(session, move |db, session| {
         sent.once_beside(db, &route, || work(db, session))
@@ -182,15 +183,43 @@ impl Sent {
         shop: Option<i64>,
         body: &Value,
     ) -> ApiResult<Self> {
-        let key = headers
+        let json = serde_json::to_vec(body).map_err(ApiError::internal)?;
+        Ok(Self::from_json(Self::key(headers)?, route, shop, &json))
+    }
+
+    pub(crate) fn from_json(key: &str, route: &str, shop: Option<i64>, json: &[u8]) -> Self {
+        let fingerprint = hex::encode(
+            Sha256::new()
+                .chain_update(format!("{route}\n{shop:?}\n"))
+                .chain_update(json)
+                .finalize(),
+        );
+        Self {
+            key: key.to_owned(),
+            fingerprint,
+        }
+    }
+
+    pub(crate) fn key(headers: &HeaderMap) -> ApiResult<&str> {
+        headers
             .get("idempotency-key")
             .and_then(|value| value.to_str().ok())
             .filter(|value| (8..=100).contains(&value.len()))
-            .ok_or_else(|| ApiError::invalid("idempotency_key_required"))?
-            .to_owned();
-        let text = format!("{route}\n{shop:?}\n{body}");
-        let fingerprint = hex::encode(Sha256::digest(text));
-        Ok(Self { key, fingerprint })
+            .ok_or_else(|| ApiError::invalid("idempotency_key_required"))
+    }
+
+    /// A miss can race another writer. Only ask_first can grant permission to post.
+    pub(crate) fn ask_saved<'a>(db: &'a Connection, key: &str) -> ApiResult<Asked<'a, Saved>> {
+        Ok(db.ask(
+            "SELECT fingerprint, response FROM requests WHERE key = $1",
+            [key],
+            |row| {
+                Ok(Saved {
+                    fingerprint: row.get(0)?,
+                    response: row.get(1)?,
+                })
+            },
+        )?)
     }
 
     /// Store the original result once. Decide what this caller may see after
@@ -285,21 +314,7 @@ impl Sent {
         work: impl FnOnce() -> ApiResult<Value>,
     ) -> ApiResult<(Value, Option<i64>)> {
         if first.all()?.is_empty() {
-            let (seen, response): (String, String) = db.query_one(
-                "SELECT fingerprint, response FROM requests WHERE key = $1",
-                [&self.key],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            let (fingerprint, posted_by) = match seen.split_once(':') {
-                Some((hash, user)) => (hash, Some(user.parse().map_err(ApiError::internal)?)),
-                None => (seen.as_str(), None),
-            };
-            if fingerprint != self.fingerprint {
-                return Err(ApiError::conflict("idempotency_key_reused"));
-            }
-            activity::nothing_new(db);
-            let answer = serde_json::from_str(&response).map_err(ApiError::internal)?;
-            return Ok((answer, posted_by));
+            return Self::ask_saved(db, &self.key)?.one()?.reply(db, self);
         }
         let response = work()?;
         let fingerprint = match author {
@@ -311,6 +326,31 @@ impl Sent {
             params![self.key, response.to_string(), fingerprint],
         )?;
         Ok((response, None))
+    }
+}
+
+/// The answer and the identity of the request that earned it.
+pub(crate) struct Saved {
+    fingerprint: String,
+    response: String,
+}
+
+impl Saved {
+    pub(crate) fn reply(self, db: &Connection, sent: &Sent) -> ApiResult<(Value, Option<i64>)> {
+        let Self {
+            fingerprint: seen,
+            response,
+        } = self;
+        let (fingerprint, posted_by) = match seen.split_once(':') {
+            Some((hash, user)) => (hash, Some(user.parse().map_err(ApiError::internal)?)),
+            None => (seen.as_str(), None),
+        };
+        if fingerprint != sent.fingerprint {
+            return Err(ApiError::conflict("idempotency_key_reused"));
+        }
+        activity::nothing_new(db);
+        let answer = serde_json::from_str(&response).map_err(ApiError::internal)?;
+        Ok((answer, posted_by))
     }
 }
 

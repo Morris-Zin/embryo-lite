@@ -1,7 +1,7 @@
 use std::net::IpAddr;
 use std::sync::LazyLock;
 
-use crate::db::{Asked, Connection, params};
+use crate::db::{self, Asked, Connection, Row, params};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
 use axum::Json;
@@ -266,33 +266,39 @@ impl Session {
         AskedSession::Coming(Self::ask(db, &token_hash)?, token_hash).done()
     }
 
+    fn token_query(with_name: bool) -> String {
+        let name = if with_name { "u.username, " } else { "" };
+        format!(
+            "SELECT {name}u.id, u.role, s.shop_id, {}
+             FROM sessions s JOIN users u ON u.id = s.user_id
+             WHERE s.token_hash = $1 AND s.expires_at > $2 AND u.active
+               AND (u.role = 'owner' OR EXISTS (
+                   SELECT 1 FROM user_shops a WHERE a.user_id = u.id AND a.shop_id = s.shop_id))",
+            *rights::COLUMNS
+        )
+    }
+
+    fn token_row(row: &Row, first: usize) -> db::Result<Self> {
+        let owner = row.text(first + 1)? == "owner";
+        Ok(Session {
+            user_id: row.get(first)?,
+            role: if owner { Role::Owner } else { Role::Staff },
+            rights: match owner {
+                true => Rights::every(),
+                false => Rights::from_row(row, first + 3)?,
+            },
+            shop_id: row.get(first + 2)?,
+            token_hash: String::new(),
+            agent: None,
+            phone: false,
+        })
+    }
+
     /// The session without its token.
     fn ask<'a>(db: &'a Connection, token_hash: &str) -> ApiResult<Asked<'a, Self>> {
-        static SELECT: LazyLock<String> = LazyLock::new(|| {
-            format!(
-                "SELECT u.id, u.role, s.shop_id, {}
-                 FROM sessions s JOIN users u ON u.id = s.user_id
-                 WHERE s.token_hash = $1 AND s.expires_at > $2 AND u.active
-                   AND (u.role = 'owner' OR EXISTS (
-                       SELECT 1 FROM user_shops a WHERE a.user_id = u.id AND a.shop_id = s.shop_id))",
-                *rights::COLUMNS
-            )
-        });
+        static SELECT: LazyLock<String> = LazyLock::new(|| Session::token_query(false));
         Ok(db.ask(&SELECT, params![token_hash, clock::now()], |row| {
-            let role: String = row.get(1)?;
-            let owner = role == "owner";
-            Ok(Session {
-                user_id: row.get(0)?,
-                role: if owner { Role::Owner } else { Role::Staff },
-                rights: match owner {
-                    true => Rights::every(),
-                    false => Rights::from_row(row, 3)?,
-                },
-                shop_id: row.get(2)?,
-                token_hash: String::new(),
-                agent: None,
-                phone: false,
-            })
+            Self::token_row(row, 0)
         })?)
     }
 
@@ -717,12 +723,24 @@ pub async fn switch_shop(
 pub async fn me(State(app): State<App>, caller: Caller) -> ApiResult<Json<Value>> {
     app.db
         .read(move |db| {
-            let session = caller.ask(db)?.done()?;
-            let username: String = db.query_one(
-                "SELECT username FROM users WHERE id = $1",
-                [session.user_id],
-                |row| row.get(0),
-            )?;
+            let (session, username): (Session, String) = match &caller {
+                Caller::Token(hash) => {
+                    static SELECT: LazyLock<String> = LazyLock::new(|| Session::token_query(true));
+                    db.query_opt(&SELECT, params![hash, clock::now()], |row| {
+                        Ok((Session::token_row(row, 1)?, row.get(0)?))
+                    })?
+                    .ok_or_else(ApiError::unauthorized)?
+                }
+                _ => {
+                    let session = caller.ask(db)?.done()?;
+                    let username = db.query_one(
+                        "SELECT username FROM users WHERE id = $1",
+                        [session.user_id],
+                        |row| row.get(0),
+                    )?;
+                    (session, username)
+                }
+            };
             let mut me = json!({
                 "user_id": session.user_id,
                 "username": username,

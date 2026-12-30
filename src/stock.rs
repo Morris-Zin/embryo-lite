@@ -306,7 +306,20 @@ impl<'a> Stock<'a> {
         self.save_moves()
     }
 
-    fn save_shelves(&mut self) -> ApiResult<()> {
+    /// The shelves of this sale have already been written in this transaction. Each
+    /// line took goods exactly once, in order, before its number was known.
+    pub(crate) fn finish_sale(mut self, sale: i64, lines: &[i64]) -> ApiResult<()> {
+        if self.moves.len() != lines.len() {
+            return Err(ApiError::internal("sale movements do not match its lines"));
+        }
+        for (step, &line) in self.moves.iter_mut().zip(lines) {
+            step.source.ref_id = Some(sale);
+            step.source.line = Some(line);
+        }
+        self.save_moves()
+    }
+
+    pub(crate) fn save_shelves(&mut self) -> ApiResult<()> {
         let (mut shops, mut products) = (Vec::new(), Vec::new());
         let (mut quantities, mut values, mut layers) = (Vec::new(), Vec::new(), Vec::new());
         for (&(product, shop), shelf) in &mut self.shelves {
@@ -316,9 +329,16 @@ impl<'a> Stock<'a> {
                 quantities.push(shelf.held.qty());
                 values.push(shelf.held.value());
                 // As text, because the lists in one array cannot differ in length.
-                let numbers = shelf.held.layers.numbers();
-                let numbers: Vec<String> = numbers.iter().map(i64::to_string).collect();
-                layers.push(format!("{{{}}}", numbers.join(",")));
+                use std::fmt::Write;
+                let mut text = String::from("{");
+                for (qty, value) in shelf.held.layers.iter() {
+                    if text.len() > 1 {
+                        text.push(',');
+                    }
+                    write!(text, "{qty},{value}").unwrap();
+                }
+                text.push('}');
+                layers.push(text);
             }
         }
         if shops.is_empty() {
