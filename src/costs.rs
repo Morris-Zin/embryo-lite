@@ -525,7 +525,8 @@ impl History {
             for &old in &self.prior {
                 let history = current(db, old)?;
                 if old != product {
-                    save_right_costs(db, &history)?;
+                    // Goods of these sales that came back after the link rest on this cost.
+                    revised |= save_right_costs(db, &history)?;
                     // A transfer moved value between shops before the link.
                     // The recovery belongs to the shop that inspected the
                     // item, even when another shop holds it today.
@@ -715,7 +716,9 @@ fn current(db: &Connection, product: i64) -> ApiResult<History> {
 }
 
 /// Goods returned from now on come back at their right cost.
-fn save_right_costs(db: &Connection, history: &History) -> ApiResult<()> {
+/// Tells whether any of them is new.
+fn save_right_costs(db: &Connection, history: &History) -> ApiResult<bool> {
+    let mut news = false;
     let mut updated = history.changed.clone();
     updated.extend(
         history
@@ -738,16 +741,16 @@ fn save_right_costs(db: &Connection, history: &History) -> ApiResult<()> {
                 format!("{{{}}}", text.join(","))
             })
             .collect();
-        db.execute(
+        news |= db.execute(
             "INSERT INTO right_costs AS c (sale_line_id, cost_cents, return_layers)
              SELECT line, cost, layers::BIGINT[] FROM UNNEST($1::BIGINT[], $2::BIGINT[], $3::TEXT[]) AS x(line,cost,layers)
              ON CONFLICT (sale_line_id) DO UPDATE SET cost_cents = excluded.cost_cents,
                  return_layers = excluded.return_layers
              WHERE (c.cost_cents, c.return_layers) <> (excluded.cost_cents, excluded.return_layers)",
             params![lines, costs, layers],
-        )?;
+        )? > 0;
     }
-    Ok(())
+    Ok(news)
 }
 
 /// What the books say, for all products.

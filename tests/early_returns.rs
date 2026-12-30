@@ -884,3 +884,56 @@ async fn a_loose_return_checked_elsewhere_does_not_freeze_a_voided_price() {
     assert_eq!(stock(), [(2, 200), (2, 200)]);
     assert!(ops::check(&s.db.address).unwrap().is_empty());
 }
+
+/// Two of three packs sold here are found good in shop B, one of them never entered here. The
+/// newest cost of a piece then rests on that lot, and the lot on what the missing pack costs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_purchase_can_be_undone_when_the_newest_cost_rests_on_recovered_packs() {
+    let shop = Shop::open().await;
+    let setup = Setup::new(&shop.app, &shop.db);
+    let owner = setup.login("owner", None).await;
+    let b = json!({"code":"B","name":"Shop B","sell_without_stock":true});
+    setup.ok(&owner, "POST", "/shops", b).await;
+    let pack = json!({"code":"P","name":"Pack P","sale_unit":"pack","prices":{"1":4000}});
+    setup.ok(&owner, "POST", "/products", pack).await;
+    let other = setup.login("owner", Some(2)).await;
+    let buy = |product: i64, qty: i64, cost: i64| json!({"supplier_id":1,"lines":[{"product_id":product,"qty":qty,"unit_price_cents":cost}]});
+    let sell = |qty: i64| json!({"paid_cents":qty*4000,"lines":[{"product_id":2,"qty":qty}]});
+    let back = |sale: i64, line: i64, qty: i64, broken: bool| {
+        json!({"sale_id":sale,"lines":[
+            {"sale_line_id":line,"qty":qty,"broken":broken,"seen_returned_qty":0}]})
+    };
+    shop.ok("/purchases", buy(1, 1, 20_400)).await;
+    shop.ok("/purchases", buy(2, 1, 81_600)).await;
+    setup.ok(&other, "POST", "/sales", sell(3)).await;
+    setup.ok(&other, "POST", "/sales", sell(5)).await;
+    let purchase = buy(2, 4, 187_200);
+    setup.ok(&other, "POST", "/purchases", purchase).await;
+    let sale = id(&shop.ok("/sales", sell(3)).await);
+    let line = |sale: i64| {
+        let sql = format!("SELECT id FROM sale_lines WHERE sale_id = {sale}");
+        shop.db.query(&sql, |row| row.get::<_, i64>(0))[0]
+    };
+    shop.ok("/returns", back(sale, line(sale), 2, true)).await;
+    let broken = shop.db.query("SELECT id FROM sale_return_lines", |row| {
+        row.get::<_, i64>(0)
+    })[0];
+    let good = json!({"qty":2,"outcome":"good","note":""});
+    let check = format!("/broken/{broken}/check");
+    setup.ok(&other, "POST", &check, good).await;
+    setup.ok(&other, "POST", "/sales", sell(3)).await;
+    let purchase = buy(2, 3, 139_200);
+    setup.ok(&other, "POST", "/purchases", purchase).await;
+    let wrong = setup
+        .ok(&other, "POST", "/purchases", buy(1, 5, 32_400))
+        .await;
+    let link = json!({"base_product_id":1,"units":4});
+    setup.ok(&owner, "PUT", "/products/2/link", link).await;
+    let second = back(2, line(2), 2, false);
+    setup.ok(&other, "POST", "/returns", second).await;
+    let path = format!("/purchases/{}/void", id(&wrong));
+    let reason = json!({"reason":"wrong goods"});
+    setup.ok(&other, "POST", &path, reason).await;
+    // What `embryo-lite check` and every upgrade look at.
+    assert_eq!(ops::check(&shop.db.address).unwrap(), Vec::<String>::new());
+}
