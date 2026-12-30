@@ -202,6 +202,8 @@ async fn issue(app: &App, attempt: Attempt, face: Picture) -> ApiResult<Json<Val
             })
         })
         .await?;
+    // Whoever signs in is in already, so trouble here is no reason to refuse them.
+    let _ = app.db.write(photos::forget_faces).await;
     Ok(Json(
         json!({"token": token, "shop_id": shops[0], "shop_ids": shops}),
     ))
@@ -303,13 +305,14 @@ mod tests {
         (status, body.unwrap().to_vec())
     }
 
-    #[tokio::test]
-    async fn the_owner_alone_sees_the_face_of_each_sign_in() {
+    const OWNER: &str = "owner-token";
+
+    /// A shop whose clerk has a card, and the address of its database.
+    fn shop(name: &str) -> (String, String) {
         let base = std::env::var("EMBRYO_TEST_DB")
             .unwrap_or_else(|_| "postgresql://embryo@localhost/postgres".to_owned());
-        let name = format!("badge_face_{}", std::process::id());
+        let name = format!("{name}_{}", std::process::id());
         let address = format!("{}/{name}", base.rsplit_once('/').unwrap().0);
-        let owner = "owner-token";
         db::apart(|| {
             Connection::open(&base)
                 .unwrap()
@@ -323,10 +326,22 @@ mod tests {
                 INSERT INTO user_shops(user_id,shop_id) VALUES (1,1)").unwrap();
             db.execute(
                 "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, 2, $2)",
-                params![auth::token_hash(owner), clock::now() + 1000],
+                params![auth::token_hash(OWNER), clock::now() + 1000],
             )
             .unwrap();
         });
+        (address, format!("DROP DATABASE {name} WITH (FORCE)"))
+    }
+
+    fn drop_shop(drop: &str) {
+        let base = std::env::var("EMBRYO_TEST_DB")
+            .unwrap_or_else(|_| "postgresql://embryo@localhost/postgres".to_owned());
+        db::apart(|| Connection::open(&base).unwrap().batch(drop).unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_owner_alone_sees_the_face_of_each_sign_in() {
+        let (address, gone) = shop("badge_face");
         let app = App::open_existing(&address).unwrap();
         let (one, two) = tokio::join!(
             issue(&app, attempt(), face(1)),
@@ -339,7 +354,7 @@ mod tests {
             assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
             serde_json::from_slice(&body).unwrap()
         };
-        let lines = read(ask(&app, owner, "GET", "/activity?kind=sign_in").await);
+        let lines = read(ask(&app, OWNER, "GET", "/activity?kind=sign_in").await);
         let lines = lines.as_array().unwrap();
         assert_eq!(lines.len(), 2);
         assert_ne!(lines[0]["detail"]["photo"], lines[1]["detail"]["photo"]);
@@ -347,12 +362,12 @@ mod tests {
             assert_eq!(line["about"], "Person A");
             assert_eq!(line["detail"]["how"], "badge");
             let of = format!("for=sign_in&of={}", line["id"]);
-            let shown = read(ask(&app, owner, "GET", &format!("/photos?{of}")).await);
+            let shown = read(ask(&app, OWNER, "GET", &format!("/photos?{of}")).await);
             assert_eq!(shown.as_array().unwrap().len(), 1);
             assert_eq!(shown[0]["id"], line["detail"]["photo"]);
             assert_eq!(shown[0]["may_remove"], false);
             let photo = format!("/photos/{}", shown[0]["id"]);
-            let (status, picture) = ask(&app, owner, "GET", &photo).await;
+            let (status, picture) = ask(&app, OWNER, "GET", &photo).await;
             assert_eq!((status, &picture[..2]), (200, &[0xff, 0xd8][..]));
             // Not even whoever is on it, and nobody takes it off.
             for path in [
@@ -363,25 +378,88 @@ mod tests {
                 let (status, _) = ask(&app, &clerk, "GET", &path).await;
                 assert!([403, 404].contains(&status), "{path}: {status}");
             }
-            for token in [owner, &clerk] {
+            for token in [OWNER, &clerk] {
                 let (status, _) = ask(&app, token, "DELETE", &format!("{photo}?{of}")).await;
                 assert!([403, 404].contains(&status), "{status}");
             }
         }
         // They would bury the photos of vouchers, so only who asks for them gets them.
-        let all = read(ask(&app, owner, "GET", "/photos/recent").await);
+        let all = read(ask(&app, OWNER, "GET", "/photos/recent").await);
         assert_eq!(all["photos"], json!([]));
-        let faces = read(ask(&app, owner, "GET", "/photos/recent?for=sign_in").await);
+        let faces = read(ask(&app, OWNER, "GET", "/photos/recent?for=sign_in").await);
         assert_eq!(faces["photos"].as_array().unwrap().len(), 2);
         assert_eq!(faces["photos"][0]["title"], "Person A");
         let of_clerk = read(ask(&app, &clerk, "GET", "/photos/recent?for=sign_in").await);
         assert_eq!(of_clerk["photos"], json!([]));
         drop(app);
-        db::apart(|| {
-            Connection::open(&base)
-                .unwrap()
-                .batch(&format!("DROP DATABASE {name} WITH (FORCE)"))
-                .unwrap()
-        });
+        drop_shop(&gone);
+    }
+
+    #[tokio::test]
+    async fn a_face_is_deleted_after_three_months_and_never_copied() {
+        let (address, gone) = shop("badge_old_face");
+        let app = App::open_existing(&address).unwrap();
+        for shade in [1, 100, 200] {
+            let _ = issue(&app, attempt(), face(shade)).await.unwrap();
+        }
+        let sql = |text: &str| {
+            db::apart(|| Connection::open(&address).unwrap().batch(text).unwrap());
+        };
+        let numbers = |text: &str| -> Vec<i64> {
+            db::apart(|| {
+                let db = Connection::open(&address).unwrap();
+                db.query(text, (), |row| row.get(0)).unwrap()
+            })
+        };
+        let photos = "SELECT photo_id FROM photo_links WHERE kind = 'sign_in' ORDER BY id";
+        let of = numbers(photos);
+        // The first two are a day too old, the third one has a day left. The second picture is
+        // also the photo of a product.
+        sql(
+            "UPDATE photo_links SET added_at = EXTRACT(EPOCH FROM now() - INTERVAL '3 months'
+                 + CASE WHEN of_id = (SELECT MAX(of_id) FROM photo_links) THEN 1 ELSE -1 END
+                 * INTERVAL '1 day')",
+        );
+        sql(&format!(
+            "INSERT INTO products(code, name, sale_unit, purchase_unit, search_text)
+             VALUES ('1', 'Goods', 'pc', 'pc', '');
+             INSERT INTO photo_links (photo_id, kind, of_id, business_date, added_at, added_by)
+             VALUES ({}, 'product', 1, CURRENT_DATE, 0, 1)",
+            of[1]
+        ));
+        let folder = tempfile::tempdir().unwrap();
+        // Only what is also something else is copied, and none is called missing.
+        let save = || crate::photo_copies::save(&address, folder.path()).unwrap();
+        assert_eq!([save(), save()], [(1, 0), (0, 0)]);
+        assert_eq!(numbers(photos), [of[2]]);
+        let mut left = vec![of[1], of[2]];
+        left.sort_unstable();
+        assert_eq!(numbers("SELECT id FROM photos ORDER BY id"), left);
+        assert_eq!(
+            numbers("SELECT photo_id FROM photo_files ORDER BY photo_id"),
+            left
+        );
+        // The next one who signs in finds it too, and the lines of the history stay.
+        sql("UPDATE photo_links SET added_at = 0 WHERE kind = 'sign_in'");
+        let _ = issue(&app, attempt(), face(50)).await.unwrap();
+        let now = numbers(photos);
+        assert!(now.len() == 1 && !of.contains(&now[0]));
+        assert_eq!(
+            numbers("SELECT COUNT(*) FROM activity WHERE kind = 'sign_in'"),
+            [4]
+        );
+        // The history of one without its face still opens.
+        let line = numbers("SELECT MIN(id) FROM activity WHERE kind = 'sign_in'")[0];
+        let web = crate::router(app);
+        let path = format!("/photos?for=sign_in&of={line}");
+        assert_eq!(ask(&web, OWNER, "GET", &path).await, (200, b"[]".to_vec()));
+        // A restored database has no faces, and that is nothing to complain about.
+        sql("DELETE FROM photo_files");
+        let restore = || crate::photo_copies::restore(&address, folder.path()).unwrap();
+        assert_eq!([restore(), restore()], [(1, 0), (0, 0)]);
+        assert!(numbers(photos).is_empty());
+        assert_eq!(numbers("SELECT id FROM photos"), [of[1]]);
+        drop(web);
+        drop_shop(&gone);
     }
 }

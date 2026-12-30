@@ -3,6 +3,7 @@
 //! A photo can show a customer's name, so knowing its number is not enough: whoever asks must
 //! be allowed to see something that it belongs to. Every photo is sent once and never changes.
 //! It waits until a voucher names it, and one that nothing names is deleted after a month.
+//! The face of a sign-in is deleted after three months.
 //!
 //! The pictures are in the database, so a standby has them too. Backups copy them as files,
 //! because writing all of them into every backup would take longer each night. See `ops`.
@@ -27,7 +28,7 @@ use crate::App;
 use crate::activity::{self, Did, Name};
 use crate::auth::Session;
 use crate::clock;
-use crate::db::{Connection, lock, params};
+use crate::db::{Connection, Params, lock, params};
 use crate::error::{ApiError, ApiResult};
 use crate::history::object;
 use crate::new_books;
@@ -51,6 +52,8 @@ const MOST: usize = 20;
 /// Things in one question about how many photos they have.
 const COUNTED: usize = 200;
 const WAITING_DAYS: i64 = 30;
+/// How long the face of a sign-in is kept.
+const FACES_KEPT: &str = "3 months";
 /// Photos in one part of the list of all of them, and how many are looked at for it.
 const PAGE: usize = 60;
 const LOOKED_AT: i64 = 400;
@@ -687,6 +690,40 @@ async fn forget_unused(app: &App) {
             )?)
         })
         .await;
+}
+
+/// Deletes the faces of sign-ins from before three months, up to 20 at a time, and gives how many
+/// those were. The line of the history stays. A picture that belongs to something else too is
+/// kept there.
+pub fn forget_faces(db: &Connection) -> ApiResult<u64> {
+    let old = format!(
+        "SELECT id, photo_id FROM (SELECT id, photo_id, added_at FROM photo_links
+             WHERE kind = 'sign_in' ORDER BY of_id LIMIT 20) first
+         WHERE added_at < EXTRACT(EPOCH FROM to_timestamp($1::BIGINT) - INTERVAL '{FACES_KEPT}')"
+    );
+    delete_faces(db, &old, [clock::now()])
+}
+
+/// The same for faces whose picture is gone, because backups leave them out.
+pub fn forget_lost_faces(db: &Connection) -> ApiResult<u64> {
+    let lost = "SELECT id, photo_id FROM photo_links l WHERE kind = 'sign_in'
+        AND NOT EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = l.photo_id)";
+    delete_faces(db, lost, ())
+}
+
+fn delete_faces(db: &Connection, which: &str, values: impl Params) -> ApiResult<u64> {
+    // If somebody uses the picture for something else at this moment, the link of that refuses
+    // this as a whole, and the next time finds it.
+    let sql = format!(
+        "WITH old AS MATERIALIZED ({which}),
+              links AS (DELETE FROM photo_links WHERE id IN (SELECT id FROM old)),
+              photos AS (DELETE FROM photos WHERE id IN (SELECT photo_id FROM old)
+                  AND NOT EXISTS (SELECT 1 FROM photo_links l
+                      WHERE l.photo_id = photos.id AND l.id NOT IN (SELECT id FROM old)))
+         SELECT COUNT(*) FROM old"
+    );
+    let gone: i64 = db.query_one(&sql, values, |row| row.get(0))?;
+    Ok(gone.unsigned_abs())
 }
 
 /// Keeps a photo of the program that was used before, on the day of what it belongs to. Gives 0
