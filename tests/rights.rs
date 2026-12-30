@@ -1914,6 +1914,55 @@ fn the_guide_names_every_route() {
     );
 }
 
+/// The Worker checks membership in web/test/channel.test.ts. Even an owner cannot
+/// bypass it by asking the sales server for a conversation or grant directly.
+#[tokio::test]
+async fn shop_channels_only_open_through_the_web_worker() {
+    let world = World::open().await;
+    let app = router(App::open(&world.db.address).unwrap());
+    let setup = Setup::new(&app, &world.db);
+    let guide = include_str!("../docs/api.md");
+    let web_only = [
+        ("POST", "open/{shop_id}/{revision}"),
+        ("POST", "leave"),
+        ("GET", "messages"),
+        ("GET", "socket"),
+        ("POST", "messages"),
+        ("POST", "uploads"),
+        ("PUT", "uploads/{id}/{part}"),
+        ("POST", "uploads/{id}/complete"),
+        ("GET", "media/{id}"),
+        ("HEAD", "media/{id}"),
+    ];
+    for who in [common::lab::OWNER_IN[1], common::lab::CLERK] {
+        let token = &world.tokens[who];
+        let me = setup.ok(token, "GET", "/me", Value::Null).await;
+        assert_eq!(me["shop_id"], 2);
+        assert!(me.get("channels").is_none());
+        for (method, action) in web_only {
+            let route = format!("/channel/{{visit}}/{action}");
+            assert!(guide.contains(&format!("`{method} /api{route}`")));
+            let path = route
+                .replace("{visit}", "00000000-0000-4000-8000-000000000001")
+                .replace("{shop_id}", "2")
+                .replace("{revision}", &"a".repeat(43))
+                .replace("{id}", "00000000-0000-4000-8000-000000000002")
+                .replace("{part}", "1");
+            for prefix in ["", "/api"] {
+                let ask = Ask {
+                    name: "web conversation",
+                    who,
+                    method,
+                    path: format!("{prefix}{path}"),
+                    body: Value::Null,
+                };
+                let answer = send(&app, token, "", &ask).await;
+                assert_eq!(answer.status, 404, "{method} {}: {answer:?}", ask.path);
+            }
+        }
+    }
+}
+
 /// A 409 comes from what the shops hold, not from a mistake in the app, so staff can meet it.
 #[test]
 fn the_guide_explains_every_conflict() {

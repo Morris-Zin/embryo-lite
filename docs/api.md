@@ -13,8 +13,29 @@ Requests and replies are JSON. Amounts are whole cents (`150000` is 1,500 kyat).
 | `GET /health` | Answers `ok` while this server can serve the shops. No sign-in needed. With two servers, [standby.md](standby.md) says how an app uses the number in the `reign` header. The header `api` says what an app can rely on: it goes up with every change that a newer app needs. The header `oldest` is the lowest number an app may have been written for. An older one has to be updated before it can save anything |
 | `POST /logout` | Answers 204 with no body |
 | `POST /switch-shop` | `{"shop_id"}`. Goes on in another shop the person may work in, without the password. Answers like `/login`. The old token stops working at once, so sign in again if the answer got lost. The owner can send `null` for no shop |
-| `GET /me` | Who is signed in, their shop and rights, and `today`, the business date |
+| `GET /me` | Who is signed in, their shop and rights, and `today`, the business date. Only the [web Worker](#shop-conversations-in-the-web-app) can add `channels` |
 | `PUT /password` | Owner only, because several people can share a sign-in. `{"current_password", "password"}` for the own one, `{"user_id", "password"}` for someone else. Signs that person out everywhere, this session included |
+
+## Shop conversations in the web app
+
+These addresses belong to the [web Worker](../web/README.md#shop-conversations). The sales server only answers its usual `GET /me`. When conversations are configured, the Worker adds `channels` to `GET /api/me`. It contains `shops`, an array of local shop IDs, and `revision`, an opaque string identifying their links to conversations. Staff get only their current shop if linked. The owner gets all linked shops. Hide conversations if the field is absent or the list is empty.
+
+Use a fresh random UUID as `{visit}` each time a person opens a conversation. Use the same origin for all requests. The Worker rechecks the bearer session at each grant, then uses a Secure, HttpOnly, SameSite=Strict cookie limited to that visit for the channel service. A grant can remain valid for up to five minutes after a change of access. Never reuse a draft across visits or a changed revision.
+
+| Web route | Access and result |
+|---|---|
+| `POST /api/channel/{visit}/open/{shop_id}/{revision}` | Bearer session and a current link to that shop. Answers `{"seconds":300}` and sets the cookie. Repeat before expiry. On 403 discard the visit and refresh `/api/me` |
+| `POST /api/channel/{visit}/leave` | Clears the visit cookie, even after sign-out |
+| `GET /api/channel/{visit}/messages` | Visit grant. Up to 50 recent messages in ascending order, under `messages`. Use `?before=seq` or `?after=seq` for another page |
+| `GET /api/channel/{visit}/socket` | Visit grant. WebSocket upgrade for new messages. Read history again on reconnection |
+| `POST /api/channel/{visit}/messages` | Visit grant. Send `{id,text}`, up to 2,000 UTF-16 units. Answers with the message |
+| `POST /api/channel/{visit}/uploads` | Visit grant. Send `{id,text,mime,size}`. A caption may be empty. JPEG up to 5 MiB or MP4, MOV or WebM up to 512 MiB. Answers with `parts` already saved and `complete` |
+| `PUT /api/channel/{visit}/uploads/{id}/{part}` | Original sender in this shop. Send raw bytes in 5 MiB parts numbered from 1, with a possibly shorter last part. Answers 204 |
+| `POST /api/channel/{visit}/uploads/{id}/complete` | Original sender in this shop. Publishes a complete upload once and answers with the message |
+| `GET /api/channel/{visit}/media/{id}` | Visit grant. The published attachment in this shop. A single byte range gets 206 |
+| `HEAD /api/channel/{visit}/media/{id}` | Same access and headers as GET, without the bytes |
+
+Each message has `id` (lowercase UUID), `seq` (order within its shop), `sender`, `text`, `createdAt` (Unix milliseconds), `mime` and `size` (bytes). A plain message has empty `mime` and zero `size`. Use the same ID and content on a retry. After a lost reply to an upload, repeat registration, send only missing parts and repeat completion. A 401 requires a new grant. A 409 means the ID conflicts or parts are missing. The channel service can return an empty error body.
 
 ## Errors
 

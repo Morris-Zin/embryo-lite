@@ -1,3 +1,4 @@
+import { channel, enabled, withChannels } from './channel.ts'
 import { readPage } from './reader.ts'
 
 /**
@@ -12,6 +13,9 @@ import { readPage } from './reader.ts'
 export interface Env {
   /** Set in wrangler.jsonc, with a comma between two addresses. */
   SERVERS: string
+  CHANNELS?: { fetch(url: string, init: RequestInit): Promise<Response> }
+  CHANNEL_SHOPS?: Record<string, string>
+  DESKTOP_CHANNEL_KEY?: string
   /** Shows our server that a visitor's address comes from here. `wrangler secret put WEB_KEY`. */
   WEB_KEY?: string
   /** Who reads photos of order pages, in the way of OpenAI's chat completions. Without these three nobody does. */
@@ -39,7 +43,8 @@ export default {
     const url = new URL(request.url)
     if (!url.pathname.startsWith('/api/')) return told(404, 'not_found')
     const path = url.pathname.slice(4)
-    if (request.method !== 'GET' && !(request.method === 'POST' && (POSTS.has(path) || path === READ_PAGE))) return told(405, 'method_not_allowed')
+    const inChannel = path.startsWith('/channel/')
+    if (!inChannel && request.method !== 'GET' && !(request.method === 'POST' && (POSTS.has(path) || path === READ_PAGE))) return told(405, 'method_not_allowed')
     // A page of somebody else must not send anything in a visitor's name.
     const from = request.headers.get('origin')
     if (from && from !== url.origin) return told(403, 'forbidden')
@@ -54,6 +59,11 @@ export default {
       headers.set('x-web-key', env.WEB_KEY)
       headers.set('x-web-client', request.headers.get('cf-connecting-ip') ?? '')
     }
+    if (inChannel) {
+      headers.delete('content-type')
+      headers.delete('accept-encoding')
+      return channel(request, env, path, () => askServers(servers, '/me', { headers }))
+    }
     if (path === READ_PAGE) {
       if (request.method !== 'POST') return told(405, 'method_not_allowed')
       headers.delete('content-type')
@@ -63,6 +73,7 @@ export default {
     const reply = await askServers(servers, request.method === 'GET' ? path + url.search : path, { method: request.method, headers, body })
     // A server that says it is busy is passed on, so that the app does not blame the internet.
     if (!reply || reply.status === 502) return told(503, 'no_answer')
+    if (path === '/me' && reply.ok && enabled(env)) return withChannels(reply, env)
     const passed = new Response(reply.body, reply)
     passed.headers.set('cache-control', 'no-store')
     return passed
