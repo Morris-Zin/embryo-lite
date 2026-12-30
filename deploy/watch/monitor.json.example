@@ -1,0 +1,10 @@
+{
+  "site": "test",
+  "health": "https://shop.example.com/health",
+  "notify": "https://adapter.example.com/events",
+  "collect": ["/usr/bin/ssh", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oConnectTimeout=5", "embryo-report@shop.example.com", "collect"],
+  "state": "/var/lib/embryo-watch/state.json",
+  "max_age_seconds": {"nightly": 93600, "backup": 93600, "check": 180},
+  "min_free_percent": 25,
+  "min_free_bytes": 10000000000
+}
