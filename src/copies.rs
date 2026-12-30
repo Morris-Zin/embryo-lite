@@ -128,6 +128,9 @@ struct Shop {
 /// Tells whether the product list has changed.
 #[derive(Clone, Default, PartialEq)]
 struct Marks {
+    /// When PostgreSQL started, and when it last recovered from a crash. A crash can take
+    /// back changes that a copy has already seen.
+    started: String,
     revision: i64,
     /// Oldest transaction that might still commit a change not in this snapshot.
     since: String,
@@ -285,16 +288,20 @@ pub async fn changes(
 fn read(db: &Connection, known: Option<&Marks>, places: usize) -> ApiResult<News> {
     // Use a full transaction ID, never the largest ID seen. An older writer can
     // still be in flight. The lower bound and all rows come from one snapshot.
-    // After a restart (including a restore) always compare the complete database.
-    let (revision, since): (i64, String) = db.query_one(
-        "SELECT COALESCE(MAX(version), 0), pg_snapshot_xmin(pg_current_snapshot())::TEXT
+    // After a restart (including a restore) always compare the complete database. When only
+    // one process of PostgreSQL crashed, its start time stays, but its statistics begin again.
+    let (revision, since, started): (i64, String, String) = db.query_one(
+        "SELECT COALESCE(MAX(version), 0), pg_snapshot_xmin(pg_current_snapshot())::TEXT,
+                CONCAT_WS(' ', pg_postmaster_start_time(),
+                          (SELECT stats_reset FROM pg_stat_wal))
          FROM products",
         (),
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
-    let known = known.filter(|old| old.revision == revision);
+    let known = known.filter(|old| old.revision == revision && old.started == started);
     let mut coming: HashMap<_, _> = transfers::all_on_the_way(db)?.all()?.into_iter().collect();
     let marks = Marks {
+        started,
         revision,
         since,
         coming: coming.keys().copied().collect(),
@@ -883,6 +890,32 @@ mod tests {
                 change: 0,
             })
             .collect()
+    }
+
+    /// A crash of PostgreSQL can take back changes that a copy has already seen, and the program
+    /// goes on meanwhile. So what was known before it counts for nothing.
+    #[test]
+    fn everything_is_compared_again_after_the_database_started_again() {
+        let server = std::env::var("EMBRYO_TEST_DB")
+            .unwrap_or_else(|_| "postgresql://embryo@localhost/postgres".to_owned());
+        let name = format!("copies_test_{}", std::process::id());
+        let address = format!("{}/{name}", server.rsplit_once('/').unwrap().0);
+        let server = Connection::open(&server).unwrap();
+        server.batch(&format!("CREATE DATABASE {name}")).unwrap();
+        let db = crate::db::prepare(&address, true).unwrap();
+        let first = read(&db, None, 0).unwrap();
+        assert!(first.products.is_some() && !first.marks.partial);
+        assert!(first.marks.started.contains(' '), "both times are there");
+        let next = read(&db, Some(&first.marks), 0).unwrap();
+        assert!(next.products.is_none() && next.marks.partial);
+        let mut before = next.marks;
+        before.started = "before the crash".to_owned();
+        let after = read(&db, Some(&before), 0).unwrap();
+        assert!(after.products.is_some() && !after.marks.partial);
+        drop(db);
+        server
+            .batch(&format!("DROP DATABASE {name} WITH (FORCE)"))
+            .unwrap();
     }
 
     /// A computer that follows the answers, and one that starts afresh, both end with what the

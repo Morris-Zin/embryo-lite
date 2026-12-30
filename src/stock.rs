@@ -335,6 +335,12 @@ impl<'a> Stock<'a> {
     pub fn save(&mut self) -> ApiResult<()> {
         self.save_shelves()?;
         self.save_known()?;
+        self.finish()
+    }
+
+    /// Every way of saving ends here, or a sale below zero would keep a cost that does not
+    /// follow from its history.
+    fn finish(&mut self) -> ApiResult<()> {
         self.save_moves()?;
         for product in std::mem::take(&mut self.covering) {
             crate::costs::cover(self.db, self.user, self.date, product)?;
@@ -352,7 +358,7 @@ impl<'a> Stock<'a> {
             step.source.ref_id = Some(sale);
             step.source.line = Some(line);
         }
-        self.save_moves()
+        self.finish()
     }
 
     pub(crate) fn save_shelves(&mut self) -> ApiResult<()> {
