@@ -75,6 +75,9 @@ def mark(path, kind):
         ok = ok and bool(os.environ.get("EMBRYO_COPY_TO", "").strip())
     stamp = int(time.time())
     status = {"ok": ok, "time": stamp}
+    if kind == "backup":
+        # The backup reads the whole history and can find a gap before the next check does.
+        status["gap"] = os.environ.get("EXIT_STATUS") == "76"
     if kind == "check":
         # Count completed probes, never repeated polls of the same failed job.
         try:
@@ -122,6 +125,24 @@ def collect(disk, paths):
         "total": usage.total,
         "jobs": jobs,
     }
+
+
+def gap_known(jobs, state):
+    check, backup = (job if isinstance(job, dict) else {}
+                     for job in (jobs.get("check"), jobs.get("backup")))
+    if check.get("gap") is True:
+        return True
+    found = backup.get("time")
+    if backup.get("gap") is not True or type(found) is int and found == state.get("backup_gap_over"):
+        return False
+    # The backup's record stays until the next one, a day later. A good check that began after it
+    # knows better. "safe_since" is the start of the last good check, also after a failed one.
+    # Judge this once, or the old record would open the alarm again when a later check says less.
+    began = check.get("safe_since")
+    if type(began) is int and type(found) is int and began > found:
+        state["backup_gap_over"] = found
+        return False
+    return True
 
 
 class Direct(urllib.request.HTTPRedirectHandler):
@@ -194,7 +215,7 @@ def observations(config, state=None):
         if name == "check":
             safe = job.get("safe_since") if isinstance(job, dict) else None
             # A confirmed gap gets its own event even during an open outage.
-            if isinstance(job, dict) and job.get("gap") is True:
+            if gap_known(report["jobs"], state if state is not None else {}):
                 if state is not None:
                     state.pop("verified_replacement", None)
                 result["archive_gap"] = "archive gap or unverified history, restore and reconcile a new full backup"
@@ -213,8 +234,12 @@ def observations(config, state=None):
                 # Hold any existing incident open while awaiting another probe.
                 del result["archive"]
             else:
-                result["archive"] = (
-                    f"archive probe failed or late, {max(0, now - safe) / 60:.1f} minutes since last verified probe start"
+                # A success that was not accepted as proof says nothing about what is safe.
+                proof = (state or {}).get("archive_proof")
+                result["archive"] = "archive probe failed or late, " + (
+                    f"{max(0, now - proof['safe_since']) / 60:.1f} minutes since last verified probe start"
+                    if proof
+                    else "last verified archive boundary unknown"
                 )
             continue
         if not isinstance(job, dict) or job.get("ok") is not True:

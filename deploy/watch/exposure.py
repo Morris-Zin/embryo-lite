@@ -14,6 +14,14 @@ def utc(text):
     return stamp
 
 
+def journal(source):
+    rows = csv.DictReader(source)
+    # Without its header the first confirmation would be taken for one, and nobody counts it.
+    if not {"key", "confirmed_at"} <= set(rows.fieldnames or ()):
+        raise ValueError("the journal needs the columns key and confirmed_at")
+    return rows
+
+
 def exposure(rows, safe, end):
     if safe > end:
         raise ValueError("archive boundary after end")
@@ -28,9 +36,9 @@ def exposure(rows, safe, end):
 
 
 if __name__ == "__main__":
-    _, journal, boundary, stop = sys.argv
-    with Path(journal).open(newline="") as source:
-        minutes, count = exposure(csv.DictReader(source), utc(boundary), utc(stop))
+    _, path, boundary, stop = sys.argv
+    with Path(path).open(newline="") as source:
+        minutes, count = exposure(journal(source), utc(boundary), utc(stop))
     print(
         f"{minutes:.2f} minutes exposed, {count} distinct confirmations in the supplied journal"
     )

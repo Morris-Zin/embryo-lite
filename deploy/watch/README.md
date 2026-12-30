@@ -2,6 +2,8 @@
 
 The watcher polls the service, reads a small status report over SSH and sends JSON to one configurable HTTP adapter. Nothing here stops sales or modifies PostgreSQL. Pick the messenger and adapter separately. Use this **beside** the existing standby alarm. Start with a disposable endpoint.
 
+**Do not rely on it yet.** It was only tried on one machine, with made-up reports. Before you switch it on for real, stop the service, make a backup fail and fill the disk past its limit on a machine without real data, see each alarm and its recovery arrive, and have the owner agree.
+
 ## On the database host
 
 1. Install Python 3.11 or newer. Make a system group and an account called `embryo-report`, with no password and no database rights. Give the account a usable shell for a restricted SSH command. As root from this directory run
@@ -17,7 +19,7 @@ install -m 644 collector.json.example /etc/embryo-report.json
 systemctl daemon-reload
 ```
 
-2. Set the disk path in `/etc/embryo-report.json` to the data volume. The setgid directories let the reporter read the group-readable records without access to the backup files. If the physical backup and WAL probe timers are absent, omit their drop-in and remove `backup` and `check` from **both** JSON settings. Nightly success requires a successful service exit and a nonempty `EMBRYO_COPY_TO`. A failed copy is a failed backup. The existing copy job must still be configured and checked independently.
+2. Set the disk path in `/etc/embryo-report.json` to the data volume. The setgid directories let the reporter read the group-readable records without access to the backup files. If the physical backup and WAL probe timers are absent, omit their drop-in and remove `backup` and `check` from **both** JSON settings. Nightly success requires a successful service exit and a nonempty `EMBRYO_COPY_TO`. A failed copy is a failed backup. The existing copy job must still be configured and checked independently. The `-` signs in the drop-ins keep a missing folder or a full disk from stopping the backup itself. The report then grows old, and that is the alarm.
 3. Restrict a dedicated monitor key in the reporter's authorized_keys to the monitor address and a forced command, with no forwarding or terminal. For example, replace the placeholders in
 
 ```
@@ -46,7 +48,7 @@ The sample warns immediately at 25% free or 10 GB remaining, whichever comes fir
 
 ## Archive exposure
 
-Install this watcher together with WAL archiving. The archive job records a failure count per completed probe. Two consecutive failures open an alarm, even across watcher restarts. Repeated polling of one failure counts once. Unknown history, stale proof or a confirmed gap bypass the delay. Exit 76 or a gap in the guard state opens a separate urgent `archive_gap` incident, even during an existing archive outage. It remains open until the database guard accepts an operator-verified replacement full and the next probe succeeds. Read `archive_proof.system`, `archive_proof.through` and `archive_proof.safe_since` in the off-host state. Use the system identifier and WAL name joined by a slash as the restore boundary. A gap needs a new verified generation on the same cluster and an advancing WAL name. An intentional change of cluster identity requires independently verifying and provisioning a new monitor state while retaining the previous incident history. Preserve that evidence and any incident history separately. A stale boundary cannot prove coverage after a drop.
+Install this watcher together with WAL archiving. The archive job records a failure count per completed probe. Two consecutive failures open an alarm, even across watcher restarts. Repeated polling of one failure counts once. Unknown history, stale proof or a confirmed gap bypass the delay. Exit 76 of the check or of the backup, or a gap in the guard state, opens a separate urgent `archive_gap` incident, even during an existing archive outage. It remains open until the database guard accepts an operator-verified replacement full and the next probe succeeds. Read `archive_proof.system`, `archive_proof.through` and `archive_proof.safe_since` in the off-host state. Use the system identifier and WAL name joined by a slash as the restore boundary. A gap needs a new verified generation on the same cluster and an advancing WAL name. An intentional change of cluster identity requires independently verifying and provisioning a new monitor state while retaining the previous incident history. Preserve that evidence and any incident history separately. A stale boundary cannot prove coverage after a drop.
 
 ### Gap before the first trusted probe
 
@@ -60,12 +62,12 @@ python3 /usr/local/lib/embryo-watch.py reestablish /etc/embryo-watch.json "$SYST
 
 This records an operator attestation without clearing the incident. It cannot override an established proof. Recovery requires a fresh successful probe started after the attestation, matching both the verified system and generation and advancing beyond the verified WAL. A further gap report invalidates the attestation. Never delete monitor state to clear an alarm. Recovery establishes new coverage only.
 
-A failed or late probe reports minutes since the start of the last successful probe. This is a conservative estimate under normal ordered archiving. The exact loss is known only after recovery and comparison. When an independent journal is available, use a CSV containing only distinct transaction keys and confirmation times with time zones (`key,confirmed_at`). Use a verified safe boundary at or before the last successful probe start and an end time. Include clock uncertainty. For example
+A failed or late probe reports minutes since the start of the last probe that was accepted as proof, or that this boundary is unknown. This is a conservative estimate under normal ordered archiving. The exact loss is known only after recovery and comparison. When an independent journal is available, use a CSV containing only distinct transaction keys and confirmation times with time zones (`key,confirmed_at`). Use a verified safe boundary at or before the last successful probe start and an end time. Include clock uncertainty. For example
 
 ```sh
 python3 exposure.py confirmations.csv 2026-01-01T12:00:00+00:00 2026-01-01T12:05:00+00:00
 ```
 
-The count includes both boundaries, deduplicates replays by key and depends on a complete journal. Without one report the count as unknown. An owner can decide separately whether to suspend writes. No automatic write fencing is enabled.
+The count includes both boundaries, deduplicates replays by key and depends on a complete journal. Without one report the count as unknown. A file without the header line is refused. An owner can decide separately whether to suspend writes. No automatic write fencing is enabled.
 
 Run `python3 -B -m unittest -v test_watch test_cold_start` here for loopback tests. They simulate disk pressure by moving a threshold and never fill the disk. They do not contact a messenger.

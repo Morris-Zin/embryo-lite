@@ -62,6 +62,69 @@ class ColdStart(unittest.TestCase):
     def test_unrelated_lower(self):
         self.cold(True, system="222", generation="b", wal=49)
 
+    def test_unaccepted_probe_is_no_boundary(self):
+        self.probe(gap=True)
+        self.probe(50, generation="b", age=5)
+        self.assertNotIn("archive_proof", self.state())
+        path = self.folder / "check"
+        for _ in range(2):
+            subprocess.run([sys.executable, test_watch.SCRIPT, "mark", str(path), "check"],
+                           env=dict(os.environ, SERVICE_RESULT="exit-code", EXIT_STATUS="1"),
+                           check=True)
+        self.poll()
+        check, state = self.events()[-1]
+        self.assertEqual((check, state), ("archive", "failure"))
+        reason = self.server.events[-1][0]["reason"]
+        self.assertIn("unknown", reason)
+        self.assertNotIn("minutes", reason)
+
+    def test_gap_found_by_backup(self):
+        backup = self.folder / "backup"
+        self.probe(50, age=20)
+        jobs = json.loads(self.collector.read_text())
+        jobs["jobs"]["backup"] = str(backup)
+        def finish(code):
+            subprocess.run([sys.executable, test_watch.SCRIPT, "mark", str(backup), "backup"],
+                           env=dict(os.environ, EXIT_STATUS=str(code),
+                                    SERVICE_RESULT="success" if not code else "exit-code"),
+                           check=True)
+            self.collector.write_text(json.dumps(jobs))
+            self.conf["max_age_seconds"]["backup"] = 3600
+            self.poll()
+
+        finish(0)
+        self.assertEqual(self.events(), [])
+        finish(76)
+        self.assertEqual(self.events(), [("archive_gap", "failure"), ("backup", "failure")])
+        # A good check from before that backup must not clear it.
+        self.poll()
+        self.assertTrue(self.state()["active"]["archive_gap"])
+        # A check that began later, on the replacement, does.
+        record = json.loads(backup.read_text())
+        record["time"] -= 10
+        backup.write_text(json.dumps(record))
+        self.probe(55, generation="b", age=0)
+        self.collector.write_text(json.dumps(jobs))
+        self.poll()
+        self.assertFalse(self.state()["active"]["archive_gap"])
+        # The backup's old record stays until the next day and must not open it again.
+        path = self.folder / "check"
+        good = path.read_text()
+        for after in (dict(SERVICE_RESULT="exit-code", EXIT_STATUS="1"),
+                      dict(SERVICE_RESULT="exit-code", EXIT_STATUS="75")):
+            path.write_text(good)
+            subprocess.run([sys.executable, test_watch.SCRIPT, "mark", str(path), "check"],
+                           env=dict(os.environ, **after), check=True)
+            self.poll()
+            self.assertFalse(self.state()["active"]["archive_gap"])
+        self.probe(56, generation="b")
+        self.collector.write_text(json.dumps(jobs))
+        self.poll()
+        self.assertFalse(self.state()["active"]["archive_gap"])
+        # A new gap found by a later backup counts.
+        finish(76)
+        self.assertTrue(self.state()["active"]["archive_gap"])
+
     def attest(self, expected=0):
         run = subprocess.run([
             sys.executable, test_watch.SCRIPT, "reestablish", str(self.folder / "monitor.json"),
