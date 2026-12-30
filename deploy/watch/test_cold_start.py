@@ -78,6 +78,30 @@ class ColdStart(unittest.TestCase):
         self.assertIn("unknown", reason)
         self.assertNotIn("minutes", reason)
 
+    def test_first_failure_without_accepted_boundary(self):
+        def fail_once():
+            subprocess.run([sys.executable, test_watch.SCRIPT, "mark",
+                            str(self.folder / "check"), "check"],
+                           env=dict(os.environ, SERVICE_RESULT="exit-code", EXIT_STATUS="1"),
+                           check=True)
+            self.poll()
+
+        self.probe(50, age=5)
+        state = Path(self.conf["state"])
+        known = state.read_text()
+        fail_once()
+        self.assertEqual(self.events(), [])
+        # The same report, but this monitor is new, or what it accepted is too old.
+        state.unlink()
+        self.poll()
+        self.assertEqual(self.events(), [("archive", "failure")])
+        self.assertIn("unknown", self.server.events[-1][0]["reason"])
+        old = json.loads(known)
+        old["archive_proof"]["safe_since"] -= 10 * self.conf["max_age_seconds"]["check"]
+        state.write_text(json.dumps(old))
+        self.poll()
+        self.assertEqual(self.events(), [("archive", "failure")] * 2)
+
     def test_gap_found_by_backup(self):
         backup = self.folder / "backup"
         self.probe(50, age=20)

@@ -214,6 +214,8 @@ def observations(config, state=None):
         job = report["jobs"].get(name)
         if name == "check":
             safe = job.get("safe_since") if isinstance(job, dict) else None
+            proof = (state or {}).get("archive_proof")
+            gap_open = bool(state and state["active"].get("archive_gap"))
             # A confirmed gap gets its own event even during an open outage.
             if gap_known(report["jobs"], state if state is not None else {}):
                 if state is not None:
@@ -226,16 +228,18 @@ def observations(config, state=None):
             elif now - safe <= limit and job.get("ok") is True:
                 if advance(state if state is not None else {}, job):
                     result["archive_gap"] = ""
-                elif not state or not state["active"].get("archive_gap"):
+                elif not gap_open:
                     result["archive"] = "missing, stale or mismatched archive proof"
                 else:
                     del result["archive"]
-            elif now - safe <= limit and job.get("failures") == 1:
-                # Hold any existing incident open while awaiting another probe.
+            elif now - safe <= limit and job.get("failures") == 1 and (
+                gap_open or proof and now - proof["safe_since"] <= limit
+            ):
+                # Hold any existing incident open while awaiting another probe. Only a recent
+                # boundary that this monitor accepted gives that time.
                 del result["archive"]
             else:
                 # A success that was not accepted as proof says nothing about what is safe.
-                proof = (state or {}).get("archive_proof")
                 result["archive"] = "archive probe failed or late, " + (
                     f"{max(0, now - proof['safe_since']) / 60:.1f} minutes since last verified probe start"
                     if proof
