@@ -512,6 +512,100 @@ impl Item {
     }
 }
 
+/// Sale index and line index.
+type LineId = (usize, usize);
+
+/// What `n` of `of` pieces are worth when `k` went before them. All parts together give `total`.
+fn share(total: i64, k: i64, n: i64, of: i64) -> i64 {
+    total * (k + n) / of - total * k / of
+}
+
+/// What the goods of one sale line cost, in pieces of the code whose stock they left.
+///
+/// Pieces that were not there leave at an estimate. The next goods that come in cover them, and
+/// tell what they really cost. Goods that come back on the voucher first cancel what is still
+/// missing of their own line, at the estimate. Only the others have a real cost to come back at.
+/// A link of the code closes the line: it covers all that is missing, like goods that come in.
+#[derive(Clone, Copy, Default)]
+struct Goods {
+    sold: i64,
+    /// The cost at the sale, with the estimate in it. Reports keep it.
+    cost: i64,
+    /// Pieces that are still missing, and what those are taken to cost.
+    open: i64,
+    estimate: i64,
+    /// How many of the missing ones goods that came in have covered, and how many a return has
+    /// cancelled.
+    covered: i64,
+    cancelled: i64,
+    /// The real cost of what was in stock at the sale and of what was covered since.
+    real: i64,
+    /// A link of the code covered some of them. It changes no rule, and is only kept to be noted.
+    linked: bool,
+}
+
+/// What of a sale comes back into stock: the pieces that cancel missing ones, and the rest.
+#[derive(Clone, Copy)]
+struct Again {
+    cancelled: Layer,
+    rest: Layer,
+}
+
+impl Again {
+    fn value(&self) -> i64 {
+        self.cancelled.1 + self.rest.1
+    }
+}
+
+impl Goods {
+    /// What comes back at the cost of the sale, `before` pieces having come back earlier.
+    fn at_cost_of_sale(&self, before: i64, n: i64) -> i64 {
+        share(self.cost, before, n, self.sold)
+    }
+
+    /// `n` of the missing pieces are no longer missing. Returns their part of the estimate. The
+    /// parts run over what is left: 2 cents for four pieces go as 0, 0, 1 and 1.
+    fn close(&mut self, n: i64) -> i64 {
+        let part = share(self.estimate, 0, n, self.open);
+        self.open -= n;
+        self.estimate -= part;
+        part
+    }
+
+    /// Goods that came in cover some of the missing pieces. With `link`, the code is being linked.
+    fn cover(&mut self, (qty, cost): Layer, link: bool) {
+        self.close(qty);
+        self.covered += qty;
+        self.real += cost;
+        self.linked |= link;
+    }
+
+    /// `n` sound pieces come back on the voucher. `before` pieces came back earlier, with the
+    /// broken ones, which cancelled nothing.
+    fn come_back(&mut self, before: i64, n: i64) -> Again {
+        let mut again = Again {
+            cancelled: (0, 0),
+            rest: (0, 0),
+        };
+        // Earlier pieces that came back at a real cost, or stay broken with the sale.
+        let earlier = before - self.cancelled;
+        let cancelled = n.min(self.open);
+        if cancelled > 0 {
+            again.cancelled = (cancelled, self.close(cancelled));
+            self.cancelled += cancelled;
+        }
+        // Nothing of the line is missing any more when there is a rest, so all of its real cost
+        // is known.
+        let rest = n - cancelled;
+        if rest > 0 {
+            assert_eq!((self.open, self.estimate), (0, 0));
+            let kept = self.sold - self.cancelled;
+            again.rest = (rest, share(self.real, earlier, rest, kept));
+        }
+        again
+    }
+}
+
 #[derive(Clone)]
 struct Line {
     id: i64,
@@ -530,7 +624,11 @@ struct Line {
     price: i64,
     /// The level whose price was charged, if it was a list price.
     level: Option<usize>,
+    /// The cost at the sale, and what is known of the goods since.
     cost: i64,
+    goods: Goods,
+    /// How many links had been made when it was sold.
+    since: usize,
     /// Broken and sound units together, and the broken ones alone.
     returned: i64,
     broken: i64,
@@ -665,6 +763,10 @@ struct Shelf {
     layers: Vec<Layer>,
     /// Pieces given out that were not there, and what they were taken to cost.
     owed: Layer,
+    /// Whose pieces those are, oldest first: the sale line, or nobody's for what left otherwise.
+    /// Goods that come in cover them in this order, but what the shop owes is taken to cost the
+    /// same for every piece of it.
+    queue: Vec<(Option<LineId>, i64)>,
 }
 
 impl Shelf {
@@ -682,26 +784,87 @@ impl Shelf {
         if short > 0 {
             let cost = known.map_or(0, |(qty, cost)| cost * short / qty);
             self.owed = (self.owed.0 + short, self.owed.1 + cost);
+            self.queue.push((None, short));
             join(&mut taken, &[(short, cost)]);
         }
         taken
     }
 
+    /// Takes out `n` pieces for a sale line. What is missing waits in the queue in its name.
+    fn sell(&mut self, n: i64, known: Option<Layer>, line: LineId) -> Goods {
+        let before = self.owed;
+        let cost = sum(&self.take(n, known)).1;
+        let (short, estimate) = (self.owed.0 - before.0, self.owed.1 - before.1);
+        if short > 0 {
+            self.queue.last_mut().unwrap().0 = Some(line);
+        }
+        Goods {
+            sold: n,
+            cost,
+            open: short,
+            estimate,
+            real: cost - estimate,
+            ..Goods::default()
+        }
+    }
+
     /// Brings in layers, which first cover what is owed. Returns the cost correction: how far
     /// what the covered pieces were taken to cost differs from what they turned out to cost.
-    fn put(&mut self, arriving: &[Layer]) -> i64 {
-        let (owed, assumed) = self.owed;
+    /// Also returns which sale lines were covered, and at what cost.
+    fn put(&mut self, arriving: &[Layer]) -> (i64, Vec<(LineId, Layer)>) {
+        self.put_beside((0, 0), arriving)
+    }
+
+    /// The goods of one return line come in. Those that cancel missing pieces of their own line
+    /// leave the queue first, and the others keep their place. The rest comes in as with `put`.
+    /// What the shop owes goes down in one step for both, so it is rounded once.
+    fn come_back(&mut self, line: LineId, again: &Again) -> (i64, Vec<(LineId, Layer)>) {
+        if again.cancelled.0 > 0 {
+            let place = self.queue.iter().position(|entry| entry.0 == Some(line));
+            let place = place.expect("missing pieces of this line");
+            self.leave_queue(place, again.cancelled.0);
+        }
+        let rest = (again.rest.0 > 0).then_some(again.rest);
+        self.put_beside(again.cancelled, rest.as_slice())
+    }
+
+    /// `put`, where the owed pieces in `cancelled` have left the queue already, at that value.
+    fn put_beside(&mut self, cancelled: Layer, arriving: &[Layer]) -> (i64, Vec<(LineId, Layer)>) {
         let mut rest = arriving.to_vec();
-        let covered = owed.min(sum(&rest).0);
+        let mut lines = Vec::new();
+        let covered = (self.owed.0 - cancelled.0).min(sum(&rest).0);
         let mut correction = 0;
-        if covered > 0 {
-            let real = sum(&take_front(&mut rest, covered)).1;
-            let dropped = assumed * covered / owed;
-            correction = dropped - real;
-            self.owed = (owed - covered, assumed - dropped);
+        if cancelled.0 + covered > 0 {
+            let mut used = take_front(&mut rest, covered);
+            correction = self.settle(cancelled.0 + covered) - cancelled.1 - sum(&used).1;
+            // The oldest missing pieces get the oldest of these goods.
+            let mut left = covered;
+            while left > 0 {
+                let (line, missing) = self.queue[0];
+                let n = missing.min(left);
+                let cost = sum(&take_front(&mut used, n)).1;
+                lines.extend(line.map(|line| (line, (n, cost))));
+                self.leave_queue(0, n);
+                left -= n;
+            }
         }
         join(&mut self.layers, &rest);
-        correction
+        (correction, lines)
+    }
+
+    /// `n` pieces are no longer owed. Returns their part of what all of them were taken to cost.
+    fn settle(&mut self, n: i64) -> i64 {
+        let (owed, assumed) = self.owed;
+        let dropped = assumed * n / owed;
+        self.owed = (owed - n, assumed - dropped);
+        dropped
+    }
+
+    fn leave_queue(&mut self, place: usize, n: i64) {
+        self.queue[place].1 -= n;
+        if self.queue[place].1 == 0 {
+            self.queue.remove(place);
+        }
     }
 }
 
@@ -771,9 +934,62 @@ struct Bought {
     per: i64,
     units: i64,
     net: i64,
-    /// `stock` has been linked since the purchase was entered, even if unlinked again.
-    linked: bool,
+    /// How many links had been made then.
+    since: usize,
 }
+
+/// What a piece of a code has become through links.
+#[derive(Clone, Copy)]
+struct Place {
+    code: usize,
+    units: i64,
+    /// How many links it went through.
+    links: usize,
+    /// The code they were of was linked since and stands alone again.
+    again: bool,
+    /// They stopped at a later code, which was linked since and stands alone again.
+    between: bool,
+}
+
+/// How goods move that left or came in before some links were made.
+#[derive(Clone, Copy)]
+enum How {
+    Return,
+    Less,
+    Good,
+    ToSupplier,
+}
+
+/// By `How`: goods from before their code became a pack, which has another size or piece since,
+/// goods that were a pack already, which has another size or piece since, goods that two links
+/// turned into pieces, and goods whose code stands alone again.
+const PLACES: [[&str; 4]; 4] = [
+    [
+        "return of goods from before their pack, which changed since",
+        "return of a pack that changed since",
+        "return through two links",
+        "return while the code stands alone again",
+    ],
+    [
+        "correction taking off goods from before their pack, which changed since",
+        "correction taking off a pack that changed since",
+        "correction taking off goods through two links",
+        "correction taking off goods while the code stands alone again",
+    ],
+    [
+        "found good from before their pack, which changed since",
+        "pack found good that changed since",
+        "found good through two links",
+        "found good while the code stands alone again",
+    ],
+    [
+        "supplier return of goods from before their pack, which changed since",
+        "supplier return of a pack that changed since",
+        "supplier return through two links",
+        // This is refused, which is noted as such.
+        "supplier return while the code stands alone again",
+    ],
+];
 
 /// Goods that went back to a supplier.
 #[derive(Clone)]
@@ -884,9 +1100,12 @@ struct BackSent {
 struct Broken {
     id: i64,
     from: Origin,
-    /// The code that held the stock when the goods came back, and pieces in each unit then.
+    /// What each unit had become when the goods came back: a code and its pieces. Also how many
+    /// links had been made by then, and through how many of them the goods went.
     held: usize,
     each: i64,
+    since: usize,
+    links: usize,
     /// Units taken back on this line, and those still waiting.
     qty: i64,
     left: i64,
@@ -1079,6 +1298,8 @@ struct Move {
     free: bool,
     /// One side of a code being linked.
     link: bool,
+    /// The side that covers what was missing of that code.
+    covers: bool,
     /// The shop did not hold all it gave out when this was posted.
     short: bool,
 }
@@ -1104,9 +1325,10 @@ enum Kind {
     Brought,
     /// Returned without its sale.
     Loose,
-    /// Broken goods of a sale found good: the sale line, and how much of it was returned or
-    /// decided before.
-    GoodOfSale((usize, usize), i64),
+    /// Broken goods of a sale found good under the code whose stock the sale took: the sale line,
+    /// how much of it was returned or decided before, and how much of it these are. Both count
+    /// what left that stock. Links there and back can have made more pieces of it.
+    GoodOfSale((usize, usize), i64, i64),
     /// Back to a supplier: return index and line index.
     SentBack((usize, usize)),
     /// The same goods, come back because the return was voided.
@@ -1157,8 +1379,8 @@ struct Replay {
     moved: [i64; SHOPS],
     /// Layers on the way, by transfer index.
     way: BTreeMap<usize, Vec<Layer>>,
-    /// Cost and quantity sold of each sale line.
-    lines: BTreeMap<(usize, usize), (i64, i64)>,
+    /// The goods of each sale line, as they are in this history.
+    lines: BTreeMap<LineId, Goods>,
     noted: BTreeSet<&'static str>,
     /// What each line of a return to a supplier cost.
     sent_back: BTreeMap<(usize, usize), i64>,
@@ -1173,7 +1395,7 @@ impl Replay {
             let (shop, qty) = (step.shop, step.qty);
             let value = match step.kind {
                 Kind::Bought(_) | Kind::Added | Kind::Brought | Kind::GoodKept => {
-                    replay.put(shop, &[(qty, step.booked)]);
+                    replay.put_in(shop, &[(qty, step.booked)], step.covers);
                     step.booked
                 }
                 Kind::Removed => sum(&replay.take(moves, i)).1,
@@ -1203,15 +1425,20 @@ impl Replay {
                     value
                 }
                 Kind::Sold(line) => {
-                    let cost = sum(&replay.take(moves, i)).1;
                     // Sale lines count in packs, the movement in pieces.
-                    replay.lines.insert(line, (cost, qty));
-                    cost
+                    let known = replay.known(moves, i);
+                    let goods = replay.held[shop].sell(qty, known, line);
+                    replay.lines.insert(line, goods);
+                    goods.cost
                 }
-                Kind::Returned(line, before) | Kind::GoodOfSale(line, before) => {
-                    // `qty` is in pieces, so the whole line is too.
-                    let (cost, sold) = replay.lines[&line];
-                    let value = cost * (before + qty) / sold - cost * before / sold;
+                Kind::Returned(line, before) => replay.come_back(moves, i, line, before),
+                Kind::GoodOfSale(line, before, part) => {
+                    let value = replay.lines[&line].at_cost_of_sale(before, part);
+                    if part != qty && value != step.value {
+                        replay
+                            .noted
+                            .insert("void re-costing goods found good after links there and back");
+                    }
                     replay.put(shop, &[(qty, value)]);
                     value
                 }
@@ -1237,17 +1464,77 @@ impl Replay {
     }
 
     fn put(&mut self, shop: usize, arriving: &[Layer]) {
-        if self.held[shop].put(arriving) != 0 {
+        self.put_in(shop, arriving, false);
+    }
+
+    /// The same for goods that may be the side of a link that covers what is missing.
+    fn put_in(&mut self, shop: usize, arriving: &[Layer], link: bool) {
+        let done = self.held[shop].put(arriving);
+        self.cover(done, link);
+    }
+
+    /// What goods that came in did to the missing pieces: the correction, and whose they were.
+    fn cover(&mut self, (correction, covered): (i64, Vec<(LineId, Layer)>), link: bool) {
+        if correction != 0 {
             self.noted.insert("void replay covering below zero");
         }
+        for (line, part) in covered {
+            self.lines.get_mut(&line).unwrap().cover(part, link);
+        }
+    }
+
+    /// Goods come back on the voucher of `line`, by the same rule as the first time. What is
+    /// missing is what this history leaves missing, whatever was missing then.
+    fn come_back(&mut self, moves: &[Move], i: usize, line: LineId, before: i64) -> i64 {
+        let Move { shop, qty, .. } = moves[i];
+        let goods = self.lines.get_mut(&line).unwrap();
+        let again = goods.come_back(before, qty);
+        let covered_otherwise =
+            goods.covered > 0 && again.rest.1 != goods.at_cost_of_sale(before, again.rest.0);
+        let missing = self.held[shop].owed.0;
+        let done = self.held[shop].come_back(line, &again);
+        let covers = again.rest.0 > 0 && missing > again.cancelled.0;
+        if covers {
+            self.cover(done, false);
+        }
+        if again.cancelled.0 > 0 {
+            if covers {
+                self.noted
+                    .insert("replayed return cancelling and covering missing pieces");
+            }
+            self.noted
+                .insert("replayed return cancelling missing pieces");
+            let sold = |m: &&Move| matches!(m.kind, Kind::Sold(of) if of == line);
+            if moves.iter().find(sold).is_some_and(|m| !m.short) {
+                self.noted
+                    .insert("replayed return cancelling pieces that were there at first");
+            }
+        }
+        if again.rest.0 > 0 {
+            if again.cancelled.0 > 0 {
+                self.noted
+                    .insert("replayed return partly cancelled and partly at the real cost");
+            }
+            if covered_otherwise {
+                self.noted
+                    .insert("replayed return of pieces covered at another cost");
+            }
+        }
+        again.value()
     }
 
     /// The layers that movement `i` takes out, below zero if need be.
     fn take(&mut self, moves: &[Move], i: usize) -> Vec<Layer> {
+        let known = self.known(moves, i);
+        self.held[moves[i].shop].take(moves[i].qty, known)
+    }
+
+    /// What prices the pieces that movement `i` lacks, if it lacks some.
+    fn known(&mut self, moves: &[Move], i: usize) -> Option<Layer> {
         let Move {
             shop, qty, short, ..
         } = moves[i];
-        let known = (self.held[shop].total().0 < qty).then(|| {
+        (self.held[shop].total().0 < qty).then(|| {
             if !short {
                 self.noted.insert("void replay going below zero");
             }
@@ -1259,8 +1546,7 @@ impl Replay {
                 Source::Booked => "replayed shortage costed by the booked cost",
             });
             found
-        });
-        self.held[shop].take(qty, known)
+        })
     }
 
     /// Quantity and value that price movement `i` when it needs the newest known cost: the
@@ -1300,7 +1586,7 @@ impl Replay {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Op {
     /// Lines, price level, voucher discount, money paid, the customer if one is named, and the
     /// parts it was paid in as (method, amount). Without parts it is sent as `paid_cents`.
@@ -1517,6 +1803,10 @@ struct Model {
     moved: [[i64; UNITS.len()]; SHOPS],
     /// Base and pieces of each packing code.
     links: [Option<(usize, i64)>; UNITS.len()],
+    /// Every time a code that stood alone was linked, in order: the code, its base and the pieces.
+    /// Goods of the code became pieces then. A link that only changes turns nothing into pieces,
+    /// as a packing code has no goods of its own.
+    turned: Vec<(usize, usize, i64)>,
     /// The prices each code has of its own.
     own: [Levels; UNITS.len()],
     /// Shops that refuse a sale of what they do not have.
@@ -2198,12 +2488,33 @@ impl Model {
 
     /// Every inflow: below zero it also books the cost correction.
     fn put(&mut self, shop: usize, product: usize, arriving: &[Layer]) -> i64 {
+        self.put_in(shop, product, arriving, false)
+    }
+
+    /// The same for goods that may be the side of a link that covers what is missing.
+    fn put_in(&mut self, shop: usize, product: usize, arriving: &[Layer], link: bool) -> i64 {
         let qty = sum(arriving).0;
         let owed = self.stock[shop][product].owed.0;
-        let diff = self.stock[shop][product].put(arriving);
+        let done = self.stock[shop][product].put(arriving);
+        self.cover(shop, done, link, qty < owed)
+    }
+
+    /// Books what goods that came in did to the missing pieces: the correction, and whose they
+    /// were. `partly` says that some are still missing.
+    fn cover(
+        &mut self,
+        shop: usize,
+        (diff, covered): (i64, Vec<(LineId, Layer)>),
+        link: bool,
+        partly: bool,
+    ) -> i64 {
+        for ((sale, line), part) in covered {
+            // The lines of a sale that is being made are not there yet, but nothing comes in then.
+            self.sales[sale].lines[line].goods.cover(part, link);
+        }
         self.totals[shop].corrections += diff;
         if diff != 0 {
-            self.noted.insert(if qty < owed {
+            self.noted.insert(if partly {
                 "stock below zero partly covered with a correction"
             } else {
                 "stock below zero wholly covered with a correction"
@@ -2214,7 +2525,7 @@ impl Model {
 
     fn record(&mut self, shop: usize, product: usize, qty: i64, kind: Kind, booked: i64) {
         let value = booked;
-        let (free, link, short) = (false, false, false);
+        let (free, link, covers, short) = (false, false, false, false);
         self.log[product].push(Move {
             shop,
             qty,
@@ -2223,6 +2534,7 @@ impl Model {
             value,
             free,
             link,
+            covers,
             short,
         });
     }
@@ -2230,6 +2542,64 @@ impl Model {
     /// The code that holds the stock of `code`, and the pieces in one of `code`.
     fn stock_of(&self, code: usize) -> (usize, i64) {
         self.links[code].unwrap_or((code, 1))
+    }
+
+    /// What one piece of `code` is by now, which was there when `since` links had been made. Each
+    /// link of its code made it that many pieces of another product, whatever happened to the pack
+    /// later, and a later link of that product goes on from there. Goods that come `back` from a
+    /// customer stop at the first code on this way that stands alone today. All others are where
+    /// the links put them.
+    fn place(&self, code: usize, since: usize, back: bool) -> Place {
+        let later = &self.turned[since..];
+        let again = self.links[code].is_none() && later.iter().any(|turned| turned.0 == code);
+        let mut place = Place {
+            code,
+            units: 1,
+            links: 0,
+            again,
+            between: false,
+        };
+        for &(turned, base, units) in later {
+            if turned != place.code {
+                continue;
+            }
+            if back && self.links[turned].is_none() {
+                place.between = place.links > 0;
+                break;
+            }
+            place.code = base;
+            place.units *= units;
+            place.links += 1;
+        }
+        place
+    }
+
+    /// Notes when goods of `product` go somewhere else than new ones of it would. Those that left
+    /// were in units of `then`, a code and its pieces, and are now `place` for each of these.
+    fn note_place(&mut self, how: How, product: usize, then: (usize, i64), place: Place) {
+        let names = PLACES[how as usize];
+        let now = (place.code, then.1 * place.units);
+        let changed = self.links[product].is_some() && self.stock_of(product) != now;
+        if changed && place.links == 1 && then.0 == product {
+            self.noted.insert(names[0]);
+        }
+        if changed && place.links == 0 {
+            self.noted.insert(names[1]);
+        }
+        if place.links > 1 {
+            self.noted.insert(names[2]);
+        }
+        if place.again {
+            self.noted.insert(names[3]);
+        }
+        if place.between {
+            self.noted.insert(match how {
+                How::Return => "return stopping at a code between",
+                How::Less => "correction stopping at a code between",
+                How::Good => "found good stopping at a code between",
+                How::ToSupplier => unreachable!("goods for a supplier follow all links"),
+            });
+        }
     }
 
     /// The pieces that each line of an order was sent. What was sent of something fills the
@@ -2510,10 +2880,15 @@ impl Model {
             }
             back.lines[line].right = cost;
         }
-        for ((sale, line), (cost, _)) in replay.lines {
+        for ((sale, line), goods) in replay.lines {
             let line = &mut self.sales[sale].lines[line];
-            line.recosted |= line.cost != cost;
-            line.cost = cost;
+            assert_eq!(
+                goods.linked, line.goods.linked,
+                "a void changed which lines a link covered"
+            );
+            line.recosted |= line.cost != goods.cost;
+            line.cost = goods.cost;
+            line.goods = goods;
         }
         self.noted.extend(replay.noted);
     }
@@ -3103,7 +3478,7 @@ impl Model {
                 self.correct_old_purchase(*index, *goods, *saw, *staff)
             }
             Op::Return(sale, lines, method, seeing, only) => {
-                let fields = self.take_back(shop, *sale, lines, only.unwrap_or(false))?;
+                let fields = self.take_back(shop, *sale, lines, only.unwrap_or(false), false)?;
                 if seeing.is_some_and(|off| off != 0) {
                     return Err(vec!["refund_changed"]);
                 }
@@ -3326,6 +3701,8 @@ impl Model {
                             from: Origin::Loose,
                             held: product,
                             each: units,
+                            since: self.turned.len(),
+                            links: 0,
                             qty,
                             left: qty,
                         });
@@ -3863,7 +4240,9 @@ impl Model {
             if before < 0 {
                 self.noted.insert("sale while already below zero");
             }
-            let cost = sum(&self.take(shop, stock, pieces)).1;
+            let known = self.latest(stock);
+            let goods = self.stock[shop][stock].sell(pieces, known, line);
+            let cost = goods.cost;
             self.record(shop, stock, pieces, Kind::Sold(line), cost);
             self.log[stock].last_mut().unwrap().short = goes_short;
             // A free line keeps a price for the voucher, from the list if none is typed.
@@ -3895,6 +4274,8 @@ impl Model {
                 price: item.price.or(list).unwrap_or(0),
                 level: listed.then_some(chosen),
                 cost,
+                goods,
+                since: self.turned.len(),
                 returned: 0,
                 broken: 0,
                 unsent: 0,
@@ -4203,7 +4584,7 @@ impl Model {
         let (mut back, mut sold) = (None, None);
         // Goods that came back meanwhile are told before anything is taken back.
         if !asked.less.is_empty() && !self.has_moved(&wish) {
-            let fields = self.take_back(shop, own, &wish.less(), true)?;
+            let fields = self.take_back(shop, own, &wish.less(), true, true)?;
             let refund = fields["refund_cents"].as_i64().unwrap();
             let method = asked.method.unwrap_or(CASH);
             self.take_money(shop, method, Flow::Refunded, -refund);
@@ -4329,12 +4710,17 @@ impl Model {
         Ok(json!({}))
     }
 
+    /// Missing pieces of the line itself are cancelled first, at their part of the estimate. The
+    /// rest comes back at the real cost of the other pieces, and may cover what is missing of
+    /// other sales. Both go into stock in this order, as what the goods have become since. `less`
+    /// says that a correction takes them off.
     fn take_back(
         &mut self,
         shop: usize,
         sale: usize,
         lines: &[(usize, i64, bool)],
         only: bool,
+        less: bool,
     ) -> Outcome {
         let mut record = self.sales[sale].clone();
         let (mut total, mut cost) = (0, 0);
@@ -4344,8 +4730,6 @@ impl Model {
                 return Err(vec!["returned_more_than_sold"]);
             }
             let (before, after) = (line.returned, line.returned + qty);
-            let part = |whole: i64| whole * after / line.qty - whole * before / line.qty;
-            let back = part(line.cost);
             let net = line.net();
             total += worth_of(net, after, line.qty) - worth_of(net, before, line.qty);
             if [before, after]
@@ -4358,19 +4742,20 @@ impl Model {
             // The sale keeps the cost of broken goods, and nothing comes back.
             if broken {
                 line.broken += qty;
-                let (held, units) = self.stock_of(line.stock);
+                let place = self.place(line.stock, line.since, true);
                 self.broken.push(Broken {
                     id: 0,
                     from: Origin::Sale(sale, index, before),
-                    held,
-                    each: line.units * units,
+                    held: place.code,
+                    each: line.units * place.units,
+                    since: self.turned.len(),
+                    links: place.links,
                     qty,
                     left: qty,
                 });
                 self.noted.insert("broken return of a sale");
                 continue;
             }
-            cost += back;
             if line.broken > 0 {
                 self.noted.insert("sound return after a broken one");
             }
@@ -4387,12 +4772,51 @@ impl Model {
                 }
             }
             let pieces = qty * line.units;
-            let (stock, units) = self.stock_of(line.stock);
-            if self.put(shop, stock, &[(pieces * units, back)]) != 0 {
-                self.noted.insert("stock below zero covered by a return");
+            let place = self.place(line.stock, line.since, true);
+            let how = if less { How::Less } else { How::Return };
+            self.note_place(how, line.product, (line.stock, line.units), place);
+            let (stock, units) = (place.code, place.units);
+            let id = (sale, index);
+            // What was covered while earlier lines of this return came in is known by now.
+            let goods = &mut self.sales[sale].lines[index].goods;
+            let again = goods.come_back(before * line.units, pieces);
+            let goods = *goods;
+            let back = again.value();
+            cost += back;
+            self.note_again(&goods, before * line.units, &again);
+            if goods.linked {
+                self.noted
+                    .insert("return after its code was linked while pieces were missing");
+            }
+            if again.cancelled.0 > 0 {
+                assert_eq!(
+                    (shop, stock),
+                    (record.shop, line.stock),
+                    "pieces are missing where they were sold"
+                );
+            }
+            // Nothing is cancelled once the goods are of another code, so `units` is 1 if it is.
+            let (rest, value) = again.rest;
+            let moved = Again {
+                rest: (rest * units, value),
+                ..again
+            };
+            let missing = self.stock[shop][stock].owed.0;
+            let done = self.stock[shop][stock].come_back(id, &moved);
+            if rest > 0 && missing > again.cancelled.0 {
+                let partly = again.cancelled.0 + moved.rest.0 < missing;
+                if self.cover(shop, done, false, partly) != 0 {
+                    self.noted.insert("stock below zero covered by a return");
+                }
+                if again.cancelled.0 > 0 {
+                    self.noted
+                        .insert("return cancelling and covering missing pieces");
+                }
+            } else {
+                self.totals[shop].corrections += done.0;
             }
             if stock == line.stock {
-                let kind = Kind::Returned((sale, index), before * line.units);
+                let kind = Kind::Returned(id, before * line.units);
                 self.record(shop, stock, pieces, kind, back);
             } else {
                 self.noted.insert("return after a link");
@@ -4402,6 +4826,9 @@ impl Model {
         // What was paid for it or taken off it, less the goods that already came back.
         let covered = record.paid + record.credited - record.returned;
         record.returned += total;
+        for (line, now) in record.lines.iter_mut().zip(&self.sales[sale].lines) {
+            line.goods = now.goods;
+        }
         let who = record.customer;
         self.sales[sale] = record;
         let (refund, credits) = if only {
@@ -4418,6 +4845,22 @@ impl Model {
         Ok(json!({ "total_cents": total, "refund_cents": refund, "credits": credits }))
     }
 
+    /// Which cases of goods coming back on their voucher this is.
+    fn note_again(&mut self, goods: &Goods, before: i64, again: &Again) {
+        if again.cancelled.0 > 0 {
+            self.noted.insert("return cancelling missing pieces");
+            if again.rest.0 > 0 {
+                self.noted
+                    .insert("return partly cancelled and partly at the real cost");
+            }
+        }
+        let (rest, value) = again.rest;
+        if goods.covered > 0 && value != goods.at_cost_of_sale(before, rest) {
+            self.noted
+                .insert("return of pieces covered at another cost");
+        }
+    }
+
     /// Deciding about broken goods. Good ones join the stock of `shop` as a count.
     fn check(&mut self, shop: usize, entry: usize, qty: i64, outcome: Outcomes) -> Outcome {
         let found = self.broken.get_mut(entry).ok_or(vec!["not_found"])?;
@@ -4426,16 +4869,31 @@ impl Model {
         }
         let decided = found.qty - found.left;
         found.left -= qty;
-        let (from, held, each) = (found.from, found.held, found.each);
+        let found = found.clone();
         if !matches!(outcome, Outcomes::Good) {
             return Ok(json!({}));
         }
-        // The code may have become a packing code since the goods came back.
-        let (product, units) = self.stock_of(held);
-        let pieces = qty * each * units;
-        let (value, kind) = match from {
+        // The code may have become a packing code since the goods came back. They go on from what
+        // that return booked them as, by the same rule.
+        let place = self.place(found.held, found.since, true);
+        let product = place.code;
+        let pieces = qty * found.each * place.units;
+        let links = found.links + place.links;
+        let (value, kind) = match found.from {
             Origin::Sale(sale, index, before) => {
                 let line = &self.sales[sale].lines[index];
+                let (code, then) = (line.product, (line.stock, line.units));
+                let units = found.each / line.units * place.units;
+                let whole = Place {
+                    units,
+                    links,
+                    again: place.again && found.links == 0,
+                    between: place.between || place.again && found.links > 0,
+                    ..place
+                };
+                self.note_place(How::Good, code, then, whole);
+                let line = &self.sales[sale].lines[index];
+                // This counts units of the sale, not the pieces they became.
                 let r = before + decided;
                 let part = |n: i64| line.cost * n / line.qty;
                 let value = part(r + qty) - part(r);
@@ -4447,8 +4905,16 @@ impl Model {
                         .insert("broken line decided in parts with a remainder");
                 }
                 self.noted.insert("broken goods of a sale found good");
-                let kind = if line.stock == product {
-                    Kind::GoodOfSale((sale, index), r * line.units)
+                // Under the code whose stock the sale took they stay a part of the sale, also
+                // when one link took them away and another brought them back. Under any other
+                // code they keep what is booked now.
+                let kind = if product == line.stock {
+                    if links > 0 {
+                        self.noted.insert(
+                            "found good under the code of the sale again after links there and back",
+                        );
+                    }
+                    Kind::GoodOfSale((sale, index), r * line.units, qty * line.units)
                 } else {
                     Kind::GoodKept
                 };
@@ -4456,6 +4922,14 @@ impl Model {
             }
             Origin::Loose => {
                 self.noted.insert("broken goods without a sale found good");
+                if place.again {
+                    self.noted
+                        .insert("broken goods without a sale found good while their code stands alone again");
+                }
+                if place.links > 0 {
+                    self.noted
+                        .insert("broken goods without a sale found good after a link");
+                }
                 if self.holds_any(shop, product) {
                     self.noted.insert("found good where the shop holds some");
                 }
@@ -4587,7 +5061,7 @@ impl Model {
             per: self.stock_of(item.product).1,
             units: item.qty * UNITS[item.product],
             net: amounts[i] - shares[i],
-            linked: false,
+            since: self.turned.len(),
         });
         self.purchases.push(Purchase {
             id: 0,
@@ -4648,6 +5122,7 @@ impl Model {
         if self.links[code].replace((base, units)).is_some() {
             self.noted.insert("link changed");
         } else {
+            self.turned.push((code, base, units));
             for shop in 0..SHOPS {
                 let qty = self.stock[shop][code].total().0;
                 if qty > 0 {
@@ -4661,17 +5136,18 @@ impl Model {
                     self.record(shop, base, pieces, Kind::Removed, cost);
                     let taken = self.log[base].last_mut().unwrap();
                     (taken.link, taken.short) = (true, short);
-                    self.put(shop, code, &[(packs, cost)]);
+                    // This is what the missing packs cost, and it covers them like goods that
+                    // come in, so nothing of them is missing from here on. The pieces that the
+                    // other code now lacks are nobody's, and no return cancels them.
+                    self.put_in(shop, code, &[(packs, cost)], true);
                     self.record(shop, code, packs, Kind::Added, cost);
-                    self.log[code].last_mut().unwrap().link = true;
+                    let covering = self.log[code].last_mut().unwrap();
+                    (covering.link, covering.covers) = (true, true);
                 }
             }
         }
         for purchase in &mut self.purchases {
             purchase.frozen |= purchase.added.iter().any(|a| a.0 == code);
-            for line in &mut purchase.lines {
-                line.linked |= line.stock == code;
-            }
         }
         for back in &mut self.backs {
             back.frozen |= back.lines.iter().any(|l| l.stock == code);
@@ -4881,9 +5357,8 @@ impl Model {
             let units = line.qty * each;
             let typed = line.price.map(|price| price * line.qty);
             // Its goods became pieces of a code that it no longer names.
-            let lost = bought
-                .as_ref()
-                .is_some_and(|b| b.linked && self.links[b.stock].is_none());
+            let place = bought.as_ref().map(|b| self.place(b.stock, b.since, false));
+            let lost = place.is_some_and(|place| place.again);
             if lost {
                 broken.push("code_linked_since");
             }
@@ -4955,11 +5430,11 @@ impl Model {
             if lost {
                 continue;
             }
-            // A purchase line goes back out of the stock it joined. Where that code has become
-            // a packing code since, its goods are now in the base.
-            let (stock, per) = match &bought {
-                Some(b) => {
-                    let (now, each) = self.stock_of(b.stock);
+            // A purchase line goes back out of the stock it joined, or as the pieces that links
+            // have made of its goods since.
+            let (stock, per) = match (&bought, place) {
+                (Some(b), Some(place)) => {
+                    self.note_place(How::ToSupplier, product, (b.stock, b.per), place);
                     if (b.stock, b.per) != self.stock_of(product) {
                         self.noted.insert("supplier return after its link changed");
                     }
@@ -4967,9 +5442,9 @@ impl Model {
                         self.noted
                             .insert("supplier return of goods whose code became a pack");
                     }
-                    (now, b.per * each)
+                    (place.code, b.per * place.units)
                 }
-                None => self.stock_of(product),
+                _ => self.stock_of(product),
             };
             let pieces = units * per;
             // Never below zero, whether or not the shop sells without stock.
@@ -5061,6 +5536,8 @@ impl Model {
         Ok(json!({}))
     }
 
+    /// Only the money is undone. The return stands, and what is open of it again comes off the
+    /// purchase it belongs to first, then off the oldest others. The supplier owes the rest.
     fn void_refund(&mut self, index: usize, refund: usize) -> Outcome {
         let back = self.backs.get_mut(index).ok_or(vec!["not_found"])?;
         let refund = back.refunds.get_mut(refund).ok_or(vec!["not_found"])?;
@@ -5068,7 +5545,7 @@ impl Model {
             return Err(vec!["already_voided"]);
         }
         refund.voided = true;
-        let (supplier, shop) = (back.supplier, back.shop);
+        let (supplier, shop, own) = (back.supplier, back.shop, back.purchase);
         let mut all = 0..self.purchases.len();
         if all.any(|p| {
             let of = &self.purchases[p];
@@ -5077,7 +5554,16 @@ impl Model {
             self.noted
                 .insert("supplier money voided after an old debt was corrected");
         }
-        self.set_off(supplier, shop, None);
+        let owing = self.owing(shop, supplier);
+        if own.is_some_and(|own| owing.contains(&own) && owing[0] != own) {
+            self.noted
+                .insert("supplier money voided and put on its own purchase before an older one");
+        }
+        if own.is_none() && owing.len() > 1 {
+            self.noted
+                .insert("supplier money voided of a return without a purchase");
+        }
+        self.set_off(supplier, shop, own);
         Ok(json!({}))
     }
 
@@ -7275,7 +7761,13 @@ impl Server {
             if let Op::Return(sale, lines, _, _, only) = op
                 && model
                     .clone()
-                    .take_back(shop, *sale, &lines[..old.line], only.unwrap_or(false))
+                    .take_back(
+                        shop,
+                        *sale,
+                        &lines[..old.line],
+                        only.unwrap_or(false),
+                        false,
+                    )
                     .is_err()
             {
                 first.push("returned_more_than_sold");
@@ -8577,6 +9069,40 @@ impl Server {
                 assert_eq!(shown["own_prices"], json!(own), "own prices: product {p}");
             }
         }
+        self.check_costs(model).await;
+    }
+
+    /// What one sale unit of each code cost in its newest purchase in any shop, with discounts,
+    /// free goods and transport, over the pieces that its goods became. Which purchase tells the
+    /// cost of a code whose goods became pieces of another is not said.
+    async fn check_costs(&self, model: &Model) {
+        let list = self.get(0, "/price-list").await;
+        for (p, id) in self.products.iter().enumerate() {
+            let (stock, units) = model.stock_of(p);
+            let shares = |line: &Bought| model.stock_of(line.product).0 == stock;
+            let live = model.purchases.iter().rev().filter(|b| !b.voided);
+            let mut live = live.filter(|b| b.lines.iter().any(shares));
+            let Some(newest) = live.next() else { continue };
+            let entered: Vec<i64> = newest.lines.iter().map(|l| l.units * l.per).collect();
+            let freights = split(newest.freight, &entered);
+            let (mut pieces, mut goods, mut freight) = (0, 0, 0);
+            let mut elsewhere = false;
+            for (i, line) in newest.lines.iter().enumerate().filter(|l| shares(l.1)) {
+                let place = model.place(line.stock, line.since, false);
+                elsewhere |= place.again || place.code != stock;
+                pieces += entered[i] * place.units;
+                goods += line.net;
+                freight += freights[i];
+            }
+            if elsewhere {
+                continue;
+            }
+            let mut products = list["products"].as_array().unwrap().iter();
+            let shown = products.find(|row| row["id"] == *id).unwrap();
+            let expected = json!({ "purchase_cents": goods * units / pieces,
+                "total_cents": (goods + freight) * units / pieces, "date": model.today });
+            assert_subset(&expected, &shown["cost"]);
+        }
     }
 
     /// One sale as the server shows it.
@@ -9768,6 +10294,580 @@ fn goods_coming_in_cover_what_is_owed() {
     assert_eq!(model.stock[0][2].owed, (0, 0));
 }
 
+/// Steps for goods sold before they came in that come back on their voucher, each with what
+/// shop 1 then holds of product 4, worked out by hand. The shop has none of it at first, and none
+/// of product 2. `sale` and `purchase` are the numbers of the next ones.
+fn early_steps(sale: usize, purchase: usize) -> Vec<(Op, Layer)> {
+    let back = |nth, qty| Op::Return(sale + nth, vec![(0, qty, false)], None, None, None);
+    let broken = |nth, qty| Op::Return(sale + nth, vec![(0, qty, true)], None, None, None);
+    let void = |nth| Op::VoidPurchase(purchase + nth);
+    let mut thirds = bought(4, 3, 334);
+    if let Op::Purchase(buying) = &mut thirds {
+        buying.items[0].discount = Some(2);
+    }
+    vec![
+        // Two of three are missing, and are then covered at 1200. The three cost 3400, so the
+        // first two of them come back at 2266 and the last at 1134.
+        (bought(4, 1, 1_000), (1, 1_000)),
+        (sold_of(4, 3), (-2, -2_000)),
+        (bought(4, 10, 1_200), (8, 9_600)),
+        (back(0, 2), (10, 11_866)),
+        (back(0, 1), (11, 13_000)),
+        // Two sales with two missing each. One of the first comes back and cancels one. Of the
+        // next two that come in, each sale gets one.
+        (sold_of(4, 13), (-2, -2_400)),
+        (sold_of(4, 2), (-4, -4_800)),
+        (back(1, 1), (-3, -3_600)),
+        (bought(4, 2, 1_500), (-1, -1_200)),
+        // One of these cancels the last missing one, and the other comes back at 1500.
+        (back(2, 2), (1, 1_500)),
+        // The other 12 of the first sale cost 14500. A broken one counts among them.
+        (back(1, 2), (3, 3_916)),
+        (broken(1, 1), (3, 3_916)),
+        (back(1, 1), (4, 5_124)),
+        // Without the ten at 1200, the 13 were sold with 12 missing at 1000. Everything that came
+        // back cancels some, but for the last one of the first sale, which was in stock.
+        (void(1), (-6, -6_000)),
+        // The 9 of that sale that are not cancelled cost 1000 + 2 * 1500 + 6 * 1100.
+        (bought(4, 8, 1_100), (2, 2_200)),
+        (back(1, 2), (4, 4_556)),
+        (sold_of(4, 5), (-1, -1_100)),
+        (back(3, 2), (1, 1_139)),
+        // A void that has nothing to do with them leaves them as they are.
+        (bought(4, 1, 900), (2, 2_039)),
+        (void(4), (1, 1_139)),
+        (sold_of(4, 1), (0, 0)),
+        (back(4, 1), (1, 1_139)),
+        // Without the eight at 1100, the last two sales lack all their pieces, at 1500 each. The
+        // pieces that they cancel leave with their part of what all missing ones were taken to
+        // cost: 2 of 9 for 11500, and 1 of 8 for 10445.
+        (void(3), (-7, -9_140)),
+        // The code becomes a pack of three while seven are missing: 4 of the first sale and 3 of
+        // the third. The 21 pieces taken for them cost 8400, so the 3 get 3600. One of them comes
+        // back as three pieces at 1200, and one as itself after the link is gone.
+        (bought(2, 30, 400), (-7, -9_140)),
+        (Op::Link(4, Some((2, 3))), (0, 0)),
+        (back(3, 1), (0, 0)),
+        (Op::Link(4, None), (0, 0)),
+        (back(3, 1), (1, 1_200)),
+        (bought(4, 2, 700), (3, 2_600)),
+        (void(6), (1, 1_200)),
+        // Three for 1000. The first sale lacks two of six, taken to cost 666, and the second all
+        // of its six, at 2000. Of four that come back, two cancel and two cover the other sale.
+        // Together they are four of the eight that are missing for 2666, so 1333 comes off. In
+        // two steps it would be 666 and 666.
+        (thirds, (4, 2_200)),
+        (sold_of(4, 6), (-2, -666)),
+        (sold_of(4, 6), (-8, -2_666)),
+        (back(5, 4), (-4, -1_333)),
+        // The same when a void plays it again.
+        (bought(4, 1, 500), (-3, -1_000)),
+        (void(8), (-4, -1_333)),
+    ]
+}
+
+/// What goods sold before they came in can meet when they come back on their voucher.
+const EARLY_RETURNS: [&str; 10] = [
+    "return cancelling and covering missing pieces",
+    "replayed return cancelling and covering missing pieces",
+    "return cancelling missing pieces",
+    "return partly cancelled and partly at the real cost",
+    "return of pieces covered at another cost",
+    "replayed return cancelling missing pieces",
+    "replayed return partly cancelled and partly at the real cost",
+    "replayed return of pieces covered at another cost",
+    "replayed return cancelling pieces that were there at first",
+    "return after its code was linked while pieces were missing",
+];
+
+#[test]
+fn goods_sold_early_come_back_at_what_they_cost() {
+    let mut model = starting_model(0);
+    for (i, (op, expected)) in early_steps(0, 0).into_iter().enumerate() {
+        model.apply(1, &op).unwrap();
+        assert_eq!(model.stock[1][4].total(), expected, "step {i}: {op:?}");
+        // All money in goods is somewhere: in stock, in what was sold, or in a correction.
+        let bought: i64 = model
+            .purchases
+            .iter()
+            .filter(|p| !p.voided)
+            .flat_map(|p| p.added.iter().map(|a| a.2))
+            .sum();
+        let held: i64 = model.stock[1].iter().map(|shelf| shelf.total().1).sum();
+        let totals = &model.totals[1];
+        assert_eq!(
+            held,
+            bought - totals.cost + totals.corrections,
+            "step {i}: {op:?}"
+        );
+    }
+    // Of 30 pieces of product 2, 21 stood for the packs that were missing, and one pack came back.
+    assert_eq!(model.stock[1][2].layers, [(12, 4_800)]);
+    for name in EARLY_RETURNS {
+        assert!(model.noted.contains(name), "{name}");
+    }
+}
+
+/// One step that was worked out by hand: the shop, the operation, how it is refused if it is, and
+/// what the shop then holds of some products.
+type Step<const N: usize> = (usize, Op, Option<&'static str>, [Layer; N]);
+
+/// Fixed steps for goods that come back, are found good or go to the supplier after their code
+/// was linked, worked out by hand, and for money from a supplier that is undone. They start with
+/// empty shops, and tell the stock of `LINKED`. Product 4 becomes a pack of product 2, and product 2 one of product 0.
+fn linked_steps() -> Vec<Step<3>> {
+    let back = |sale, qty| Op::Return(sale, vec![(0, qty, false)], None, None, None);
+    let broken = |sale, qty| Op::Return(sale, vec![(0, qty, true)], None, None, None);
+    let good = |entry| Op::Check(entry, 1, Outcomes::Good);
+    let less = |sale| {
+        Op::Ask(Asking {
+            sale,
+            by: ASKER,
+            reason: "typed_wrong",
+            note: None,
+            less: vec![(0, 1, 0)],
+            method: None,
+            more: None,
+        })
+    };
+    let approve = |wish| Op::Approve(wish, 0, FIXER);
+    let send = |purchase, qty, received| {
+        Op::SendBack(Returning {
+            purchase: Some(purchase),
+            supplier: None,
+            lines: vec![BackSent {
+                line: 0,
+                product: 0,
+                qty,
+                sale_unit: false,
+                price: None,
+                bare: false,
+            }],
+            received,
+            method: None,
+        })
+    };
+    let paid = |qty, price, paid| {
+        let Op::Purchase(mut buying) = bought(0, qty, price) else {
+            unreachable!()
+        };
+        buying.paid = Some(paid);
+        Op::Purchase(buying)
+    };
+    // Two pieces for 1 cent in all.
+    let Op::Purchase(mut cheap) = bought(2, 2, 1) else {
+        unreachable!()
+    };
+    cheap.items[0].discount = Some(1);
+    let link = |code, base, units| Op::Link(code, Some((base, units)));
+    let none = (0, 0);
+    let ok = |shop, op, held| (shop, op, None, held);
+    let refused = |shop, op, code, held| (shop, op, Some(code), held);
+    vec![
+        // Four missing pieces are taken to cost 2 cents. They come back at 0, 0, 1 and 1.
+        ok(1, Op::Purchase(cheap), [none, (2, 1), none]),
+        ok(1, sold_of(2, 2), [none; 3]),
+        ok(1, sold_of(2, 4), [none, (-4, -2), none]),
+        ok(1, back(1, 1), [none, (-3, -2), none]),
+        ok(1, back(1, 1), [none, (-2, -2), none]),
+        ok(1, back(1, 1), [none, (-1, -1), none]),
+        ok(1, back(1, 1), [none; 3]),
+        // Of three, one was there at 1000 and one was covered at 1500. The third is missing.
+        ok(1, bought(4, 1, 1_000), [(1, 1_000), none, none]),
+        ok(1, sold_of(4, 3), [(-2, -2_000), none, none]),
+        ok(1, bought(4, 1, 1_500), [(-1, -1_000), none, none]),
+        ok(1, bought(2, 4, 101), [(-1, -1_000), (4, 404), none]),
+        // Sale 3 is of fourteen at 1200.
+        ok(0, bought(4, 17, 1_200), [(17, 20_400), none, none]),
+        ok(0, sold_of(4, 14), [(3, 3_600), none, none]),
+        ok(0, bought(2, 12, 350), [(3, 3_600), (12, 4_200), none]),
+        ok(
+            0,
+            Op::Loose(vec![(4, 2, 101, true)], Some(1), None, None),
+            [(3, 3_600), (12, 4_200), none],
+        ),
+        ok(0, broken(3, 1), [(3, 3_600), (12, 4_200), none]),
+        // A pack of three: the three packs are nine pieces. In shop 1, three pieces for 303 cover
+        // the missing one, so that sale cost 2803.
+        ok(0, link(4, 2, 3), [none, (21, 7_800), none]),
+        // Sale 4 is of four packs, which are twelve pieces at 350.
+        ok(0, sold_of(4, 4), [none, (9, 3_600), none]),
+        ok(0, bought(4, 2, 1_500), [none, (15, 6_600), none]),
+        ok(0, broken(3, 3), [none, (15, 6_600), none]),
+        ok(0, broken(4, 1), [none, (15, 6_600), none]),
+        ok(
+            0,
+            Op::Loose(vec![(4, 2, 101, true)], Some(1), None, None),
+            [none, (15, 6_600), none],
+        ),
+        // A pack of five. All that was sold, bought or taken back before stays three pieces.
+        ok(0, link(4, 2, 5), [none, (15, 6_600), none]),
+        ok(0, back(3, 1), [none, (18, 7_800), none]),
+        ok(0, back(4, 1), [none, (21, 8_850), none]),
+        ok(0, less(3), [none, (21, 8_850), none]),
+        ok(0, approve(0), [none, (24, 10_050), none]),
+        ok(0, less(4), [none, (24, 10_050), none]),
+        ok(0, approve(1), [none, (27, 11_100), none]),
+        ok(0, good(2), [none, (30, 12_300), none]),
+        ok(0, good(3), [none, (33, 13_350), none]),
+        // The oldest pieces cost 400 each.
+        ok(0, send(4, 1, None), [none, (30, 12_150), none]),
+        ok(0, send(6, 1, None), [none, (27, 10_950), none]),
+        // What arrives for the piece after the link changes nothing for the 2803: two of the
+        // three come back at 934 each. Two of the first three pieces cover what is missing.
+        ok(1, bought(4, 1, 5_000), [none, (6, 5_101), none]),
+        ok(1, sold_of(2, 8), [none, (-2, -2_000), none]),
+        ok(1, back(2, 1), [none, (1, 312), none]),
+        ok(1, back(2, 1), [none, (4, 1_246), none]),
+        // Alone again, it takes back its own goods as they were sold.
+        ok(0, Op::Link(4, None), [none, (27, 10_950), none]),
+        ok(0, back(3, 1), [(1, 1_200), (27, 10_950), none]),
+        ok(0, less(3), [(1, 1_200), (27, 10_950), none]),
+        ok(0, approve(2), [(2, 2_400), (27, 10_950), none]),
+        ok(0, broken(3, 1), [(2, 2_400), (27, 10_950), none]),
+        ok(0, broken(3, 1), [(2, 2_400), (27, 10_950), none]),
+        ok(0, good(5), [(3, 3_600), (27, 10_950), none]),
+        ok(0, good(1), [(4, 4_800), (27, 10_950), none]),
+        refused(
+            0,
+            send(4, 1, None),
+            "code_linked_since",
+            [(4, 4_800), (27, 10_950), none],
+        ),
+        // The piece becomes two of product 0, so the goods of sale 3 are six of it. New ones of
+        // the code, and those that came back while it stood alone, are seven.
+        ok(0, link(2, 0, 2), [(4, 4_800), none, (54, 10_950)]),
+        ok(0, link(4, 0, 7), [none, none, (82, 15_750)]),
+        ok(0, back(3, 1), [none, none, (88, 16_950)]),
+        ok(0, less(3), [none, none, (88, 16_950)]),
+        ok(0, approve(3), [none, none, (94, 18_150)]),
+        ok(0, good(6), [none, none, (101, 19_350)]),
+        ok(0, good(2), [none, none, (107, 20_550)]),
+        ok(0, send(4, 1, None), [none, none, (101, 19_350)]),
+        // The piece stands alone again. What comes back stops there, as three pieces of it, also
+        // when it was sold as the pack. Goods for the supplier are six of product 0 all the same.
+        // The oldest of those now cost 250 each.
+        ok(0, Op::Link(2, None), [none, none, (101, 19_350)]),
+        ok(0, back(3, 1), [none, (3, 1_200), (101, 19_350)]),
+        ok(0, less(3), [none, (3, 1_200), (101, 19_350)]),
+        ok(0, approve(4), [none, (6, 2_400), (101, 19_350)]),
+        ok(0, back(4, 1), [none, (9, 3_450), (101, 19_350)]),
+        ok(0, send(4, 1, None), [none, (9, 3_450), (95, 17_850)]),
+        // Purchase 8 is owed for wholly and purchase 9 by half. Money for a return of 9 that is
+        // undone comes off 9 first, 500, and then off 8.
+        ok(2, paid(10, 100, 0), [none, none, (10, 1_000)]),
+        ok(2, paid(10, 100, 500), [none, none, (20, 2_000)]),
+        ok(2, send(9, 7, Some(700)), [none, none, (13, 1_300)]),
+        ok(2, Op::VoidRefund(4, 0), [none, none, (13, 1_300)]),
+        // Without a purchase the oldest comes first: 800 off 8, 300 off 10, and 100 stay open.
+        ok(2, paid(3, 100, 0), [none, none, (16, 1_600)]),
+        ok(
+            2,
+            Op::SendBack(Returning {
+                purchase: None,
+                supplier: Some(0),
+                lines: vec![BackSent {
+                    line: 0,
+                    product: 0,
+                    qty: 12,
+                    sale_unit: false,
+                    price: Some(100),
+                    bare: false,
+                }],
+                received: Some(1_200),
+                method: None,
+            }),
+            [none, none, (4, 400)],
+        ),
+        ok(2, Op::VoidRefund(5, 0), [none, none, (4, 400)]),
+        // A broken one of sale 3 came back as three pieces of product 2, which stands alone.
+        ok(0, good(2), [none, (12, 4_650), (95, 17_850)]),
+        // The very first return was of two broken ones without a sales voucher. The code stands
+        // alone again and takes one back. Its newest cost are the three pieces for 303 that
+        // covered the missing one in shop 1.
+        ok(0, Op::Link(4, None), [none, (12, 4_650), (95, 17_850)]),
+        ok(0, good(0), [(1, 303), (12, 4_650), (95, 17_850)]),
+        // Two more came back as three pieces each, and that is where one goes. Five pieces were
+        // last bought for 5000.
+        ok(0, good(4), [(1, 303), (15, 7_650), (95, 17_850)]),
+        // A later link turns the other one into six of product 0, which now last came in as six
+        // for 3000.
+        ok(0, link(2, 0, 2), [(1, 303), none, (125, 25_500)]),
+        ok(0, good(4), [(1, 303), none, (131, 28_500)]),
+        // Linked once more, the pack is seven. But the first link after the very first return
+        // made three of product 2 of what came back, and those are six now: 303 * 6 / 7.
+        ok(0, link(4, 0, 7), [none, none, (138, 28_803)]),
+        ok(0, good(0), [none, none, (144, 29_062)]),
+    ]
+}
+
+/// The products that those steps tell the stock of.
+const LINKED: [usize; 3] = [4, 2, 0];
+
+/// What the steps for linked codes reach, besides `PLACES`.
+const LINKED_STEPS: [&str; 7] = [
+    "return stopping at a code between",
+    "correction stopping at a code between",
+    "found good stopping at a code between",
+    "broken goods without a sale found good while their code stands alone again",
+    "broken goods without a sale found good after a link",
+    "supplier money voided and put on its own purchase before an older one",
+    "supplier money voided of a return without a purchase",
+];
+
+#[test]
+fn goods_stay_what_a_link_made_of_them() {
+    let mut model = starting_model(0);
+    let mut costs = Vec::new();
+    for (i, (shop, op, refused, held)) in linked_steps().into_iter().enumerate() {
+        let mut next = model.clone();
+        let done = next.apply(shop, &op);
+        assert_eq!(
+            done.err(),
+            refused.map(|code| vec![code]),
+            "step {i}: {op:?}"
+        );
+        if refused.is_none() {
+            model = next;
+        }
+        let now = LINKED.map(|product| model.stock[shop][product].total());
+        assert_eq!(now, held, "step {i}: {op:?}");
+        costs.push(model.totals[1].cost);
+    }
+    // The first sales cost 1 and 2 cents, and the second came back piece by piece.
+    assert_eq!(costs[..7], [0, 1, 3, 3, 3, 2, 1]);
+    assert_eq!(model.backs[4].credits, BTreeMap::from([(8, 200), (9, 500)]));
+    assert_eq!(
+        model.backs[5].credits,
+        BTreeMap::from([(8, 800), (10, 300)])
+    );
+    assert_eq!(model.backs[5].open(), 100);
+    // The last name is of what is refused.
+    let names = PLACES.iter().flatten().take(15);
+    for name in names.chain(&LINKED_STEPS) {
+        assert!(model.noted.contains(name), "{name}");
+    }
+}
+
+/// Fixed steps for broken goods of a sale that a link made pieces of another code, that a link the
+/// other way brought back under the code whose stock the sale took, and that are then found good.
+/// Worked out by hand. Each starts with an empty shop 1 and tells what it holds of `ROUND`: A,
+/// which is product 4, and B, which is product 2.
+///
+/// Nobody knows a cost of A when it is sold, so the sale and the goods found good are booked at 0.
+/// The first link then takes B for the missing A. That is the first cost ever entered for A, and
+/// it stays when a later purchase of A is voided. So the void plays the sale at that cost.
+fn round_steps() -> [(&'static str, Vec<Step<2>>); 3] {
+    // Pieces for this much in all.
+    let lot = |product, qty: i64, total: i64| {
+        let price = (total + qty - 1) / qty;
+        let Op::Purchase(mut buying) = bought(product, qty, price) else {
+            unreachable!()
+        };
+        buying.items[0].discount = Some(price * qty - total);
+        Op::Purchase(buying)
+    };
+    let broken = |qty| Op::Return(0, vec![(0, qty, true)], None, None, None);
+    let good = |entry| Op::Check(entry, 1, Outcomes::Good);
+    let link = |code, base, units| Op::Link(code, Some((base, units)));
+    let alone = |code| Op::Link(code, None);
+    let void = Op::VoidPurchase;
+    let none = (0, 0);
+    let steps = |all: Vec<(Op, [Layer; 2])>| {
+        let all = all.into_iter();
+        all.map(|(op, held)| (1, op, None, held)).collect()
+    };
+    [
+        (
+            // One A costs the 300 of the three B, so the six A it became are worth 300.
+            "round-one",
+            steps(vec![
+                (sold_of(4, 1), [(-1, 0), none]),
+                (lot(2, 3, 300), [(-1, 0), (3, 300)]),
+                (link(4, 2, 3), [none; 2]),
+                (broken(1), [none; 2]),
+                (alone(4), [none; 2]),
+                (link(2, 4, 2), [none; 2]),
+                (good(0), [(6, 0), none]),
+                (lot(4, 1, 300), [(7, 300), none]),
+                (void(1), [(6, 300), none]),
+            ]),
+        ),
+        (
+            // Five A cost 1003. Up to the first, second, third and fourth that is 200, 401, 601
+            // and 802, so they are worth 200, 201, 200 and 201, each of them as six A.
+            "round-parts",
+            steps(vec![
+                (sold_of(4, 5), [(-5, 0), none]),
+                (lot(2, 15, 1_003), [(-5, 0), (15, 1_003)]),
+                (link(4, 2, 3), [none; 2]),
+                (broken(4), [none; 2]),
+                (alone(4), [none; 2]),
+                (link(2, 4, 2), [none; 2]),
+                (good(0), [(6, 0), none]),
+                (good(0), [(12, 0), none]),
+                // The third ends up as three B, and keeps the 0 it was booked at, whatever is
+                // voided later.
+                (alone(2), [(12, 0), none]),
+                (good(0), [(12, 0), (3, 0)]),
+                (lot(4, 1, 300), [(13, 300), (3, 0)]),
+                (void(1), [(12, 401), (3, 0)]),
+                (lot(2, 1, 50), [(12, 401), (4, 50)]),
+                (void(2), [(12, 401), (3, 0)]),
+                // The fourth is found good when the right cost of the sale is known already.
+                (link(2, 4, 2), [(18, 401), none]),
+                (good(0), [(24, 602), none]),
+                (lot(4, 1, 300), [(25, 902), none]),
+                (void(3), [(24, 602), none]),
+            ]),
+        ),
+        (
+            // Two packs of two A cost 1203. The first is two of the four A that the sale took,
+            // 601, and became twelve. The second comes back as two A, for the other 602.
+            "round-packs",
+            steps(vec![
+                (link(3, 4, 2), [none; 2]),
+                (sold_of(3, 2), [(-4, 0), none]),
+                (alone(3), [(-4, 0), none]),
+                (lot(2, 12, 1_203), [(-4, 0), (12, 1_203)]),
+                (link(4, 2, 3), [none; 2]),
+                (broken(1), [none; 2]),
+                (alone(4), [none; 2]),
+                (link(2, 4, 2), [none; 2]),
+                (good(0), [(12, 0), none]),
+                (lot(4, 1, 300), [(13, 300), none]),
+                (void(1), [(12, 601), none]),
+                (broken(1), [(12, 601), none]),
+                (good(1), [(14, 1_203), none]),
+            ]),
+        ),
+    ]
+}
+
+/// The products that those steps tell the stock of.
+const ROUND: [usize; 2] = [4, 2];
+
+/// What they reach.
+const ROUND_STEPS: [&str; 2] = [
+    "found good under the code of the sale again after links there and back",
+    "void re-costing goods found good after links there and back",
+];
+
+/// Plays one of `round_steps` in the model alone.
+fn go_round(which: usize) {
+    let (name, steps) = round_steps().into_iter().nth(which).unwrap();
+    let mut model = starting_model(0);
+    for (i, (shop, op, _, held)) in steps.into_iter().enumerate() {
+        model.apply(shop, &op).unwrap();
+        let now = ROUND.map(|product| model.stock[shop][product].total());
+        assert_eq!(now, held, "{name} step {i}: {op:?}");
+    }
+    for note in ROUND_STEPS {
+        assert!(model.noted.contains(note), "{name}: {note}");
+    }
+}
+
+#[test]
+fn goods_found_good_after_links_there_and_back_follow_their_sale() {
+    go_round(0);
+}
+
+#[test]
+fn a_part_found_good_after_links_there_and_back_counts_pieces_of_the_sale() {
+    go_round(1);
+}
+
+#[test]
+fn a_pack_found_good_after_links_there_and_back_counts_pieces_of_the_sale() {
+    go_round(2);
+}
+
+/// Steps that were worked out by hand against an empty server of their own. `held` tells what the
+/// shop holds in the end of each.
+async fn script_by_hand<const N: usize>(
+    seen: &mut Seen,
+    name: &str,
+    products: [usize; N],
+    steps: impl IntoIterator<Item = Step<N>>,
+) {
+    let mut model = starting_model(0);
+    let server = Server::open(&model).await;
+    model.today.clone_from(&server.today);
+    let mut rng = Rng(0);
+    let mut posted = Vec::new();
+    let mut trace = Trace {
+        seed: 0,
+        step: 0,
+        doing: String::new(),
+    };
+    for (step, (shop, op, refused, held)) in steps.into_iter().enumerate() {
+        (trace.step, trace.doing) = (step, format!("{name}: shop {shop} {op:?}"));
+        let key = format!("{name}-{step:05}");
+        let done = model.clone().apply(shop, &op);
+        assert_eq!(done.err(), refused.map(|code| vec![code]));
+        perform_step(
+            &server,
+            &mut model,
+            &mut rng,
+            shop,
+            op,
+            key,
+            &mut posted,
+            seen,
+        )
+        .await;
+        let now = products.map(|product| model.stock[shop][product].total());
+        assert_eq!(now, held);
+        server.check_stock(&model);
+        server.check_profit(&model).await;
+        server.check_prices(&model).await;
+    }
+    server.check_all(&model).await;
+}
+
+#[test]
+fn a_return_leaves_the_place_of_other_missing_pieces() {
+    let back = |sale, qty| Op::Return(sale, vec![(0, qty, false)], None, None, None);
+    let mut model = after(&[
+        (0, bought(2, 1, 100)),
+        (0, sold(3)),
+        (0, sold(2)),
+        (0, sold(2)),
+        (0, back(1, 1)),
+    ]);
+    let places = |model: &Model| model.stock[0][2].queue.clone();
+    let waiting = [(Some((0, 0)), 2), (Some((1, 0)), 1), (Some((2, 0)), 2)];
+    assert_eq!(places(&model), waiting);
+    // What is not cancelled covers the oldest missing piece of another sale.
+    model.apply(0, &bought(2, 3, 150)).unwrap();
+    assert_eq!(places(&model), [(Some((2, 0)), 2)]);
+    model.apply(0, &back(0, 1)).unwrap();
+    assert_eq!(places(&model), [(Some((2, 0)), 1)]);
+    // One at 100 and two at 150 cost 400, of which the first gives 133.
+    let goods = model.sales[2].lines[0].goods;
+    assert_eq!((goods.covered, goods.real), (1, 133));
+    assert_eq!(model.stock[0][2].total(), (-1, -100));
+}
+
+#[test]
+fn a_return_line_takes_off_what_is_owed_in_one_step() {
+    let mut shelf = Shelf {
+        owed: (146, 1_132_518),
+        queue: vec![(Some((0, 0)), 3), (Some((1, 0)), 143)],
+        ..Shelf::default()
+    };
+    let again = Again {
+        cancelled: (3, 23_000),
+        rest: (6, 48_000),
+    };
+    let (correction, covered) = shelf.come_back((0, 0), &again);
+    // Nine of 146 are 69812. Three and then six would be 23270 and 46541.
+    assert_eq!(shelf.owed, (137, 1_132_518 - 69_812));
+    assert_eq!(correction, 69_812 - 23_000 - 48_000);
+    assert_eq!(covered, [((1, 0), (6, 48_000))]);
+    assert_eq!(shelf.queue, [(Some((1, 0)), 137)]);
+}
+
 #[test]
 fn a_return_of_only_its_sale_leaves_other_debts() {
     let Op::Sale(items, ..) = sold(3) else {
@@ -9849,14 +10949,13 @@ async fn script(seen: &mut Seen) {
     while let Some((shop, op)) = steps.pop_front() {
         (trace.step, trace.doing) = (step, format!("shop {shop} {op:?}"));
         let key = format!("script-{step:05}");
-        perform(
+        perform_step(
             &server,
             &mut model,
             &mut rng,
             shop,
             op,
             key,
-            true,
             &mut posted,
             seen,
         )
@@ -10421,6 +11520,48 @@ async fn run(seed: u64, seen: &mut Seen) {
             server.check_all(&model).await;
         }
     }
+}
+
+/// Posts one fixed step. A sale or a purchase can meet an order or an arrival that is done with,
+/// and is then refused for that. It is posted again until it is made, as later steps count on it.
+#[allow(clippy::too_many_arguments)]
+async fn perform_step(
+    server: &Server,
+    model: &mut Model,
+    rng: &mut Rng,
+    shop: usize,
+    op: Op,
+    key: String,
+    posted: &mut Vec<(Call, Value, bool)>,
+    seen: &mut Seen,
+) {
+    let made = |model: &Model| (model.sales.len(), model.purchases.len());
+    let mut wanted = model.clone();
+    let done = wanted.apply(shop, &op).is_ok();
+    let before = made(model);
+    let new = done && made(&wanted) != before;
+    for again in 0..50 {
+        let key = match again {
+            0 => key.clone(),
+            _ => format!("{key}-{again}"),
+        };
+        perform(
+            server,
+            model,
+            rng,
+            shop,
+            op.clone(),
+            key,
+            true,
+            posted,
+            seen,
+        )
+        .await;
+        if !new || made(model) != before {
+            return;
+        }
+    }
+    panic!("never made: {op:?}");
 }
 
 /// Posts one operation and holds the server's answer against the model's.
@@ -11215,6 +12356,13 @@ fn the_server_agrees_with_the_reference_model() {
         .build()
         .unwrap();
     runtime.block_on(script(&mut seen));
+    let early = early_steps(0, 0).into_iter();
+    let early = early.map(|(op, held)| (1, op, None, [held]));
+    runtime.block_on(script_by_hand(&mut seen, "early", [4], early));
+    runtime.block_on(script_by_hand(&mut seen, "linked", LINKED, linked_steps()));
+    for (name, steps) in round_steps() {
+        runtime.block_on(script_by_hand(&mut seen, name, ROUND, steps));
+    }
     let both = [
         "sale",
         "receipt",
@@ -11648,6 +12796,17 @@ fn the_server_agrees_with_the_reference_model() {
         .flat_map(|&name| [(name, true), (name, false)])
         .chain(refusals.map(|name| (name, false)))
         .chain(situations.map(|name| (name, true)))
+        .chain(EARLY_RETURNS.map(|name| (name, true)))
+        // All but the last, which is refused.
+        .chain(
+            PLACES
+                .into_iter()
+                .flatten()
+                .take(15)
+                .map(|name| (name, true)),
+        )
+        .chain(LINKED_STEPS.map(|name| (name, true)))
+        .chain(ROUND_STEPS.map(|name| (name, true)))
         .chain(supplier_refusals.map(|name| (name, false)))
         .chain([
             ("retry", true),

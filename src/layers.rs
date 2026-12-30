@@ -135,6 +135,10 @@ impl Held {
         self.layers.value() - self.missing.1
     }
 
+    pub fn missing(&self) -> Cost {
+        self.missing
+    }
+
     /// Takes goods out. Those that are not there cost what the newest known goods cost, or 0
     /// if nothing is known.
     pub fn take(&mut self, qty: i64, known: impl FnOnce() -> Option<Cost>) -> ApiResult<Layers> {

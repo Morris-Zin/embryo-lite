@@ -333,6 +333,8 @@ While a shop's `sell_without_stock` is `true`, staff can sell goods that are on 
 
 Goods sold below zero are taken to cost the same as the newest goods that came in, in any shop, or nothing if none ever did. When goods come in, they first cover what was sold early. If they cost more or less, the difference is booked that day in that shop as `cost_corrections_cents`. The profit of such a sale is therefore only final once its goods are entered.
 
+If such goods come back on their voucher, or a correction takes them off it, they go into stock at the real cost once their goods were entered, so nothing is gained or lost on goods that were not sold in the end. Pieces that are still missing are taken back first, at the cost they were taken to have. If the code was linked in between, the cost known at that moment stays. Broken goods that turn out fine, and returns from before `api` 44, keep the cost of the day of the sale.
+
 `GET /stock-below-zero` shows the owner what still has to be entered or counted. It lists every shop, up to 1,000 rows.
 
 ### Selling while the server cannot be reached
@@ -670,6 +672,7 @@ Who sells a product:
 - Stock is held in pieces only. Sales, returns, purchases, transfers and stock adjustments accept either code. `stock_here` and `qty` of a packing code are the full packs its pieces make.
 - A packing code can have its own prices, such as a dozen that is cheaper than twelve pieces. At a price number it has none for, it costs as much as its pieces and changes with them. `prices` holds both kinds, and `own_prices` lists the numbers of its own ones. Setting a price to `null` makes it follow the piece again. Changing whether a pack follows its piece changes its version and reaches the next copy even when the amount stays the same. A price list preview counts that change. The price history shows only changes in the amount. Setting one to what it already is changes nothing, so a form can send all five back.
 - Stock the code still held becomes pieces at the same cost. Its earlier purchases can no longer be voided.
+- Those goods stay that many pieces of that product, also if the size of the pack or its piece changes later. Returns with a voucher, corrections, broken goods, returns to a supplier and `cost` follow that. A code that stands alone again keeps what comes back to it, with a voucher or without, broken or not. Of links that were changed before database version 45 only the newest is known.
 - Products show `base` with `id`, `code`, `name`, `sale_unit`, `units` and `stock_here`, or `null`, and `packs` with the codes linked to them.
 - `GET /products/{id}/stock` of a packing code adds `loose_qty` and `base_qty`.
 - Transfers are kept in pieces. A dozen and five pieces become one line of 17.
@@ -774,6 +777,8 @@ The new purchase takes over the payments, on the days they were made. Left out, 
 Purchases, returns to suppliers, money from suppliers, expenses, receipts, payments to suppliers and cash moves can be voided, but not a purchase that is an [old debt](#debts-from-before). The owner can void any. Someone with `can_fix_recent_vouchers` can void those of their shop from today and the three days before. A purchase counts as old as the oldest payment for it or its transport, and a return to a supplier as old as the oldest money that came for it. A sale is undone with a return.
 
 A return to a supplier that is voided takes its money and credit with it, and the goods come back into stock at what they cost when they left.
+
+If only a payment from the supplier is voided, the return still stands. What is open again comes off the purchase that the return belongs to first, then off the oldest other unpaid purchases from that supplier in that shop. The supplier still owes the rest.
 
 `GET /voids` shows the owner everything that was undone, newest first: `kind`, `number`, `date`, `amount_cents`, `entered_by`, `voided_by`, `reason` and `voided_at`. It takes `shop_id` and `before_id`.
 

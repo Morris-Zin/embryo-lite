@@ -31,6 +31,52 @@ pub struct Holder {
     pub units: i64,
 }
 
+/// What a unit of `product` that was there at `movement` has become since, if anything.
+pub fn converted(db: &Connection, product: i64, movement: i64) -> ApiResult<Option<Holder>> {
+    follow(db, product, movement, 0, false)
+}
+
+/// Where a unit of `product` goes that left at `movement` and comes back now, after it went
+/// through every link up to `last`. It becomes the pieces that the goods left behind became, but
+/// stays with a code that stands alone again.
+pub fn back_to(db: &Connection, product: i64, movement: i64, last: i64) -> ApiResult<Holder> {
+    match follow(db, product, movement, last, true)? {
+        Some(holder) => Ok(holder),
+        None => Ok(Holder::of(db, product)?),
+    }
+}
+
+/// Two links in a row may have no stock movement between them, so their own order counts too.
+fn follow(
+    db: &Connection,
+    product: i64,
+    movement: i64,
+    last: i64,
+    only_linked: bool,
+) -> ApiResult<Option<Holder>> {
+    let mut holder = Holder {
+        id: product,
+        units: 1,
+    };
+    let mut after = last;
+    while let Some((base, units, next)) = db.query_opt(
+        "SELECT c.base_product_id, c.units, c.id
+         FROM product_conversions c JOIN products p ON p.id = c.product_id
+         WHERE c.product_id = $1 AND c.linked_after_move >= $2 AND c.id > $3
+           AND (p.base_product_id IS NOT NULL OR NOT $4)
+         ORDER BY c.id LIMIT 1",
+        params![holder.id, movement, after, only_linked],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )? {
+        holder = Holder {
+            id: base,
+            units: holder.pieces(units)?,
+        };
+        after = next;
+    }
+    Ok((after != last).then_some(holder))
+}
+
 /// What vouchers need to know about a product.
 #[derive(Clone, Copy)]
 pub struct Code {
@@ -161,6 +207,13 @@ pub fn set(db: &Connection, session: &Session, id: i64, base: i64, units: i64) -
     if on_the_way {
         return Err(ApiError::conflict("goods_on_the_way").with(json!({ "product_id": id })));
     }
+    // With a new size or another piece, only what comes in from now on follows the new link.
+    db.execute(
+        "INSERT INTO product_conversions (product_id, linked_after_move, base_product_id, units)
+         SELECT id, (SELECT COALESCE(MAX(id), 0) FROM stock_moves), $2, $3
+         FROM products WHERE id = $1 AND base_product_id IS NULL",
+        [id, base, units],
+    )?;
     turn_into_pieces(db, session, id, base, units)?;
     stock_checks::overtake(db, None, &[id, base])?;
     db.execute(
