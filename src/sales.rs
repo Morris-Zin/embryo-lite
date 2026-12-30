@@ -1573,14 +1573,10 @@ pub fn lock_return_stock(
     )?;
     let mut places = HashMap::new();
     for (line, product, movement) in sold {
-        let mut place = Holder::of(db, product)?;
-        // While the code stands alone again, its goods go back to itself.
-        if place.id != product
-            && let Some(movement) = movement
-            && let Some(then) = links::converted(db, product, movement)?
-        {
-            place = then;
-        }
+        let place = match movement {
+            Some(movement) => links::back_to(db, product, movement, 0)?,
+            None => Holder::of(db, product)?,
+        };
         products.extend([product, place.id]);
         places.insert(line, place);
     }

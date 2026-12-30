@@ -33,16 +33,26 @@ pub struct Holder {
 
 /// What a unit of `product` that was there at `movement` has become since, if anything.
 pub fn converted(db: &Connection, product: i64, movement: i64) -> ApiResult<Option<Holder>> {
-    converted_since(db, product, movement, 0)
+    follow(db, product, movement, 0, false)
 }
 
-/// As `converted`, for goods that already went through every link up to `last`. Two links in a
-/// row may have no stock movement between them, so their own order counts too.
-pub fn converted_since(
+/// Where a unit of `product` goes that left at `movement` and comes back now, after it went
+/// through every link up to `last`. It becomes the pieces that the goods left behind became, but
+/// stays with a code that stands alone again.
+pub fn back_to(db: &Connection, product: i64, movement: i64, last: i64) -> ApiResult<Holder> {
+    match follow(db, product, movement, last, true)? {
+        Some(holder) => Ok(holder),
+        None => Ok(Holder::of(db, product)?),
+    }
+}
+
+/// Two links in a row may have no stock movement between them, so their own order counts too.
+fn follow(
     db: &Connection,
     product: i64,
     movement: i64,
     last: i64,
+    only_linked: bool,
 ) -> ApiResult<Option<Holder>> {
     let mut holder = Holder {
         id: product,
@@ -50,10 +60,12 @@ pub fn converted_since(
     };
     let mut after = last;
     while let Some((base, units, next)) = db.query_opt(
-        "SELECT base_product_id, units, id FROM product_conversions
-         WHERE product_id = $1 AND linked_after_move >= $2 AND id > $3
-         ORDER BY id LIMIT 1",
-        [holder.id, movement, after],
+        "SELECT c.base_product_id, c.units, c.id
+         FROM product_conversions c JOIN products p ON p.id = c.product_id
+         WHERE c.product_id = $1 AND c.linked_after_move >= $2 AND c.id > $3
+           AND (p.base_product_id IS NOT NULL OR NOT $4)
+         ORDER BY c.id LIMIT 1",
+        params![holder.id, movement, after, only_linked],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )? {
         holder = Holder {

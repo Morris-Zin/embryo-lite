@@ -230,3 +230,42 @@ async fn base_with_prior_unrelated_link() {
     let profit = s.ok(&owner, "GET", "/reports/profit", Value::Null).await;
     assert_eq!(profit["shops"][0]["net_profit_cents"], 0);
 }
+
+/// A pack was 3 pens, the pen was 2 cups, and now the pen stands alone again. What comes back is
+/// 3 pens, broken or not.
+#[tokio::test]
+async fn a_piece_that_stands_alone_again_keeps_what_comes_back() {
+    for broken in [false, true] {
+        let (db, app) = open().await;
+        let s = Setup::new(&app, &db);
+        let (owner, clerk) = stock_codes(&s).await;
+        let purchase =
+            json!({"supplier_id":1,"lines":[{"product_id":1,"qty":1,"unit_price_cents":600}]});
+        s.ok(&clerk, "POST", "/purchases", purchase).await;
+        let order = json!({"lines":[{"product_id":1,"qty":1}],"paid_cents":600});
+        let sale = id(&s.ok(&clerk, "POST", "/sales", order).await);
+        let invoice = s
+            .ok(&clerk, "GET", &format!("/sales/{sale}"), Value::Null)
+            .await;
+        let back = json!({"sale_id":sale,"lines":[{"sale_line_id":id(&invoice["lines"][0]),
+            "qty":1,"broken":broken}]});
+        let to_pens = json!({"base_product_id":2,"units":3});
+        s.ok(&owner, "PUT", "/products/1/link", to_pens).await;
+        if broken {
+            s.ok(&clerk, "POST", "/returns", back.clone()).await;
+        }
+        let to_cups = json!({"base_product_id":3,"units":2});
+        // The pen can only become a pack while no code stands for pens.
+        s.ok(&owner, "PUT", "/products/1/link", Value::Null).await;
+        s.ok(&owner, "PUT", "/products/2/link", to_cups).await;
+        s.ok(&owner, "PUT", "/products/2/link", Value::Null).await;
+        let to_pens = json!({"base_product_id":2,"units":3});
+        s.ok(&owner, "PUT", "/products/1/link", to_pens).await;
+        if broken {
+            found_good(&s, &clerk).await;
+        } else {
+            s.ok(&clerk, "POST", "/returns", back).await;
+        }
+        check_stock(&db, (2, 3, 600));
+    }
+}
