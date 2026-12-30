@@ -1325,9 +1325,10 @@ enum Kind {
     Brought,
     /// Returned without its sale.
     Loose,
-    /// Broken goods of a sale found good: the sale line, and how much of it was returned or
-    /// decided before.
-    GoodOfSale((usize, usize), i64),
+    /// Broken goods of a sale found good under the code whose stock the sale took: the sale line,
+    /// how much of it was returned or decided before, and how much of it these are. Both count
+    /// what left that stock. Links there and back can have made more pieces of it.
+    GoodOfSale((usize, usize), i64, i64),
     /// Back to a supplier: return index and line index.
     SentBack((usize, usize)),
     /// The same goods, come back because the return was voided.
@@ -1431,8 +1432,13 @@ impl Replay {
                     goods.cost
                 }
                 Kind::Returned(line, before) => replay.come_back(moves, i, line, before),
-                Kind::GoodOfSale(line, before) => {
-                    let value = replay.lines[&line].at_cost_of_sale(before, qty);
+                Kind::GoodOfSale(line, before, part) => {
+                    let value = replay.lines[&line].at_cost_of_sale(before, part);
+                    if part != qty && value != step.value {
+                        replay
+                            .noted
+                            .insert("void re-costing goods found good after links there and back");
+                    }
                     replay.put(shop, &[(qty, value)]);
                     value
                 }
@@ -4887,6 +4893,7 @@ impl Model {
                 };
                 self.note_place(How::Good, code, then, whole);
                 let line = &self.sales[sale].lines[index];
+                // This counts units of the sale, not the pieces they became.
                 let r = before + decided;
                 let part = |n: i64| line.cost * n / line.qty;
                 let value = part(r + qty) - part(r);
@@ -4898,8 +4905,16 @@ impl Model {
                         .insert("broken line decided in parts with a remainder");
                 }
                 self.noted.insert("broken goods of a sale found good");
-                let kind = if links == 0 {
-                    Kind::GoodOfSale((sale, index), r * line.units)
+                // Under the code whose stock the sale took they stay a part of the sale, also
+                // when one link took them away and another brought them back. Under any other
+                // code they keep what is booked now.
+                let kind = if product == line.stock {
+                    if links > 0 {
+                        self.noted.insert(
+                            "found good under the code of the sale again after links there and back",
+                        );
+                    }
+                    Kind::GoodOfSale((sale, index), r * line.units, qty * line.units)
                 } else {
                     Kind::GoodKept
                 };
@@ -10634,6 +10649,139 @@ fn goods_stay_what_a_link_made_of_them() {
     }
 }
 
+/// Fixed steps for broken goods of a sale that a link made pieces of another code, that a link the
+/// other way brought back under the code whose stock the sale took, and that are then found good.
+/// Worked out by hand. Each starts with an empty shop 1 and tells what it holds of `ROUND`: A,
+/// which is product 4, and B, which is product 2.
+///
+/// Nobody knows a cost of A when it is sold, so the sale and the goods found good are booked at 0.
+/// The first link then takes B for the missing A. That is the first cost ever entered for A, and
+/// it stays when a later purchase of A is voided. So the void plays the sale at that cost.
+fn round_steps() -> [(&'static str, Vec<Step<2>>); 3] {
+    // Pieces for this much in all.
+    let lot = |product, qty: i64, total: i64| {
+        let price = (total + qty - 1) / qty;
+        let Op::Purchase(mut buying) = bought(product, qty, price) else {
+            unreachable!()
+        };
+        buying.items[0].discount = Some(price * qty - total);
+        Op::Purchase(buying)
+    };
+    let broken = |qty| Op::Return(0, vec![(0, qty, true)], None, None, None);
+    let good = |entry| Op::Check(entry, 1, Outcomes::Good);
+    let link = |code, base, units| Op::Link(code, Some((base, units)));
+    let alone = |code| Op::Link(code, None);
+    let void = Op::VoidPurchase;
+    let none = (0, 0);
+    let steps = |all: Vec<(Op, [Layer; 2])>| {
+        let all = all.into_iter();
+        all.map(|(op, held)| (1, op, None, held)).collect()
+    };
+    [
+        (
+            // One A costs the 300 of the three B, so the six A it became are worth 300.
+            "round-one",
+            steps(vec![
+                (sold_of(4, 1), [(-1, 0), none]),
+                (lot(2, 3, 300), [(-1, 0), (3, 300)]),
+                (link(4, 2, 3), [none; 2]),
+                (broken(1), [none; 2]),
+                (alone(4), [none; 2]),
+                (link(2, 4, 2), [none; 2]),
+                (good(0), [(6, 0), none]),
+                (lot(4, 1, 300), [(7, 300), none]),
+                (void(1), [(6, 300), none]),
+            ]),
+        ),
+        (
+            // Five A cost 1003. Up to the first, second, third and fourth that is 200, 401, 601
+            // and 802, so they are worth 200, 201, 200 and 201, each of them as six A.
+            "round-parts",
+            steps(vec![
+                (sold_of(4, 5), [(-5, 0), none]),
+                (lot(2, 15, 1_003), [(-5, 0), (15, 1_003)]),
+                (link(4, 2, 3), [none; 2]),
+                (broken(4), [none; 2]),
+                (alone(4), [none; 2]),
+                (link(2, 4, 2), [none; 2]),
+                (good(0), [(6, 0), none]),
+                (good(0), [(12, 0), none]),
+                // The third ends up as three B, and keeps the 0 it was booked at, whatever is
+                // voided later.
+                (alone(2), [(12, 0), none]),
+                (good(0), [(12, 0), (3, 0)]),
+                (lot(4, 1, 300), [(13, 300), (3, 0)]),
+                (void(1), [(12, 401), (3, 0)]),
+                (lot(2, 1, 50), [(12, 401), (4, 50)]),
+                (void(2), [(12, 401), (3, 0)]),
+                // The fourth is found good when the right cost of the sale is known already.
+                (link(2, 4, 2), [(18, 401), none]),
+                (good(0), [(24, 602), none]),
+                (lot(4, 1, 300), [(25, 902), none]),
+                (void(3), [(24, 602), none]),
+            ]),
+        ),
+        (
+            // Two packs of two A cost 1203. The first is two of the four A that the sale took,
+            // 601, and became twelve. The second comes back as two A, for the other 602.
+            "round-packs",
+            steps(vec![
+                (link(3, 4, 2), [none; 2]),
+                (sold_of(3, 2), [(-4, 0), none]),
+                (alone(3), [(-4, 0), none]),
+                (lot(2, 12, 1_203), [(-4, 0), (12, 1_203)]),
+                (link(4, 2, 3), [none; 2]),
+                (broken(1), [none; 2]),
+                (alone(4), [none; 2]),
+                (link(2, 4, 2), [none; 2]),
+                (good(0), [(12, 0), none]),
+                (lot(4, 1, 300), [(13, 300), none]),
+                (void(1), [(12, 601), none]),
+                (broken(1), [(12, 601), none]),
+                (good(1), [(14, 1_203), none]),
+            ]),
+        ),
+    ]
+}
+
+/// The products that those steps tell the stock of.
+const ROUND: [usize; 2] = [4, 2];
+
+/// What they reach.
+const ROUND_STEPS: [&str; 2] = [
+    "found good under the code of the sale again after links there and back",
+    "void re-costing goods found good after links there and back",
+];
+
+/// Plays one of `round_steps` in the model alone.
+fn go_round(which: usize) {
+    let (name, steps) = round_steps().into_iter().nth(which).unwrap();
+    let mut model = starting_model(0);
+    for (i, (shop, op, _, held)) in steps.into_iter().enumerate() {
+        model.apply(shop, &op).unwrap();
+        let now = ROUND.map(|product| model.stock[shop][product].total());
+        assert_eq!(now, held, "{name} step {i}: {op:?}");
+    }
+    for note in ROUND_STEPS {
+        assert!(model.noted.contains(note), "{name}: {note}");
+    }
+}
+
+#[test]
+fn goods_found_good_after_links_there_and_back_follow_their_sale() {
+    go_round(0);
+}
+
+#[test]
+fn a_part_found_good_after_links_there_and_back_counts_pieces_of_the_sale() {
+    go_round(1);
+}
+
+#[test]
+fn a_pack_found_good_after_links_there_and_back_counts_pieces_of_the_sale() {
+    go_round(2);
+}
+
 /// Steps that were worked out by hand against an empty server of their own. `held` tells what the
 /// shop holds in the end of each.
 async fn script_by_hand<const N: usize>(
@@ -12212,6 +12360,9 @@ fn the_server_agrees_with_the_reference_model() {
     let early = early.map(|(op, held)| (1, op, None, [held]));
     runtime.block_on(script_by_hand(&mut seen, "early", [4], early));
     runtime.block_on(script_by_hand(&mut seen, "linked", LINKED, linked_steps()));
+    for (name, steps) in round_steps() {
+        runtime.block_on(script_by_hand(&mut seen, name, ROUND, steps));
+    }
     let both = [
         "sale",
         "receipt",
@@ -12655,6 +12806,7 @@ fn the_server_agrees_with_the_reference_model() {
                 .map(|name| (name, true)),
         )
         .chain(LINKED_STEPS.map(|name| (name, true)))
+        .chain(ROUND_STEPS.map(|name| (name, true)))
         .chain(supplier_refusals.map(|name| (name, false)))
         .chain([
             ("retry", true),
