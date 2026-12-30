@@ -320,6 +320,7 @@ async fn signing_in_and_selling_without_the_server_are_told_of() {
         (&told["kind"], &told["username"], &told["shop"]),
         (&json!("sign_in"), &json!("clerk"), &json!("Shop B"))
     );
+    assert_eq!(told["detail"], json!({ "how": "password" }));
     let ask = Ask {
         name: "leave",
         who: 0,

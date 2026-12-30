@@ -379,6 +379,12 @@ impl Did {
     }
 }
 
+/// The line that this connection has just written, whatever others write meanwhile.
+pub fn last_line(db: &Connection) -> ApiResult<i64> {
+    let sql = "SELECT CURRVAL(PG_GET_SERIAL_SEQUENCE('activity', 'id'))";
+    Ok(db.query_one(sql, (), |row| row.get(0))?)
+}
+
 /// Says that a request changed nothing, because everything was that way already.
 pub fn nothing_new(db: &Connection) {
     db.history_lines.set(db.history_lines.get() + 1);
