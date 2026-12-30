@@ -17,6 +17,8 @@ Environment=EMBRYO_BIND=127.0.0.1:8088
 #Environment=EMBRYO_URL=https://shop.example.com
 # Two memory pools instead of one per thread. Saves memory and costs no speed.
 Environment=MALLOC_ARENA_MAX=2
+# Return large temporary allocations (password checks, orders and copies) to the OS.
+Environment=MALLOC_MMAP_THRESHOLD_=131072
 ExecStart=/usr/local/bin/embryo-lite serve
 Restart=always
 RestartSec=1

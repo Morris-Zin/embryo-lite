@@ -56,6 +56,10 @@ const STEPS: &[&str] = &[
     // product. Its first link after the upgrade must take a fresh number.
     "ALTER TABLE products ADD COLUMN count_from BIGINT NOT NULL DEFAULT 0;
      ALTER TABLE products ALTER COLUMN count_from SET DEFAULT -1",
+    concat!(
+        include_str!("upgrades/copy_updates.sql"),
+        include_str!("upgrades/party_search.sql")
+    ),
 ];
 
 const _: () = assert!(
