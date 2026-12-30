@@ -60,6 +60,7 @@ const STEPS: &[&str] = &[
         include_str!("upgrades/copy_updates.sql"),
         include_str!("upgrades/party_search.sql")
     ),
+    include_str!("upgrades/badge.sql"),
 ];
 
 const _: () = assert!(
