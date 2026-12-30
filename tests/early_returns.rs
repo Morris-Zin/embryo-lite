@@ -173,7 +173,9 @@ async fn a_good_piece_checked_later_recovers_the_cost_of_replenishment() {
     .await;
     s.books(1, 403, -403).await;
     let checked = s.ok("/broken/checked", Value::Null).await;
-    for decision in checked.as_array().unwrap() {
+    let checked = checked.as_array().unwrap();
+    assert_eq!(checked.len(), 2);
+    for decision in checked {
         assert_eq!(decision["cost_cents"], 403);
     }
 }
@@ -585,6 +587,30 @@ async fn a_good_pack_recovered_in_another_shop_is_priced_after_conversion() {
     let report = s.ok("/reports/profit", Value::Null).await;
     assert_eq!(report["shops"][0]["net_profit_cents"], -412);
     assert_eq!(report["shops"][1]["net_profit_cents"], 412);
+}
+
+/// The second code never had a recovery of its own. It only got one along with the first.
+#[tokio::test]
+async fn a_good_pack_recovered_in_another_shop_is_priced_after_two_conversions() {
+    let s = Shop::open().await;
+    s.other_code().await;
+    s.ok(
+        "/products",
+        json!({"code":"C","name":"Item C","sale_unit":"piece","prices":{"1":100}}),
+    )
+    .await;
+    s.recover_in_second_shop(1).await;
+    let t = Setup::new(&s.app, &s.db);
+    let link = |base: i64, units: i64| json!({"base_product_id":base,"units":units});
+    t.ok(&s.user, "PUT", "/products/1/link", link(2, 4)).await;
+    t.ok(&s.user, "PUT", "/products/1/link", Value::Null).await;
+    t.ok(&s.user, "PUT", "/products/2/link", link(3, 3)).await;
+    s.ok(
+        "/purchases",
+        json!({"supplier_id":1,"lines":[{"product_id":3,"qty":12,"unit_price_cents":103}]}),
+    )
+    .await;
+    s.only_stock(2, 3, 12, 1236);
 }
 
 async fn unlink_before_return(before: bool, again: bool) {

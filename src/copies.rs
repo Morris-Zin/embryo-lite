@@ -905,7 +905,15 @@ mod tests {
         let db = crate::db::prepare(&address, true).unwrap();
         let first = read(&db, None, 0).unwrap();
         assert!(first.products.is_some() && !first.marks.partial);
-        assert!(first.marks.started.contains(' '), "both times are there");
+        for time in [
+            "pg_postmaster_start_time()",
+            "(SELECT stats_reset FROM pg_stat_wal)",
+        ] {
+            let time: String = db
+                .query_one(&format!("SELECT {time}::TEXT"), (), |row| row.get(0))
+                .unwrap();
+            assert!(first.marks.started.contains(&time));
+        }
         let next = read(&db, Some(&first.marks), 0).unwrap();
         assert!(next.products.is_none() && next.marks.partial);
         let mut before = next.marks;

@@ -690,10 +690,12 @@ pub fn pack(db: &Connection, product: i64, shop: i64, units: i64) -> ApiResult<S
     let history = current(db, product)?;
     let queue = &history.shops.get(&shop).ok_or_else(missing)?.missing;
     let mut prior = history.prior;
-    if history
-        .elsewhere
-        .iter()
-        .any(|(sale, _, _)| queue.iter().any(|debt| debt.line == Some(sale.line)))
+    // A code that took over such goods from an older one hands them on at a cost of its own.
+    if !prior.is_empty()
+        || history
+            .elsewhere
+            .iter()
+            .any(|(sale, _, _)| queue.iter().any(|debt| debt.line == Some(sale.line)))
     {
         prior.insert(product);
     }
