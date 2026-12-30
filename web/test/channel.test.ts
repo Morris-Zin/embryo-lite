@@ -98,6 +98,7 @@ describe('the channel service binding', () => {
     service.mockResolvedValueOnce(new Response('abc', { status: 206, headers: { 'content-range': 'bytes 1-3/4', 'set-cookie': 'unexpected=1' } }))
     const media = await request('media/' + id, 'GET', headers)
     expect([media.status, media.headers.get('content-range'), media.headers.get('set-cookie'), await media.text()]).toEqual([206, 'bytes 1-3/4', null, 'abc'])
+    expect(media.headers.get('content-security-policy')).toContain('sandbox')
     await request('messages?before=42', 'GET', { cookie })
     await request(`uploads/${id}/1`, 'PUT', { cookie }, { body: new Blob(['abcd']) })
     expect(me).toHaveBeenCalledExactlyOnceWith(server + '/me', expect.anything())

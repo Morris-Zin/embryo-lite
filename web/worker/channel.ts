@@ -102,6 +102,8 @@ export async function channel(request: Request, env: Env, path: string, who: () 
   const passed = new Response(reply.body, reply)
   passed.headers.set('cache-control', 'no-store')
   passed.headers.set('x-content-type-options', 'nosniff')
+  // A file from the channel that is opened by itself must never run as a page of this site.
+  passed.headers.set('content-security-policy', "default-src 'none'; sandbox")
   passed.headers.delete('set-cookie')
   return passed
 }

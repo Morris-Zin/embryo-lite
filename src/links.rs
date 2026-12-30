@@ -31,40 +31,6 @@ pub struct Holder {
     pub units: i64,
 }
 
-/// Where a unit of stock held by `product` at `movement` was converted into pieces.
-pub fn converted(db: &Connection, product: i64, movement: i64) -> ApiResult<Option<Holder>> {
-    converted_since(db, product, movement, 0)
-}
-
-/// Changes of code are serialized. Some, including changes while broken goods
-/// wait for inspection, do not move any stock. Use their own order as well.
-pub fn converted_since(
-    db: &Connection,
-    product: i64,
-    movement: i64,
-    last_conversion: i64,
-) -> ApiResult<Option<Holder>> {
-    let mut holder = Holder {
-        id: product,
-        units: 1,
-    };
-    let mut after = last_conversion;
-    while let Some((base, units, next)) = db.query_opt(
-        "SELECT base_product_id, units, id FROM product_conversions
-         WHERE product_id = $1 AND linked_after_move >= $2 AND id > $3
-         ORDER BY linked_after_move, id LIMIT 1",
-        [holder.id, movement, after],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )? {
-        holder = Holder {
-            id: base,
-            units: holder.pieces(units)?,
-        };
-        after = next;
-    }
-    Ok((after != last_conversion).then_some(holder))
-}
-
 /// What vouchers need to know about a product.
 #[derive(Clone, Copy)]
 pub struct Code {
@@ -195,14 +161,7 @@ pub fn set(db: &Connection, session: &Session, id: i64, base: i64, units: i64) -
     if on_the_way {
         return Err(ApiError::conflict("goods_on_the_way").with(json!({ "product_id": id })));
     }
-    let conversion = db.query_opt(
-        "INSERT INTO product_conversions (product_id, linked_after_move, base_product_id, units)
-         SELECT id, (SELECT COALESCE(MAX(id), 0) FROM stock_moves), $2, $3
-         FROM products WHERE id = $1 AND base_product_id IS NULL RETURNING id",
-        [id, base, units],
-        |r| r.get(0),
-    )?;
-    turn_into_pieces(db, session, id, base, units, conversion)?;
+    turn_into_pieces(db, session, id, base, units)?;
     stock_checks::overtake(db, None, &[id, base])?;
     db.execute(
         "UPDATE products SET base_product_id = $2, base_units = $3,
@@ -221,7 +180,6 @@ fn turn_into_pieces(
     id: i64,
     base: i64,
     units: i64,
-    conversion: Option<i64>,
 ) -> ApiResult<()> {
     let held: Vec<(i64, i64)> = db.query(
         "SELECT shop_id, qty FROM stock WHERE product_id = $1 AND qty <> 0 ORDER BY shop_id",
@@ -231,31 +189,24 @@ fn turn_into_pieces(
     let shops: Vec<i64> = held.iter().map(|(shop, _)| *shop).collect();
     let date = clock::text(clock::today());
     let mut stock = Stock::while_nobody_sells(db, session.user_id, &date, &shops, vec![id, base])?;
-    let moving_debts = held.iter().any(|(_, n)| *n < 0);
     for (shop, qty) in held {
         let source = Source {
             shop,
             kind: "opening",
-            // Pair the two openings so a later delivery can revalue the
-            // converted lot even after a transfer or a resale and refund.
-            ref_id: if moving_debts && qty > 0 {
-                conversion
-            } else {
-                None
-            },
+            ref_id: None,
             line: None,
             adjustment: None,
         };
         let holder = Holder { id: base, units };
-        holder.pieces(qty.abs())?;
+        let pieces = holder.pieces(qty.abs())?;
         if qty > 0 {
-            let goods = stock.take(source, id, qty)?;
-            for (count, cost) in goods.iter() {
-                stock.put(source, base, holder.pieces(count)?, cost)?;
+            for (qty, cost) in stock.take(source, id, qty)?.iter() {
+                stock.put(source, base, holder.pieces(qty)?, cost)?;
             }
         } else {
             // Packs that were sold without being there now come out of the pieces.
-            stock.convert_shortage(source, id, -qty, base, units)?;
+            let taken = stock.take_below_zero(source, base, pieces)?;
+            stock.put(source, id, -qty, taken.value())?;
         }
     }
     stock.save()
