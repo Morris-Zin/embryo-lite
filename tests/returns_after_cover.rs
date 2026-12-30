@@ -388,6 +388,53 @@ async fn a_return_from_before_the_update_keeps_its_cost() {
     assert_adds_up(&t);
 }
 
+/// The old return also filled another sale's gap, at the cost it had in the books.
+#[tokio::test]
+async fn an_old_return_covers_another_sale_at_the_cost_it_kept() {
+    let t = Shops::open().await;
+    let product =
+        json!({ "code": "PEN", "name": "Pen", "sale_unit": "pcs", "prices": { "1": 800 } });
+    let product = t.ok("POST", "/products", &t.owner, product).await["id"].clone();
+    let supplier = json!({ "name": "Someone", "phone": "09222222" });
+    let supplier = t.ok("POST", "/parties/suppliers", &t.owner, supplier).await["id"].clone();
+    let staff = t.login(Some(t.empty)).await;
+    let buy = |price: i64| {
+        json!({ "supplier_id": supplier,
+            "lines": [{ "product_id": product, "qty": 1, "unit_price_cents": price }] })
+    };
+    let sale = json!({ "lines": [{ "product_id": product, "qty": 1 }], "paid_cents": 800 });
+    t.ok("POST", "/purchases", &staff, buy(100)).await;
+    t.ok("POST", "/sales", &staff, sale.clone()).await;
+    let mut back = Vec::new();
+    for _ in 0..2 {
+        let sale = t.ok("POST", "/sales", &staff, sale.clone()).await["id"].clone();
+        let line = t.number("SELECT MAX(id) FROM sale_lines");
+        back.push(json!({ "sale_id": sale, "lines": [{ "sale_line_id": line, "qty": 1 }] }));
+    }
+    t.ok("POST", "/purchases", &staff, buy(200)).await;
+    t.ok("POST", "/returns", &staff, back[0].clone()).await;
+    // As the program before this change wrote it: at 100, so the other sale stays at 100 too.
+    t.db.query(
+        "WITH line AS (UPDATE sale_return_lines SET cost_cents = 100, old_rule = true),
+              head AS (UPDATE sale_returns SET cost_cents = 100),
+              day AS (UPDATE day_totals SET returned_cost_cents = 100,
+                                            corrections_cents = corrections_cents + 100
+                      WHERE shop_id = (SELECT MAX(shop_id) FROM sale_returns)),
+              moved AS (DELETE FROM stock_moves WHERE kind = 'correction'
+                        AND id > (SELECT id FROM stock_moves WHERE kind = 'return'))
+         UPDATE stock_moves SET value_cents = 100 WHERE kind = 'return' RETURNING id",
+        |row| row.get::<_, i64>(0),
+    );
+    assert_adds_up(&t);
+
+    t.ok("POST", "/returns", &staff, back[1].clone()).await;
+    assert_eq!(
+        t.number("SELECT cost_cents FROM sale_return_lines ORDER BY id DESC LIMIT 1"),
+        100
+    );
+    assert_adds_up(&t);
+}
+
 #[tokio::test]
 async fn goods_that_come_back_after_a_link_keep_the_cost_known_then() {
     let t = Shops::open().await;
@@ -422,6 +469,61 @@ async fn goods_that_come_back_after_a_link_keep_the_cost_known_then() {
     assert_eq!(
         t.number("SELECT cost_cents FROM sale_return_lines"),
         600 + 900 + 400
+    );
+    assert_adds_up(&t);
+}
+
+/// A broken piece becomes 12 of another code, and 144 of its own once the link is turned round.
+/// Together they still cost what the one piece did.
+#[tokio::test]
+async fn a_link_turned_round_while_goods_wait_keeps_their_cost() {
+    let t = Shops::open().await;
+    let mut codes = Vec::new();
+    for code in ["A", "B"] {
+        let product =
+            json!({ "code": code, "name": code, "sale_unit": "pcs", "prices": { "1": 800 } });
+        codes.push(t.ok("POST", "/products", &t.owner, product).await["id"].clone());
+    }
+    let supplier = json!({ "name": "Someone", "phone": "09222222" });
+    let supplier = t.ok("POST", "/parties/suppliers", &t.owner, supplier).await["id"].clone();
+    let staff = t.login(Some(t.empty)).await;
+    let buy = json!({ "supplier_id": supplier,
+        "lines": [{ "product_id": codes[0], "qty": 1, "unit_price_cents": 100 }] });
+    t.ok("POST", "/purchases", &staff, buy).await;
+    let sell = async |qty: i64| {
+        let sale = json!({ "lines": [{ "product_id": codes[0], "qty": qty }],
+                           "paid_cents": 800 * qty });
+        let sale = t.ok("POST", "/sales", &staff, sale).await["id"].clone();
+        (sale, t.number("SELECT MAX(id) FROM sale_lines"))
+    };
+    let link = async |code: usize, to: Value| {
+        let path = format!("/products/{}/link", codes[code]);
+        t.ok("PUT", &path, &t.owner, to).await;
+    };
+    let (sale, line) = sell(1).await;
+    link(0, json!({ "base_product_id": codes[1], "units": 12 })).await;
+    let back = json!({ "sale_id": sale,
+                       "lines": [{ "sale_line_id": line, "qty": 1, "broken": true }] });
+    t.ok("POST", "/returns", &staff, back).await;
+    link(0, Value::Null).await;
+    link(1, json!({ "base_product_id": codes[0], "units": 12 })).await;
+    let waiting = t.ok("GET", "/broken", &staff, Value::Null).await[0]["id"].clone();
+    let good = json!({ "outcome": "good", "qty": 1 });
+    t.ok("POST", &format!("/broken/{waiting}/check"), &staff, good)
+        .await;
+    assert_eq!(
+        t.stock_here(codes[0].as_i64().unwrap(), t.empty),
+        (144, 100)
+    );
+    assert_adds_up(&t);
+
+    // One more than there is, at the newest known cost of 100. All of them come back.
+    let (sale, line) = sell(145).await;
+    let back = json!({ "sale_id": sale, "lines": [{ "sale_line_id": line, "qty": 145 }] });
+    t.ok("POST", "/returns", &staff, back).await;
+    assert_eq!(
+        t.stock_here(codes[0].as_i64().unwrap(), t.empty),
+        (144, 100)
     );
     assert_adds_up(&t);
 }
