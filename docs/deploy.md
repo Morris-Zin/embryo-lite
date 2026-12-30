@@ -55,6 +55,8 @@ systemctl start embryo-backup.service
 
 Photos are not in these files. They never change, so the backup writes each one once to `/var/lib/embryo/backups/photos` and leaves it there. Copy that folder together with the backup when you move either. The database holds the photos too, so a [second server](standby.md) has them.
 
+The faces of [badge sign-ins](api.md#photos) are only in the database, never in a backup or its second place. The server deletes them after three months, and a copy elsewhere would stay. After a restore they are gone, and the history still says who signed in.
+
 A nightly backup can lose a day of vouchers if the disk fails. To lose only minutes, add [pgBackRest](https://pgbackrest.org), which also copies every change as it happens.
 
 ### A second place

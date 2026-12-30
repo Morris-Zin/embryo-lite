@@ -18,7 +18,7 @@ Requests and replies are JSON. Amounts are whole cents (`150000` is 1,500 kyat).
 | `GET /me` | Who is signed in, their shop and rights, and `today`, the business date. Only the [web Worker](#shop-conversations-in-the-web-app) can add `channels` |
 | `PUT /password` | Owner only, because several people can share a sign-in. `{"current_password", "password"}` for the own one, `{"user_id", "password"}` for someone else. Signs that person out everywhere, this session included |
 
-Only enable a badge on a trusted counter and treat the QR as a password. **Anyone with a copy can turn their own head.** This check deters a single still photo. It does not establish identity, camera authenticity or resist a recording. After a successful check the server keeps `front` with that sign-in, for the owner's [history](#who-did-what-and-when). It keeps neither image after a failed one, and never keeps `turned`. A five-minute in-memory check rejects reuse of an identical approved front frame. A sign-in makes no attendance entry.
+Only enable a badge on a trusted counter and treat the QR as a password. **Anyone with a copy can turn their own head.** This check deters a single still photo. It does not establish identity, camera authenticity or resist a recording. After a successful check the server keeps `front` with that sign-in, for the owner's [history](#who-did-what-and-when), for three months. It keeps neither image after a failed one, and never keeps `turned`. A five-minute in-memory check rejects reuse of an identical approved front frame. A sign-in makes no attendance entry.
 
 ## Shop conversations in the web app
 
@@ -498,7 +498,7 @@ Every request needs the usual sign-in, also for the picture itself: a number alo
 | `attendance` | An event of a day's record, by the `event_id` of the scan. `can_manage_people` sees it. Whoever scanned the badge can add it, until the next day |
 | `late_scan` | The same for a badge that was scanned while the server was away. Once a manager agrees, its photos belong to that day |
 | `old_record` | Whoever sees the [record](#records-from-before). Nobody adds one or takes one off |
-| `sign_in` | The face of whoever signed in with a badge, by the `id` of the line in the [history](#who-did-what-and-when). Only the owner sees it. Nobody adds one or takes one off, and `GET /photos/recent` has them only with `for=sign_in` |
+| `sign_in` | The face of whoever signed in with a badge, by the `id` of the line in the [history](#who-did-what-and-when). Only the owner sees it. Nobody adds one or takes one off, and `GET /photos/recent` has them only with `for=sign_in`. It is deleted after three months, and the line stays |
 | `person` | A face. `can_record_attendance` or `can_manage_people` sees it in every shop. Adding needs `can_manage_people` |
 
 Sending the same photo again gives the same `id`, so it needs no `Idempotency-Key`. A request may take 60 seconds. 503 `busy` means that many photos are arriving at once, or four from this person: send it again.
@@ -835,7 +835,7 @@ A line has
 - `kind`, such as `sale`, `purchase`, `stock_correction`, `transfer`, `price_change` or `sign_in`. [activity.rs](../src/activity.rs) has all of them. `kind=sale,return` asks for more than one.
 - `ref_id`, the `id` of what was made or changed, where there is one. `label` is its number or name, and `about` who or what else it concerns, such as the customer, supplier or other shop. Both are as they were then.
 - `amount_cents`, if money is involved. For a correction of a sale the amounts are in `detail`, because there can be two.
-- `detail`, with more about it, such as `reason`, `note`, `lines`, or `prices` with the old and new ones (the same twice if a packing code only lost its own price and now follows the piece). An edit has `changes`: each field with what it was and what it is, or `null` if it is only a reference to something else. A new `supplier` has its `bank_account`, if one was written down. For a `void`, `of` says what was undone and `entered_by` whose it was. A sale that was made without the server has `sold_at`, because `at` is when it arrived. A `sign_in` says `how`: `password` or `badge`. With a badge, `about` is whose card it was and `photo` the number of the picture taken then, see [Photos](#photos). Sign-ins from before this was written down have neither.
+- `detail`, with more about it, such as `reason`, `note`, `lines`, or `prices` with the old and new ones (the same twice if a packing code only lost its own price and now follows the piece). An edit has `changes`: each field with what it was and what it is, or `null` if it is only a reference to something else. A new `supplier` has its `bank_account`, if one was written down. For a `void`, `of` says what was undone and `entered_by` whose it was. A sale that was made without the server has `sold_at`, because `at` is when it arrived. A `sign_in` says `how`: `password` or `badge`. With a badge, `about` is whose card it was and `photo` the number of the picture taken then, which is deleted after three months, see [Photos](#photos). Sign-ins from before this was written down have neither.
 - `unusual`, why the owner should look at it, or `null`. `unusual=true` asks for all of these, and a word from this table for one sort.
 
 | `unusual` | |

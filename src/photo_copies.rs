@@ -2,6 +2,9 @@
 //!
 //! They never change, so each is written once and then left alone. A backup of the database
 //! leaves them out and stays small.
+//!
+//! The faces of sign-ins are not copied. They are deleted after three months, and nobody could
+//! delete a copy that has left this machine.
 
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -13,10 +16,12 @@ use sha2::{Digest, Sha256};
 use crate::db::{self, Connection, params};
 use crate::photos;
 
-/// Every photo that something names, with the month it was taken in.
+/// Every photo that something names, but no faces of sign-ins, with the month it was taken in.
 const NAMED: &str =
     "SELECT p.id, to_char(to_timestamp(p.created_at) AT TIME ZONE 'UTC', 'YYYY-MM'), p.hash, p.bytes
-    FROM photos p WHERE NOT p.waiting";
+    FROM photos p WHERE NOT p.waiting AND (
+        NOT EXISTS (SELECT 1 FROM photo_links l WHERE l.photo_id = p.id AND l.kind = 'sign_in')
+        OR EXISTS (SELECT 1 FROM photo_links l WHERE l.photo_id = p.id AND l.kind <> 'sign_in'))";
 
 struct Copy {
     id: i64,
@@ -47,6 +52,24 @@ pub fn save(address: &str, folder: &Path) -> Result<(usize, usize), String> {
         fs::create_dir_all(folder).map_err(|error| format!("{}: {error}", folder.display()))?;
         let (mut saved, mut missing) = (0, 0);
         let mut months = HashSet::new();
+        // Also here, because a month can pass without anybody signing in with a card. A standby
+        // gets this from the main server.
+        let standby: bool = db
+            .query_one("SELECT pg_is_in_recovery()", (), |row| row.get(0))
+            .map_err(|error| error.to_string())?;
+        if !standby {
+            loop {
+                match photos::forget_faces(&db) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    // The others still have to be saved.
+                    Err(error) => {
+                        eprintln!("old faces of sign-ins are still there: {}", error.code);
+                        break;
+                    }
+                }
+            }
+        }
         for copy in copies(&db, folder, "true")? {
             if fs::metadata(&copy.file).is_ok_and(|file| file.len() == copy.bytes) {
                 continue;
@@ -119,6 +142,7 @@ pub fn restore(address: &str, folder: &Path) -> Result<(usize, usize), String> {
             (),
         )
         .map_err(|error| error.to_string())?;
+        photos::forget_lost_faces(&db).map_err(|error| error.code.to_owned())?;
         Ok((back, missing))
     })
 }
