@@ -1393,8 +1393,8 @@ struct ReturnLine {
     /// Where the goods go, and how many pieces each one is.
     holder: Holder,
     amount: i64,
-    /// Known for goods from a sale. Otherwise worked out as the goods go in.
-    cost: Option<i64>,
+    /// Units already returned on this sale line.
+    before: i64,
     broken: bool,
 }
 
@@ -1477,6 +1477,58 @@ pub async fn give_back(
     Ok(Json(answer))
 }
 
+fn return_holder(
+    db: &Connection,
+    product: i64,
+    movement: Option<i64>,
+    line: i64,
+) -> ApiResult<Holder> {
+    let now = Holder::of(db, product)?;
+    if let Some(movement) = movement
+        && let Some(then) = crate::links::converted(db, product, movement)?
+    {
+        // Unlinking normally makes the code stand alone again. But a sale
+        // that left a shortage still belongs to the code that took it on.
+        if now.id != product
+            || db.exists(
+                "SELECT 1 FROM stock_moves WHERE carried_sales IS NOT NULL AND qty < 0
+             AND id > $1 AND (carried_sales::jsonb -> 'costs') ? $2::BIGINT::TEXT",
+                [movement, line],
+            )?
+        {
+            return Ok(then);
+        }
+    }
+    Ok(now)
+}
+
+/// Lock the original stock for costing and the destination for the return, together
+/// with any products being sold in the same correction.
+pub(crate) fn lock_return_stock(
+    db: &Connection,
+    sale_id: i64,
+    lines: &[LinkedLine],
+    mut products: Vec<i64>,
+) -> ApiResult<HashMap<i64, Holder>> {
+    let ids: Vec<_> = lines.iter().map(|line| line.sale_line_id).collect();
+    let sold: Vec<(i64, i64, Option<i64>)> = db.query(
+        "SELECT l.id, COALESCE(l.stock_product_id, l.product_id), m.id
+         FROM sale_lines l LEFT JOIN stock_moves m
+           ON m.kind = 'sale' AND m.ref_id = l.sale_id AND m.line_id = l.id
+         WHERE l.sale_id = $1 AND l.id = ANY($2)",
+        params![sale_id, ids],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let mut destinations = HashMap::new();
+    for (line, product, movement) in sold {
+        let holder = return_holder(db, product, movement, line)?;
+        products.extend([product, holder.id]);
+        destinations.insert(line, holder);
+    }
+    lock::stock(db, products)?;
+    Ok(destinations)
+}
+
 pub fn post_linked_return(
     db: &Connection,
     session: &Session,
@@ -1498,36 +1550,16 @@ pub fn post_linked_return(
     {
         return Err(ApiError::conflict("too_late"));
     }
-    // A purchase being voided changes what these goods cost, so their stock is locked first.
-    let holders: Vec<i64> = db.query(
-        "SELECT UNNEST(ARRAY[p.id, COALESCE(p.base_product_id, p.id)])
-         FROM sale_lines l JOIN products p ON p.id = COALESCE(l.stock_product_id, l.product_id)
-         WHERE l.sale_id = $1",
-        [sale_id],
-        |row| row.get(0),
-    )?;
-    lock::stock(db, holders)?;
+    let destinations = lock_return_stock(db, sale_id, lines, Vec::new())?;
     let mut returned: Vec<ReturnLine> = Vec::with_capacity(lines.len());
     for line in lines {
         let qty = money::check_qty(line.qty)?;
-        let (product, sold, amount, cost, before, given, from): (
-            i64,
-            i64,
-            i64,
-            i64,
-            i64,
-            i64,
-            Holder,
-        ) = db
+        let (product, sold, amount, before, given, units): (i64, i64, i64, i64, i64, i64) = db
             .query_opt(
-                "SELECT product_id, qty, amount_cents,
-                        COALESCE((SELECT cost_cents FROM right_costs WHERE sale_line_id = id),
-                                 cost_cents),
-                        returned_qty,
+                "SELECT product_id, qty, amount_cents, returned_qty,
                         (SELECT COALESCE(SUM(amount_cents), 0)::BIGINT FROM sale_return_lines
-                         WHERE sale_line_id = sale_lines.id),
-                        COALESCE(stock_product_id, product_id), units
-                 FROM sale_lines WHERE id = $1 AND sale_id = $2",
+                         WHERE sale_line_id = l.id), units
+                 FROM sale_lines l WHERE l.id = $1 AND l.sale_id = $2",
                 [line.sale_line_id, sale_id],
                 |row| {
                     Ok((
@@ -1537,10 +1569,6 @@ pub fn post_linked_return(
                         row.get(3)?,
                         row.get(4)?,
                         row.get(5)?,
-                        Holder {
-                            id: row.get(6)?,
-                            units: row.get(7)?,
-                        },
                     ))
                 },
             )?
@@ -1555,9 +1583,9 @@ pub fn post_linked_return(
             let detail = json!({ "sale_line_id": line.sale_line_id, "seen_returned_qty": earlier });
             return Err(sale.refuse(session, lookups, error, detail));
         }
-        // Goods go back to the stock they came from. If that code became a packing code
-        // since then, they go to its pieces.
-        let now = Holder::of(db, from.id)?;
+        let now = destinations
+            .get(&line.sale_line_id)
+            .ok_or_else(ApiError::not_found)?;
         if qty > sold - before {
             let error = ApiError::conflict("returned_more_than_sold");
             let detail = json!({ "sale_line_id": line.sale_line_id, "returnable": sold - before });
@@ -1578,12 +1606,12 @@ pub fn post_linked_return(
             qty,
             holder: Holder {
                 id: now.id,
-                units: from.units * now.units,
+                units: now.pieces(units)?,
             },
             // What all pieces so far are worth, less what was given for them, so that part
             // returns add up to the full line.
             amount: worth(amount, after, sold, given),
-            cost: Some(money::share(cost, after, sold) - money::share(cost, before, sold)),
+            before,
             broken: line.broken,
         });
     }
@@ -1651,7 +1679,7 @@ fn post_unlinked_return(
             qty,
             holder,
             amount: money::times(money::check_cents(line.unit_price_cents)?, qty)?,
-            cost: None,
+            before: 0,
             broken: line.broken,
         });
     }
@@ -1676,6 +1704,23 @@ static RETURN: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+/// Read the cost at the point the goods go back. A preceding line of the
+/// same voucher can already have supplied part of this sale.
+fn linked_cost(db: &Connection, line: i64, before: i64, qty: i64) -> ApiResult<i64> {
+    Ok(db.query_one(
+        "SELECT COALESCE(x.cost_cents, l.cost_cents), l.qty, l.units, COALESCE(x.return_layers, '{}')
+         FROM sale_lines l LEFT JOIN right_costs x ON x.sale_line_id = l.id WHERE l.id = $1",
+        [line],
+        |row| {
+            let units: i64 = row.get(2)?;
+            Ok(crate::costs::return_cost(
+                Some(&crate::costs::Basis::from_numbers(&row.get::<Vec<i64>>(3)?)),
+                row.get(0)?, row.get::<i64>(1)? * units, before * units, qty * units,
+            ))
+        },
+    )?)
+}
+
 fn save_return(
     db: &Connection,
     session: &Session,
@@ -1693,7 +1738,8 @@ fn save_return(
         .iter()
         .map(|line| line.holder.pieces(line.qty))
         .collect::<ApiResult<Vec<_>>>()?;
-    let mut stock = Stock::lock(db, session.user_id, &date, &[shop], holders)?;
+    let read_stock = || Stock::lock(db, session.user_id, &date, &[shop], holders.iter().copied());
+    let mut stock = read_stock()?;
     let ids = db.new_ids("sale_return_lines", lines.len())?;
     let number = next_number(db, shop, "RT")?;
     // The value first clears what the customer still owes. Only the rest is money back.
@@ -1726,12 +1772,30 @@ fn save_return(
         ],
     )?;
     credit.save(db, id)?;
+    let broken = lines.iter().filter(|line| line.broken).count();
+    // Both kinds of return hold keep_links. Broken lines have no stock move
+    // to tell a later check which conversions their units already include.
+    let last_conversion = if broken > 0 {
+        db.query_one(
+            "SELECT COALESCE(MAX(id), 0) FROM product_conversions",
+            (),
+            |row| row.get::<i64>(0),
+        )?
+    } else {
+        0
+    };
     let mut returned_cost = 0_i64;
+    let mut supplied = BTreeSet::new();
     for ((line, line_id), pieces) in lines.iter().zip(ids).zip(pieces) {
         // Broken goods stay part of what the sale cost, so the shop has lost their value.
-        let cost = match line.cost {
+        if !line.broken && line.sale_line.is_some() && supplied.contains(&line.holder.id) {
+            stock.save()?;
+            stock = read_stock()?;
+            supplied.clear();
+        }
+        let cost = match line.sale_line {
             _ if line.broken => 0,
-            Some(cost) => cost,
+            Some(sold) => linked_cost(db, sold, line.before, line.qty)?,
             None => stock.return_value(line.holder.id, pieces)?,
         };
         returned_cost = returned_cost
@@ -1746,13 +1810,18 @@ fn save_return(
                 line: Some(line_id),
                 adjustment: None,
             };
+            if stock.on_hand(shop, line.holder.id) < 0 {
+                supplied.insert(line.holder.id);
+            }
             let goods = Layers::one(pieces, cost);
             stock.put_layers(source, line.holder.id, &goods, false)?;
         }
         db.execute(
             "INSERT INTO sale_return_lines (id, return_id, sale_line_id, product_id, qty, amount_cents,
-                                            cost_cents, stock_product_id, units, broken, broken_left)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, CASE WHEN $10 THEN $5::BIGINT ELSE 0 END)",
+                                            cost_cents, stock_product_id, units, broken, broken_left,
+                                            last_conversion_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, CASE WHEN $10 THEN $5::BIGINT ELSE 0 END,
+                     $11)",
             params![
                 line_id,
                 id,
@@ -1763,7 +1832,8 @@ fn save_return(
                 cost,
                 line.holder.stored(line.product),
                 line.holder.units,
-                line.broken
+                line.broken,
+                if line.broken { last_conversion } else { 0 }
             ],
         )?;
     }
@@ -1781,7 +1851,6 @@ fn save_return(
         .with("refund_cents", credit.refund)
         .with("without_voucher", sale.is_none().then_some(true))
         .unusual(Unusual::WithoutVoucher, sale.is_none());
-    let broken = lines.iter().filter(|line| line.broken).count();
     did = did.with("broken", (broken > 0).then_some(broken));
     let answer = json!({ "id": id, "number": number, "total_cents": total,
                          "refund_cents": credit.refund, "credits": credit.shown() });
