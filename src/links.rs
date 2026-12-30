@@ -107,12 +107,15 @@ pub async fn update(
     app.write_as(session, move |db, session| {
         session.require(Right::ChangePrices)?;
         lock::change_links(db)?;
+        lock::product_list(db)?;
         let now = Holder::found(db, id)?;
         match &link {
+            // A repeated save must not dismiss a count that is still open.
+            Some(link)
+                if now.id != id && (link.base_product_id, link.units) == (now.id, now.units) => {}
             Some(link) => set(db, session, id, link.base_product_id, link.units)?,
             None if now.id != id => {
                 // Its prices follow from the piece until this is saved.
-                lock::product_list(db)?;
                 for code in [id.min(now.id), id.max(now.id)] {
                     lock::row(db, "products", code)?;
                 }
@@ -162,6 +165,7 @@ pub fn set(db: &Connection, session: &Session, id: i64, base: i64, units: i64) -
     stock_checks::overtake(db, None, &[id, base])?;
     db.execute(
         "UPDATE products SET base_product_id = $2, base_units = $3,
+             count_from = CASE WHEN count_from = -1 THEN 0 ELSE nextval('stock_changes') END,
              linked_after_move = (SELECT COALESCE(MAX(id), 0) FROM stock_moves)
          WHERE id = $1",
         [id, base, units],
@@ -212,7 +216,8 @@ fn turn_into_pieces(
 fn remove(db: &Connection, id: i64) -> ApiResult<()> {
     let prices = products::prices(db, id)?;
     db.execute(
-        "UPDATE products SET base_product_id = NULL, base_units = 1 WHERE id = $1",
+        "UPDATE products SET base_product_id = NULL, base_units = 1,
+             count_from = nextval('stock_changes') WHERE id = $1",
         [id],
     )?;
     for (level, price) in prices {

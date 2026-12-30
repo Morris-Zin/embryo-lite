@@ -35,6 +35,15 @@ const STEPS: &[&str] = &[
      CREATE INDEX old_purchase_lines_product ON old_purchase_lines(product_id)
          WHERE product_id IS NOT NULL",
     "ALTER TABLE sides ADD COLUMN brought BIGINT",
+    // Existing shops may have a zero mark outstanding, even on an unlinked
+    // product. Its first link after the upgrade must take a fresh number.
+    "ALTER TABLE products ADD COLUMN count_from BIGINT NOT NULL DEFAULT 0;
+     ALTER TABLE products ALTER COLUMN count_from SET DEFAULT -1",
+    concat!(
+        include_str!("upgrades/copy_updates.sql"),
+        include_str!("upgrades/party_search.sql")
+    ),
+    include_str!("upgrades/badge.sql"),
 ];
 
 const _: () = assert!(

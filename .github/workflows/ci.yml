@@ -20,7 +20,9 @@ jobs:
   # left so that all take about as long: the connection cuts are 1/2 and 2/2.
   test:
     name: ${{ matrix.part }}
-    runs-on: ubuntu-latest
+    # The restore rehearsal runs this program in PostgreSQL's image, whose C library is older than
+    # that of the newest machines.
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       fail-fast: false

@@ -2845,3 +2845,90 @@ async fn another_shop_can_send_goods_without_a_transfer_voucher() {
         "Duplicate"
     );
 }
+
+#[tokio::test]
+async fn signing_in_with_a_badge_needs_the_owner_and_fresh_photos() {
+    let t = Shops::open().await;
+    let (person, badge) = t.person("Person A", t.b).await;
+    let begin = "/badge-login/begin";
+    let scan = json!({"badge":badge});
+    t.refused("POST", begin, "", scan.clone(), "wrong_login")
+        .await;
+    let mut staff = t.get("/staff", &t.owner).await[0].take();
+    let user = staff["id"].take();
+    staff.as_object_mut().unwrap().remove("id");
+    staff.as_object_mut().unwrap().remove("username");
+    staff["user_id"] = user.clone();
+    staff["badge_person_id"] = json!(person);
+    t.refused("PUT", "/staff", &t.owner, staff.clone(), "check_badge")
+        .await;
+    staff["badge_person_version"] = t.get("/people", &t.owner).await[0]["version"].clone();
+    t.refused("PUT", "/staff", &t.till_b, staff.clone(), "forbidden")
+        .await;
+    t.ok("PUT", "/staff", &t.owner, staff.clone()).await;
+    assert_eq!(
+        t.get("/staff", &t.owner).await[0]["badge_person_id"],
+        person
+    );
+    let answer = t.post(begin, "", scan.clone()).await;
+    assert!(answer["left"].is_boolean());
+    assert!(answer["token"].is_null());
+    let verify = "/badge-login/verify";
+    let photos = json!({"challenge":answer["challenge"],"front":"0102","turned":"0102"});
+    for _ in 0..2 {
+        t.refused("POST", verify, "", photos.clone(), "wrong_login")
+            .await;
+    }
+    t.db.run(&format!(
+        "INSERT INTO sessions(token_hash,user_id,shop_id,expires_at,by_badge)
+        VALUES ('example', {user}, {}, 4000000000, true)",
+        t.a
+    ));
+    let replacement = t
+        .post(&format!("/people/{person}/badge"), &t.owner, Value::Null)
+        .await;
+    for card in [scan, replacement] {
+        t.refused("POST", begin, "", card, "wrong_login").await;
+    }
+    assert!(t.get("/staff", &t.owner).await[0]["badge_person_id"].is_null());
+    assert!(
+        t.db.query("SELECT 1 FROM sessions WHERE by_badge", |_| ())
+            .is_empty()
+    );
+    assert_eq!(t.get("/me", &t.till_a).await["user_id"], user);
+    t.refused("PUT", "/staff", &t.owner, staff, "check_badge")
+        .await;
+}
+
+#[tokio::test]
+async fn failed_turns_are_counted_and_an_account_with_a_badge_can_be_switched_off() {
+    let t = Shops::open().await;
+    let (person, badge) = t.person("Person A", t.b).await;
+    let mut staff = t.get("/staff", &t.owner).await[0].take();
+    let user = staff["id"].take();
+    staff.as_object_mut().unwrap().remove("id");
+    staff.as_object_mut().unwrap().remove("username");
+    staff["user_id"] = user;
+    staff["badge_person_id"] = json!(person);
+    staff["badge_person_version"] = t.get("/people", &t.owner).await[0]["version"].clone();
+    t.ok("PUT", "/staff", &t.owner, staff.clone()).await;
+
+    // Scanning the good card again before each try must not start the count anew.
+    for error in ["wrong_login"; 5].into_iter().chain(["try_again_later"]) {
+        let scan = json!({"badge":badge});
+        let answer = t.post("/badge-login/begin", "", scan).await;
+        let photos = json!({"challenge":answer["challenge"],"front":"0102","turned":"0103"});
+        t.refused("POST", "/badge-login/verify", "", photos, error)
+            .await;
+    }
+
+    // The app sends the account back as it got it, with its badge.
+    staff["version"] = t.get("/staff", &t.owner).await[0]["version"].clone();
+    staff["active"] = json!(false);
+    t.ok("PUT", "/staff", &t.owner, staff).await;
+    let staff = t.get("/staff", &t.owner).await[0].take();
+    assert_eq!(staff["active"], false);
+    assert!(staff["badge_person_id"].is_null());
+    t.refused("GET", "/me", &t.till_a, Value::Null, "unauthorized")
+        .await;
+}

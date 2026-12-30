@@ -6,7 +6,7 @@ It is written in Svelte and served by a small Cloudflare Worker, which also pass
 
 ## What makes it fast
 
-- The whole app is one file of about 45 KB, so it opens in one trip. Afterwards it opens from the phone itself.
+- The whole app is one file of about 51 KB, so it opens in one trip. Afterwards it opens from the phone itself.
 - Every page shows the last figures at once, with their time, and replaces them when the new ones arrive.
 - The goods are copied to the phone (`GET /copy`), and searching happens there. This is done by itself on good internet, and on a slow line when somebody asks for it. A copy that was begun goes on by itself after the line was cut. Until then the server searches.
 - The phone keeps them as the server sent them, in a few dozen long texts and not as a record for each product. They are read back one text at a time when the app opens, so a finger does not wait for that. Then the search takes all goods in one go, which holds the page for about half a second with 20,000 products on a slow phone. Small changes are put together, and when they are half as much as the goods, all is stored again.
@@ -30,6 +30,30 @@ Measured with 20,000 products in Chromium with a processor four times slower tha
 - The goods, their prices and stock are wiped when somebody signs out, when another person or shop signs in, and when the app is opened after seven days without the server. When a session merely ends, which happens every day, they are kept out of sight for the same person. They are not encrypted, and never hold costs.
 - All open tabs show the same person.
 - What a person may see is decided by the server alone. The app only hides pages that would be refused.
+
+## Shop conversations
+
+The **စကားဝိုင်း** page appears when this Worker has a channel service and the sign-in has a linked shop. Staff see the shop they are working in now. An owner can choose any linked shop. Send a message, or use **+** for a picture or a video with an optional caption. The page opens the latest 50 messages, with a button to load earlier ones. A picture or video is fetched only when someone opens it.
+
+Keep the conversation open while sending. Pictures use the same on-device JPEG compression as order pages. MP4, MOV and WebM videos up to 512 MiB go in 5 MiB parts. Playback depends on browser support for the recording format. When the line fails, the page checks which parts arrived and tries again three times. The retry button keeps the same message number, even if the last answer was lost. Changing shop, leaving the page or closing the browser stops the transfer. The web app keeps no file or draft on disk.
+
+The browser talks only to the existing web Worker. Messages, socket connections and the bytes of photos and videos go to the channel service on Cloudflare. None passes through the sales server. A new conversation asks that server for `GET /me`. Each open, visible conversation renews that check after about 270 seconds. A long upload can also request renewal. A hidden page closes its socket and reads back recent history on return. Leaving the conversation clears its cookie. A grant already issued can remain valid for up to five minutes after access changes.
+
+To enable the page, use a separate channel service per environment. In the web Worker's Wrangler configuration add a service binding and an explicit map from local shop IDs to the channel names trusted by the mobile apps. For example, these fields belong alongside the existing settings:
+
+```json
+{
+  "services": [{ "binding": "CHANNELS", "service": "shop-channels" }],
+  "vars": {
+    "SERVERS": "https://sales.example.org",
+    "CHANNEL_SHOPS": { "1": "branch_a", "2": "branch_b" }
+  }
+}
+```
+
+Verify the map before use. Two local IDs mapped to the same channel disable conversations. Use `wrangler secret put DESKTOP_CHANNEL_KEY` on **both** Workers with the same independent random key of at least 32 bytes. Never use a web forwarding key or a session token. Without the service binding, mapping and signing key, existing pages work as before.
+
+The web Worker checks the bearer session again for each `POST /api/channel/{visit}/open/{shop_id}/{revision}`. A change to an accessible shop’s mapping invalidates the revision supplied with `/me`, so a draft cannot be sent to a newly linked channel on renewal. It puts a five-minute HS256 grant in a Secure, HttpOnly, SameSite=Strict cookie scoped to one random visit path. The channel service verifies the signature, issuer `desktop`, audience `shop-channel`, subject `desktop:<user_id>`, mapped `shop_id`, `iat` and `exp`. The binding forwards the grant and only the headers needed for the selected operation. Use HTTPS. The ordinary development proxy connects straight to the sales server and does not serve conversations.
 
 ## An order from a photo
 

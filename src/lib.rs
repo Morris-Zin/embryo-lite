@@ -4,6 +4,7 @@ mod agents;
 mod arrivals;
 mod assorted;
 mod auth;
+mod badge;
 mod bank;
 mod beside;
 mod broken;
@@ -107,6 +108,7 @@ pub struct App {
     copies_file: Option<Arc<Path>>,
     password_turn: Arc<Semaphore>,
     guesses: Arc<guesses::Guesses>,
+    badges: Arc<badge::Challenges>,
     lookups: Arc<guesses::Lookups>,
     /// Checked when a username does not exist, so both cases take equally long.
     decoy_hash: Arc<str>,
@@ -188,6 +190,7 @@ impl App {
             copies_file: None,
             password_turn: Arc::new(Semaphore::new(1)),
             guesses: Arc::default(),
+            badges: Arc::default(),
             lookups: Arc::default(),
             decoy_hash: decoy.into(),
             assistants: Arc::new(Semaphore::new(agents::AT_ONCE)),
@@ -203,7 +206,7 @@ impl App {
 
 /// What an app can rely on. Goes up by one with every change of a request or an answer that a newer
 /// app needs. An app only updates itself once the server in use offers what it needs.
-pub const API: u32 = 42;
+pub const API: u32 = 43;
 /// Apps that were written for less than this are refused. While shops use the app, they must go on
 /// working, so raise this only when none of them runs such an app any more.
 pub const OLDEST: u32 = 3;
@@ -323,6 +326,11 @@ fn accounts() -> Router<App> {
             "/login",
             post(auth::login).layer(DefaultBodyLimit::max(4 * 1024)),
         )
+        .route(
+            "/badge-login/begin",
+            post(badge::begin).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route("/badge-login/verify", post(badge::verify))
         .route("/sides", get(beside::sides).put(beside::set_sides))
         .route("/sides/stop", post(beside::stop))
         .route("/sides/heard", post(beside::heard))

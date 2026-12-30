@@ -390,6 +390,9 @@ pub async fn create_staff(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StaffUpdate {
+    // Omitted by older clients. Zero explicitly unlinks the card.
+    badge_person_id: Option<i64>,
+    badge_person_version: Option<i64>,
     user_id: i64,
     shop_ids: Vec<i64>,
     active: bool,
@@ -408,17 +411,29 @@ pub async fn update_staff(
     let (input, asked): (StaffUpdate, _) = with_rights(body)?;
     app.write_as(session, move |db, session| {
         let replaced = Replaced::lock(db, "users", input.user_id, seen)?;
+        // An account that is switched off loses its card below, so none has to be right.
+        if let Some(person) = input.badge_person_id.filter(|id| *id != 0 && input.active)
+            && !db.exists(
+                "SELECT 1 FROM people WHERE id = $1 AND version = $2 AND active
+                 AND badge_hash IS NOT NULL FOR SHARE",
+                params![person, input.badge_person_version],
+            )?
+        {
+            return Err(ApiError::invalid("check_badge"));
+        }
         let shops: BTreeSet<i64> = input.shop_ids.iter().copied().collect();
         // The shops are not on this row, so a change of them has to say so.
         let changed = db.execute(
-            "UPDATE users SET active = $2, version = version +
+            "UPDATE users SET active = $2, badge_person_id = CASE WHEN $2 THEN
+                 NULLIF(COALESCE($4::BIGINT, badge_person_id), 0) END, version = version +
                  ((SELECT ARRAY_AGG(shop_id ORDER BY shop_id) FROM user_shops WHERE user_id = $1)
                   IS DISTINCT FROM NULLIF($3::BIGINT[], '{}'))::INT
              WHERE id = $1 AND role = 'staff' AND NOT phone",
             params![
                 input.user_id,
                 input.active,
-                shops.iter().copied().collect::<Vec<i64>>()
+                shops.iter().copied().collect::<Vec<i64>>(),
+                input.badge_person_id
             ],
         )?;
         if changed == 0 {
@@ -453,7 +468,7 @@ pub async fn list_staff(State(app): State<App>, session: Session) -> ApiResult<J
         .read(|db| {
             let mut staff: Vec<Value> = db
                 .query(&format!(
-                    "SELECT id, username, active, version, {} FROM users WHERE role = 'staff' AND NOT phone ORDER BY username",
+                    "SELECT id, username, active, version, badge_person_id, {} FROM users WHERE role = 'staff' AND NOT phone ORDER BY username",
                     *rights::COLUMNS
                 ), (), |row| {
                     let mut person = json!({
@@ -462,7 +477,8 @@ pub async fn list_staff(State(app): State<App>, session: Session) -> ApiResult<J
                         "active": row.get::<bool>(2)?,
                         "version": row.get::<i64>(3)?,
                     });
-                    Rights::from_row(row, 4)?.show(&mut person);
+                    person["badge_person_id"] = json!(row.get::<Option<i64>>(4)?);
+                    Rights::from_row(row, 5)?.show(&mut person);
                     Ok(person)
                 })?;
             for person in &mut staff {

@@ -22,7 +22,7 @@ use crate::phones;
 use crate::rights::{self, Right, Rights};
 use crate::text;
 
-const SESSION_SECONDS: i64 = 16 * 60 * 60;
+pub(crate) const SESSION_SECONDS: i64 = 16 * 60 * 60;
 const MIN_PASSWORD: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

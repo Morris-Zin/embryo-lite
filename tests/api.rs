@@ -520,6 +520,41 @@ async fn a_saved_voucher_comes_back_as_its_page_shows_it() {
     assert_eq!(shown["lines"][0]["product_id"], pen);
 }
 
+#[tokio::test]
+async fn the_sales_page_agrees_with_one_voucher_and_the_list_of_all_shops() {
+    let t = Shops::open().await;
+    let item = t.product("PEN", json!({ "1": 100 })).await;
+    t.opening(t.retail, item, 20, 60).await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    let other = t.staff("b", &[t.retail], false).await;
+    let customer = t.party("customers", "09111111").await;
+    let sale = json!({ "customer_id": customer, "paid_cents": 150, "due_cents": 50,
+        "remark": "စာအုပ်", "lines": [{ "product_id": item, "qty": 2 }] });
+    for who in [&staff, &other, &staff] {
+        t.ok("POST", "/sales", who, sale.clone()).await;
+    }
+    let page = t.ok("GET", "/sales", &staff, Value::Null).await;
+    let all = t.ok("GET", "/sales", &t.owner, Value::Null).await;
+    assert_eq!(all.as_array().unwrap().len(), 3);
+    assert_eq!(page, json!([all[0], all[2]]));
+    let first = t.ok("GET", "/sales?limit=1", &staff, Value::Null).await;
+    assert_eq!(first, json!([page[0]]));
+    let next = format!("/sales?before_id={}", page[0]["id"]);
+    assert_eq!(
+        t.ok("GET", &next, &staff, Value::Null).await,
+        json!([page[1]])
+    );
+    let path = format!("/sales/{}", page[0]["id"]);
+    let mut detail = t.ok("GET", &path, &staff, Value::Null).await;
+    let fields = detail.as_object_mut().unwrap();
+    for extra in ["payments", "credits", "lines"] {
+        fields.remove(extra);
+    }
+    detail["shop"] = json!("Shop A");
+    detail["shop_id"] = json!(t.retail);
+    assert_eq!(detail, page[0]);
+}
+
 /// The till hears that a sale is saved even if the voucher cannot be shown, and soon.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_saved_voucher_that_cannot_be_shown_is_still_saved() {
@@ -3527,6 +3562,48 @@ async fn the_name_that_was_typed_comes_first() {
 }
 
 #[tokio::test]
+async fn parts_of_a_name_or_phone_find_only_the_whole_match() {
+    let t = Shops::open().await;
+    for kind in ["customers", "suppliers"] {
+        let path = format!("/parties/{kind}");
+        for (name, phone) in [
+            ("A 12345", "09003"),
+            ("B12", "345"),
+            ("C", "09123456789"),
+            ("A 123 45", "09888"),
+            ("မြန်မာ", "09444"),
+        ] {
+            let person = json!({ "name": name, "phone": phone });
+            t.ok("POST", &path, &t.owner, person).await;
+        }
+        // B12 and 345 together have the same triples as 12345. The two names
+        // spelled alike are in name order before a match by phone.
+        let ids = async |text: &str| {
+            let search = format!("{path}?q={text}");
+            let found = t.ok("GET", &search, &t.owner, Value::Null).await;
+            found
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["id"].as_i64().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids("12345").await, [4, 1, 3]);
+        assert_eq!(ids("A+123+45").await, [4, 1]);
+        assert_eq!(ids("1+2+345").await, [4, 1, 3]);
+        assert_eq!(ids("%2B959123456789").await, [3]);
+        assert_eq!(ids("%2B95003").await, [1]);
+        assert_eq!(ids("%E1%81%89%E1%81%81%E1%81%82%E1%81%83").await, [3]); // ၉၁၂၃
+        assert_eq!(ids("%E1%80%99%E1%80%BC%E1%80%94").await, [5]); // မြန
+        assert_eq!(ids("B1").await, [2]);
+        let edit = json!({"name":"D","phone":"07777","address":"","version":1});
+        t.ok("PUT", &format!("{path}/3"), &t.owner, edit).await;
+        assert_eq!(ids("12345").await, [4, 1]);
+        assert_eq!(ids("7777").await, [3]);
+    }
+}
+
+#[tokio::test]
 async fn a_page_can_ask_for_everybody() {
     let t = Shops::open().await;
     for kind in ["customers", "suppliers"] {
@@ -3949,6 +4026,122 @@ async fn text_that_looks_the_same_is_found_and_never_doubled() {
         .ok("GET", "/products?q=a%25b", &t.owner, Value::Null)
         .await;
     assert_eq!(none, json!([]));
+}
+
+#[tokio::test]
+async fn relinking_to_an_older_piece_cannot_reuse_a_pack_version() {
+    let t = Shops::open().await;
+    let cheap = t.product("A", json!({"1":100})).await;
+    let dear = t.product("B", json!({"1":200})).await;
+    let pack = t.product("BOX", json!({})).await;
+    let path = format!("/products/{pack}");
+    let link = format!("{path}/link");
+    t.ok(
+        "PUT",
+        &link,
+        &t.owner,
+        json!({"base_product_id":dear,"units":6}),
+    )
+    .await;
+    let mut edit = t.ok("GET", &path, &t.owner, Value::Null).await;
+    assert_eq!(edit["prices"]["1"], 1_200);
+    // The next link revision rises by exactly what the piece price revision loses.
+    t.product("C", json!({})).await;
+    t.ok(
+        "PUT",
+        &link,
+        &t.owner,
+        json!({"base_product_id":cheap,"units":6}),
+    )
+    .await;
+    let now = t.ok("GET", &path, &t.owner, Value::Null).await;
+    assert!(now["version"].as_i64().unwrap() > edit["version"].as_i64().unwrap());
+    for field in ["id", "base", "packs", "own_prices", "stock_here"] {
+        edit.as_object_mut().unwrap().remove(field);
+    }
+    edit["name"] = json!("New box");
+    t.refused("PUT", &path, &t.owner, edit, "changed_since")
+        .await;
+    assert_eq!(now["prices"]["1"], 600);
+    assert_eq!(t.ok("GET", &path, &t.owner, Value::Null).await, now);
+    t.ok("PUT", &link, &t.owner, Value::Null).await;
+    let unlinked = t.ok("GET", &path, &t.owner, Value::Null).await;
+    assert!(unlinked["version"].as_i64().unwrap() > now["version"].as_i64().unwrap());
+    assert_eq!(unlinked["prices"], now["prices"]);
+}
+
+#[tokio::test]
+async fn signed_out_requests_are_refused_before_parsing_the_voucher_or_customer_query() {
+    let t = Shops::open().await;
+    t.call("POST", "/logout", &t.owner, Value::Null).await;
+    for path in ["/sales/abc", "/parties/customers?limit=no"] {
+        t.refused("GET", path, &t.owner, Value::Null, "unauthorized")
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn till_search_and_count_match_the_product_list_for_pieces_and_packs() {
+    let t = Shops::open().await;
+    let staff = t.staff("seller", &[t.retail], false).await;
+    let piece = t.product("PEN", json!({"1": 103, "4": 90})).await;
+    let big = t.product("PEN12", json!({"2": 500, "4": 0})).await;
+    let small = t.product("PEN6", json!({})).await;
+    let empty = t.product("PEN0", json!({})).await;
+    for (id, units) in [(big, 12), (small, 6)] {
+        t.ok(
+            "PUT",
+            &format!("/products/{id}/link"),
+            &t.owner,
+            json!({"base_product_id":piece,"units":units}),
+        )
+        .await;
+    }
+    t.opening(t.retail, piece, 17, 52).await;
+    let path = format!("/products?ids={piece},{big},{small},{empty}&counting=true");
+    let products = t.ok("GET", &path, &staff, Value::Null).await;
+    for (at, code) in ["pen", "PEN12", "pen6", "PEN0"].iter().enumerate() {
+        let mut wanted = products[at].clone();
+        wanted["exact"] = json!(true);
+        let path = format!("/products?q={code}&counting=true");
+        let scanned = t.ok("GET", &path, &staff, Value::Null).await;
+        assert_eq!(scanned, json!([wanted]));
+    }
+    let named = t
+        .ok(
+            "GET",
+            "/products?q=product&counting=true",
+            &staff,
+            Value::Null,
+        )
+        .await;
+    assert_eq!(named.as_array().unwrap().len(), 4);
+    for mut product in named.as_array().unwrap().iter().cloned() {
+        assert_eq!(
+            product.as_object_mut().unwrap().remove("exact"),
+            Some(json!(false))
+        );
+        assert!(products.as_array().unwrap().contains(&product));
+    }
+
+    let spaced = t.product("PEN BOX", json!({"1":700})).await;
+    let found = t
+        .ok("GET", "/products?q=pen%20box", &staff, Value::Null)
+        .await;
+    assert_eq!(found.as_array().unwrap().len(), 1);
+    assert_eq!(found[0]["id"], spaced);
+    assert_eq!(found[0]["exact"], true);
+    let broad = t
+        .ok("GET", "/products?q=product", &staff, Value::Null)
+        .await;
+    assert_eq!(broad.as_array().unwrap().len(), 5);
+    assert!(
+        broad
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["exact"] == false)
+    );
 }
 
 #[tokio::test]
@@ -6972,6 +7165,82 @@ async fn a_shops_copy_holds_what_the_product_pages_show() {
 }
 
 #[tokio::test]
+async fn a_copy_notices_an_override_removed_at_the_same_amount_and_a_late_commit() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({"1": 103})).await;
+    let six = t.product("SIX", json!({"1": 600})).await;
+    let other = t.product("OTHER", json!({"1": 101})).await;
+    let link = json!({"base_product_id": pen, "units": 6});
+    t.ok("PUT", &format!("/products/{six}/link"), &t.owner, link)
+        .await;
+    t.ok(
+        "PUT",
+        &format!("/products/{pen}/prices"),
+        &t.owner,
+        json!({"1": 100}),
+    )
+    .await;
+
+    // This transaction is already open when the first copy is read, but
+    // commits after a second writer. Its ID is lower than that writer's.
+    t.sql(&format!(
+        "BEGIN; UPDATE prices SET price_cents = 108 WHERE product_id = {other}"
+    ));
+    let first = fetch_copy(&t, &t.owner, "").await;
+    assert_eq!(first["products"][1]["own_prices"], json!([1]));
+    assert_eq!(first["products"][2]["prices"]["1"], 101);
+    t.ok(
+        "PUT",
+        &format!("/products/{six}/prices"),
+        &t.owner,
+        json!({"1": null}),
+    )
+    .await;
+    let clerk = t.staff("seller", &[t.retail], false).await;
+    t.opening(t.retail, pen, 12, 61).await;
+    let send = json!({"to_shop_id": t.wholesale, "lines": [{"product_id": pen, "qty": 7}]});
+    let transfer = t.ok("POST", "/transfers", &clerk, send).await["id"].clone();
+    later().await;
+    let next = fetch_copy(&t, &t.owner, first["after"].as_str().unwrap()).await;
+    assert_eq!(next["products"].as_array().unwrap().len(), 1);
+    assert_eq!(next["products"][0]["id"], six);
+    assert_eq!(next["products"][0]["prices"]["1"], 600);
+    assert_eq!(next["products"][0]["own_prices"], json!([]));
+    let full = fetch_copy(&t, &t.owner, "").await;
+    // The changed pack now follows both unchanged products in change order.
+    assert_eq!(
+        full["products"],
+        json!([
+            first["products"][0],
+            first["products"][2],
+            next["products"][0]
+        ])
+    );
+    assert_eq!(
+        next["stock"],
+        json!([[pen, t.retail, 5, 0], [pen, t.wholesale, 0, 7]])
+    );
+
+    t.sql("COMMIT");
+    let buyer = t.login("owner", "owner-password", Some(t.wholesale)).await;
+    let lines = json!({"lines": [{"product_id": pen, "qty": 7}]});
+    t.ok(
+        "POST",
+        &format!("/transfers/{transfer}/count"),
+        &buyer,
+        lines,
+    )
+    .await;
+    later().await;
+    let last = fetch_copy(&t, &t.owner, next["after"].as_str().unwrap()).await;
+    assert_eq!(last["products"].as_array().unwrap().len(), 1);
+    assert_eq!(last["products"][0]["id"], other);
+    assert_eq!(last["products"][0]["prices"]["1"], 108);
+    assert_eq!(last["stock"], json!([[pen, t.wholesale, 7, 0]]));
+    assert_eq!(ops::check(&t.db.address).unwrap(), Vec::<String>::new());
+}
+
+#[tokio::test]
 async fn a_copy_holds_only_what_its_reader_may_see() {
     let t = Shops::open().await;
     let pen = t.product("PEN", json!({ "1": 100 })).await;
@@ -9577,4 +9846,170 @@ async fn a_sale_says_who_served_the_customer() {
     )
     .await;
     assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn counts_cannot_change_units_between_scanning_and_saving() {
+    let t = Shops::open().await;
+    let piece = t.product("EA", json!({"1":100})).await;
+    let other = t.product("OTHER", json!({"1":100})).await;
+    let pack = t.product("BOX", json!({})).await;
+    let here = t.login("owner", "owner-password", Some(t.retail)).await;
+    let path = format!("/products/{pack}/link");
+    let read = async |qty| {
+        let scan = t
+            .ok("GET", "/products?q=BOX&counting=true", &here, Value::Null)
+            .await;
+        let list = t
+            .ok(
+                "GET",
+                &format!("/products?ids={pack}&stock=all&counting=true"),
+                &here,
+                Value::Null,
+            )
+            .await;
+        assert_eq!(scan[0]["last_move"], list[0]["last_move"]);
+        json!({"lines":[{"product_id": pack, "qty":qty, "last_move":scan[0]["last_move"]}]})
+    };
+    let stale = async |count| {
+        let err = t
+            .refused("POST", "/stock-checks", &here, count, "moved_since")
+            .await;
+        assert_eq!(err["product_ids"], json!([pack]));
+    };
+    let six = json!({"base_product_id":piece,"units":6});
+    let four = json!({"base_product_id":piece,"units":4});
+    // No stock row in either shop yet. Even the first link changes what a count means.
+    let loose = read(2).await;
+    t.ok("PUT", &path, &t.owner, six.clone()).await;
+    stale(loose).await;
+    let empty = read(2).await;
+    t.ok(
+        "PUT",
+        &path,
+        &t.owner,
+        json!({"base_product_id":other,"units":6}),
+    )
+    .await;
+    stale(empty).await;
+    let linked = read(2).await;
+    t.ok("PUT", &path, &t.owner, Value::Null).await;
+    stale(linked).await;
+
+    t.ok("PUT", &path, &t.owner, six).await;
+    t.opening(t.retail, piece, 12, 50).await;
+    let two_boxes = read(2).await;
+    t.ok("PUT", &path, &t.owner, four.clone()).await;
+    stale(two_boxes).await;
+    assert_eq!(t.number("SELECT COUNT(*) FROM stock_checks"), 0);
+    let three_boxes = read(3).await;
+    t.ok("PUT", &path, &t.owner, four.clone()).await;
+    let saved = t.ok("POST", "/stock-checks", &here, three_boxes).await;
+    assert_eq!(saved["differs"], 0);
+
+    // Repeating that link must also leave an unanswered shortage visible.
+    t.ok("POST", "/stock-checks", &here, read(2).await).await;
+    let open = async || {
+        t.ok("GET", "/stock-checks?open=true", &here, Value::Null)
+            .await
+    };
+    let before = open().await;
+    assert_eq!(before.as_array().unwrap().len(), 1);
+    t.ok("PUT", &path, &t.owner, four).await;
+    assert_eq!(open().await, before);
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn a_stale_inherited_price_above_the_input_limit_requires_a_reload() {
+    let t = Shops::open().await;
+    let piece = t.product("PIECE", json!({"1":500_000_000_001_i64})).await;
+    let pack = t.product("PACK", json!({})).await;
+    let path = format!("/products/{pack}");
+    let resize = async |units| {
+        t.ok(
+            "PUT",
+            &format!("{path}/link"),
+            &t.owner,
+            json!({"base_product_id":piece,"units":units}),
+        )
+        .await;
+    };
+    resize(2).await;
+    let mut edit = t.ok("GET", &path, &t.owner, Value::Null).await;
+    assert_eq!(edit["prices"]["1"], 1_000_000_000_002_i64);
+    for field in ["id", "base", "packs", "own_prices", "stock_here"] {
+        edit.as_object_mut().unwrap().remove(field);
+    }
+    resize(3).await;
+    let now = t.ok("GET", &path, &t.owner, Value::Null).await;
+    let conflict = t
+        .refused("PUT", &path, &t.owner, edit.clone(), "changed_since")
+        .await;
+    assert_eq!(conflict["version"], now["version"]);
+    edit["version"] = now["version"].clone();
+    t.refused("PUT", &path, &t.owner, edit, "invalid_amount")
+        .await;
+    assert_eq!(t.ok("GET", &path, &t.owner, Value::Null).await, now);
+}
+
+#[tokio::test]
+async fn a_new_shop_cannot_save_an_old_count_during_a_resize() {
+    let t = Shops::open().await;
+    let piece = t.product("EA", json!({"1":100})).await;
+    let pack = t.product("BOX", json!({})).await;
+    let path = format!("/products/{pack}/link");
+    let resize = async |units| {
+        t.ok(
+            "PUT",
+            &path,
+            &t.owner,
+            json!({"base_product_id":piece,"units":units}),
+        )
+        .await;
+    };
+    resize(6).await;
+    t.opening(t.retail, piece, 12, 50).await;
+    // A shop opening during a link edit can still see the old pack.
+    // It has no stock rows to record the change when the edit commits.
+    t.db.run(&format!(
+        "BEGIN; SELECT 1 FROM products WHERE id = {pack} FOR UPDATE"
+    ));
+    let (_, (here, old)) = tokio::join!(resize(5), async {
+        let sql = "SELECT COUNT(*) FROM pg_locks WHERE NOT granted AND pid IN
+                       (SELECT pid FROM pg_stat_activity WHERE datname = current_database())";
+        for _ in 0..200 {
+            t.db.run("SELECT pg_stat_clear_snapshot()");
+            if t.number(sql) > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(t.number(sql) > 0);
+        let shop = t
+            .ok(
+                "POST",
+                "/shops",
+                &t.owner,
+                json!({"code":"C","name":"Shop C"}),
+            )
+            .await;
+        let here = t
+            .login("owner", "owner-password", shop["id"].as_i64())
+            .await;
+        let scan = t
+            .ok("GET", "/products?q=BOX&counting=true", &here, Value::Null)
+            .await;
+        t.db.run("COMMIT");
+        (here, scan[0].clone())
+    });
+    assert_eq!(old["base"]["units"], 6);
+    let count = json!({"lines":[{"product_id":pack,"qty":2,"last_move":old["last_move"]}]});
+    t.refused("POST", "/stock-checks", &here, count, "moved_since")
+        .await;
+    let scan = t
+        .ok("GET", "/products?q=BOX&counting=true", &here, Value::Null)
+        .await;
+    assert_eq!(scan[0]["base"]["units"], 5);
+    assert_eq!(t.number("SELECT COUNT(*) FROM stock"), 1);
 }

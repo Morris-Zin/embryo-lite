@@ -408,11 +408,13 @@ pub struct Replaced {
 }
 
 /// A price is part of a product, and a packing code can get its price from the piece code. A
-/// sum, because each part only ever grows.
+/// sum lets changes to the two price lists commit in either order. The piece can
+/// change or go away, so its contribution must be at least the revision of the
+/// link. A new link gets a number after all changes to the previous piece.
 pub const PRODUCT_VERSION: &str = "(products.version
      + COALESCE((SELECT MAX(c.id) FROM price_changes c WHERE c.product_id = products.id), 0)
-     + COALESCE((SELECT MAX(c.id) FROM price_changes c
-                 WHERE c.product_id = products.base_product_id), 0))";
+     + GREATEST(products.version, (SELECT MAX(c.id) FROM price_changes c
+                                   WHERE c.product_id = products.base_product_id)))";
 
 impl Replaced {
     pub fn lock(db: &Connection, table: &'static str, id: i64, seen: i64) -> ApiResult<Self> {
@@ -454,11 +456,18 @@ impl Replaced {
     pub fn changes(&self, db: &Connection) -> ApiResult<Value> {
         let after = self.content(db)?;
         if self.stale && self.before != after {
+            self.require_current()?;
+        }
+        Ok(activity::differences(&self.before, &after))
+    }
+
+    pub fn require_current(&self) -> ApiResult<()> {
+        if self.stale {
             return Err(
                 ApiError::conflict("changed_since").with(json!({ "version": self.version }))
             );
         }
-        Ok(activity::differences(&self.before, &after))
+        Ok(())
     }
 
     /// The same, and writes down what the person did, if anything changed.

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::db::Connection;
 use crate::error::{ApiError, ApiResult};
-use crate::likely::{Builder, Goods, Shelf};
+use crate::likely::{Builder, Goods, Scores, Shelf};
 use crate::short_names;
 
 #[derive(Default)]
@@ -24,7 +24,8 @@ struct Names {
     revision: i64,
     shelf: Shelf,
     /// Their numbers, and whether they are still sold.
-    products: Vec<(i64, bool)>,
+    products: Box<[i64]>,
+    active: Box<[bool]>,
     recent: Mutex<Recent>,
 }
 
@@ -48,6 +49,7 @@ pub struct Reader<'a> {
     catalog: &'a Catalog,
     with_inactive: bool,
     names: Option<Arc<Names>>,
+    scores: Option<Scores>,
     short_names: Vec<(String, String)>,
 }
 
@@ -69,7 +71,13 @@ impl Reader<'_> {
                 self.names.insert(names)
             }
         };
-        Ok(names.find(typed, &self.short_names, self.with_inactive, limit))
+        Ok(names.find(
+            typed,
+            &self.short_names,
+            self.with_inactive,
+            limit,
+            &mut self.scores,
+        ))
     }
 }
 
@@ -79,6 +87,7 @@ impl Catalog {
             catalog: self,
             with_inactive,
             names: None,
+            scores: None,
             short_names: Vec::new(),
         }
     }
@@ -120,12 +129,14 @@ impl Names {
     fn read(db: &Connection, revision: i64) -> ApiResult<Self> {
         let mut builder = Builder::default();
         let mut products = Vec::new();
+        let mut active = Vec::new();
         db.stream(
             "SELECT id, active, code, name, COALESCE(brand, ''), search_text
              FROM products ORDER BY name, id",
             (),
             |row| {
-                products.push((row.get(0)?, row.get(1)?));
+                products.push(row.get(0)?);
+                active.push(row.get(1)?);
                 builder.push(Goods {
                     code: row.text(2)?,
                     name: row.text(3)?,
@@ -139,7 +150,8 @@ impl Names {
             revision,
             shelf: builder.finish(),
             recent: Mutex::default(),
-            products,
+            products: products.into_boxed_slice(),
+            active: active.into_boxed_slice(),
         })
     }
 
@@ -149,11 +161,12 @@ impl Names {
         short_names: &[(String, String)],
         with_inactive: bool,
         limit: usize,
+        scores: &mut Option<Scores>,
     ) -> Vec<(i64, i32)> {
         const KEEP: usize = 128;
         // Bound both the key and its answer. Long queries are still ranked as usual.
         if typed.len() > 256 || limit > 30 {
-            return self.rank(typed, short_names, with_inactive, limit);
+            return self.rank(typed, short_names, with_inactive, limit, scores);
         }
         let same =
             |r: &Ranking| r.with_inactive == with_inactive && r.limit == limit && r.typed == typed;
@@ -167,7 +180,7 @@ impl Names {
         }
         // Never hold the lock while scoring. Two snapshots may have different
         // abbreviations even when the product revision is the same.
-        let matches = self.rank(typed, short_names, with_inactive, limit);
+        let matches = self.rank(typed, short_names, with_inactive, limit, scores);
         let mut recent = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
         if recent.short_names != short_names {
             recent.rankings.clear();
@@ -194,20 +207,20 @@ impl Names {
         short_names: &[(String, String)],
         with_inactive: bool,
         limit: usize,
+        scores: &mut Option<Scores>,
     ) -> Vec<(i64, i32)> {
-        let shown = |at: usize| with_inactive || self.products[at].1;
+        let shown = |at: usize| with_inactive || self.active[at];
         if crate::text::words(typed).is_empty() {
             let shown = (0..self.products.len()).filter(|at| shown(*at));
-            let ids = shown.map(|at| (self.products[at].0, 0));
+            let ids = shown.map(|at| (self.products[at], 0));
             return ids.take(limit).collect();
         }
         // They are in the order of their names already.
+        let scores = scores.get_or_insert_with(|| self.shelf.order(short_names, shown));
         (self.shelf)
-            .find(typed, short_names, limit, shown, |one, other| {
-                one.cmp(&other)
-            })
+            .in_order(typed, limit, |one, other| one.cmp(&other), scores)
             .into_iter()
-            .map(|(at, points)| (self.products[at].0, points))
+            .map(|(at, points)| (self.products[at], points))
             .collect()
     }
 }

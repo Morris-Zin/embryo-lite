@@ -50,7 +50,11 @@ pub fn words(value: &str) -> Vec<String> {
 /// An SQL condition that `search_text` contains every word, and the words to bind.
 /// The condition's placeholders start at `$1`.
 pub fn contains_all(query: &str) -> (String, Vec<String>) {
-    let words: Vec<String> = words(query).into_iter().take(8).collect();
+    let mut words: Vec<String> = words(query).into_iter().take(8).collect();
+    // Check the number in a name before a common word. Keep the same first
+    // eight words and leave the order used to rank the results alone.
+    words.sort_by_key(|word| !word.bytes().any(|b| b.is_ascii_digit()));
+    words.dedup();
     let mut clause = String::from("true");
     for index in 1..=words.len() {
         clause += &format!(" AND STRPOS(search_text, ${index}) > 0");

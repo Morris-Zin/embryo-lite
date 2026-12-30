@@ -11,10 +11,35 @@ Requests and replies are JSON. Amounts are whole cents (`150000` is 1,500 kyat).
 | Route | Notes |
 |---|---|
 | `GET /health` | Answers `ok` while this server can serve the shops. No sign-in needed. With two servers, [standby.md](standby.md) says how an app uses the number in the `reign` header. The header `api` says what an app can rely on: it goes up with every change that a newer app needs. The header `oldest` is the lowest number an app may have been written for. An older one has to be updated before it can save anything |
+| `POST /badge-login/begin` | Send the scanned `badge`. Returns a single-use `challenge` and `left` (true for the person's left, false for right), valid for 60 seconds on this server. No token yet |
+| `POST /badge-login/verify` | Send the `challenge`, `front` and `turned` (hex-encoded unmirrored 320 × 240 JPEGs). One face must look forward and then turn as requested. Returns the same session as login in the first allowed shop plus `shop_ids`. For several shops, ask which one before opening the till and use `/switch-shop`. Start over after any failure |
 | `POST /logout` | Answers 204 with no body |
 | `POST /switch-shop` | `{"shop_id"}`. Goes on in another shop the person may work in, without the password. Answers like `/login`. The old token stops working at once, so sign in again if the answer got lost. The owner can send `null` for no shop |
-| `GET /me` | Who is signed in, their shop and rights, and `today`, the business date |
+| `GET /me` | Who is signed in, their shop and rights, and `today`, the business date. Only the [web Worker](#shop-conversations-in-the-web-app) can add `channels` |
 | `PUT /password` | Owner only, because several people can share a sign-in. `{"current_password", "password"}` for the own one, `{"user_id", "password"}` for someone else. Signs that person out everywhere, this session included |
+
+Only enable a badge on a trusted counter and treat the QR as a password. **Anyone with a copy can turn their own head.** This check deters a single still photo. It does not establish identity, camera authenticity or resist a recording. The server checks the images in memory and saves neither. A five-minute in-memory check rejects reuse of an identical approved front frame. A sign-in makes no attendance entry.
+
+## Shop conversations in the web app
+
+These addresses belong to the [web Worker](../web/README.md#shop-conversations). The sales server only answers its usual `GET /me`. When conversations are configured, the Worker adds `channels` to `GET /api/me`. It contains `shops`, an array of local shop IDs, and `revision`, an opaque string identifying their links to conversations. Staff get only their current shop if linked. The owner gets all linked shops. Hide conversations if the field is absent or the list is empty.
+
+Use a fresh random UUID as `{visit}` each time a person opens a conversation. Use the same origin for all requests. The Worker rechecks the bearer session at each grant, then uses a Secure, HttpOnly, SameSite=Strict cookie limited to that visit for the channel service. A grant can remain valid for up to five minutes after a change of access. Never reuse a draft across visits or a changed revision.
+
+| Web route | Access and result |
+|---|---|
+| `POST /api/channel/{visit}/open/{shop_id}/{revision}` | Bearer session and a current link to that shop. Answers `{"seconds":300}` and sets the cookie. Repeat before expiry. On 403 discard the visit and refresh `/api/me` |
+| `POST /api/channel/{visit}/leave` | Clears the visit cookie, even after sign-out |
+| `GET /api/channel/{visit}/messages` | Visit grant. Up to 50 recent messages in ascending order, under `messages`. Use `?before=seq` or `?after=seq` for another page |
+| `GET /api/channel/{visit}/socket` | Visit grant. WebSocket upgrade for new messages. Read history again on reconnection |
+| `POST /api/channel/{visit}/messages` | Visit grant. Send `{id,text}`, up to 2,000 UTF-16 units. Answers with the message |
+| `POST /api/channel/{visit}/uploads` | Visit grant. Send `{id,text,mime,size}`. A caption may be empty. JPEG up to 5 MiB or MP4, MOV or WebM up to 512 MiB. Answers with `parts` already saved and `complete` |
+| `PUT /api/channel/{visit}/uploads/{id}/{part}` | Original sender in this shop. Send raw bytes in 5 MiB parts numbered from 1, with a possibly shorter last part. Answers 204 |
+| `POST /api/channel/{visit}/uploads/{id}/complete` | Original sender in this shop. Publishes a complete upload once and answers with the message |
+| `GET /api/channel/{visit}/media/{id}` | Visit grant. The published attachment in this shop. A single byte range gets 206 |
+| `HEAD /api/channel/{visit}/media/{id}` | Same access and headers as GET, without the bytes |
+
+Each message has `id` (lowercase UUID), `seq` (order within its shop), `sender`, `text`, `createdAt` (Unix milliseconds), `mime` and `size` (bytes). A plain message has empty `mime` and zero `size`. Use the same ID and content on a retry. After a lost reply to an upload, repeat registration, send only missing parts and repeat completion. A 401 requires a new grant. A 409 means the ID conflicts or parts are missing. The channel service can return an empty error body.
 
 ## Errors
 
@@ -37,7 +62,7 @@ These are the ones staff can meet. Others point to a mistake in the app.
 
 | Code | When | `detail` |
 |---|---|---|
-| `wrong_login` | Wrong name or password, or the account is switched off | |
+| `wrong_login` | Wrong name or password, account switched off, unlinked badge, expired challenge or rejected pictures | |
 | `forbidden` | Not allowed | `right`, if the owner can give it |
 | `not_enough_stock` | The shop holds too little. For sales, only where `sell_without_stock` is `false` | `product_id`, `on_hand` |
 | `total_changed` | A price changed while selling | `total_cents` |
@@ -172,7 +197,7 @@ Two people can work on the same thing without knowing of each other. So whoever 
 | `POST /price-list/typed`, on every price | `seen_cents` | The price in the list, or `null` | `price_changed`, with `seen_cents` |
 | `POST /price-list/changes` | `seen` | `POST /price-list/preview` | `prices_changed` |
 
-A new price also changes the `version` of the product, and of the packing codes that follow its price. `last_move` changes when the quantity does, not when only the cost is corrected.
+A new price also changes the `version` of the product, and of the packing codes that follow its price. Send `last_move` back unchanged, including when it is negative or zero. A change in quantity, pack size or link can require a fresh count. Correcting only the cost keeps the count valid.
 
 `PUT /products/{id}/prices` needs no version, because it only changes the levels it names. The answer for someone else's sale leaves the new value out.
 
@@ -642,7 +667,7 @@ Who sells a product:
 `PUT /products/{id}/link` with `{"base_product_id": 7, "units": 12}` makes a code a packing code: one dozen is 12 of product 7. The body `null` takes the link away. Needs `can_change_prices`.
 
 - Stock is held in pieces only. Sales, returns, purchases, transfers and stock adjustments accept either code. `stock_here` and `qty` of a packing code are the full packs its pieces make.
-- A packing code can have its own prices, such as a dozen that is cheaper than twelve pieces. At a price number it has none for, it costs as much as its pieces and changes with them. `prices` holds both kinds, and `own_prices` lists the numbers of its own ones. Setting a price to `null` makes it follow the piece again. Setting one to what it already is changes nothing, so a form can send all five back.
+- A packing code can have its own prices, such as a dozen that is cheaper than twelve pieces. At a price number it has none for, it costs as much as its pieces and changes with them. `prices` holds both kinds, and `own_prices` lists the numbers of its own ones. Setting a price to `null` makes it follow the piece again. Changing whether a pack follows its piece changes its version and reaches the next copy even when the amount stays the same. A price list preview counts that change. The price history shows only changes in the amount. Setting one to what it already is changes nothing, so a form can send all five back.
 - Stock the code still held becomes pieces at the same cost. Its earlier purchases can no longer be voided.
 - Products show `base` with `id`, `code`, `name`, `sale_unit`, `units` and `stock_here`, or `null`, and `packs` with the codes linked to them.
 - `GET /products/{id}/stock` of a packing code adds `loose_qty` and `base_qty`.
@@ -1259,6 +1284,7 @@ These are for the owner, except `GET /shops` and the vouchers' heading.
 | `GET /shops`, `POST /shops`, `PUT /shops/{id}` | `code`, `name`, `history_days`, `default_price_level`, `scan_asks_qty`, `sell_without_stock`, `takes_all_payments`, `uses_customer_prices`, `cash_difference_cents`, `opening_cash_cents`, `sells_offline`, `returns_without_voucher`, `slip`. Only the owner gets the two amounts |
 | `PUT /shops/{id}/slip` | `name`, `address`, `phones`, `footer`, `version`. Also for staff with `can_change_slip`, in the shop they signed in to |
 | `GET /staff`, `POST /staff` | `username`, `password`, `shop_ids`, and the rights below |
+| Badge access | `GET /staff` includes nullable `badge_person_id`. On `PUT /staff`, the owner may link an active worker's current card by sending `badge_person_id` with `badge_person_version` from `/people`. Zero unlinks it. Omission preserves it. A changed or missing card gives `check_badge`, a second link gives `already_exists`. Replacing or unlinking the card or disabling either record removes access and ends the badge sessions |
 | `PUT /staff` | `user_id`, `shop_ids`, `active`, `version`, and all the rights. `can_see_ledger` and `can_change_slip` stay as they are when they are left out |
 
 `scan_asks_qty` tells the till what a scan does: `true` asks for the quantity, `false` adds one at once. New shops start with `true`, and so does `sell_without_stock`. `takes_all_payments` and `uses_customer_prices` start with `false`. `PUT` needs `version` and every field up to `uses_customer_prices`. The two amounts are explained in [Counting the drawer](#counting-the-drawer) and start with `0`. `sells_offline` starts with `false`, see [Selling while the server cannot be reached](#selling-while-the-server-cannot-be-reached), and so does `returns_without_voucher`, see [Returns](#returns). Left out of a `PUT`, these four stay as they are, and so does `slip`.

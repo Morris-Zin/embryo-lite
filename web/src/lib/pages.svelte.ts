@@ -261,7 +261,7 @@ export async function suggest(words: string, customer: Customer | null): Promise
 }
 
 /** The photo upright and small enough to send. */
-async function smaller(file: File): Promise<Blob> {
+export async function smaller(file: File): Promise<Blob> {
   const image = new Image()
   const address = URL.createObjectURL(file)
   try {

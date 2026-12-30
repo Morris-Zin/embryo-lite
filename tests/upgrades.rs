@@ -136,16 +136,23 @@ fn groups_come_from_the_goods() {
          UPDATE products SET product_group = '012 -  pens', subgroup = 'blue' WHERE id = 2;
          UPDATE products SET subgroup = 'Large' WHERE id = 4",
     );
-    let goods = "SELECT TO_JSONB(p)::TEXT FROM products p ORDER BY id";
-    let goods = || shops.query(goods, |row| row.get::<_, String>(0));
-    let before = goods();
+    // The only addition to each old record is the count marker. It must
+    // start at zero so a scan from before the upgrade remains valid.
+    let before = shops.query(
+        "SELECT (TO_JSONB(p) || JSONB_BUILD_OBJECT('count_from', 0))::TEXT
+         FROM products p ORDER BY id",
+        |row| row.get::<_, String>(0),
+    );
     shops.disconnect();
 
     upgrades::upgrade(&shops.address).unwrap();
-    let after = goods();
+    let after = shops.query(
+        "SELECT TO_JSONB(p)::TEXT FROM products p ORDER BY id",
+        |row| row.get::<_, String>(0),
+    );
     let same = [0, 2, 3].map(|index| after[index] == before[index]);
     assert_eq!((after.len(), same), (before.len(), [true; 3]));
-    let other = "SELECT CONCAT_WS('/', product_group, subgroup) FROM products WHERE id = 2";
+    let other = "SELECT CONCAT_WS('/', product_group, subgroup) FROM products WHERE id = 2 AND count_from = 0";
     let other = shops.query(other, |row| row.get::<_, String>(0));
     assert_eq!(other, ["012 - Pens/Blue"], "one spelling for all");
     let groups = "SELECT CONCAT_WS('/', g.code, g.name, g.shown, s.name)

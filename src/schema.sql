@@ -216,7 +216,10 @@ CREATE TABLE products (
     -- Grows with every change to any product. The newest one tells whether the names held in
     -- memory are still right.
     version BIGINT NOT NULL DEFAULT 0,
-    photo_url TEXT
+    photo_url TEXT,
+    -- Count in the same units that were scanned. A new loose code starts
+    -- at -1, its first link at 0. Further changes use the stock sequence.
+    count_from BIGINT NOT NULL DEFAULT -1
 );
 -- Codes are the same in capital and small letters.
 CREATE UNIQUE INDEX products_code_key ON products(LOWER(code));
@@ -1350,3 +1353,46 @@ CREATE TABLE old_records (
 );
 CREATE INDEX old_records_day ON old_records(business_date, id);
 CREATE INDEX old_records_shop_day ON old_records(shop_id, business_date, id);
+-- Only the latest writer of a place or a price list is needed. The row changes
+-- in the voucher transaction itself. Nothing is consumed by a reader, so different
+-- servers can read at different times. A NULL shop means prices, including a
+-- packing code losing an override without changing the amount in cents.
+CREATE TABLE copy_updates (
+    product_id BIGINT NOT NULL,
+    shop_id BIGINT,
+    transaction_id XID8 NOT NULL,
+    UNIQUE NULLS NOT DISTINCT (product_id, shop_id)
+);
+CREATE INDEX copy_updates_since ON copy_updates(transaction_id);
+
+CREATE FUNCTION copy_changed() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+DECLARE
+    product BIGINT;
+    shop BIGINT;
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        product := OLD.product_id;
+        IF TG_TABLE_NAME = 'stock' THEN shop := OLD.shop_id; END IF;
+    ELSE
+        product := NEW.product_id;
+        IF TG_TABLE_NAME = 'stock' THEN shop := NEW.shop_id; END IF;
+    END IF;
+    INSERT INTO copy_updates VALUES (product, shop, pg_current_xact_id())
+    ON CONFLICT (product_id, shop_id) DO UPDATE SET transaction_id = excluded.transaction_id
+        WHERE copy_updates.transaction_id <> excluded.transaction_id;
+    RETURN NULL;
+END $$;
+CREATE TRIGGER copy_quantity AFTER INSERT OR DELETE OR UPDATE OF qty ON stock
+    FOR EACH ROW EXECUTE FUNCTION copy_changed();
+CREATE TRIGGER copy_price AFTER INSERT OR DELETE OR UPDATE OF price_cents ON prices
+    FOR EACH ROW EXECUTE FUNCTION copy_changed();
+-- A name or a phone that contains a word also contains its last three characters.
+-- One index covers both. Extra matches, even across the join, are checked by STRPOS.
+CREATE FUNCTION party_triples(t TEXT) RETURNS TEXT[] LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
+    SELECT ARRAY(SELECT SUBSTR(t, i, 3) FROM GENERATE_SERIES(1, LENGTH(t) - 2) i)
+$$;
+-- Lookups are much more frequent than edits. Avoid scanning a pending list after an import.
+CREATE INDEX customers_triples ON customers USING GIN (party_triples(search_text || phone))
+    WITH (fastupdate = off);
+CREATE INDEX suppliers_triples ON suppliers USING GIN (party_triples(search_text || phone))
+    WITH (fastupdate = off);
