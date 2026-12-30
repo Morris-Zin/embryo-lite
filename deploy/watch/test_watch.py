@@ -247,7 +247,8 @@ class TestWatch(unittest.TestCase):
         path = self.folder / "journal.csv"
         ask = [sys.executable, SCRIPT.replace("watch.py", "exposure.py"), str(path),
                "2026-01-01T12:00:00+00:00", "2026-01-01T12:05:00+00:00"]
-        for text in ("", "transaction-a,2026-01-01T12:02:00+00:00\n"):
+        for text in ("", "transaction-a,2026-01-01T12:02:00+00:00\n",
+                     "key,key,confirmed_at\na,x,2026-01-01T12:02:00+00:00\n"):
             path.write_text(text)
             self.assertNotEqual(subprocess.run(ask, capture_output=True).returncode, 0)
         path.write_text("key,confirmed_at\n")

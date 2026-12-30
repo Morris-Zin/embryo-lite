@@ -17,8 +17,9 @@ def utc(text):
 def journal(source):
     rows = csv.DictReader(source)
     # Without its header the first confirmation would be taken for one, and nobody counts it.
-    if not {"key", "confirmed_at"} <= set(rows.fieldnames or ()):
-        raise ValueError("the journal needs the columns key and confirmed_at")
+    names = rows.fieldnames or []
+    if names.count("key") != 1 or names.count("confirmed_at") != 1:
+        raise ValueError("the journal needs the columns key and confirmed_at, each once")
     return rows
 
 
