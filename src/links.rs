@@ -31,6 +31,40 @@ pub struct Holder {
     pub units: i64,
 }
 
+/// What a unit of `product` that was there at `movement` has become since, if anything.
+pub fn converted(db: &Connection, product: i64, movement: i64) -> ApiResult<Option<Holder>> {
+    converted_since(db, product, movement, 0)
+}
+
+/// As `converted`, for goods that already went through every link up to `last`. Two links in a
+/// row may have no stock movement between them, so their own order counts too.
+pub fn converted_since(
+    db: &Connection,
+    product: i64,
+    movement: i64,
+    last: i64,
+) -> ApiResult<Option<Holder>> {
+    let mut holder = Holder {
+        id: product,
+        units: 1,
+    };
+    let mut after = last;
+    while let Some((base, units, next)) = db.query_opt(
+        "SELECT base_product_id, units, id FROM product_conversions
+         WHERE product_id = $1 AND linked_after_move >= $2 AND id > $3
+         ORDER BY id LIMIT 1",
+        [holder.id, movement, after],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )? {
+        holder = Holder {
+            id: base,
+            units: holder.pieces(units)?,
+        };
+        after = next;
+    }
+    Ok((after != last).then_some(holder))
+}
+
 /// What vouchers need to know about a product.
 #[derive(Clone, Copy)]
 pub struct Code {
@@ -161,6 +195,13 @@ pub fn set(db: &Connection, session: &Session, id: i64, base: i64, units: i64) -
     if on_the_way {
         return Err(ApiError::conflict("goods_on_the_way").with(json!({ "product_id": id })));
     }
+    // With a new size or another piece, only what comes in from now on follows the new link.
+    db.execute(
+        "INSERT INTO product_conversions (product_id, linked_after_move, base_product_id, units)
+         SELECT id, (SELECT COALESCE(MAX(id), 0) FROM stock_moves), $2, $3
+         FROM products WHERE id = $1 AND base_product_id IS NULL",
+        [id, base, units],
+    )?;
     turn_into_pieces(db, session, id, base, units)?;
     stock_checks::overtake(db, None, &[id, base])?;
     db.execute(

@@ -672,6 +672,7 @@ Who sells a product:
 - Stock is held in pieces only. Sales, returns, purchases, transfers and stock adjustments accept either code. `stock_here` and `qty` of a packing code are the full packs its pieces make.
 - A packing code can have its own prices, such as a dozen that is cheaper than twelve pieces. At a price number it has none for, it costs as much as its pieces and changes with them. `prices` holds both kinds, and `own_prices` lists the numbers of its own ones. Setting a price to `null` makes it follow the piece again. Changing whether a pack follows its piece changes its version and reaches the next copy even when the amount stays the same. A price list preview counts that change. The price history shows only changes in the amount. Setting one to what it already is changes nothing, so a form can send all five back.
 - Stock the code still held becomes pieces at the same cost. Its earlier purchases can no longer be voided.
+- Those goods stay that many pieces of that product, also if the size of the pack or its piece changes later. Returns with a voucher, corrections, broken goods, returns to a supplier and `cost` follow that. While the code stands alone again, goods with their sales voucher go back to the code itself. Of links that were changed before database version 45 only the newest is known.
 - Products show `base` with `id`, `code`, `name`, `sale_unit`, `units` and `stock_here`, or `null`, and `packs` with the codes linked to them.
 - `GET /products/{id}/stock` of a packing code adds `loose_qty` and `base_qty`.
 - Transfers are kept in pieces. A dozen and five pieces become one line of 17.
@@ -776,6 +777,8 @@ The new purchase takes over the payments, on the days they were made. Left out, 
 Purchases, returns to suppliers, money from suppliers, expenses, receipts, payments to suppliers and cash moves can be voided, but not a purchase that is an [old debt](#debts-from-before). The owner can void any. Someone with `can_fix_recent_vouchers` can void those of their shop from today and the three days before. A purchase counts as old as the oldest payment for it or its transport, and a return to a supplier as old as the oldest money that came for it. A sale is undone with a return.
 
 A return to a supplier that is voided takes its money and credit with it, and the goods come back into stock at what they cost when they left.
+
+If only a payment from the supplier is voided, the return still stands. What is open again comes off the purchase that the return belongs to first, then off the oldest other unpaid purchases from that supplier in that shop. The supplier still owes the rest.
 
 `GET /voids` shows the owner everything that was undone, newest first: `kind`, `number`, `date`, `amount_cents`, `entered_by`, `voided_by`, `reason` and `voided_at`. It takes `shop_id` and `before_id`.
 
