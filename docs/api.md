@@ -333,6 +333,8 @@ While a shop's `sell_without_stock` is `true`, staff can sell goods that are on 
 
 Goods sold below zero are taken to cost the same as the newest goods that came in, in any shop, or nothing if none ever did. When goods come in, they first cover what was sold early. If they cost more or less, the difference is booked that day in that shop as `cost_corrections_cents`. The profit of such a sale is therefore only final once its goods are entered.
 
+If such goods come back on their voucher, or a correction takes them off it, they go into stock at the real cost once their goods were entered, so nothing is gained or lost on goods that were not sold in the end. Pieces that are still missing are taken back first, at the cost they were taken to have. If the code was linked in between, the cost known at that moment stays. Broken goods that turn out fine, and returns from before `api` 44, keep the cost of the day of the sale.
+
 `GET /stock-below-zero` shows the owner what still has to be entered or counted. It lists every shop, up to 1,000 rows.
 
 ### Selling while the server cannot be reached

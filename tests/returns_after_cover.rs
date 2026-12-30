@@ -348,3 +348,80 @@ async fn a_return_before_covering_still_leaves_the_books_right() {
     assert_eq!(t.stock_here(product, t.empty), (4, 1_600));
     assert_adds_up(&t);
 }
+
+#[tokio::test]
+async fn a_return_from_before_the_update_keeps_its_cost() {
+    let t = Shops::open().await;
+    let (product, sale, staff) = covered_sale(&t).await;
+    let line = t.number(&format!("SELECT id FROM sale_lines WHERE sale_id = {sale}"));
+    let back = json!({ "sale_id": sale, "lines": [{ "sale_line_id": line, "qty": 1 }] });
+    t.ok("POST", "/returns", &staff, back.clone()).await;
+    // As the program before this change wrote it: at 250 instead of 400.
+    t.db.query(
+        "WITH line AS (UPDATE sale_return_lines SET cost_cents = 250 RETURNING return_id),
+              head AS (UPDATE sale_returns SET cost_cents = 250),
+              shelf AS (UPDATE stock SET value_cents = 1450, layers = '{3,1200,1,250}'
+                        WHERE shop_id = (SELECT MAX(shop_id) FROM sale_returns)),
+              day AS (UPDATE day_totals SET returned_cost_cents = 250
+                      WHERE shop_id = (SELECT MAX(shop_id) FROM sale_returns))
+         UPDATE stock_moves SET value_cents = 250 WHERE kind = 'return' RETURNING id",
+        |row| row.get::<_, i64>(0),
+    );
+    let problems = ops::check(&t.db.address).unwrap();
+    assert_eq!(
+        problems,
+        ["stock values do not follow from their history (1)"]
+    );
+    t.db.query(
+        "UPDATE sale_return_lines SET old_rule = true RETURNING id",
+        |row| row.get::<_, i64>(0),
+    );
+    assert_adds_up(&t);
+
+    // The next one comes back at its real cost.
+    t.ok("POST", "/returns", &staff, back).await;
+    assert_eq!(
+        t.number("SELECT cost_cents FROM sale_return_lines ORDER BY id DESC LIMIT 1"),
+        400
+    );
+    assert_eq!(t.stock_here(product, t.empty), (5, 1_850));
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn goods_that_come_back_after_a_link_keep_the_cost_known_then() {
+    let t = Shops::open().await;
+    let mut codes = Vec::new();
+    for code in ["DOZEN", "PIECE"] {
+        let product =
+            json!({ "code": code, "name": code, "sale_unit": "pcs", "prices": { "1": 800 } });
+        codes.push(t.ok("POST", "/products", &t.owner, product).await["id"].clone());
+    }
+    let supplier = json!({ "name": "Someone", "phone": "09222222" });
+    let supplier = t.ok("POST", "/parties/suppliers", &t.owner, supplier).await["id"].clone();
+    let buy = |code: usize, qty: i64, price: i64| {
+        json!({ "supplier_id": supplier,
+            "lines": [{ "product_id": codes[code], "qty": qty, "unit_price_cents": price }] })
+    };
+    let staff = t.login(Some(t.empty)).await;
+    t.ok("POST", "/purchases", &staff, buy(0, 1, 600)).await;
+    t.ok("POST", "/purchases", &staff, buy(1, 1, 100)).await;
+    let sale = json!({ "lines": [{ "product_id": codes[0], "qty": 3 }], "paid_cents": 2_400 });
+    let sale = t.ok("POST", "/sales", &staff, sale).await["id"].clone();
+    // One of the two missing packs is covered at 900. The link gives the other one's four pieces
+    // the 100 that is there and three more at the same estimate.
+    t.ok("POST", "/purchases", &staff, buy(0, 1, 900)).await;
+    let link = json!({ "base_product_id": codes[1], "units": 4 });
+    let path = format!("/products/{}/link", codes[0]);
+    t.ok("PUT", &path, &t.owner, link).await;
+    assert_adds_up(&t);
+    t.ok("POST", "/purchases", &staff, buy(1, 10, 500)).await;
+    let line = t.number("SELECT id FROM sale_lines");
+    let back = json!({ "sale_id": sale, "lines": [{ "sale_line_id": line, "qty": 3 }] });
+    t.ok("POST", "/returns", &staff, back).await;
+    assert_eq!(
+        t.number("SELECT cost_cents FROM sale_return_lines"),
+        600 + 900 + 400
+    );
+    assert_adds_up(&t);
+}

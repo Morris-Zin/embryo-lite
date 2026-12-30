@@ -165,6 +165,8 @@ struct Sold {
     booked: i64,
     /// Pieces that came back earlier.
     returned_before: i64,
+    /// They came back before returns took the real cost of goods that were sold too early.
+    old_rule: bool,
 }
 
 fn missing() -> ApiError {
@@ -271,12 +273,16 @@ impl History {
                 Some(sold) => {
                     let cost = self.changed.get(&sold.line).copied().unwrap_or(sold.booked);
                     let before = sold.returned_before;
+                    let part = one(money::share(cost, before + step.qty, sold.pieces)
+                        - money::share(cost, before, sold.pieces));
                     if step.kind == Kind::Return {
-                        shop.early
-                            .returned(sold.line, (sold.pieces, cost), before, step.qty)
+                        // Also under the old rule its own missing pieces wait no longer.
+                        let real =
+                            shop.early
+                                .returned(sold.line, (sold.pieces, cost), before, step.qty);
+                        if sold.old_rule { part } else { real }
                     } else {
-                        one(money::share(cost, before + step.qty, sold.pieces)
-                            - money::share(cost, before, sold.pieces))
+                        part
                     }
                 }
                 None => one(known.map_or(Ok(step.value), |known| scale(known, step.qty))?),
@@ -354,7 +360,7 @@ fn moves(which: &str) -> String {
                      WHERE e.sale_line_id = s.id AND e.id < r.id)
                     + (SELECT COALESCE(SUM(e.qty), 0) FROM broken_checks e
                        WHERE e.return_line_id = r.id AND e.id < b.id)) ELSE 0 END AS returned_before,
-                m.product_id, m.line_id
+                m.product_id, m.line_id, COALESCE(r.old_rule, false) AS old_rule
          FROM stock_moves m
          LEFT JOIN broken_checks b ON m.kind = 'count' AND b.id = m.line_id
          LEFT JOIN sale_return_lines r
@@ -411,6 +417,7 @@ fn sold_row(row: &Row) -> db::Result<Option<Sold>> {
         pieces: row.get(11)?,
         booked: row.get(12)?,
         returned_before: row.get(13)?,
+        old_rule: row.get(16)?,
     }))
 }
 
@@ -677,7 +684,7 @@ pub fn disagreements(db: &Connection) -> ApiResult<usize> {
                     false AS undone, false AS found_good, m.line_id AS line,
                     m.product_id AS sold_product, -m.qty AS pieces,
                     COALESCE(c.cost_cents, -m.value_cents) AS booked, 0::BIGINT AS returned_before,
-                    m.product_id, m.line_id AS move_line
+                    m.product_id, m.line_id AS move_line, false AS old_rule
              FROM stock_moves m LEFT JOIN right_costs c ON c.sale_line_id = m.line_id
              WHERE m.kind = 'sale'
              UNION ALL {}) m

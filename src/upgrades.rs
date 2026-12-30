@@ -44,6 +44,9 @@ const STEPS: &[&str] = &[
         include_str!("upgrades/party_search.sql")
     ),
     include_str!("upgrades/badge.sql"),
+    // Returns that are in the books keep their cost.
+    "ALTER TABLE sale_return_lines ADD COLUMN old_rule BOOLEAN NOT NULL DEFAULT true;
+     ALTER TABLE sale_return_lines ALTER COLUMN old_rule SET DEFAULT false",
 ];
 
 const _: () = assert!(

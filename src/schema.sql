@@ -528,7 +528,9 @@ CREATE TABLE sale_return_lines (
     units BIGINT NOT NULL DEFAULT 1 CHECK (units > 0),
     -- Broken goods never go back into stock. The rest wait to be checked.
     broken BOOLEAN NOT NULL DEFAULT false,
-    broken_left BIGINT NOT NULL DEFAULT 0 CHECK (broken_left >= 0)
+    broken_left BIGINT NOT NULL DEFAULT 0 CHECK (broken_left >= 0),
+    -- From before returns took the real cost of goods that were sold too early.
+    old_rule BOOLEAN NOT NULL DEFAULT false
 );
 
 CREATE INDEX sale_return_lines_return ON sale_return_lines(return_id);
