@@ -1,0 +1,8 @@
+{
+  "disk": "/var/lib/postgresql",
+  "jobs": {
+    "nightly": "/var/lib/embryo-report/nightly/status",
+    "backup": "/var/lib/embryo-report/pitr/backup",
+    "check": "/var/lib/embryo-report/pitr/check"
+  }
+}

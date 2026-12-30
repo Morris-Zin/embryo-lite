@@ -1,0 +1,14 @@
+[Unit]
+Description=Check Embryo from another machine
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=embryo-watch
+StateDirectory=embryo-watch
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 /usr/local/lib/embryo-watch.py poll /etc/embryo-watch.json
+TimeoutStartSec=50
+NoNewPrivileges=yes
+ProtectSystem=strict
+PrivateTmp=yes

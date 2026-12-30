@@ -1,0 +1,10 @@
+[Unit]
+Description=Poll the shop service from another host
+
+[Timer]
+OnBootSec=15s
+OnUnitInactiveSec=30s
+AccuracySec=2s
+
+[Install]
+WantedBy=timers.target
