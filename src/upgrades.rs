@@ -9,12 +9,17 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+use crate::clock;
+use crate::costs;
 use crate::db::{self, Connection, SCHEMA_VERSION, lock};
 use crate::error::{ApiError, ApiResult};
 use crate::ops;
 
 /// The oldest version whose data can be kept.
 const FIRST: i64 = 26;
+
+/// The first version whose programs replay goods found good under a turned link correctly.
+const TURNED_LINKS: i64 = 45;
 
 /// The first one leads from `FIRST` to the version after it, and so on.
 const STEPS: &[&str] = &[
@@ -109,6 +114,9 @@ fn run(db: &Connection, first: i64, steps: &[&str]) -> Result<i64, String> {
                     "the step to version {version} has a COMMIT or ROLLBACK in it, so it may be half done"
                 )));
             }
+        }
+        if found < TURNED_LINKS {
+            costs::correct_turned_links(db, &clock::text(clock::today()))?;
         }
         db.execute("UPDATE schema_version SET version = $1", [newest])?;
         let problems = ops::problems(db)?;

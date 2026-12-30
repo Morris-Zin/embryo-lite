@@ -129,7 +129,9 @@ impl EarlySales {
         let rest = qty - goods.qty();
         if rest > 0 {
             let (pieces, cost) = self.covered.get(&line).copied().unwrap_or(sold);
-            let prior = (before - (sold.0 - pieces)).max(0);
+            // Pieces that this return cancels were not cancelled before it.
+            let cancelled = sold.0 - pieces - goods.qty();
+            let prior = (before - cancelled).max(0);
             let value =
                 money::share(cost, prior + rest, pieces) - money::share(cost, prior, pieces);
             let back = Layers::one(rest, value);
@@ -524,6 +526,12 @@ impl Undo {
         if voided_since || first_since {
             self = Self::prepare(db, product, purchase)?;
         }
+        self.post(db, user, date)
+    }
+
+    /// Plays what is left and posts the difference to the books.
+    fn post(mut self, db: &Connection, user: i64, date: &str) -> ApiResult<()> {
+        let (product, purchase) = (self.product, self.purchase);
         play(db, product, purchase, &mut self.history)?;
         save_right_costs(db, &mut self.history)?;
 
@@ -575,6 +583,41 @@ impl Undo {
         }
         Ok(())
     }
+}
+
+/// Corrects what programs before database version 45 booked when a purchase was voided after
+/// broken goods had been found good under a link that was turned round meanwhile. They took the
+/// pieces of the movement for pieces of the sale. The difference is posted today, as part of the
+/// last void of the product. Any other wrong value is left for the check to find.
+pub fn correct_turned_links(db: &Connection, date: &str) -> ApiResult<()> {
+    let voids: Vec<(i64, i64, i64, i64)> = db.query(
+        "SELECT DISTINCT ON (v.product_id) v.product_id, v.id, v.ref_id, v.user_id
+         FROM stock_moves v
+         WHERE v.kind = 'void' AND v.product_id IN (
+             SELECT m.product_id FROM broken_checks b
+             JOIN stock_moves m ON m.kind = 'count' AND m.line_id = b.id
+             JOIN sale_return_lines r ON r.id = b.return_line_id
+             JOIN sale_lines s ON s.id = r.sale_line_id
+             WHERE COALESCE(s.stock_product_id, s.product_id) = m.product_id
+               AND m.qty <> s.units * b.qty)
+         ORDER BY v.product_id, v.id DESC",
+        (),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    for (product, last_void, purchase, user) in voids {
+        let history = History {
+            last_void,
+            first: first_cost(db, product, 0, last_void)?,
+            ..History::default()
+        };
+        let undo = Undo {
+            product,
+            purchase,
+            history,
+        };
+        undo.post(db, user, date)?;
+    }
+    Ok(())
 }
 
 /// Goods returned from now on come back at their right cost.

@@ -13,7 +13,7 @@ use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use common::{Database, seen};
-use embryo_lite::{App, admin, ops, router};
+use embryo_lite::{App, admin, ops, router, upgrades};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -474,10 +474,9 @@ async fn goods_that_come_back_after_a_link_keep_the_cost_known_then() {
 }
 
 /// A broken piece becomes 12 of another code, and 144 of its own once the link is turned round.
-/// Together they still cost what the one piece did.
-#[tokio::test]
-async fn a_link_turned_round_while_goods_wait_keeps_their_cost() {
-    let t = Shops::open().await;
+/// Together they still cost what the one piece did. Gives the code, a supplier and somebody who
+/// works there.
+async fn turned_round(t: &Shops) -> (i64, Value, String) {
     let mut codes = Vec::new();
     for code in ["A", "B"] {
         let product =
@@ -490,17 +489,13 @@ async fn a_link_turned_round_while_goods_wait_keeps_their_cost() {
     let buy = json!({ "supplier_id": supplier,
         "lines": [{ "product_id": codes[0], "qty": 1, "unit_price_cents": 100 }] });
     t.ok("POST", "/purchases", &staff, buy).await;
-    let sell = async |qty: i64| {
-        let sale = json!({ "lines": [{ "product_id": codes[0], "qty": qty }],
-                           "paid_cents": 800 * qty });
-        let sale = t.ok("POST", "/sales", &staff, sale).await["id"].clone();
-        (sale, t.number("SELECT MAX(id) FROM sale_lines"))
-    };
     let link = async |code: usize, to: Value| {
         let path = format!("/products/{}/link", codes[code]);
         t.ok("PUT", &path, &t.owner, to).await;
     };
-    let (sale, line) = sell(1).await;
+    let sale = json!({ "lines": [{ "product_id": codes[0], "qty": 1 }], "paid_cents": 800 });
+    let sale = t.ok("POST", "/sales", &staff, sale).await["id"].clone();
+    let line = t.number("SELECT id FROM sale_lines");
     link(0, json!({ "base_product_id": codes[1], "units": 12 })).await;
     let back = json!({ "sale_id": sale,
                        "lines": [{ "sale_line_id": line, "qty": 1, "broken": true }] });
@@ -515,15 +510,84 @@ async fn a_link_turned_round_while_goods_wait_keeps_their_cost() {
         t.stock_here(codes[0].as_i64().unwrap(), t.empty),
         (144, 100)
     );
-    assert_adds_up(&t);
+    assert_adds_up(t);
+    (codes[0].as_i64().unwrap(), supplier, staff)
+}
+
+#[tokio::test]
+async fn a_link_turned_round_while_goods_wait_keeps_their_cost() {
+    let t = Shops::open().await;
+    let (product, _, staff) = turned_round(&t).await;
 
     // One more than there is, at the newest known cost of 100. All of them come back.
-    let (sale, line) = sell(145).await;
+    let sale = json!({ "lines": [{ "product_id": product, "qty": 145 }], "paid_cents": 116_000 });
+    let sale = t.ok("POST", "/sales", &staff, sale).await["id"].clone();
+    let line = t.number("SELECT MAX(id) FROM sale_lines");
     let back = json!({ "sale_id": sale, "lines": [{ "sale_line_id": line, "qty": 145 }] });
     t.ok("POST", "/returns", &staff, back).await;
-    assert_eq!(
-        t.stock_here(codes[0].as_i64().unwrap(), t.empty),
-        (144, 100)
-    );
+    assert_eq!(t.stock_here(product, t.empty), (144, 100));
+    assert_adds_up(&t);
+}
+
+/// Programs before version 45 took the 144 pieces for pieces of the sale when a purchase was
+/// voided later.
+#[tokio::test]
+async fn the_upgrade_corrects_what_a_turned_link_made_wrong() {
+    let mut t = Shops::open().await;
+    let (product, supplier, staff) = turned_round(&t).await;
+    let buy = json!({ "supplier_id": supplier,
+        "lines": [{ "product_id": product, "qty": 1, "unit_price_cents": 500 }] });
+    let late = t.ok("POST", "/purchases", &staff, buy).await["id"].clone();
+    let reason = json!({ "reason": "Wrong goods" });
+    t.ok("POST", &format!("/purchases/{late}/void"), &t.owner, reason)
+        .await;
+    assert_adds_up(&t);
+
+    // What such a program booked with that void, in its tables.
+    t.app = Router::new();
+    t.db.run(&format!(
+        "INSERT INTO stock_moves (shop_id, product_id, business_date, kind, ref_id, qty,
+                                  value_cents, user_id, created_at)
+         SELECT shop_id, product_id, business_date, 'correction', ref_id, 0, 14300, user_id,
+                created_at
+         FROM stock_moves WHERE kind = 'void';
+         UPDATE stock SET value_cents = 14400, layers = '{{144,14400}}'
+         WHERE shop_id = {} AND product_id = {product};
+         DROP TABLE product_conversions;
+         ALTER TABLE sale_return_lines DROP COLUMN old_rule, DROP COLUMN last_conversion_id;
+         UPDATE schema_version SET version = 43",
+        t.empty
+    ));
+    t.db.disconnect();
+    assert_eq!(upgrades::upgrade(&t.db.address), Ok(43));
+    assert_eq!(t.stock_here(product, t.empty), (144, 100));
+    assert_adds_up(&t);
+    let corrected = "SELECT SUM(value_cents)::BIGINT FROM stock_moves WHERE kind = 'correction'";
+    assert_eq!(t.number(corrected), 0);
+}
+
+/// Three cost 101 and four were sold. One comes back broken, then two sound ones: the first of
+/// them was never there, the other is the second of the three.
+#[tokio::test]
+async fn a_broken_piece_from_before_keeps_the_last_cent_right() {
+    let t = Shops::open().await;
+    let product =
+        json!({ "code": "PEN", "name": "Pen", "sale_unit": "pcs", "prices": { "1": 800 } });
+    let product = t.ok("POST", "/products", &t.owner, product).await["id"].clone();
+    let supplier = json!({ "name": "Someone", "phone": "09222222" });
+    let supplier = t.ok("POST", "/parties/suppliers", &t.owner, supplier).await["id"].clone();
+    let staff = t.login(Some(t.empty)).await;
+    let buy = json!({ "supplier_id": supplier, "discount_cents": 1,
+        "lines": [{ "product_id": product, "qty": 3, "unit_price_cents": 34 }] });
+    t.ok("POST", "/purchases", &staff, buy).await;
+    let sale = json!({ "lines": [{ "product_id": product, "qty": 4 }], "paid_cents": 3_200 });
+    let sale = t.ok("POST", "/sales", &staff, sale).await["id"].clone();
+    let line = t.number("SELECT id FROM sale_lines");
+    for (qty, broken) in [(1, true), (2, false)] {
+        let back = json!({ "sale_id": sale,
+                           "lines": [{ "sale_line_id": line, "qty": qty, "broken": broken }] });
+        t.ok("POST", "/returns", &staff, back).await;
+    }
+    assert_eq!(t.stock_here(product.as_i64().unwrap(), t.empty), (1, 34));
     assert_adds_up(&t);
 }
