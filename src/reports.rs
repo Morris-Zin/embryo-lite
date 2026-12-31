@@ -300,12 +300,15 @@ impl Totals {
 
     /// Of one shop or of all. Both dates are included.
     fn between(db: &Connection, shop: Option<i64>, from: &str, to: &str) -> ApiResult<Self> {
+        static SQL: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "SELECT {} {} HAVING COUNT(*) > 0",
+                Totals::SUMS,
+                Totals::PERIOD
+            )
+        });
         Ok(db
-            .query_opt(
-                &format!("SELECT {} {} HAVING COUNT(*) > 0", Self::SUMS, Self::PERIOD),
-                params![shop, from, to],
-                Self::read,
-            )?
+            .query_opt(&SQL, params![shop, from, to], Self::read)?
             .unwrap_or_default())
     }
 
@@ -341,7 +344,37 @@ pub async fn today(
             session.require(Right::SeeTotals)?;
             let shop = session.readable_shop(choice.shop_id)?;
             let day = clock::text(clock::today());
-            let t = Totals::between(db, Some(shop), &day, &day)?;
+            // One row at most. Send the lookup with the supplier figures,
+            // which can exist even on a day without sales.
+            let totals = db.ask(
+                "SELECT vouchers, sales_cents, due_cents, returns_cents,
+                        refunds_cents, receipts_cents, expenses_cents
+                 FROM day_totals WHERE shop_id = $1 AND business_date = $2",
+                params![shop, day],
+                |row| {
+                    Ok(Totals {
+                        vouchers: row.get(0)?,
+                        sales: row.get(1)?,
+                        due: row.get(2)?,
+                        returns: row.get(3)?,
+                        refunds: row.get(4)?,
+                        receipts: row.get(5)?,
+                        expenses: row.get(6)?,
+                        ..Totals::default()
+                    })
+                },
+            )?;
+            // On a day with one purchase this is what the goods cost.
+            let payments = if session.may(Right::SeeCosts) || session.may(Right::PaySuppliers) {
+                Some(
+                    suppliers::payments(db, Some(shop), &day, &day)?
+                        .remove(&shop)
+                        .unwrap_or_default(),
+                )
+            } else {
+                None
+            };
+            let t = totals.all()?.pop().unwrap_or_default();
             let mut report = json!({
                 "date": day,
                 "shop_id": shop,
@@ -355,11 +388,7 @@ pub async fn today(
                 "due_from_today_cents": t.due,
                 "expenses_cents": t.expenses,
             });
-            // On a day with one purchase this is what the goods cost.
-            if session.may(Right::SeeCosts) || session.may(Right::PaySuppliers) {
-                let payments = suppliers::payments(db, Some(shop), &day, &day)?
-                    .remove(&shop)
-                    .unwrap_or_default();
+            if let Some(payments) = payments {
                 report["paid_to_suppliers_cents"] = json!(payments.paid);
                 report["received_from_suppliers_cents"] = json!(payments.refunded);
                 report["freight_paid_cents"] = json!(payments.freight);
@@ -884,7 +913,7 @@ fn add_goods(db: &Connection, vouchers: &mut [EarnedVoucher]) -> ApiResult<()> {
     }
     let ids: Vec<i64> = by_sale.keys().copied().collect();
     // Append in line order even when lines from concurrent sales interleave.
-    db.query(
+    db.stream(
         "SELECT l.sale_id, l.id, l.product_id, p.code, p.name, p.sale_unit AS unit, l.qty, l.foc,
                 l.price_level, l.unit_price_cents, l.discount_cents, l.voucher_discount_cents,
                 l.amount_cents + l.voucher_discount_cents AS amount_cents, l.cost_cents,
@@ -930,7 +959,7 @@ fn add_old_goods(db: &Connection, vouchers: &mut [EarnedVoucher]) -> ApiResult<(
         return Ok(());
     }
     let ids: Vec<i64> = by_sale.keys().copied().collect();
-    db.query(
+    db.stream(
         "SELECT l.old_sale_id, l.place, l.product_id, l.code, l.name, COALESCE(p.sale_unit, ''),
                 l.qty, l.unit_price_cents, l.amount_cents, l.cost_cents
          FROM old_sale_lines l LEFT JOIN products p ON p.id = l.product_id

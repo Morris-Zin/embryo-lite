@@ -122,16 +122,10 @@ impl Filter {
         text::words(self.q.as_deref().unwrap_or_default()).concat()
     }
 
-    /// Unfiltered lists across shops can pick one page of ids before looking up
-    /// customers, payments and other details. Each shop contributes at most one
-    /// page in index order. Keep all filters that depend on joined rows, staff
-    /// history limits and mixed old/new pages on the per-shop path.
-    pub fn across_shops(&self, session: &Session) -> ApiResult<bool> {
-        Ok(session.shop_or_all(self.shop_id)?.is_none()
-            && !self.with_old
-            && !self.unpaid
-            && self.party().is_none()
-            && self.typed().is_empty())
+    /// Only shop, dates, cursor and page size are needed. The caller must
+    /// still apply the session's history limit and voucher access rules.
+    pub fn unfiltered(&self) -> bool {
+        !self.with_old && !self.unpaid && self.party().is_none() && self.typed().is_empty()
     }
 }
 
@@ -439,7 +433,7 @@ pub async fn list(
     }
     app.db
         .read_or_list(filter.takes_long(), move |db| {
-            let across = filter.across_shops(&session)? && !todays && only_own(&session, kind).is_none();
+            let across = session.shop_or_all(filter.shop_id)?.is_none() && filter.unfiltered() && !todays && only_own(&session, kind).is_none();
             let today = clock::text(clock::today());
             let from = checked_date(filter.from.as_deref(), today.clone())?;
             let to = checked_date(filter.to.as_deref(), today)?;
