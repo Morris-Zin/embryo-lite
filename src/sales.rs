@@ -321,28 +321,43 @@ impl Goods {
         let products: Vec<i64> = input.lines.iter().map(|line| line.product_id).collect();
         let mut codes = HashMap::with_capacity(products.len());
         let mut prices: HashMap<i64, BTreeMap<i64, i64>> = HashMap::with_capacity(products.len());
+        // Send each code once even if it has five prices or none. Only
+        // packs need a second lookup. As in products::LEVELS, exclude
+        // overridden levels before multiplying the piece price.
         db.stream(
-            &format!(
-                "SELECT p.id, COALESCE(p.base_product_id, p.id), p.base_units, p.active,
-                        p.units_per_purchase_unit, price.level, price.price_cents
-                 FROM products p LEFT JOIN {} ON true WHERE p.id = ANY($1)",
-                products::LEVELS
-            ),
+            "SELECT p.id, COALESCE(p.base_product_id, p.id), p.base_units, p.active,
+                    p.units_per_purchase_unit,
+                    ARRAY(SELECT UNNEST(ARRAY[level, price_cents]) FROM prices WHERE product_id = p.id),
+                    CASE WHEN p.base_product_id IS NOT NULL THEN
+                        ARRAY(SELECT UNNEST(ARRAY[r.level, r.price_cents * p.base_units])
+                              FROM prices r WHERE r.product_id = p.base_product_id
+                                AND NOT EXISTS (SELECT 1 FROM prices own
+                                                WHERE own.product_id = p.id AND own.level = r.level))
+                    END
+             FROM products p WHERE p.id = ANY($1)",
             params![products],
             |row| {
                 let id = row.get::<i64>(0)?;
-                if let std::collections::hash_map::Entry::Vacant(entry) = codes.entry(id) {
-                    entry.insert(Code {
+                codes.insert(
+                    id,
+                    Code {
                         holder: Holder {
                             id: row.get(1)?,
                             units: row.get(2)?,
                         },
                         active: row.get(3)?,
                         units_per_purchase_unit: row.get(4)?,
-                    });
-                }
-                if let Some(level) = row.get::<Option<i64>>(5)? {
-                    prices.entry(id).or_default().insert(level, row.get(6)?);
+                    },
+                );
+                let own = row.get::<Vec<i64>>(5)?;
+                let inherited = row.get::<Option<Vec<i64>>>(6)?.unwrap_or_default();
+                if !own.is_empty() || !inherited.is_empty() {
+                    let list = prices.entry(id).or_default();
+                    for &[level, price] in own.as_chunks::<2>().0.iter()
+                        .chain(inherited.as_chunks::<2>().0)
+                    {
+                        list.insert(level, price);
+                    }
                 }
                 Ok(())
             },
@@ -1113,12 +1128,41 @@ pub async fn list(
     app.db
         .read_or_list(filter.takes_long(), move |db| {
             let session = caller.ask(db)?.done()?;
-            let shops = history::shops(db, &session, filter.shop_id)?;
+            let shop = session.shop_or_all(filter.shop_id)?;
             let today = clock::text(clock::today());
             let from = checked_date(filter.from.as_deref(), today.clone())?;
             let to = checked_date(filter.to.as_deref(), today)?;
             let older = Before::beside(Side::Sales, false, &session, &filter);
             let mixed = Mixed::start(db, "sales", older.map(Before::table), to.clone(), filter.before_id, filter.before_old)?;
+            if filter.unfiltered() && only_own(&session).is_none() {
+                let read = |row: &Row| Ok((Sale::from_row(row)?, row.get::<String>(21)?));
+                let most = filter.most();
+                let sales = if let Some(shop) = shop {
+                    let from = from.max(session.earliest_visible(db, shop)?);
+                    // A bounded index walk with no optional search predicates.
+                    // Reuse its plan and get the shop name in the same trip.
+                    db.keep_plans();
+                    let sql = format!(
+                        "SELECT v.*, h.name FROM shops h CROSS JOIN LATERAL (
+                            {} WHERE s.shop_id = h.id AND s.business_date >= $2
+                              AND (s.business_date, s.id) < ($3, $4)
+                            ORDER BY s.business_date DESC, s.id DESC LIMIT {most}
+                         ) v WHERE h.id = $1 ORDER BY v.business_date DESC, v.id DESC",
+                        Sale::SELECT
+                    );
+                    db.ask(&sql, params![shop, from, mixed.day, mixed.new], read)?.all()?
+                } else {
+                    let sql = history::across_shops_sql("sales", Sale::SELECT, "s", most);
+                    db.ask(&sql, params![from, mixed.day, mixed.new], read)?.all()?
+                };
+                let page: Vec<_> = sales.iter().map(|(sale, shop)| Listed {
+                    sale: sale.shown(&session),
+                    shop_id: sale.shop_id,
+                    shop,
+                }).collect();
+                return Ok(Json(page).into_response());
+            }
+            let shops = history::shops(db, &session, filter.shop_id)?;
             let asked = filter.condition(
                 &["s.number", "o.number", "c.search_text", "c.phone", "s.remark"],
                 Some("s.total_cents"),

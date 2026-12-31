@@ -121,6 +121,30 @@ impl Filter {
     pub fn typed(&self) -> String {
         text::words(self.q.as_deref().unwrap_or_default()).concat()
     }
+
+    /// Only shop, dates, cursor and page size are needed. The caller must
+    /// still apply the session's history limit and voucher access rules.
+    pub fn unfiltered(&self) -> bool {
+        !self.with_old && !self.unpaid && self.party().is_none() && self.typed().is_empty()
+    }
+}
+
+/// `table`, `select` and the voucher alias come only from the list definitions.
+/// The cursor applies to each shop before the global limit, including when
+/// yesterday's last voucher has a larger id than today's.
+pub fn across_shops_sql(table: &str, select: &str, alias: &str, most: usize) -> String {
+    format!(
+        "SELECT details.*, page.shop, page.shop_id
+         FROM (SELECT v.id, v.business_date, h.name AS shop, h.id AS shop_id
+               FROM shops h CROSS JOIN LATERAL (
+                   SELECT id, business_date FROM {table}
+                   WHERE shop_id = h.id AND business_date >= $1
+                     AND (business_date, id) < ($2, $3)
+                   ORDER BY business_date DESC, id DESC LIMIT {most}) v
+               ORDER BY v.business_date DESC, v.id DESC LIMIT {most}) page
+         CROSS JOIN LATERAL ({select} WHERE {alias}.id = page.id) details
+         ORDER BY page.business_date DESC, page.id DESC"
+    )
 }
 
 /// One kind of voucher and how to list it.
@@ -409,7 +433,7 @@ pub async fn list(
     }
     app.db
         .read_or_list(filter.takes_long(), move |db| {
-            let shops = shops(db, &session, filter.shop_id)?;
+            let across = session.shop_or_all(filter.shop_id)?.is_none() && filter.unfiltered() && !todays && only_own(&session, kind).is_none();
             let today = clock::text(clock::today());
             let from = checked_date(filter.from.as_deref(), today.clone())?;
             let to = checked_date(filter.to.as_deref(), today)?;
@@ -421,6 +445,12 @@ pub async fn list(
             }
             let table = older.map(Before::table).or(spent.then_some("old_records"));
             let mixed = Mixed::start(db, kind.table, table, to.clone(), filter.before_id, filter.before_old)?;
+            if across {
+                let sql = across_shops_sql(kind.table, kind.select, "v", filter.most());
+                let rows = db.ask(&sql, params![from, mixed.day, mixed.new], object)?.all()?;
+                return Ok(Json(Value::Array(rows)));
+            }
+            let shops = shops(db, &session, filter.shop_id)?;
             let once = Before::not_shown(older);
             let select = kind.select;
             let asked = filter.condition(kind.searched, kind.total, kind.owed, kind.with)?;
@@ -686,7 +716,7 @@ pub async fn recent_purchases(
                 }
                 rows = by_day(rows, RECENT);
             }
-            Ok(Json(json!(rows)))
+            Ok(Json(Value::Array(rows)))
         })
         .await
 }

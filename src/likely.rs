@@ -45,14 +45,16 @@ pub struct Scores {
     all: usize,
     short_names: Vec<(Piece, String)>,
     /// Points for the words other than a varying product number.
-    previous: Vec<Asked>,
+    previous: Option<Vec<Asked>>,
+    /// One bit per product that can qualify by points, without an exact text match.
+    candidates: Vec<u64>,
+    /// A single word keeps its raw points instead of a second, weighted copy.
+    single_weight: Option<i32>,
     weight: i32,
     common: i32,
-    all_told: bool,
     number_penalty: i32,
     matching: Vec<u64>,
     sums: Vec<i32>,
-    told: Vec<bool>,
     earned: Vec<i32>,
     meant: Vec<i32>,
     part: Vec<i32>,
@@ -573,7 +575,7 @@ impl Shelf {
         shown: impl Fn(usize) -> bool,
         scores: &mut Scores,
     ) {
-        scores.previous.clear();
+        scores.previous = None;
         scores.weight = 0;
         scores.sums.clear();
         scores.shown.clear();
@@ -638,6 +640,10 @@ impl Shelf {
         // little weight, nothing without the number can qualify by points.
         // Exact text matches are still considered regardless of points.
         let need_number = scores.weight * FULL < whole * MINIMUM;
+        let (sums, scale) = match scores.single_weight {
+            Some(weight) => (&scores.earned, weight),
+            None => (&scores.sums, 1),
+        };
         for (group, mask) in self.traces.iter().enumerate() {
             let mut possible = !0;
             for bit in &bits {
@@ -647,13 +653,17 @@ impl Shelf {
                 }
             }
             let matched = if numbered { scores.matching[group] } else { 0 };
-            let candidates = if need_number { possible | matched } else { !0 };
+            let candidates = if need_number {
+                possible | (matched & scores.candidates[group])
+            } else {
+                possible | scores.candidates[group]
+            };
             for bit in set_bits(candidates) {
                 let at = group * 64 + bit;
                 if at >= self.len() || !scores.shown[at] {
                     continue;
                 }
-                let mut sum = scores.sums[at] + scores.common
+                let mut sum = sums.get(at).copied().unwrap_or(0) * scale + scores.common
                     - i32::from(self.numbered[at]) * scores.number_penalty;
                 if numbered {
                     if matched & (1 << bit) != 0 {
@@ -662,13 +672,22 @@ impl Shelf {
                         sum += NUMBER_WEIGHT * OTHER_NUMBER;
                     }
                 }
-                let qualifies = (scores.all_told || scores.told[at]) && sum >= MINIMUM * whole;
+                let qualifies =
+                    (scores.candidates[group] & (1 << bit) != 0) && sum >= MINIMUM * whole;
                 let can_contain = possible & (1 << bit) != 0;
                 if !qualifies && !can_contain {
                     continue;
                 }
                 let mut points = sum / whole - self.beside(at, &grades);
                 if !qualifies || points < 550 {
+                    // Containment can only lift this score to 550. Avoid checking
+                    // the full text when even that would miss the cut.
+                    if code.is_none()
+                        && cutoff
+                            .is_some_and(|last| !by_points(&(at, points.max(550)), &last).is_lt())
+                    {
+                        continue;
+                    }
                     let contained = can_contain && {
                         let text = self.texts.get(at);
                         plain.iter().all(|word| text.contains(word.as_str()))
@@ -722,9 +741,9 @@ impl Shelf {
         if let Some((at, _)) = number {
             asked.remove(at);
         }
-        if scores.previous != asked || scores.sums.len() != self.len() {
+        if scores.previous.as_ref() != Some(&asked) {
             self.score(&asked, scores);
-            scores.previous = asked;
+            scores.previous = Some(asked);
         }
         let mut whole = scores.weight;
         if let Some((_, n)) = number {
@@ -740,14 +759,17 @@ impl Shelf {
 
     fn score(&self, asked: &[Asked], scores: &mut Scores) {
         scores.sums.clear();
-        scores.sums.resize(self.len(), 0);
-        // Numbers and single letters alone say too little.
-        scores.told.clear();
-        scores.told.resize(self.len(), false);
+        scores.single_weight = None;
+        scores.candidates.clear();
+        scores.candidates.resize(self.traces.len(), 0);
+        if asked.len() > 1 {
+            scores.sums.resize(self.len(), 0);
+        }
         let mut whole = 0;
         scores.common = 0;
-        scores.all_told = false;
+        let mut all_told = false;
         scores.number_penalty = 0;
+        let single = asked.len() == 1;
         for asked in asked {
             // Any further number above the grades can only occur in the number
             // index. Credit those entries now and apply the common penalty
@@ -755,6 +777,7 @@ impl Shelf {
             if let Word::Number(number) = asked.word
                 && number > HIGHEST_GRADE
             {
+                scores.sums.resize(self.len(), 0);
                 whole += NUMBER_WEIGHT;
                 scores.number_penalty -= NUMBER_WEIGHT * OTHER_NUMBER;
                 for at in self.numbers.with(&number) {
@@ -774,7 +797,7 @@ impl Shelf {
                 let weight = rarity(scores.all, scores.all);
                 whole += weight;
                 scores.common += weight * FULL;
-                scores.all_told |= asked.word.tells();
+                all_told |= asked.word.tells();
                 continue;
             }
             self.earned(asked, scores);
@@ -791,11 +814,23 @@ impl Shelf {
                 }
             };
             whole += weight;
-            let telling = asked.word.tells();
-            for ((sum, told), &points) in scores.sums.iter_mut().zip(&mut scores.told).zip(earned) {
-                *sum += weight * points;
-                *told |= telling && points > 0;
+            // Numbers and single letters alone say too little. Keep the union
+            // of positive matches for the other words, even on numbered lines.
+            if !all_told && asked.word.tells() {
+                for (mask, group) in scores.candidates.iter_mut().zip(earned.chunks(64)) {
+                    *mask |= positive(group);
+                }
             }
+            if single {
+                scores.single_weight = Some(weight);
+            } else {
+                for (sum, &points) in scores.sums.iter_mut().zip(earned) {
+                    *sum += weight * points;
+                }
+            }
+        }
+        if all_told {
+            scores.candidates.fill(!0);
         }
         scores.weight = whole;
     }
@@ -809,6 +844,23 @@ impl Shelf {
         };
         grade + self.long[at]
     }
+}
+
+/// Pack up to 64 scores a byte at a time so the inner shifts are constants.
+fn positive(group: &[i32]) -> u64 {
+    let mut mask = 0;
+    let (blocks, tail) = group.as_chunks::<8>();
+    for (i, block) in blocks.iter().enumerate() {
+        let mut bits = 0u8;
+        for (bit, &points) in block.iter().enumerate() {
+            bits |= u8::from(points > 0) << bit;
+        }
+        mask |= u64::from(bits) << (8 * i);
+    }
+    for (bit, &points) in tail.iter().enumerate() {
+        mask |= u64::from(points > 0) << (8 * blocks.len() + bit);
+    }
+    mask
 }
 
 /// How much a word tells: a lot if few products have it.
