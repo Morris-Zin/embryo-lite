@@ -5,7 +5,10 @@ use std::collections::BTreeSet;
 
 use axum::Json;
 use axum::extract::{Query, State};
-use serde::Deserialize;
+use axum::http::header::CONTENT_TYPE;
+use axum::response::{IntoResponse, Response};
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use time::Duration;
 
@@ -497,7 +500,7 @@ impl Filter {
 }
 
 fn known_ids(text: &str) -> ApiResult<Vec<i64>> {
-    let mut ids = Vec::new();
+    let mut ids = Vec::with_capacity(100.min(text.len().div_ceil(2)));
     if !text.is_empty() {
         for word in text.split(',') {
             let id = word
@@ -537,13 +540,33 @@ fn watch(value: Option<&str>) -> ApiResult<(&'static str, i64, &str)> {
     Ok((sql, id, amounts))
 }
 
+/// Borrow the text and already-encoded JSON until this row has been written.
+/// A page holds only one response buffer, not 100 maps and all their field names.
+#[derive(Serialize)]
+struct Event<'a> {
+    id: i64,
+    at: i64,
+    user_id: i64,
+    username: &'a str,
+    owner: bool,
+    shop_id: Option<i64>,
+    shop: Option<&'a str>,
+    kind: &'a str,
+    ref_id: Option<i64>,
+    detail: Option<&'a RawValue>,
+    label: Option<&'a str>,
+    about: Option<&'a str>,
+    amount_cents: Option<i64>,
+    unusual: Option<&'a RawValue>,
+}
+
 /// What was done, the newest first. A live list asks for this page again and again: a line that
 /// is saved late can have an earlier time than one that is already shown.
 pub async fn list(
     State(app): State<App>,
     session: Session,
     Query(filter): Query<Filter>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Response> {
     session.require_owner()?;
     let (from, to) = filter.seconds()?;
     let (kinds, unusual) = (filter.kinds()?, filter.unusual()?);
@@ -551,7 +574,7 @@ pub async fn list(
     // without reading names, large JSON details or keeping per-client state.
     let known = filter.known.as_deref().map(known_ids).transpose()?;
     if filter.live && to != clock::day_end(clock::today()) {
-        return Ok(Json(json!({"today": clock::text(clock::today())})));
+        return Ok(Json(json!({"today": clock::text(clock::today())})).into_response());
     }
     let window = format!(
         "WHERE a.at BETWEEN $1 AND $2 AND ($3::BIGINT IS NULL OR a.user_id = $3)
@@ -599,11 +622,8 @@ pub async fn list(
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;
                 if same {
-                    return Ok(Json(if refresh {
-                        json!({"refresh":true})
-                    } else {
-                        Value::Null
-                    }));
+                    let body = if refresh { r#"{"refresh":true}"# } else { "null" };
+                    return Ok(([(CONTENT_TYPE, "application/json")], body).into_response());
                 }
                 refresh
             } else {
@@ -617,20 +637,25 @@ pub async fn list(
                     WHEN 'supplier_payment' THEN (SELECT id FROM supplier_payments WHERE number=a.label AND shop_id=a.shop_id)
                     WHEN 'supplier_refund' THEN (SELECT id FROM supplier_refunds WHERE number=a.label AND shop_id=a.shop_id)
                  END) AS ref_id,
-                 CASE WHEN octet_length(a.detail::text) > 1024 THEN '{\"deferred\":true}'::json
-                      ELSE a.detail END AS detail"
+                 CASE WHEN octet_length(a.detail::text) > 1024 THEN '{\"deferred\":true}'::text
+                      ELSE a.detail::text END AS detail"
             } else {
-                "a.ref_id, a.detail"
+                "a.ref_id, a.detail::text"
             };
             let sql = format!(
                 "SELECT a.id, a.at, a.user_id, u.username, u.role = 'owner' AS owner, a.shop_id,
                         s.name AS shop, a.kind, {fields}, a.label, a.about, a.amount_cents,
-                        ARRAY_TO_JSON(a.unusual) AS unusual
+                        ARRAY_TO_JSON(a.unusual)::text AS unusual
                  FROM (SELECT a.* FROM activity a {window}) a
                  JOIN users u ON u.id = a.user_id LEFT JOIN shops s ON s.id = a.shop_id
                  ORDER BY a.at DESC, a.id DESC"
             );
-            let rows = db.query(
+            let mut body = Vec::new();
+            if refresh {
+                body.extend_from_slice(br#"{"refresh":true,"rows":"#);
+            }
+            body.push(b'[');
+            db.stream(
                 &sql,
                 params![
                     from,
@@ -641,14 +666,35 @@ pub async fn list(
                     before,
                     filter.id
                 ],
-                object,
+                |row| {
+                    let raw = |text| serde_json::from_str(text).map_err(ApiError::internal);
+                    let event = Event {
+                        id: row.get(0)?,
+                        at: row.get(1)?,
+                        user_id: row.get(2)?,
+                        username: row.text(3)?,
+                        owner: row.get(4)?,
+                        shop_id: row.get(5)?,
+                        shop: row.optional_text(6)?,
+                        kind: row.text(7)?,
+                        ref_id: row.get(8)?,
+                        detail: row.optional_text(9)?.map(raw).transpose()?,
+                        label: row.optional_text(10)?,
+                        about: row.optional_text(11)?,
+                        amount_cents: row.get(12)?,
+                        unusual: row.optional_text(13)?.map(raw).transpose()?,
+                    };
+                    if body.last() != Some(&b'[') {
+                        body.push(b',');
+                    }
+                    serde_json::to_writer(&mut body, &event).map_err(ApiError::internal)
+                },
             )?;
+            body.push(b']');
             if refresh {
-                let mut reply = json!({"refresh":true});
-                reply["rows"] = Value::Array(rows);
-                return Ok(Json(reply));
+                body.push(b'}');
             }
-            Ok(Json(Value::Array(rows)))
+            Ok(([(CONTENT_TYPE, "application/json")], body).into_response())
         })
         .await
 }

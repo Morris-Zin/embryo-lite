@@ -515,6 +515,42 @@ async fn live_window_checks_order_and_fetches_one_large_change() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn activity_page_preserves_escaped_text_nulls_and_nested_json_when_a_balance_changes() {
+    let shops = Shops::open().await;
+    shops.world.db.run(
+        r#"INSERT INTO activity(at,user_id,kind,label,detail,unusual)
+        VALUES (1000001,1,'sale','စာအုပ် "A"', '{"items":[null,{"a":"b\\c"}]}', ARRAY['big_discount']),
+               (1000000,1,'sale',NULL,NULL,NULL)"#,
+    );
+    let path = "/activity?from=1970-01-12&to=1970-01-12&kind=sale";
+    let rows = shops.ok(0, "GET", path, Value::Null).await;
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    assert_eq!(rows[0]["label"], "စာအုပ် \"A\"");
+    assert_eq!(rows[0]["detail"], json!({"items":[null,{"a":"b\\c"}]}));
+    assert_eq!(rows[0]["unusual"], json!(["big_discount"]));
+    for field in [
+        "shop",
+        "shop_id",
+        "detail",
+        "unusual",
+        "amount_cents",
+        "label",
+        "about",
+        "ref_id",
+    ] {
+        assert_eq!(rows[1].get(field), Some(&Value::Null));
+    }
+    let refresh = format!(
+        "{path}&compact=true&known=&watch=sale,{},0,0,0,1",
+        shops.world.ids.credit_sale
+    );
+    assert_eq!(
+        shops.ok(0, "GET", &refresh, Value::Null).await,
+        json!({"refresh":true,"rows":rows})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn history_cannot_void_money_moved_to_a_corrected_purchase() {
     let shops = Shops::open().await;
     let events = shops.list("?kind=supplier_payment&compact=true").await;

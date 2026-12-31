@@ -158,7 +158,10 @@ pub async fn create(
     match create_by(&app, caller.clone(), headers, body).await {
         Err(error) => Err(caller.refusal(&app, error).await),
         Ok(saved) => {
-            let look = async |id| show_for(&app, caller, id).await;
+            let look = async |id| {
+                let voucher = show_for(&app, caller, id).await?;
+                Ok(Json(json!(voucher)))
+            };
             Ok(then.show(saved, look).await)
         }
     }
@@ -1088,7 +1091,7 @@ pub async fn find_for_return(
     State(app): State<App>,
     session: Session,
     Path(number): Path<String>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<impl IntoResponse> {
     session.require(Right::TakeReturns)?;
     let lookups = app.lookups.clone();
     app.db
@@ -1310,23 +1313,52 @@ pub async fn show(
     State(app): State<App>,
     session: Session,
     Path(id): Path<i64>,
-) -> ApiResult<Json<Value>> {
-    show_for(&app, Caller::Known(session), id).await
+) -> ApiResult<impl IntoResponse> {
+    show_for(&app, Caller::Known(session), id).await.map(Json)
 }
 
-async fn show_for(app: &App, caller: Caller, id: i64) -> ApiResult<Json<Value>> {
+async fn show_for(app: &App, caller: Caller, id: i64) -> ApiResult<Voucher> {
     app.db
         .read(move |db| {
             // Check the current session again after posting, in the same
             // snapshot as the voucher. A retry may be from another till.
             db.keep_plans();
             let session = caller.ask(db)?.done()?;
-            with_lines(db, &session, &Sale::visible(db, &session, id)?).map(Json)
+            with_lines(db, &session, &Sale::visible(db, &session, id)?)
         })
         .await
 }
 
-fn with_lines(db: &Connection, session: &Session, sale: &Sale) -> ApiResult<Value> {
+/// Keep the pipelined reads, but avoid a separate map and 16 allocated keys
+/// per line when viewing a sale. Only a nested POST result needs a Value.
+#[derive(Serialize)]
+struct Voucher {
+    #[serde(flatten)]
+    header: Value,
+    lines: Vec<ShownLine>,
+}
+
+#[derive(Serialize)]
+struct ShownLine {
+    id: i64,
+    product_id: i64,
+    code: String,
+    name: String,
+    group: Option<String>,
+    subgroup: Option<String>,
+    unit: String,
+    qty: i64,
+    price_level: Option<i64>,
+    unit_price_cents: i64,
+    foc: bool,
+    discount_cents: i64,
+    voucher_discount_cents: i64,
+    returned_qty: i64,
+    amount_cents: i64,
+    refundable_cents: i64,
+}
+
+fn with_lines(db: &Connection, session: &Session, sale: &Sale) -> ApiResult<Voucher> {
     let lines = db.ask(
         "SELECT l.id, l.product_id, p.code, p.name, p.product_group AS \"group\", p.subgroup,
                     p.sale_unit AS unit, l.qty, l.price_level, l.unit_price_cents, l.foc,
@@ -1337,7 +1369,26 @@ fn with_lines(db: &Connection, session: &Session, sale: &Sale) -> ApiResult<Valu
              FROM sale_lines l JOIN products p ON p.id = l.product_id
              WHERE l.sale_id = $1 ORDER BY l.id",
         [sale.id],
-        object,
+        |row| {
+            Ok(ShownLine {
+                id: row.get(0)?,
+                product_id: row.get(1)?,
+                code: row.get(2)?,
+                name: row.get(3)?,
+                group: row.get(4)?,
+                subgroup: row.get(5)?,
+                unit: row.get(6)?,
+                qty: row.get(7)?,
+                price_level: row.get(8)?,
+                unit_price_cents: row.get(9)?,
+                foc: row.get(10)?,
+                discount_cents: row.get(11)?,
+                voucher_discount_cents: row.get(12)?,
+                returned_qty: row.get(13)?,
+                amount_cents: row.get(14)?,
+                refundable_cents: row.get(15)?,
+            })
+        },
     )?;
     let payments = db.ask(
         "SELECT r.id, r.number, r.business_date AS date, r.method_id, m.name AS method,
@@ -1360,7 +1411,7 @@ fn with_lines(db: &Connection, session: &Session, sale: &Sale) -> ApiResult<Valu
         None
     };
     let mut result = sale.json(session);
-    result["lines"] = Value::Array(lines.all()?);
+    let lines = lines.all()?;
     let mut payments = payments.all()?;
     if let Some(credits) = credits {
         result["credits"] = Value::Array(credits.all()?);
@@ -1371,7 +1422,10 @@ fn with_lines(db: &Connection, session: &Session, sale: &Sale) -> ApiResult<Valu
         }
     }
     result["payments"] = Value::Array(payments);
-    Ok(result)
+    Ok(Voucher {
+        header: result,
+        lines,
+    })
 }
 
 #[derive(Deserialize)]
