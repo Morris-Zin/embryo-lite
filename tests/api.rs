@@ -517,6 +517,12 @@ async fn a_saved_voucher_comes_back_as_its_page_shows_it() {
     let page = format!("/purchases/{}", bought["id"]);
     let shown = t.ok("GET", &page, &t.owner, Value::Null).await;
     assert_eq!(bought["voucher"], shown);
+    let line = &shown["lines"][0];
+    assert_eq!(line["landed_unit_cost_cents"], 640);
+    assert_eq!(line.get("base_unit_cost_cents"), Some(&Value::Null));
+    for private in ["units", "stock_product_id", "pieces", "landed"] {
+        assert!(line.get(private).is_none(), "{private}");
+    }
     assert_eq!(shown["lines"][0]["product_id"], pen);
 }
 
@@ -8926,6 +8932,39 @@ async fn whoever_may_not_see_debts_does_not_learn_them_from_a_return() {
         [&shown["credited_cents"], &shown["open_cents"]],
         [423, 8_577]
     );
+    // Reuse the same route across permission changes. Payment rights and
+    // cost visibility are independent, even for the very same item.
+    assert_eq!(shown["lines"][0]["cost_cents"], 100);
+    for (costs, debts) in [
+        (false, false),
+        (true, false),
+        (false, true),
+        (true, true),
+        (false, false),
+    ] {
+        let mut rights = vec!["purchase"];
+        if costs {
+            rights.push("see_costs");
+        }
+        if debts {
+            rights.push("pay_suppliers");
+        }
+        t.trust("a", t.retail, &rights).await;
+        let current = t.ok("GET", &path, &staff, Value::Null).await;
+        let mut expected = shown.clone();
+        if !costs {
+            expected["lines"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("cost_cents");
+        }
+        if !debts {
+            for field in ["credited_cents", "open_cents", "credits"] {
+                expected.as_object_mut().unwrap().remove(field);
+            }
+        }
+        assert_eq!(current, expected);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

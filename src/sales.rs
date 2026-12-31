@@ -160,7 +160,7 @@ pub async fn create(
         Ok(saved) => {
             let look = async |id| {
                 let voucher = show_for(&app, caller, id).await?;
-                Ok(Json(json!(voucher)))
+                voucher.nested()
             };
             Ok(then.show(saved, look).await)
         }
@@ -1109,7 +1109,7 @@ pub async fn find_for_return(
                 // Numbers run in order, so without a limit this would show a whole day.
                 lookups.count(session.user_id)?;
             }
-            with_lines(db, &session, &sale).map(Json)
+            with_lines(db, &session, &sale)
         })
         .await
 }
@@ -1314,10 +1314,10 @@ pub async fn show(
     session: Session,
     Path(id): Path<i64>,
 ) -> ApiResult<impl IntoResponse> {
-    show_for(&app, Caller::Known(session), id).await.map(Json)
+    show_for(&app, Caller::Known(session), id).await
 }
 
-async fn show_for(app: &App, caller: Caller, id: i64) -> ApiResult<Voucher> {
+async fn show_for(app: &App, caller: Caller, id: i64) -> ApiResult<history::Voucher> {
     app.db
         .read(move |db| {
             // Check the current session again after posting, in the same
@@ -1329,67 +1329,7 @@ async fn show_for(app: &App, caller: Caller, id: i64) -> ApiResult<Voucher> {
         .await
 }
 
-/// Keep the pipelined reads, but avoid a separate map and 16 allocated keys
-/// per line when viewing a sale. Only a nested POST result needs a Value.
-#[derive(Serialize)]
-struct Voucher {
-    #[serde(flatten)]
-    header: Value,
-    lines: Vec<ShownLine>,
-}
-
-#[derive(Serialize)]
-struct ShownLine {
-    id: i64,
-    product_id: i64,
-    code: String,
-    name: String,
-    group: Option<String>,
-    subgroup: Option<String>,
-    unit: String,
-    qty: i64,
-    price_level: Option<i64>,
-    unit_price_cents: i64,
-    foc: bool,
-    discount_cents: i64,
-    voucher_discount_cents: i64,
-    returned_qty: i64,
-    amount_cents: i64,
-    refundable_cents: i64,
-}
-
-fn with_lines(db: &Connection, session: &Session, sale: &Sale) -> ApiResult<Voucher> {
-    let lines = db.ask(
-        "SELECT l.id, l.product_id, p.code, p.name, p.product_group AS \"group\", p.subgroup,
-                    p.sale_unit AS unit, l.qty, l.price_level, l.unit_price_cents, l.foc,
-                    l.discount_cents, l.voucher_discount_cents, l.returned_qty,
-                    l.amount_cents + l.voucher_discount_cents AS amount_cents,
-                    l.amount_cents - (SELECT COALESCE(SUM(b.amount_cents), 0)::BIGINT
-                        FROM sale_return_lines b WHERE b.sale_line_id = l.id) AS refundable_cents
-             FROM sale_lines l JOIN products p ON p.id = l.product_id
-             WHERE l.sale_id = $1 ORDER BY l.id",
-        [sale.id],
-        |row| {
-            Ok(ShownLine {
-                id: row.get(0)?,
-                product_id: row.get(1)?,
-                code: row.get(2)?,
-                name: row.get(3)?,
-                group: row.get(4)?,
-                subgroup: row.get(5)?,
-                unit: row.get(6)?,
-                qty: row.get(7)?,
-                price_level: row.get(8)?,
-                unit_price_cents: row.get(9)?,
-                foc: row.get(10)?,
-                discount_cents: row.get(11)?,
-                voucher_discount_cents: row.get(12)?,
-                returned_qty: row.get(13)?,
-                amount_cents: row.get(14)?,
-                refundable_cents: row.get(15)?,
-            })
-        },
-    )?;
+fn with_lines(db: &Connection, session: &Session, sale: &Sale) -> ApiResult<history::Voucher> {
     let payments = db.ask(
         "SELECT r.id, r.number, r.business_date AS date, r.method_id, m.name AS method,
                 p.amount_cents, r.amount_cents AS receipt_cents
@@ -1411,7 +1351,19 @@ fn with_lines(db: &Connection, session: &Session, sale: &Sale) -> ApiResult<Vouc
         None
     };
     let mut result = sale.json(session);
-    let lines = lines.all()?;
+    // Queue the small related reads first so they travel with the item query.
+    let items = history::Items::read(
+        db,
+        "SELECT l.id, l.product_id, p.code, p.name, p.product_group AS \"group\", p.subgroup,
+                    p.sale_unit AS unit, l.qty, l.price_level, l.unit_price_cents, l.foc,
+                    l.discount_cents, l.voucher_discount_cents, l.returned_qty,
+                    l.amount_cents + l.voucher_discount_cents AS amount_cents,
+                    l.amount_cents - (SELECT COALESCE(SUM(b.amount_cents), 0)::BIGINT
+                        FROM sale_return_lines b WHERE b.sale_line_id = l.id) AS refundable_cents
+             FROM sale_lines l JOIN products p ON p.id = l.product_id
+             WHERE l.sale_id = $1 ORDER BY l.id",
+        sale.id,
+    )?;
     let mut payments = payments.all()?;
     if let Some(credits) = credits {
         result["credits"] = Value::Array(credits.all()?);
@@ -1422,10 +1374,7 @@ fn with_lines(db: &Connection, session: &Session, sale: &Sale) -> ApiResult<Vouc
         }
     }
     result["payments"] = Value::Array(payments);
-    Ok(Voucher {
-        header: result,
-        lines,
-    })
+    items.finish(result)
 }
 
 #[derive(Deserialize)]
