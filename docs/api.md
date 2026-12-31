@@ -11,14 +11,14 @@ Requests and replies are JSON. Amounts are whole cents (`150000` is 1,500 kyat).
 | Route | Notes |
 |---|---|
 | `GET /health` | Answers `ok` while this server can serve the shops. No sign-in needed. With two servers, [standby.md](standby.md) says how an app uses the number in the `reign` header. The header `api` says what an app can rely on: it goes up with every change that a newer app needs. The header `oldest` is the lowest number an app may have been written for. An older one has to be updated before it can save anything |
-| `POST /badge-login/begin` | Send the scanned `badge`. Returns a single-use `challenge` and `left` (true for the person's left, false for right), valid for 60 seconds on this server. No token yet |
-| `POST /badge-login/verify` | Send the `challenge`, `front` and `turned` (hex-encoded unmirrored 320 × 240 JPEGs). One face must look forward and then turn as requested. Returns the same session as login in the first allowed shop plus `shop_ids`. For several shops, ask which one before opening the till and use `/switch-shop`. Start over after any failure |
+| `POST /badge-login/begin` | Send the scanned `badge`. Returns a single-use `challenge`, valid for 60 seconds on this server, and `left`, which only apps from before api 46 need. No token yet |
+| `POST /badge-login/verify` | Send the `challenge` and `front`, a hex-encoded unmirrored JPEG of whoever signs in (320 × 240 is enough). `turned` may be there and is not looked at. Returns the same session as login in the first allowed shop plus `shop_ids`. For several shops, ask which one before opening the till and use `/switch-shop`. Start over after any failure |
 | `POST /logout` | Answers 204 with no body |
 | `POST /switch-shop` | `{"shop_id"}`. Goes on in another shop the person may work in, without the password. Answers like `/login`. The old token stops working at once, so sign in again if the answer got lost. The owner can send `null` for no shop |
 | `GET /me` | Who is signed in, their shop and rights, and `today`, the business date. Only the [web Worker](#shop-conversations-in-the-web-app) can add `channels` |
 | `PUT /password` | Owner only, because several people can share a sign-in. `{"current_password", "password"}` for the own one, `{"user_id", "password"}` for someone else. Signs that person out everywhere, this session included |
 
-Only enable a badge on a trusted counter and treat the QR as a password. **Anyone with a copy can turn their own head.** This check deters a single still photo. It does not establish identity, camera authenticity or resist a recording. After a successful check the server keeps `front` with that sign-in, for the owner's [history](#who-did-what-and-when), for three months. It keeps neither image after a failed one, and never keeps `turned`. A five-minute in-memory check rejects reuse of an identical approved front frame. A sign-in makes no attendance entry.
+Only enable a badge on a trusted counter and treat the QR as a password. **Anyone with a copy of it gets in.** Nothing judges the photo, not even whether there is a face: the server keeps `front` with that sign-in, for the owner's [history](#who-did-what-and-when), for three months. After a failed sign-in it keeps nothing. A sign-in makes no attendance entry.
 
 ## Shop conversations in the web app
 

@@ -1,9 +1,9 @@
-//! A card opens only the staff account explicitly linked by the owner. The camera
-//! challenge deters a still photo, not a different person with a copy of the card.
-mod pose;
+//! A card opens only the staff account explicitly linked by the owner. One photo is taken with
+//! every sign-in, for the owner to look at afterwards. Nothing judges it, so whoever holds the
+//! card, or a copy of it, gets in.
 
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
@@ -24,12 +24,12 @@ use crate::{
 
 const LIFETIME: Duration = Duration::from_secs(60);
 const LIMIT: usize = 1024;
-static DETECTOR: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(1)));
+/// Reading a photo takes memory, so one at a time.
+static READER: Semaphore = Semaphore::const_new(1);
 
 struct Attempt {
     /// Of `user_badges`. A card that is taken off and linked again gets another one.
     link: i64,
-    left: bool,
     started: Instant,
 }
 
@@ -37,9 +37,6 @@ struct Attempt {
 pub(super) struct Challenges {
     pending: Mutex<HashMap<String, Attempt>>,
     guesses: Guesses,
-    // Only short-lived digests. Prevent reusing exactly the
-    // same approved front frame with another challenge on this server.
-    used: Mutex<HashMap<String, Instant>>,
 }
 
 impl Challenges {
@@ -50,19 +47,6 @@ impl Challenges {
             .remove(challenge)
             .filter(|a| a.started.elapsed() < LIFETIME)
             .ok_or_else(refused)
-    }
-
-    fn remember(&self, fingerprint: String) -> ApiResult<()> {
-        let mut used = self.used.lock().map_err(ApiError::internal)?;
-        used.retain(|_, time| time.elapsed() < Duration::from_secs(300));
-        if used.contains_key(&fingerprint) {
-            return Err(refused());
-        }
-        if used.len() >= LIMIT {
-            return Err(ApiError::busy());
-        }
-        used.insert(fingerprint, Instant::now());
-        Ok(())
     }
 }
 
@@ -99,9 +83,6 @@ pub(super) async fn begin(
     app.badges.guesses.check(client, &key, || link.is_some())?;
     let link = link.ok_or_else(refused)?;
     let challenge = auth::new_token()?;
-    let mut random = [0];
-    getrandom::fill(&mut random).map_err(ApiError::internal)?;
-    let left = random[0] & 1 == 0;
     let mut pending = app.badges.pending.lock().map_err(ApiError::internal)?;
     pending.retain(|_, attempt| attempt.started.elapsed() < LIFETIME);
     if pending.len() >= LIMIT || pending.values().filter(|a| a.link == link).count() >= 5 {
@@ -114,11 +95,11 @@ pub(super) async fn begin(
         challenge.clone(),
         Attempt {
             link,
-            left,
             started: Instant::now(),
         },
     );
-    Ok(Json(json!({"challenge": challenge, "left": left})))
+    // Apps from before api 46 ask for a turned head and need to hear a side.
+    Ok(Json(json!({"challenge": challenge, "left": true})))
 }
 
 #[derive(Deserialize)]
@@ -126,7 +107,9 @@ pub(super) async fn begin(
 pub(super) struct Pictures {
     challenge: String,
     front: String,
-    turned: String,
+    /// Sent by apps from before api 46. Not looked at.
+    #[serde(rename = "turned")]
+    _turned: Option<String>,
 }
 
 pub(super) async fn verify(
@@ -136,26 +119,21 @@ pub(super) async fn verify(
 ) -> ApiResult<Json<Value>> {
     // Consume before doing any work. Two requests cannot use the same challenge.
     let attempt = app.badges.take(&pictures.challenge)?;
-    let turn = tokio::time::timeout(Duration::from_secs(3), DETECTOR.clone().acquire_owned())
+    let turn = tokio::time::timeout(Duration::from_secs(3), READER.acquire())
         .await
         .map_err(|_| ApiError::busy())?
         .map_err(ApiError::internal)?;
-    let badges = app.clone();
-    let accepted: ApiResult<(String, Picture)> = tokio::task::spawn_blocking(move || {
+    let face = tokio::task::spawn_blocking(move || {
         let _turn = turn;
-        // Counted apart from the cards, so that scanning a good card again clears nothing.
-        let who = format!("turn of {}", attempt.link);
-        badges.badges.guesses.check(client, &who, || {
-            pose::matches(&pictures.front, &pictures.turned, attempt.left)
-        })?;
-        let front = hex::decode(&pictures.front).map_err(|_| refused())?;
-        let face = Picture::read(front.into()).map_err(|_| refused())?;
-        Ok((auth::token_hash(&pictures.front.to_ascii_lowercase()), face))
+        let photo = hex::decode(&pictures.front).ok()?;
+        Picture::read(photo.into()).ok()
     })
     .await
     .map_err(ApiError::internal)?;
-    let (fingerprint, face) = accepted?;
-    app.badges.remember(fingerprint)?;
+    // Counted apart from the cards, so that scanning a good card again clears nothing.
+    let who = format!("photo of {}", attempt.link);
+    app.badges.guesses.check(client, &who, || face.is_some())?;
+    let face = face.ok_or_else(refused)?;
     issue(&app, attempt, face).await
 }
 
@@ -215,13 +193,12 @@ mod tests {
     fn attempt() -> Attempt {
         Attempt {
             link: 1,
-            left: true,
             started: Instant::now(),
         }
     }
 
     #[test]
-    fn the_challenge_expires_and_neither_it_nor_a_front_frame_can_be_used_twice() {
+    fn a_challenge_expires_and_is_used_once() {
         let checks = Challenges::default();
         let mut old = attempt();
         old.started -= LIFETIME;
@@ -232,8 +209,6 @@ mod tests {
         assert!(checks.take("old").is_err());
         assert!(checks.take("new").is_ok());
         assert!(checks.take("new").is_err());
-        assert!(checks.remember("first".into()).is_ok());
-        assert!(checks.remember("first".into()).is_err());
     }
 
     #[tokio::test]

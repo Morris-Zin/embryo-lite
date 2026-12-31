@@ -2847,7 +2847,7 @@ async fn another_shop_can_send_goods_without_a_transfer_voucher() {
 }
 
 #[tokio::test]
-async fn signing_in_with_a_badge_needs_the_owner_and_fresh_photos() {
+async fn signing_in_with_a_badge_needs_the_owner_and_a_photo() {
     let t = Shops::open().await;
     let (person, badge) = t.person("Person A", t.b).await;
     let begin = "/badge-login/begin";
@@ -2901,7 +2901,7 @@ async fn signing_in_with_a_badge_needs_the_owner_and_fresh_photos() {
 }
 
 #[tokio::test]
-async fn failed_turns_are_counted_and_an_account_with_a_badge_can_be_switched_off() {
+async fn unreadable_photos_are_counted_and_an_account_with_a_badge_can_be_switched_off() {
     let t = Shops::open().await;
     let (person, badge) = t.person("Person A", t.b).await;
     let mut staff = t.get("/staff", &t.owner).await[0].take();
@@ -2931,6 +2931,39 @@ async fn failed_turns_are_counted_and_an_account_with_a_badge_can_be_switched_of
     assert!(staff["badge_person_id"].is_null());
     t.refused("GET", "/me", &t.till_a, Value::Null, "unauthorized")
         .await;
+}
+
+#[tokio::test]
+async fn a_card_and_one_photo_sign_in_also_in_the_dark_and_from_an_older_app() {
+    let t = Shops::open().await;
+    let (person, badge) = t.person("Person A", t.b).await;
+    let version = t.get("/people", &t.owner).await[0]["version"].clone();
+    let link = json!({"badge_person_id": person, "badge_person_version": version});
+    t.ok("PUT", "/staff", &t.owner, account(&t, link).await)
+        .await;
+    let mut dark = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut dark)
+        .encode_image(&image::RgbImage::new(320, 240))
+        .unwrap();
+    let dark = hex::encode(dark);
+    // The same picture twice, as from a covered camera. The last one is from an older app.
+    for more in [json!({}), json!({}), json!({"turned": "0102"})] {
+        let begun = t
+            .post("/badge-login/begin", "", json!({ "badge": badge }))
+            .await;
+        assert_eq!(begun["left"], true);
+        let mut photo = json!({"challenge": begun["challenge"], "front": dark});
+        let fields = photo.as_object_mut().unwrap();
+        fields.extend(more.as_object().unwrap().clone());
+        let verify = "/badge-login/verify";
+        let session = t.post(verify, "", photo.clone()).await;
+        let token = session["token"].as_str().unwrap();
+        assert_eq!(t.get("/me", token).await["owner"], false);
+        // Whoever heard the request cannot use it again.
+        t.refused("POST", verify, "", photo, "wrong_login").await;
+    }
+    let kept = "SELECT 1 FROM photo_links WHERE kind = 'sign_in' AND removed_at IS NULL";
+    assert_eq!(t.db.query(kept, |_| ()).len(), 3);
 }
 
 /// The account of the first till with other values, as an app sends it.
