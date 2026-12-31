@@ -478,7 +478,7 @@ An app makes a photo smaller before it sends it, for example to 1600 pixels on t
 |---|---|
 | `POST /photos` | Returns `id`, `width` and `height`. The photo waits until a voucher names it in `photos`. Until then only the person who sent it can see it, and after 30 days it is deleted |
 | `POST /photos?for=expense&of=12` | The same, for something that is already saved |
-| `GET /photos?for=expense&of=12` | Its photos in the order they were sent. For a `receipt`, those of its sale follow, but not if it is a payment for all that the customer owes. `may_remove` says whether to offer that |
+| `GET /photos?for=expense&of=12` | Its photos in the order they were added. For a `receipt`, those of its sale follow, but not if it is a payment for all that the customer owes. `may_remove` says whether to offer that |
 | `GET /photos/{id}` | The JPEG |
 | `GET /photos/{id}/small` | The same with 360 pixels on the longer side, for lists |
 | `GET /photos/recent` | All that the caller may see, newest first, in parts of up to 60. Those of old records only with `for=old_record`. `for`, `shop_id`, `from` and `to` narrow it down. Returns `photos`, each with the `title` of what it belongs to, and `before` to send for the next part, or `null` after the last one |
