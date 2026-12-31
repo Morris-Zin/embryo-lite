@@ -3,12 +3,14 @@
 //! card, or a copy of it, gets in.
 
 use std::collections::HashMap;
+use std::io::Cursor;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
 use axum::http::StatusCode;
 use axum::{Json, extract::State};
+use image::{ImageDecoder, codecs::jpeg::JpegDecoder};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -123,18 +125,31 @@ pub(super) async fn verify(
         .await
         .map_err(|_| ApiError::busy())?
         .map_err(ApiError::internal)?;
+    let badges = app.clone();
     let face = tokio::task::spawn_blocking(move || {
         let _turn = turn;
-        let photo = hex::decode(&pictures.front).ok()?;
-        Picture::read(photo.into()).ok()
+        let mut face = None;
+        // Counted apart from the cards, so that scanning a good card again clears nothing.
+        let who = format!("photo of {}", attempt.link);
+        badges.badges.guesses.check(client, &who, || {
+            face = read(&pictures.front);
+            face.is_some()
+        })?;
+        face.ok_or_else(refused)
     })
     .await
-    .map_err(ApiError::internal)?;
-    // Counted apart from the cards, so that scanning a good card again clears nothing.
-    let who = format!("photo of {}", attempt.link);
-    app.badges.guesses.check(client, &who, || face.is_some())?;
-    let face = face.ok_or_else(refused)?;
+    .map_err(ApiError::internal)??;
     issue(&app, attempt, face).await
+}
+
+/// The apps send 320 by 240. Anything much larger would only cost memory, so it is not opened.
+fn read(photo: &str) -> Option<Picture> {
+    let photo = hex::decode(photo).ok()?;
+    let (width, height) = JpegDecoder::new(Cursor::new(&photo)).ok()?.dimensions();
+    if width > 640 || height > 640 {
+        return None;
+    }
+    Picture::read(photo.into()).ok()
 }
 
 async fn issue(app: &App, attempt: Attempt, face: Picture) -> ApiResult<Json<Value>> {
@@ -209,6 +224,20 @@ mod tests {
         assert!(checks.take("old").is_err());
         assert!(checks.take("new").is_ok());
         assert!(checks.take("new").is_err());
+    }
+
+    #[test]
+    fn only_a_small_photo_is_opened() {
+        let photo = |width, height| {
+            let mut bytes = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+                .encode_image(&image::RgbImage::new(width, height))
+                .unwrap();
+            hex::encode(bytes)
+        };
+        assert!(read(&photo(320, 240)).is_some());
+        assert!(read(&photo(1000, 200)).is_none());
+        assert!(read("0102").is_none() && read("no hex").is_none());
     }
 
     #[tokio::test]
