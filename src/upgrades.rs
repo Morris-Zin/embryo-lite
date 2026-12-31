@@ -65,6 +65,7 @@ const STEPS: &[&str] = &[
      SELECT id, linked_after_move, base_product_id, base_units
      FROM products WHERE base_product_id IS NOT NULL ORDER BY id;
      ALTER TABLE sale_return_lines ADD COLUMN last_conversion_id BIGINT NOT NULL DEFAULT 0",
+    include_str!("upgrades/badges.sql"),
 ];
 
 const _: () = assert!(
@@ -312,5 +313,46 @@ mod tests {
         assert!(error.starts_with("stop the server first"), "{error}");
         server.join().unwrap();
         assert_eq!(shops.now(), (SCHEMA_VERSION, 0));
+    }
+
+    #[test]
+    fn a_card_and_whoever_signed_in_with_it_stay() {
+        let shops = Shops::open("embryo_steps_badges");
+        let db = Connection::open(&shops.address).unwrap();
+        let before = STEPS
+            .iter()
+            .position(|step| step.contains("badge_person_id BIGINT"));
+        let after = STEPS
+            .iter()
+            .position(|step| step.contains("TABLE user_badges"));
+        let old = STEPS[before.unwrap()];
+        db.batch(
+            "DROP TABLE user_badges CASCADE; ALTER TABLE sessions DROP badge_id;
+             DROP TRIGGER forget_badge ON people; DROP FUNCTION forget_badge()",
+        )
+        .unwrap();
+        db.batch(old).unwrap();
+        db.batch(
+            "INSERT INTO people (name, shop_id, joined, badge_hash)
+                 VALUES ('Person A', 1, CURRENT_DATE, 'a'), ('Person B', 1, CURRENT_DATE, 'b');
+             INSERT INTO users (username, password_hash, role, badge_person_id)
+                 VALUES ('till', '', 'staff', NULL), ('counter', '', 'staff', 2);
+             INSERT INTO sessions (token_hash, user_id, expires_at, by_badge)
+                 VALUES ('password', 2, 1, false), ('card', 2, 1, true)",
+        )
+        .unwrap();
+        db.batch(STEPS[after.unwrap()]).unwrap();
+        let sessions = || -> Vec<(String, Option<i64>)> {
+            let sql = "SELECT token_hash, person_id FROM sessions s
+                       LEFT JOIN user_badges b ON b.id = s.badge_id AND b.user_id = s.user_id
+                       ORDER BY token_hash";
+            db.query(sql, (), |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+        };
+        let password = ("password".to_owned(), None);
+        assert_eq!(sessions(), [("card".to_owned(), Some(2)), password.clone()]);
+        db.batch("UPDATE people SET badge_hash = 'c' WHERE id = 2")
+            .unwrap();
+        assert_eq!(sessions(), [password]);
     }
 }

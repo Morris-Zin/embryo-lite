@@ -2880,8 +2880,8 @@ async fn signing_in_with_a_badge_needs_the_owner_and_fresh_photos() {
             .await;
     }
     t.db.run(&format!(
-        "INSERT INTO sessions(token_hash,user_id,shop_id,expires_at,by_badge)
-        VALUES ('example', {user}, {}, 4000000000, true)",
+        "INSERT INTO sessions(token_hash,user_id,shop_id,expires_at,badge_id)
+        VALUES ('example', {user}, {}, 4000000000, (SELECT id FROM user_badges))",
         t.a
     ));
     let replacement = t
@@ -2892,7 +2892,7 @@ async fn signing_in_with_a_badge_needs_the_owner_and_fresh_photos() {
     }
     assert!(t.get("/staff", &t.owner).await[0]["badge_person_id"].is_null());
     assert!(
-        t.db.query("SELECT 1 FROM sessions WHERE by_badge", |_| ())
+        t.db.query("SELECT 1 FROM sessions WHERE badge_id IS NOT NULL", |_| ())
             .is_empty()
     );
     assert_eq!(t.get("/me", &t.till_a).await["user_id"], user);
@@ -2931,4 +2931,153 @@ async fn failed_turns_are_counted_and_an_account_with_a_badge_can_be_switched_of
     assert!(staff["badge_person_id"].is_null());
     t.refused("GET", "/me", &t.till_a, Value::Null, "unauthorized")
         .await;
+}
+
+/// The account of the first till with other values, as an app sends it.
+async fn account(t: &Shops, change: Value) -> Value {
+    let mut staff = t.get("/staff", &t.owner).await[0].take();
+    let fields = staff.as_object_mut().unwrap();
+    let id = fields.remove("id").unwrap();
+    fields.insert("user_id".into(), id);
+    for field in ["username", "badges", "badge_person_id"] {
+        fields.remove(field);
+    }
+    fields.extend(change.as_object().unwrap().clone());
+    staff
+}
+
+#[tokio::test]
+async fn several_workers_sign_in_to_one_account_each_with_their_own_card() {
+    let t = Shops::open().await;
+    let mut cards = Vec::new();
+    for name in ["Person A", "Person B", "Person C"] {
+        cards.push(t.person(name, t.b).await);
+    }
+    let person = |n: usize| cards[n].0;
+    let people = t.get("/people", &t.owner).await;
+    let version = |id: i64| {
+        let mut people = people.as_array().unwrap().iter();
+        people.find(|one| one["id"] == id).unwrap()["version"].clone()
+    };
+    let new = |id: i64| json!({ "person_id": id, "version": version(id) });
+    let only = |ids: &[i64]| -> Value { ids.iter().map(|id| json!({ "person_id": id })).collect() };
+    let opens = async |n: usize| {
+        let (status, _) = t
+            .send(
+                "POST",
+                "/badge-login/begin",
+                "",
+                "",
+                json!({ "badge": cards[n].1 }),
+            )
+            .await;
+        status == 200
+    };
+    let signed_in = || {
+        t.db.query(
+            "SELECT b.person_id FROM sessions s JOIN user_badges b ON b.id = s.badge_id ORDER BY 1",
+            |row| row.get::<_, i64>(0),
+        )
+    };
+    let sign_in = |person: i64| {
+        t.db.run(&format!(
+            "INSERT INTO sessions (token_hash, user_id, shop_id, expires_at, badge_id)
+             SELECT 'card ' || id, user_id, {}, 4000000000, id FROM user_badges WHERE person_id = {person}",
+            t.a
+        ));
+    };
+
+    // Nobody is taken on without what the owner saw of them, and then nobody at all.
+    let wrong = json!([new(person(0)), { "person_id": person(1) }]);
+    let staff = account(&t, json!({ "badges": wrong })).await;
+    t.refused("PUT", "/staff", &t.owner, staff, "check_badge")
+        .await;
+    assert!(!opens(0).await);
+    let both = json!([new(person(0)), new(person(1)), new(person(1))]);
+    let staff = account(&t, json!({ "badges": both })).await;
+    t.ok("PUT", "/staff", &t.owner, staff.clone()).await;
+    // The same once more, after a lost answer.
+    t.ok("PUT", "/staff", &t.owner, staff).await;
+    let shown = t.get("/staff", &t.owner).await[0].take();
+    assert_eq!(shown["badges"], only(&[person(0), person(1)]));
+    assert_eq!(shown["badge_person_id"], person(0));
+    assert_eq!(
+        [opens(0).await, opens(1).await, opens(2).await],
+        [true, true, false]
+    );
+    let line = t.get("/activity?kind=account_change", &t.owner).await[0].take();
+    let names = [0, 1].map(|n| format!("Person {} ({})", ["A", "B"][n], person(n)));
+    assert_eq!(line["detail"]["changes"]["badges"], json!([null, names]));
+
+    // Another account cannot take one of them, also not beside a good one.
+    let other = t.get("/staff", &t.owner).await[1].take();
+    let mut taken = account(&t, json!({ "badges": [new(person(2)), new(person(1))] })).await;
+    for (from, to) in [
+        ("id", "user_id"),
+        ("version", "version"),
+        ("shop_ids", "shop_ids"),
+    ] {
+        taken[to] = other[from].clone();
+    }
+    t.refused("PUT", "/staff", &t.owner, taken, "already_exists")
+        .await;
+    assert!(!opens(2).await);
+
+    // Without the field everybody stays. Who stays needs no version, also after a change of theirs.
+    t.db.run("UPDATE people SET version = version + 1");
+    let staff = account(&t, json!({ "can_sell": false })).await;
+    t.ok("PUT", "/staff", &t.owner, staff).await;
+    sign_in(person(0));
+    sign_in(person(1));
+    let staff = account(&t, json!({ "badges": only(&[person(1)]) })).await;
+    t.ok("PUT", "/staff", &t.owner, staff).await;
+    assert_eq!(
+        signed_in(),
+        [person(1)],
+        "only the one taken off is signed out"
+    );
+    assert_eq!([opens(0).await, opens(1).await], [false, true]);
+
+    // A new card for one of them ends the old one's, and an owner who had seen both is told.
+    let of = |n: usize| {
+        let sql = format!("SELECT version FROM people WHERE id = {}", person(n));
+        let version = t.db.query(&sql, |row| row.get::<_, i64>(0))[0];
+        json!({ "person_id": person(n), "version": version })
+    };
+    let staff = account(&t, json!({ "badges": [{ "person_id": person(1) }, of(0)] })).await;
+    t.ok("PUT", "/staff", &t.owner, staff).await;
+    sign_in(person(0));
+    let seen = account(&t, json!({ "badges": only(&[person(0), person(1)]) })).await;
+    let new_card = format!("/people/{}/badge", person(1));
+    t.post(&new_card, &t.owner, Value::Null).await;
+    assert_eq!(signed_in(), [person(0)]);
+    t.refused("PUT", "/staff", &t.owner, seen, "check_badge")
+        .await;
+    let seen = account(&t, json!({})).await;
+    let gone = json!({ "badges": [of(2), { "person_id": person(0) }] });
+    let staff = account(&t, gone).await;
+    t.ok("PUT", "/staff", &t.owner, staff).await;
+    let mut stale = seen;
+    stale["badges"] = json!([]);
+    t.refused("PUT", "/staff", &t.owner, stale, "changed_since")
+        .await;
+
+    // An app that knows one card changes only the first.
+    let first = json!({ "badge_person_id": person(2), "badge_person_version": of(2)["version"] });
+    let staff = account(&t, first).await;
+    t.ok("PUT", "/staff", &t.owner, staff).await;
+    let badges = async || t.get("/staff", &t.owner).await[0]["badges"].take();
+    assert_eq!(badges().await, only(&[person(2)]));
+    let staff = account(&t, json!({ "badges": [{ "person_id": person(2) }, of(0)] })).await;
+    t.ok("PUT", "/staff", &t.owner, staff).await;
+    let zero = account(&t, json!({ "badge_person_id": 0 })).await;
+    t.ok("PUT", "/staff", &t.owner, zero.clone()).await;
+    assert_eq!(badges().await, only(&[person(0)]));
+    t.refused("PUT", "/staff", &t.owner, zero, "changed_since")
+        .await;
+    assert_eq!(badges().await, only(&[person(0)]));
+
+    let staff = account(&t, json!({ "active": false, "badges": [of(2)] })).await;
+    t.ok("PUT", "/staff", &t.owner, staff).await;
+    assert_eq!(badges().await, json!([]));
 }
