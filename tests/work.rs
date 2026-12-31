@@ -3087,7 +3087,7 @@ async fn several_workers_sign_in_to_one_account_each_with_their_own_card() {
     t.refused("PUT", "/staff", &t.owner, seen, "check_badge")
         .await;
     let seen = account(&t, json!({})).await;
-    let gone = json!({ "badges": [of(2), { "person_id": person(0) }] });
+    let gone = json!({ "badges": [{ "person_id": person(0) }, of(2)] });
     let staff = account(&t, gone).await;
     t.ok("PUT", "/staff", &t.owner, staff).await;
     let mut stale = seen;
@@ -3103,6 +3103,14 @@ async fn several_workers_sign_in_to_one_account_each_with_their_own_card() {
     assert_eq!(badges().await, only(&[person(2)]));
     let staff = account(&t, json!({ "badges": [{ "person_id": person(2) }, of(0)] })).await;
     t.ok("PUT", "/staff", &t.owner, staff).await;
+    let old = json!({ "badge_person_id": person(1), "badge_person_version": of(1)["version"] });
+    let staff = account(&t, old).await;
+    t.ok("PUT", "/staff", &t.owner, staff).await;
+    assert_eq!(
+        badges().await,
+        only(&[person(1), person(0)]),
+        "in its place"
+    );
     let zero = account(&t, json!({ "badge_person_id": 0 })).await;
     t.ok("PUT", "/staff", &t.owner, zero.clone()).await;
     assert_eq!(badges().await, only(&[person(0)]));

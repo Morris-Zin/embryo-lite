@@ -485,7 +485,7 @@ impl Replaced {
             "users" => {
                 "JSONB_BUILD_OBJECT('shops', (SELECT JSONB_AGG(s.code ORDER BY s.id)
                      FROM user_shops j JOIN shops s ON s.id = j.shop_id WHERE j.user_id = t.id),
-                 'badges', (SELECT JSONB_AGG(p.name || ' (' || p.id || ')' ORDER BY b.id)
+                 'badges', (SELECT JSONB_AGG(p.name || ' (' || p.id || ')' ORDER BY b.place, b.id)
                      FROM user_badges b JOIN people p ON p.id = b.person_id WHERE b.user_id = t.id))"
             }
             "products" => {

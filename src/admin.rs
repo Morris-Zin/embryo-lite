@@ -416,9 +416,14 @@ fn save_badges(db: &Connection, user: i64, wanted: &[Card]) -> ApiResult<()> {
         "DELETE FROM user_badges WHERE user_id = $1 AND person_id <> ALL($2)",
         params![user, people],
     )?;
-    for card in wanted {
-        let sql = "SELECT 1 FROM user_badges WHERE user_id = $1 AND person_id = $2";
-        if db.exists(sql, [user, card.person_id])? {
+    for (place, card) in (0_i64..).zip(wanted) {
+        let sql = "SELECT place FROM user_badges WHERE user_id = $1 AND person_id = $2";
+        let now: Option<i64> = db.query_opt(sql, [user, card.person_id], |row| row.get(0))?;
+        if let Some(now) = now {
+            if now != place {
+                let sql = "UPDATE user_badges SET place = $2 WHERE person_id = $1";
+                changed += db.execute(sql, [card.person_id, place])?;
+            }
             continue;
         }
         if !db.exists(
@@ -430,8 +435,8 @@ fn save_badges(db: &Connection, user: i64, wanted: &[Card]) -> ApiResult<()> {
         }
         changed += db
             .execute(
-                "INSERT INTO user_badges (user_id, person_id) VALUES ($1, $2)",
-                [user, card.person_id],
+                "INSERT INTO user_badges (user_id, person_id, place) VALUES ($1, $2, $3)",
+                [user, card.person_id, place],
             )
             .map_err(|error| match error.repeated_field() {
                 Some(_) => ApiError::conflict("already_exists")
@@ -481,7 +486,7 @@ pub async fn update_staff(
         // An account that is switched off loses its cards, so none has to be right.
         if input.active {
             let mut badges: Vec<Card> = db.query(
-                "SELECT person_id FROM user_badges WHERE user_id = $1 ORDER BY id",
+                "SELECT person_id FROM user_badges WHERE user_id = $1 ORDER BY place, id",
                 [input.user_id],
                 |row| {
                     Ok(Card {
@@ -493,13 +498,13 @@ pub async fn update_staff(
             let first = badges.first().map_or(0, |card| card.person_id);
             match (input.badge_person_id, &input.badges) {
                 (Some(other), _) if other != first => {
-                    badges.drain(..badges.len().min(1));
-                    if other != 0 {
-                        badges.push(Card {
-                            person_id: other,
-                            version: input.badge_person_version,
-                        });
-                    }
+                    let mine = (other != 0).then_some(Card {
+                        person_id: other,
+                        version: input.badge_person_version,
+                    });
+                    // The others keep their places. One of them may be the one that comes first now.
+                    badges.retain(|card| ![first, other].contains(&card.person_id));
+                    badges.splice(..0, mine);
                     save_badges(db, input.user_id, &badges)?;
                 }
                 (_, Some(badges)) => save_badges(db, input.user_id, badges)?,
@@ -555,7 +560,7 @@ pub async fn list_staff(State(app): State<App>, session: Session) -> ApiResult<J
                         "SELECT shop_id FROM user_shops WHERE user_id = $1 ORDER BY shop_id", [person["id"].as_i64()], |row| row.get(0))?;
                 person["shop_ids"] = json!(shops);
                 let badges: Vec<Value> = db.query(
-                    "SELECT person_id FROM user_badges WHERE user_id = $1 ORDER BY id",
+                    "SELECT person_id FROM user_badges WHERE user_id = $1 ORDER BY place, id",
                     [person["id"].as_i64()],
                     object,
                 )?;
