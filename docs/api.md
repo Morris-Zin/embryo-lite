@@ -75,7 +75,7 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `already_asked` | Another correction of this sale waits for an answer | `asked_by` |
 | `pack_changed` | A code holds another number of pieces than when somebody asked for the correction. Refuse it and ask again | `product_id` |
 | `returned_more_than_sold` | | `sale_line_id`, `returnable`, unless it is someone else's sale |
-| `cost_unknown` | A return without its sale, or a corrected product, of goods that never had a cost | `product_id` |
+| `cost_unknown` | Stock added without a cost, of goods that never had one | `product_id` |
 | `which_customer` | Choose who gets the goods and retry with the same key | A list of `id`, `name`, `phone` and `here` |
 | `possible_duplicate` | The phone number is on file | The matching records |
 | `already_exists` | A code, barcode, name or old number is taken | `product_id` and `name`, or `field`, with `numbers` for old debts |
@@ -478,7 +478,7 @@ An app makes a photo smaller before it sends it, for example to 1600 pixels on t
 |---|---|
 | `POST /photos` | Returns `id`, `width` and `height`. The photo waits until a voucher names it in `photos`. Until then only the person who sent it can see it, and after 30 days it is deleted |
 | `POST /photos?for=expense&of=12` | The same, for something that is already saved |
-| `GET /photos?for=expense&of=12` | Its photos in the order they were added. For a `receipt`, those of its sale follow, but not if it is a payment for all that the customer owes. `may_remove` says whether to offer that |
+| `GET /photos?for=expense&of=12` | Its photos in the order they were added. For a `receipt`, those of its sale follow, except a payment made with `POST /customers/{id}/receipts`. `may_remove` says whether to offer that |
 | `GET /photos/{id}` | The JPEG |
 | `GET /photos/{id}/small` | The same with 360 pixels on the longer side, for lists |
 | `GET /photos/recent` | All that the caller may see, newest first, in parts of up to 60. Those of old records only with `for=old_record`. `for`, `shop_id`, `from` and `to` narrow it down. Returns `photos`, each with the `title` of what it belongs to, and `before` to send for the next part, or `null` after the last one |
@@ -1460,6 +1460,8 @@ The first row must hold these exact column names. Columns can be in any order. A
 | old-records | `kind`, `id`, `date`. See [Records from before](#records-from-before) | `shop`, its code, `time`, or instead `at`, such as `2026-12-01 16:05:30`, `amount`, `title`, `status`, `note`, `details`, a JSON object whose values are all texts, `deleted`, which is `true` or `false` |
 
 `sellers` says who sells goods that were never bought here, see [Prices by supplier](#prices-by-supplier). A row for each product and supplier. The same file can come twice, but it also gives back what somebody took away from a supplier in between.
+
+Several rows of `stock` for one product are goods that cost different amounts. They have to follow each other, the oldest first, because the oldest goods are sold first. Two in a row at the same cost are refused, because one of them is probably there twice. Leave `unit_cost` empty where nobody knows it: the goods are there and count as worth nothing. `qty` can be below zero for goods that the old program sold before anybody entered them. That takes one row, with what one piece probably cost. Goods that come in cover these first, as when [selling below zero](#selling-below-zero), and a difference in cost is booked that day.
 
 `stock` is refused with `already_has_stock` for a product that ever got opening stock in that shop, even if it is sold out. Linking a code that has stock, or was sold below zero, counts too. Such goods can be added by hand with `POST /stock-adjustments`.
 

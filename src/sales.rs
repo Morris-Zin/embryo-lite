@@ -1909,7 +1909,12 @@ fn save_return(
             _ if line.broken => &Layers::default(),
             Some(goods) => goods,
             None => {
-                loose = Layers::one(pieces, stock.return_value(line.holder.id, pieces)?);
+                // They are here, whether somebody ever entered what they cost or not.
+                let value = match stock.has_known_cost(line.holder.id) {
+                    true => stock.return_value(line.holder.id, pieces)?,
+                    false => 0,
+                };
+                loose = Layers::one(pieces, value);
                 &loose
             }
         };

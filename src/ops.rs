@@ -290,7 +290,10 @@ fn import_rows(
         }),
         "stock" => {
             let shop = shop_id(db, kind, shop)?;
-            each(db, bytes, |row: StockRow| add_stock(db, &owner, shop, &row))
+            let mut before = None;
+            each(db, bytes, |row: StockRow| {
+                add_stock(db, &owner, shop, &row, &mut before)
+            })
         }
         "debts" | "supplier-debts" => {
             let side = match kind {
@@ -606,9 +609,21 @@ fn add_party(db: &Connection, kind: Kind, row: &PartyRow) -> Result<(), String> 
         .map_err(|error| format!("{} {}: {}", row.name, row.phone, error.code))
 }
 
-fn add_stock(db: &Connection, owner: &Session, shop: i64, row: &StockRow) -> Result<(), String> {
-    let unit = kyat(&row.unit_cost)?;
-    let result = || -> ApiResult<()> {
+/// Rows of one product that follow each other are goods that cost different amounts, the oldest
+/// first. `before` is the product of the row before, how many, and what one cost.
+fn add_stock(
+    db: &Connection,
+    owner: &Session,
+    shop: i64,
+    row: &StockRow,
+    before: &mut Option<(i64, i64, i64)>,
+) -> Result<(), String> {
+    // Goods whose cost nobody knows are there all the same.
+    let unit = match row.unit_cost.trim() {
+        "" => 0,
+        cost => kyat(cost)?,
+    };
+    let mut result = || -> ApiResult<()> {
         let product =
             product_id(db, &row.code)?.ok_or_else(|| ApiError::invalid("unknown_product"))?;
         let holder = Holder::of(db, product)?;
@@ -619,16 +634,27 @@ fn add_stock(db: &Connection, owner: &Session, shop: i64, row: &StockRow) -> Res
         let date = clock::text(clock::today());
         let mut stock =
             Stock::while_nobody_sells(db, owner.user_id, &date, &[shop], vec![product])?;
+        let last = before.replace((product, row.qty, unit));
+        let more = match last.filter(|(other, ..)| *other == product) {
+            // What is missing is one number and has no order.
+            Some((_, qty, _)) if qty < 0 || row.qty < 0 => {
+                return Err(ApiError::invalid("below_zero_in_parts"));
+            }
+            // At the same cost they would be one row, so this one is there twice.
+            Some((_, _, cost)) => cost != unit,
+            None => false,
+        };
         // It may be sold out since. The same file again would bring in the goods twice.
-        let had_some = db.exists(
-            "SELECT 1 FROM stock_moves
+        let had_some = !more
+            && db.exists(
+                "SELECT 1 FROM stock_moves
              WHERE product_id = $1 AND shop_id = $2 AND kind = 'opening'",
-            [product, shop],
-        )?;
-        if had_some || stock.on_hand(shop, product) > 0 {
+                [product, shop],
+            )?;
+        if had_some || !more && stock.on_hand(shop, product) > 0 {
             return Err(ApiError::conflict("already_has_stock"));
         }
-        let qty = money::check_qty(row.qty)?;
+        let qty = money::check_qty(row.qty.saturating_abs())?;
         let source = Source {
             shop,
             kind: "opening",
@@ -636,7 +662,12 @@ fn add_stock(db: &Connection, owner: &Session, shop: i64, row: &StockRow) -> Res
             line: None,
             adjustment: None,
         };
-        stock.put(source, product, qty, money::times(unit, qty)?)?;
+        let value = money::times(unit, qty)?;
+        if row.qty < 0 {
+            stock.open_below_zero(source, product, (qty, value))?;
+        } else {
+            stock.put(source, product, qty, value)?;
+        }
         stock.save()
     };
     result().map_err(|error| format!("{}: {}", row.code, error.code))

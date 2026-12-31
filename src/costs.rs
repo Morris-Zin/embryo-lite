@@ -41,6 +41,8 @@ enum Kind {
     Transfer,
     /// A purchase, opening stock or a count.
     Entered,
+    /// Opening stock below zero, with what the goods that are missing are taken to cost.
+    BelowZero,
     /// Broken goods that were fine, and goods that somebody found and knew no cost for. They come
     /// in like a return.
     Found,
@@ -225,7 +227,10 @@ impl History {
 
     /// Takes goods out and returns what they cost.
     fn goods_out(&mut self, step: &Move) -> ApiResult<i64> {
-        let known = self.known_cost(step);
+        let known = match step.kind {
+            Kind::BelowZero => Some((-step.qty, -step.value)),
+            _ => self.known_cost(step),
+        };
         let shop = self.shops.entry(step.shop).or_default();
         let before = shop.right.missing();
         let taken = shop.right.take(-step.qty, || known)?;
@@ -254,6 +259,9 @@ impl History {
         }
         if step.kind == Kind::SupplierReturn {
             self.sent_back.insert(step.line()?, cost);
+        }
+        if step.kind == Kind::BelowZero {
+            self.learn((-step.qty, -step.value), step.value != 0);
         }
         Ok(cost)
     }
@@ -310,11 +318,15 @@ impl History {
         }
         shop.right.put(&arrived);
         let entered = step.kind == Kind::Entered && step.value > 0 && !step.free;
+        self.learn((step.qty, arrived.value()), entered);
+        Ok(())
+    }
+
+    fn learn(&mut self, cost: Cost, entered: bool) {
         if entered || !self.last_in_known {
-            self.last_in = Some((step.qty, arrived.value()));
+            self.last_in = Some(cost);
             self.last_in_known = entered;
         }
-        Ok(())
     }
 }
 
@@ -401,6 +413,7 @@ fn play(db: &Connection, product: i64, undone: i64, history: &mut History) -> Ap
 
 fn move_row(row: &Row) -> db::Result<Move> {
     let found: bool = row.get(8)?;
+    let qty: i64 = row.get(4)?;
     Ok(Move {
         id: row.get(0)?,
         shop: row.get(1)?,
@@ -412,12 +425,14 @@ fn move_row(row: &Row) -> db::Result<Move> {
             "void" => Kind::Void,
             "correction" => Kind::Correction(false),
             "transfer_correction" => Kind::Correction(true),
+            // Others below zero are packs that became pieces, and corrections by hand.
+            "opening" if found && qty < 0 => Kind::BelowZero,
             _ if found => Kind::Found,
             _ => Kind::Entered,
         },
         ref_id: row.get(3)?,
         line: row.get(15)?,
-        qty: row.get(4)?,
+        qty,
         value: row.get(5)?,
         free: row.get(6)?,
         undone: row.get(7)?,

@@ -1577,6 +1577,10 @@ impl Replay {
         let value = worth * qty / units;
         if value != booked && matches!(moves[i].kind, Kind::Loose) {
             self.noted.insert("void re-costing a loose return");
+            if booked == 0 {
+                self.noted
+                    .insert("void giving a cost to a loose return booked at nothing");
+            }
         }
         if value != booked && matches!(moves[i].kind, Kind::Guessed) {
             self.noted
@@ -2768,22 +2772,31 @@ impl Model {
         Some((latest.qty, latest.value))
     }
 
-    /// Cost of goods coming back without their sale, or `None` if they never had one.
-    fn loose_cost(&mut self, shop: usize, product: usize, qty: i64) -> Option<i64> {
-        let cost = self.newest_cost(product, qty)?;
+    /// Cost of goods coming back without their sale: nothing, if nobody ever knew one.
+    fn loose_cost(&mut self, shop: usize, product: usize, qty: i64) -> i64 {
+        let cost = self.newest_cost(product, qty).unwrap_or_else(|| {
+            self.noted
+                .insert("loose return of goods that never had a cost");
+            0
+        });
         let newest = self.log[product]
             .iter()
             .rev()
             .find(|m| m.is_inflow() && !self.is_voided(m));
-        if newest.is_some_and(|m| m.free || m.value == 0) {
+        let entered = |m: &Move| matches!(m.kind, Kind::Bought(_) | Kind::Added);
+        if newest.is_some_and(|m| entered(m) && (m.free || m.value == 0)) {
             self.noted.insert("loose return after a free inflow");
+        }
+        if newest.is_some_and(|m| matches!(m.kind, Kind::Loose) && m.value == 0) && cost == 0 {
+            self.noted
+                .insert("loose return after another that is worth nothing");
         }
         self.noted.insert(if self.holds_any(shop, product) {
             "loose return of goods the shop holds"
         } else {
             "loose return of goods the shop has none of"
         });
-        Some(cost)
+        cost
     }
 
     /// Units of each product that a purchase brought in, with their entered value.
@@ -3713,10 +3726,7 @@ impl Model {
                         self.noted.insert("pack returned without its sale");
                     }
                     let qty = qty * units;
-                    let Some(back) = self.loose_cost(shop, product, qty) else {
-                        broken.push("cost_unknown");
-                        continue;
-                    };
+                    let back = self.loose_cost(shop, product, qty);
                     if self.put(shop, product, &[(qty, back)]) != 0 {
                         self.noted.insert("stock below zero covered by a return");
                     }
@@ -10649,6 +10659,87 @@ fn goods_stay_what_a_link_made_of_them() {
     }
 }
 
+/// Fixed steps for goods that come back without their sale before anybody knew a cost, worked out
+/// by hand. They start with empty shops, and tell what shop 1 holds of product 4.
+fn costless_steps() -> Vec<Step<1>> {
+    let back = |qty| Op::Loose(vec![(4, qty, 101, false)], Some(1), None, None);
+    let broken = Op::Loose(vec![(4, 2, 101, true)], Some(1), None, None);
+    let added = |change| {
+        let line = Correction {
+            code: 4,
+            change,
+            unit: None,
+            off: 0,
+        };
+        Op::AdjustMany(vec![line], true)
+    };
+    let ok = |op, held| (1, op, None, [held]);
+    let refused = |op, held| (1, op, Some("cost_unknown"), [held]);
+    vec![
+        // By hand nothing can be added without a cost, also after broken goods, which join no
+        // stock.
+        refused(added(1), (0, 0)),
+        ok(broken, (0, 0)),
+        refused(added(1), (0, 0)),
+        // What comes back is worth nothing, and from then on that is the newest cost.
+        ok(back(3), (3, 0)),
+        ok(added(2), (5, 0)),
+        ok(sold_of(4, 4), (1, 0)),
+        ok(sold_of(4, 3), (-2, 0)),
+        ok(back(1), (-1, 0)),
+        // One of five covers the missing one. After that a real cost is known.
+        ok(bought(4, 5, 100), (4, 400)),
+        ok(back(2), (6, 600)),
+        ok(bought(4, 3, 150), (9, 1_050)),
+        // Without the last purchase, 100 is the only cost ever entered, so all are taken to have
+        // cost that: 3 + 2 - 4 - 3 + 1 + 5 + 2.
+        ok(Op::VoidPurchase(1), (6, 600)),
+        // Without the other one too, nobody ever knew a cost. The first stays at what it was
+        // booked at, which is nothing, and the later ones follow it.
+        ok(Op::VoidPurchase(0), (1, 0)),
+        ok(back(1), (2, 0)),
+        // A cost entered by a count is a real one as well.
+        ok(Op::Adjust(4, 1, 70, true), (3, 70)),
+        ok(back(2), (5, 210)),
+    ]
+}
+
+/// What those steps reach.
+const COSTLESS_STEPS: [&str; 3] = [
+    "loose return of goods that never had a cost",
+    "loose return after another that is worth nothing",
+    "void giving a cost to a loose return booked at nothing",
+];
+
+#[test]
+fn goods_without_a_known_cost_come_back_worth_nothing() {
+    let mut model = starting_model(0);
+    for (i, (shop, op, refused, held)) in costless_steps().into_iter().enumerate() {
+        let mut next = model.clone();
+        let done = next.apply(shop, &op);
+        let refused = refused.map(|code| vec![code]);
+        assert_eq!(done.err(), refused, "step {i}: {op:?}");
+        if refused.is_none() {
+            model = next;
+        }
+        let now = model.stock[shop][4].total();
+        assert_eq!([now], held, "step {i}: {op:?}");
+        // All money in goods is somewhere: in stock, in what was sold, counted or corrected.
+        let bought: i64 = model
+            .purchases
+            .iter()
+            .filter(|p| !p.voided)
+            .flat_map(|p| p.added.iter().map(|a| a.2))
+            .sum();
+        let totals = &model.totals[shop];
+        let left = bought - totals.cost + totals.counts + totals.corrections;
+        assert_eq!(now.1, left, "step {i}: {op:?}");
+    }
+    for name in COSTLESS_STEPS {
+        assert!(model.noted.contains(name), "{name}");
+    }
+}
+
 /// Fixed steps for broken goods of a sale that a link made pieces of another code, that a link the
 /// other way brought back under the code whose stock the sale took, and that are then found good.
 /// Worked out by hand. Each starts with an empty shop 1 and tells what it holds of `ROUND`: A,
@@ -12360,6 +12451,7 @@ fn the_server_agrees_with_the_reference_model() {
     let early = early.map(|(op, held)| (1, op, None, [held]));
     runtime.block_on(script_by_hand(&mut seen, "early", [4], early));
     runtime.block_on(script_by_hand(&mut seen, "linked", LINKED, linked_steps()));
+    runtime.block_on(script_by_hand(&mut seen, "costless", [4], costless_steps()));
     for (name, steps) in round_steps() {
         runtime.block_on(script_by_hand(&mut seen, name, ROUND, steps));
     }
@@ -12806,6 +12898,7 @@ fn the_server_agrees_with_the_reference_model() {
                 .map(|name| (name, true)),
         )
         .chain(LINKED_STEPS.map(|name| (name, true)))
+        .chain(COSTLESS_STEPS.map(|name| (name, true)))
         .chain(ROUND_STEPS.map(|name| (name, true)))
         .chain(supplier_refusals.map(|name| (name, false)))
         .chain([
