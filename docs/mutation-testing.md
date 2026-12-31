@@ -15,8 +15,10 @@ cargo fetch --locked
 bash tools/check-money-mutation.sh --disposable-checkout
 ```
 
-The script keeps the target directory per worktree, requires a clean detached checkout, removes database URLs from its subprocess environment, performs an offline locked library-only build, and stores the reports in a temporary directory printed at startup. It uses the tool's in-place mode to reuse an existing build. **Do not run it in a working checkout.** An interrupted run may leave the deliberate mutation applied; never commit or push the disposable worktree. Inspect the printed evidence and `git status` after any interruption.
+The script keeps the target directory per worktree, refuses to run if Git cannot confirm a clean detached checkout, rejects a temporary evidence root inside it (including symlinks), removes database URLs from its subprocess environment, performs an offline locked library-only build, and stores the reports in a temporary directory printed at startup. It uses the tool's in-place mode to reuse an existing build. **Do not run it in a working checkout.** An interrupted run may leave the deliberate mutation applied; never commit or push the disposable worktree. Inspect the printed evidence and `git status` after any interruption.
 
 On Linux, at base `864b9b8d6b53a41d8a1636363c67deab94aae17c`, Rust 1.97.0 and cargo-mutants 27.1.0, the first uncached library-test build took 3m51s. A warm pilot passed the original test, then caught the single selected mutation in 18s. A fresh worktree may take minutes for the initial compile. The single-file preview identified 89 possible mutations, which are **not** run by this smoke check. Running the entire set is a separate, deliberately chosen verification task.
 
 Keep `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked` and the existing PostgreSQL/CI checks unchanged. This smoke check is an extra local diagnostic, not an authoritative test gate.
+
+The guard logic can be checked without Cargo by running `python3 tools/test-money-mutation-guards.py`. These tests use fictional Git/Cargo command doubles, not Rust builds or real mutation results.
