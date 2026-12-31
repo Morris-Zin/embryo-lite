@@ -558,6 +558,14 @@ async fn the_upgrade_corrects_what_a_turned_link_made_wrong() {
          UPDATE schema_version SET version = 43",
         t.empty
     ));
+    // The cards that open an account were kept elsewhere then.
+    t.db.run(
+        "DROP TABLE user_badges CASCADE;
+         ALTER TABLE sessions DROP COLUMN badge_id;
+         DROP TRIGGER forget_badge ON people;
+         DROP FUNCTION forget_badge()",
+    );
+    t.db.run(include_str!("../src/upgrades/badge.sql"));
     t.db.disconnect();
     assert_eq!(upgrades::upgrade(&t.db.address), Ok(43));
     assert_eq!(t.stock_here(product, t.empty), (144, 100));
