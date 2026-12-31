@@ -260,6 +260,19 @@ impl<'a> Stock<'a> {
         Ok(taken)
     }
 
+    /// Goods that another program sold before anybody entered them, and what they are taken to
+    /// cost. What comes in next is taken for them first.
+    pub fn open_below_zero(&mut self, source: Source, product: i64, cost: Cost) -> ApiResult<()> {
+        let shelf = self.shelf(source.shop, product)?;
+        let taken = shelf.held.take(cost.0, || Some(cost))?;
+        shelf.changed = true;
+        self.record(source, product, -cost.0, -taken.value());
+        if let Some(step) = self.moves.last_mut() {
+            step.guessed = true;
+        }
+        self.learn(product, cost, true)
+    }
+
     /// Only the movement. `replace` has to follow.
     pub fn record(&mut self, source: Source, product: i64, qty: i64, value: i64) {
         self.moves.push(Move {

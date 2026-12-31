@@ -792,7 +792,7 @@ async fn return_values_are_stock_even_when_the_refund_is_small() {
 }
 
 #[tokio::test]
-async fn a_return_without_a_voucher_needs_the_right_and_a_known_cost() {
+async fn a_return_without_a_voucher_needs_the_right_and_takes_the_known_cost() {
     let t = Shops::open().await;
     let pen = t.product("PEN", json!({ "1": 1_000 })).await;
     let staff = t.staff("a", &[t.retail], false).await;
@@ -804,16 +804,18 @@ async fn a_return_without_a_voucher_needs_the_right_and_a_known_cost() {
         .await;
     let lines = json!([{ "product_id": pen, "qty": 2, "unit_price_cents": 900 }]);
     let body = json!({ "customer_id": customer, "lines": lines });
-    t.refused("POST", "/returns", &staff, body.clone(), "cost_unknown")
-        .await;
-    t.opening(t.wholesale, pen, 4, 600).await;
-    let done = t.ok("POST", "/returns", &staff, body).await;
+    // Nobody ever entered a cost. The goods are here all the same, and worth nothing so far.
+    let done = t.ok("POST", "/returns", &staff, body.clone()).await;
     assert_eq!(done["refund_cents"], 1_800);
     assert_eq!(t.stock(pen, t.retail).await, 2);
+    assert_eq!(t.number("SELECT SUM(value_cents) FROM stock"), 0);
+    t.opening(t.wholesale, pen, 5, 600).await;
+    t.ok("POST", "/returns", &staff, body).await;
     assert_eq!(
-        t.number("SELECT value_cents FROM stock WHERE qty = 2"),
+        t.number("SELECT value_cents FROM stock WHERE qty = 4"),
         1_200
     );
+    assert_adds_up(&t);
 }
 
 #[tokio::test]
@@ -3339,6 +3341,145 @@ async fn sold_out_goods_are_not_imported_again() {
     assert_eq!(again, Err("record 1: P1: already_has_stock".into()));
     // Another shop still can.
     assert_eq!(ops::import(&state, "stock", Some("B"), &file).await, Ok(1));
+    assert_adds_up(&t);
+}
+
+/// What the old goods cost decides the profit of the first months.
+#[tokio::test]
+async fn opening_stock_keeps_the_order_in_which_it_was_bought() {
+    let t = Shops::open().await;
+    let state = App::open(&t.db.address).unwrap();
+    let file = t.dir.path().join("rows.csv");
+    let pen = t.product("P1", json!({ "1": 1_000 })).await;
+    t.product("P2", json!({ "1": 1_000 })).await;
+    let import = async |rows: &str| {
+        std::fs::write(&file, format!("code,qty,unit_cost\n{rows}")).unwrap();
+        ops::import(&state, "stock", Some("A"), &file).await
+    };
+    // Rows apart, a row twice, and parts of what is missing.
+    for (rows, wrong) in [
+        (
+            "P1,3,5\nP2,1,5\nP1,4,6\n",
+            "record 3: P1: already_has_stock",
+        ),
+        ("P1,3,5\np1,3,5\n", "record 2: p1: already_has_stock"),
+        ("P1,-3,5\nP1,4,6\n", "record 2: P1: below_zero_in_parts"),
+        ("P1,3,5\nP1,-4,6\n", "record 2: P1: below_zero_in_parts"),
+        ("P1,0,5\n", "record 1: P1: invalid_quantity"),
+    ] {
+        assert_eq!(import(rows).await, Err(wrong.into()), "{rows}");
+        assert_eq!(t.number("SELECT COUNT(*) FROM stock_moves"), 0);
+    }
+    // Some of them were sold here before the file came.
+    let till = t.login("owner", "owner-password", Some(t.retail)).await;
+    let sell = async |qty: i64| {
+        let lines = json!([{ "product_id": pen, "qty": qty }]);
+        let sale = json!({ "paid_cents": qty * 1_000, "lines": lines });
+        t.ok("POST", "/sales", &till, sale).await;
+        t.number("SELECT cost_cents FROM sale_lines ORDER BY id DESC LIMIT 1")
+    };
+    assert_eq!(sell(4).await, 0);
+    assert_eq!(import("P1,3,5\nP1,4,\nP1,2,7\n").await, Ok(3));
+    // Three at 5 and one without a cost are gone.
+    let value = "SELECT value_cents FROM stock WHERE qty = 5";
+    assert_eq!(t.number(value), 1_400);
+    assert_eq!(sell(4).await, 700);
+    // What is sold too early costs as much as the newest.
+    assert_eq!(sell(2).await, 1_400);
+    let again = import("P1,3,5\nP1,4,\nP1,2,7\n").await;
+    assert_eq!(again, Err("record 1: P1: already_has_stock".into()));
+    assert_adds_up(&t);
+}
+
+/// The old program sold goods before anybody entered them.
+#[tokio::test]
+async fn opening_stock_below_zero_is_covered_by_what_comes_in() {
+    let t = Shops::open().await;
+    let state = App::open(&t.db.address).unwrap();
+    let file = t.dir.path().join("rows.csv");
+    let pen = t.product("P1", json!({ "1": 1_000 })).await;
+    let ink = t.product("P2", json!({ "1": 1_000 })).await;
+    let supplier = t.party("suppliers", "09222222").await;
+    std::fs::write(&file, "code,qty,unit_cost\nP1,-5,5\nP2,-2,\n").unwrap();
+    let import = async |shop| ops::import(&state, "stock", Some(shop), &file).await;
+    assert_eq!(import("A").await, Ok(2));
+    let again = import("A").await;
+    assert_eq!(again, Err("record 1: P1: already_has_stock".into()));
+    let worth = |product: i64| {
+        let of = |what| {
+            t.number(&format!(
+                "SELECT {what} FROM stock WHERE product_id = {product}"
+            ))
+        };
+        (of("qty"), of("value_cents"))
+    };
+    let before = (worth(pen), worth(ink));
+    assert_eq!(before, ((-5, -2_500), (-2, 0)));
+    assert_adds_up(&t);
+
+    let till = t.login("owner", "owner-password", Some(t.retail)).await;
+    let lines = json!([{ "product_id": pen, "qty": 1 }, { "product_id": ink, "qty": 1 }]);
+    let sale = json!({ "paid_cents": 2_000, "lines": lines });
+    let sale = t.ok("POST", "/sales", &till, sale).await["id"].clone();
+    // The cost in the file is the best that is known, and none was known for the ink.
+    let costs = "SELECT SUM(cost_cents) FROM sale_lines";
+    assert_eq!(t.number(costs), 500);
+
+    let buy = |id: i64| json!({ "product_id": id, "qty": 10, "unit_price_cents": 600 });
+    let bought = json!({ "supplier_id": supplier, "lines": [buy(pen), buy(ink)] });
+    let bought = t.ok("POST", "/purchases", &till, bought).await["id"].clone();
+    assert_eq!((worth(pen), worth(ink)), ((4, 2_400), (7, 4_200)));
+    let differences = "SELECT SUM(value_cents) FROM stock_moves WHERE kind = 'correction'";
+    assert_eq!(t.number(differences), -(6 * 100 + 3 * 600));
+    assert_adds_up(&t);
+
+    // Undone, everything is as if it had never come.
+    let void = format!("/purchases/{bought}/void");
+    t.ok("POST", &void, &till, json!({ "reason": "Typed twice" }))
+        .await;
+    assert_eq!((worth(pen), worth(ink)), ((-6, -3_000), (-3, 0)));
+    assert_eq!(t.number(differences), 0);
+    assert_adds_up(&t);
+
+    // The goods of the sale come back, and what was missing before is missing again.
+    let lines = t
+        .ok("GET", &format!("/sales/{sale}"), &till, Value::Null)
+        .await["lines"]
+        .clone();
+    let back = |at: usize| json!({ "sale_line_id": lines[at]["id"], "qty": 1 });
+    let back = json!({ "sale_id": sale, "lines": [back(0), back(1)] });
+    t.ok("POST", "/returns", &till, back).await;
+    assert_eq!((worth(pen), worth(ink)), before);
+    assert_adds_up(&t);
+}
+
+/// Packs that were missing in the old program are missing pieces once their code is linked.
+#[tokio::test]
+async fn packs_missing_from_the_start_become_pieces() {
+    let t = Shops::open().await;
+    let state = App::open(&t.db.address).unwrap();
+    let file = t.dir.path().join("rows.csv");
+    let pen = t.product("P1", json!({ "1": 100 })).await;
+    let dozen = t.product("P12", json!({ "1": 1_200 })).await;
+    let supplier = t.party("suppliers", "09222222").await;
+    std::fs::write(&file, "code,qty,unit_cost\nP12,-2,6\nP1,5,1\nP1,5,\n").unwrap();
+    let imported = ops::import(&state, "stock", Some("A"), &file).await;
+    assert_eq!(imported, Ok(3));
+    let till = t.login("owner", "owner-password", Some(t.retail)).await;
+    let link = json!({ "base_product_id": pen, "units": 12 });
+    t.ok("PUT", &format!("/products/{dozen}/link"), &till, link)
+        .await;
+    assert_eq!(t.stock(pen, t.retail).await, 10 - 24);
+    assert_adds_up(&t);
+    let line = json!({ "product_id": dozen, "qty": 3, "unit_price_cents": 1_200 });
+    let bought = json!({ "supplier_id": supplier, "lines": [line] });
+    let bought = t.ok("POST", "/purchases", &till, bought).await["id"].clone();
+    assert_eq!(t.stock(pen, t.retail).await, 22);
+    assert_adds_up(&t);
+    let void = format!("/purchases/{bought}/void");
+    t.ok("POST", &void, &till, json!({ "reason": "Typed twice" }))
+        .await;
+    assert_eq!(t.stock(pen, t.retail).await, -14);
     assert_adds_up(&t);
 }
 
