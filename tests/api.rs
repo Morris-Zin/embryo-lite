@@ -6796,6 +6796,110 @@ async fn a_restarted_database_costs_no_request() {
     assert_adds_up(&t);
 }
 
+async fn wait_for_counter(t: &Shops) {
+    let blocked = "SELECT COUNT(*) FROM pg_stat_activity
+                       WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))";
+    for _ in 0..500 {
+        t.db.run("SELECT pg_stat_clear_snapshot()");
+        if t.number(blocked) > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(t.number(blocked) > 0);
+}
+
+#[tokio::test]
+async fn a_wait_for_a_number_only_delays_another_shop_during_purchase_replay() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100, "2": 100 })).await;
+    t.opening(t.retail, pen, 5, 60).await;
+    t.opening(t.wholesale, pen, 5, 60).await;
+    let a = t.staff("a", &[t.retail], false).await;
+    let b = t.staff("b", &[t.wholesale], false).await;
+    let sale = json!({"lines":[{"product_id":pen,"qty":1}], "paid_cents":100});
+    t.ok("POST", "/sales", &a, sale.clone()).await;
+    let hold = || {
+        t.db.run(&format!(
+            "BEGIN; SELECT 1 FROM counters WHERE shop_id = {} AND kind = 'R' FOR UPDATE",
+            t.retail
+        ))
+    };
+    hold();
+    let (_, other) = tokio::join!(t.ok("POST", "/sales", &a, sale.clone()), async {
+        wait_for_counter(&t).await;
+        let other = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            t.ok("POST", "/sales", &b, sale.clone()),
+        )
+        .await;
+        t.db.run("ROLLBACK");
+        other
+    });
+    other.unwrap();
+
+    // With a history being replayed, the sale must hold the exclusive
+    // product lock so no newer movement can commit ahead of it.
+    hold();
+    let undoing = i64::MIN + pen;
+    t.db.run(&format!(
+        "SELECT pg_advisory_xact_lock(({undoing})::BIGINT)"
+    ));
+    tokio::join!(t.ok("POST", "/sales", &a, sale), async {
+        wait_for_counter(&t).await;
+        let shared = t.number(&format!(
+            "SELECT pg_try_advisory_xact_lock_shared({pen}::BIGINT)::INT"
+        ));
+        t.db.run("ROLLBACK");
+        assert_eq!(shared, 0);
+    });
+    assert_eq!(t.stock(pen, t.retail).await, 2);
+    assert_eq!(t.stock(pen, t.wholesale).await, 4);
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn a_sale_checks_the_payment_method_after_waiting_for_its_number() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100 })).await;
+    t.opening(t.retail, pen, 5, 60).await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    let bank = t
+        .ok("POST", "/payment-methods", &t.owner, json!({"name":"Bank"}))
+        .await["id"]
+        .clone();
+    let lines = json!([{"product_id":pen,"qty":1}]);
+    t.ok(
+        "POST",
+        "/sales",
+        &staff,
+        json!({"lines":lines,"paid_cents":100}),
+    )
+    .await;
+
+    t.db.run(&format!(
+        "BEGIN; SELECT 1 FROM counters WHERE shop_id = {} AND kind = 'R' FOR UPDATE",
+        t.retail
+    ));
+    let sale = json!({"lines":lines, "payments":[{"method_id":bank,"amount_cents":100}]});
+    let (result, ()) = tokio::join!(t.call("POST", "/sales", &staff, sale), async {
+        wait_for_counter(&t).await;
+        t.ok(
+            "PUT",
+            &format!("/payment-methods/{bank}"),
+            &t.owner,
+            json!({"name":"Bank","active":false}),
+        )
+        .await;
+        t.db.run("ROLLBACK");
+    });
+    assert_eq!(result.1["error"], "unknown_reference");
+    assert_eq!(t.stock(pen, t.retail).await, 4);
+    assert_eq!(t.number("SELECT COUNT(*) FROM sales"), 1);
+    assert_eq!(t.number("SELECT COUNT(*) FROM receipts"), 1);
+    assert_adds_up(&t);
+}
+
 #[tokio::test]
 async fn a_sale_is_paid_in_parts_by_different_methods() {
     let t = Shops::open().await;

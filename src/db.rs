@@ -1312,12 +1312,39 @@ pub mod lock {
         all(db, products.into_iter().map(|product| UNDOING + product))
     }
 
-    /// The stock of these products in every shop. A product's movements are numbered in the
-    /// order in which they really happened, because each one is saved under this lock.
-    /// Undoing a purchase rests on that: it reads the history first and later only what is
-    /// newer. So shops that sell the same product have to wait for each other.
+    /// Exclusive across shops. Required for any change of known cost and
+    /// for transactions that can touch more than one shop or take more locks.
     pub fn stock(db: &Connection, products: impl IntoIterator<Item = i64>) -> Result<()> {
         all(db, products)
+    }
+
+    /// A standalone sale only reads the shared cost and changes one shop's
+    /// shelves. Other sales may do that in parallel in different shops.
+    ///
+    /// A purchase undo reads a prefix of the movement history before taking
+    /// the exclusive stock lock. Its UNDOING lock waits for parallel sales to
+    /// finish first. While it replays, new sales fall back to exclusive stock
+    /// locks so it cannot see a later id before an earlier one commits.
+    /// Never wait for UNDOING here: the replay may itself be waiting for us.
+    pub fn checkout(db: &Connection, shop: i64, products: &[i64]) -> Result<()> {
+        // Bound the extra lock slots for large wholesale vouchers.
+        if products.len() > 64 {
+            return stock(db, products.iter().copied());
+        }
+        // Products arrive sorted and distinct. Finish locking all of them
+        // before taking any shelf lock, in a separate two-key namespace.
+        // Sort the actual keys so even hash collisions only cause waiting.
+        db.later(
+            "WITH locked AS MATERIALIZED (
+                 SELECT id, CASE WHEN pg_try_advisory_xact_lock_shared($2 + id)
+                                 THEN pg_advisory_xact_lock_shared(id)
+                                 ELSE pg_advisory_xact_lock(id) END
+                 FROM UNNEST($1::BIGINT[]) id
+             )
+             SELECT pg_advisory_xact_lock(hashint8($3), shelf)
+             FROM (SELECT DISTINCT hashint8(id) AS shelf FROM locked ORDER BY shelf) keys",
+            super::params![products, UNDOING, shop],
+        )
     }
 
     /// The totals of some shops on some days. Many vouchers change more than one of them, and

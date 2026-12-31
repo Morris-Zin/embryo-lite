@@ -31,7 +31,7 @@ use crate::rights::Right;
 use crate::sent;
 use crate::stock::{Source, Stock};
 use crate::text;
-use crate::vouchers::{Sent, Then, ask_numbers, next_number, parse, post_once};
+use crate::vouchers::{NUMBER, Sent, Then, next_number, parse, post_once};
 
 pub const MAX_LINES: usize = 500;
 
@@ -198,7 +198,7 @@ async fn create_by(
                 let goods = Goods::read(db, &input)?;
                 sent.if_first(db, first, || {
                     let when = When::now();
-                    let ready = goods.lock(db, &session, &input, &when)?;
+                    let ready = goods.lock(db, &session, &input, &when, true)?;
                     told(db, &session, post(db, &session, &input, &when, ready)?)
                 })
                 .map(Json)
@@ -298,7 +298,7 @@ pub fn sell(
     if let Some(order) = input.order_id {
         orders::to_sell(db, session, order, input.customer_id, input.seen_sales)?;
     }
-    let ready = Goods::read(db, input)?.lock(db, session, input, when)?;
+    let ready = Goods::read(db, input)?.lock(db, session, input, when, false)?;
     post(db, session, input, when, ready)
 }
 
@@ -371,12 +371,17 @@ impl Goods {
         session: &Session,
         input: &NewSale,
         when: &'a When,
+        standalone: bool,
     ) -> ApiResult<Ready<'a>> {
         let shop = session.shop()?;
         let settings = Settings::ask(db, shop, input.customer_id)?;
         parked::finish(db, session, parked::Kind::Sale, input.parked_id)?;
         let holders: BTreeSet<i64> = self.codes.values().map(|code| code.holder.id).collect();
-        let mut stock = Stock::lock(db, session.user_id, &when.date, &[shop], holders)?;
+        let mut stock = if standalone {
+            Stock::checkout(db, session.user_id, &when.date, shop, holders)?
+        } else {
+            Stock::lock(db, session.user_id, &when.date, &[shop], holders)?
+        };
         if when.over {
             stock.moved_at(when.at);
         }
@@ -447,24 +452,14 @@ fn post(
 
     // Different products can be taken in parallel, even at the same shop. Save their
     // shelves before taking the counter. The sale and movement IDs stay in number order.
-    let there: Vec<i64> = (priced.iter().map(|line| line.holder.id))
-        .filter(|holder| stock.on_hand(shop, *holder) >= 0)
-        .collect();
+    let mut below_zero = false;
     let mut costs = Vec::with_capacity(priced.len());
     for line in &priced {
-        let source = Source {
-            shop,
-            kind: "sale",
-            ref_id: None,
-            line: None,
-            adjustment: None,
-        };
+        let holder = line.holder.id;
         let pieces = line.holder.pieces(line.qty)?;
-        let taken = match settings.below_zero {
-            true => stock.take_below_zero(source, line.holder.id, pieces)?,
-            false => stock.take(source, line.holder.id, pieces)?,
-        };
-        costs.push(taken.value());
+        let (cost, crossed) = stock.sell(shop, holder, pieces, settings.below_zero)?;
+        below_zero |= crossed;
+        costs.push(cost);
     }
     // Free goods and prices typed below the list are a discount too.
     let full: i64 = (priced.iter().enumerate())
@@ -475,27 +470,13 @@ fn post(
         })
         .fold(0, i64::saturating_add);
     let discount = full.saturating_sub(total);
-    // Only the first time, or goods that are never counted would hide everything else.
-    let below_zero = there.iter().any(|holder| stock.on_hand(shop, *holder) < 0);
-    stock.save_shelves()?;
-
-    // From here on the shop's next sale waits, so everything else travels in one go.
-    let ids = db.ask_ids("sale_lines", priced.len())?;
-    let numbers = ask_numbers(db, shop, &[("S", 1), ("R", parts.len())])?;
-    let sale: i64 = db.query_one(
-        "SELECT NEXTVAL(PG_GET_SERIAL_SEQUENCE('sales', 'id'))",
-        (),
-        |row| row.get(0),
-    )?;
-    let (ids, mut numbers) = (ids.one()?, numbers.all()?.into_iter());
-    let number = numbers.next().ok_or(db::Error::NoRow)?;
-    db.later(
-        "INSERT INTO sales (id, number, shop_id, customer_id, user_id, business_date, created_at,
-                            total_cents, paid_cents, discount_cents, remark, salesperson_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+    let moved_at = stock.finish_sale()?;
+    let numbers = |of: fn(&Priced) -> i64| priced.iter().map(of).collect::<Vec<_>>();
+    let maybe = |of: fn(&Priced) -> Option<i64>| priced.iter().map(of).collect::<Vec<_>>();
+    let foc: Vec<bool> = priced.iter().map(|line| line.foc).collect();
+    let saved = db.query(
+        &SAVE_SALE,
         params![
-            sale,
-            number,
             shop,
             input.customer_id,
             session.user_id,
@@ -505,17 +486,38 @@ fn post(
             paid,
             input.discount_cents,
             remark,
-            input.salesperson_id
+            input.salesperson_id,
+            numbers(|line| line.product),
+            numbers(|line| line.qty),
+            maybe(|line| line.list_price),
+            numbers(|line| line.unit_price),
+            numbers(|line| line.amount),
+            shares,
+            costs,
+            maybe(|line| line.level),
+            numbers(|line| line.discount),
+            foc,
+            maybe(|line| line.holder.stored(line.product)),
+            numbers(|line| line.holder.units),
+            moved_at,
+            parts.len() as i64
         ],
+        |row| {
+            Ok((
+                row.get::<i64>(0)?,
+                row.get::<String>(1)?,
+                row.get::<Option<String>>(2)?,
+            ))
+        },
     )?;
+    let (sale, number, _) = saved.first().ok_or(db::Error::NoRow)?;
+    let sale = *sale;
     if let Some(order) = input.order_id {
         sent::join(db, order, sale)?;
     }
-    save_lines(db, sale, &ids, &priced, &shares, &costs)?;
-    stock.finish_sale(sale, &ids)?;
     let did = Did::new("sale")
         .of(sale)
-        .numbered(&number)
+        .numbered(number)
         .about(input.customer_id.map(Name::Customer))
         .worth(total)
         .with("lines", priced.len())
@@ -524,8 +526,12 @@ fn post(
         .with("sold_at", when.over.then_some(when.at))
         .unusual(Unusual::BigDiscount, is_big_discount(full, discount))
         .unusual(Unusual::BelowZero, below_zero);
-    for (number, (method, amount)) in numbers.zip(parts) {
-        record_receipt(db, session, &number, sale, method, amount, date)?;
+    // Use a fresh statement after waiting for the counters. A payment
+    // method may have been switched off while another till was saving.
+    let mut receipts = saved.iter().filter_map(|row| row.2.as_deref());
+    for (method, amount) in parts {
+        let receipt = receipts.next().ok_or(db::Error::NoRow)?;
+        record_receipt(db, session, receipt, sale, method, amount, date)?;
     }
     photos::attach(db, session, Kind::Sale, sale, &input.photos)?;
     let answer = json!({
@@ -701,47 +707,54 @@ fn price(
     })
 }
 
-fn save_lines(
-    db: &Connection,
-    sale: i64,
-    ids: &[i64],
-    lines: &[Priced],
-    shares: &[i64],
-    costs: &[i64],
-) -> ApiResult<()> {
-    let numbers = |of: fn(&Priced) -> i64| lines.iter().map(of).collect::<Vec<i64>>();
-    let maybe = |of: fn(&Priced) -> Option<i64>| lines.iter().map(of).collect::<Vec<_>>();
-    let foc: Vec<bool> = lines.iter().map(|line| line.foc).collect();
-    db.later(
-        "INSERT INTO sale_lines (sale_id, id, product_id, qty, list_price_cents, unit_price_cents,
-                                 amount_cents, cost_cents, price_level, discount_cents,
-                                 voucher_discount_cents, foc, stock_product_id, units)
-         SELECT $1, l.id, l.product, l.qty, l.list_price, l.unit_price, l.amount - l.share, l.cost,
-                l.level, l.discount, l.share, l.foc, l.holder, l.units
-         FROM UNNEST($2::BIGINT[], $3::BIGINT[], $4::BIGINT[], $5::BIGINT[], $6::BIGINT[],
-                     $7::BIGINT[], $8::BIGINT[], $9::BIGINT[], $10::BIGINT[], $11::BIGINT[],
-                     $12::BOOLEAN[], $13::BIGINT[], $14::BIGINT[])
-             AS l(id, product, qty, list_price, unit_price, amount, share, cost, level, discount,
-                  foc, holder, units)",
-        params![
-            sale,
-            ids,
-            numbers(|line| line.product),
-            numbers(|line| line.qty),
-            maybe(|line| line.list_price),
-            numbers(|line| line.unit_price),
-            numbers(|line| line.amount),
-            shares,
-            costs,
-            maybe(|line| line.level),
-            numbers(|line| line.discount),
-            foc,
-            maybe(|line| line.holder.stored(line.product)),
-            numbers(|line| line.holder.units)
-        ],
-    )?;
-    Ok(())
-}
+// Once the counter is taken every other till at the same shop waits for
+// this transaction. Send the whole priced sale before taking it. As in
+// ask_numbers, lock counters in kind order and skip receipts on credit.
+// RETURNING passes generated ids directly to dependants. Neither the order
+// of RETURNING nor consecutive ids can be assumed with concurrent tills.
+static SAVE_SALE: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "WITH taken AS (
+            INSERT INTO counters AS c (shop_id, kind, last)
+            SELECT $1, kind, count FROM (VALUES ('R', $24::BIGINT), ('S', 1)) w(kind, count)
+            WHERE count > 0 ORDER BY kind
+            ON CONFLICT (shop_id, kind) DO UPDATE SET last = c.last + excluded.last
+            RETURNING kind, last
+         ), numbers AS (
+            SELECT w.kind, n, {NUMBER} AS number
+            FROM taken w JOIN shops s ON s.id = $1
+            CROSS JOIN LATERAL GENERATE_SERIES(
+                CASE WHEN w.kind = 'R' THEN w.last - $24 + 1 ELSE w.last END, w.last) n
+         ), sold AS (
+            INSERT INTO sales (number, shop_id, customer_id, user_id, business_date, created_at,
+                               total_cents, paid_cents, discount_cents, remark, salesperson_id)
+            SELECT number, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
+            FROM numbers WHERE kind = 'S'
+            RETURNING id, number
+         ), lines AS (
+            INSERT INTO sale_lines (sale_id, product_id, qty, list_price_cents, unit_price_cents,
+                                    amount_cents, cost_cents, price_level, discount_cents,
+                                    voucher_discount_cents, foc, stock_product_id, units)
+            SELECT sold.id, l.product, l.qty, l.list_price, l.unit_price, l.amount - l.share, l.cost,
+                   l.level, l.discount, l.share, l.foc, l.holder, l.units
+            FROM sold CROSS JOIN UNNEST($11::BIGINT[], $12::BIGINT[], $13::BIGINT[], $14::BIGINT[],
+                    $15::BIGINT[], $16::BIGINT[], $17::BIGINT[], $18::BIGINT[], $19::BIGINT[],
+                    $20::BOOLEAN[], $21::BIGINT[], $22::BIGINT[]) WITH ORDINALITY
+                 AS l(product, qty, list_price, unit_price, amount, share, cost, level, discount,
+                      foc, holder, units, place)
+            ORDER BY l.place
+            RETURNING id, sale_id, COALESCE(stock_product_id, product_id) AS holder,
+                      qty * units AS pieces, cost_cents
+         ), moved AS (
+            INSERT INTO stock_moves (shop_id, product_id, business_date, kind, ref_id, line_id,
+                                     qty, value_cents, user_id, created_at)
+            SELECT $1, holder, $4, 'sale', sale_id, id, -pieces, -cost_cents, $3, $23
+            FROM lines ORDER BY id
+         )
+         SELECT sold.id, sold.number, r.number
+         FROM sold LEFT JOIN numbers r ON r.kind = 'R' ORDER BY r.n"
+    )
+});
 
 static RECEIPT: LazyLock<String> = LazyLock::new(|| {
     format!(
