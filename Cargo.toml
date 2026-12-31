@@ -16,8 +16,6 @@ hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["server-graceful", "tokio"] }
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 lz4_flex = { version = "0.11.7", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
-rten = { version = "0.28", default-features = false, features = ["onnx_format"] }
-rten-tensor = "0.28"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"

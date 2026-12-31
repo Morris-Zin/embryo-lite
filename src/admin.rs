@@ -390,12 +390,68 @@ pub async fn create_staff(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StaffUpdate {
-    // Omitted by older clients. Zero explicitly unlinks the card.
+    /// Everybody whose card opens the account. Left out, they stay as they are.
+    badges: Option<Vec<Card>>,
+    /// Apps from before `badges` know only the first card. They put another one in its place, or
+    /// take it off with a zero.
     badge_person_id: Option<i64>,
     badge_person_version: Option<i64>,
     user_id: i64,
     shop_ids: Vec<i64>,
     active: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Card {
+    person_id: i64,
+    /// The person's `version`, for a card that is new here.
+    version: Option<i64>,
+}
+
+/// Lets exactly these workers sign in to an account with their cards. The account is locked.
+fn save_badges(db: &Connection, user: i64, wanted: &[Card]) -> ApiResult<()> {
+    let people: Vec<i64> = wanted.iter().map(|card| card.person_id).collect();
+    let mut changed = db.execute(
+        "DELETE FROM user_badges WHERE user_id = $1 AND person_id <> ALL($2)",
+        params![user, people],
+    )?;
+    for (place, card) in (0_i64..).zip(wanted) {
+        let sql = "SELECT place FROM user_badges WHERE user_id = $1 AND person_id = $2";
+        let now: Option<i64> = db.query_opt(sql, [user, card.person_id], |row| row.get(0))?;
+        if let Some(now) = now {
+            if now != place {
+                let sql = "UPDATE user_badges SET place = $2 WHERE person_id = $1";
+                changed += db.execute(sql, [card.person_id, place])?;
+            }
+            continue;
+        }
+        if !db.exists(
+            "SELECT 1 FROM people WHERE id = $1 AND version = $2 AND active
+             AND badge_hash IS NOT NULL FOR SHARE",
+            params![card.person_id, card.version],
+        )? {
+            return Err(ApiError::invalid("check_badge"));
+        }
+        changed += db
+            .execute(
+                "INSERT INTO user_badges (user_id, person_id, place) VALUES ($1, $2, $3)",
+                [user, card.person_id, place],
+            )
+            .map_err(|error| match error.repeated_field() {
+                Some(_) => ApiError::conflict("already_exists")
+                    .with(json!({ "field": "badge_person_id", "person_id": card.person_id })),
+                None => error.into(),
+            })?;
+    }
+    if changed > 0 {
+        // The cards are not on the account's row.
+        db.execute(
+            "UPDATE users SET version = version + 1 WHERE id = $1",
+            [user],
+        )?;
+    }
+    Ok(())
 }
 
 /// Replaces a staff member's shops and rights. Takes effect on their next request.
@@ -411,33 +467,51 @@ pub async fn update_staff(
     let (input, asked): (StaffUpdate, _) = with_rights(body)?;
     app.write_as(session, move |db, session| {
         let replaced = Replaced::lock(db, "users", input.user_id, seen)?;
-        // An account that is switched off loses its card below, so none has to be right.
-        if let Some(person) = input.badge_person_id.filter(|id| *id != 0 && input.active)
-            && !db.exists(
-                "SELECT 1 FROM people WHERE id = $1 AND version = $2 AND active
-                 AND badge_hash IS NOT NULL FOR SHARE",
-                params![person, input.badge_person_version],
-            )?
-        {
-            return Err(ApiError::invalid("check_badge"));
-        }
         let shops: BTreeSet<i64> = input.shop_ids.iter().copied().collect();
         // The shops are not on this row, so a change of them has to say so.
         let changed = db.execute(
-            "UPDATE users SET active = $2, badge_person_id = CASE WHEN $2 THEN
-                 NULLIF(COALESCE($4::BIGINT, badge_person_id), 0) END, version = version +
+            "UPDATE users SET active = $2, version = version +
                  ((SELECT ARRAY_AGG(shop_id ORDER BY shop_id) FROM user_shops WHERE user_id = $1)
                   IS DISTINCT FROM NULLIF($3::BIGINT[], '{}'))::INT
              WHERE id = $1 AND role = 'staff' AND NOT phone",
             params![
                 input.user_id,
                 input.active,
-                shops.iter().copied().collect::<Vec<i64>>(),
-                input.badge_person_id
+                shops.iter().copied().collect::<Vec<i64>>()
             ],
         )?;
         if changed == 0 {
             return Err(ApiError::not_found());
+        }
+        // An account that is switched off loses its cards, so none has to be right.
+        if input.active {
+            let mut badges: Vec<Card> = db.query(
+                "SELECT person_id FROM user_badges WHERE user_id = $1 ORDER BY place, id",
+                [input.user_id],
+                |row| {
+                    Ok(Card {
+                        person_id: row.get(0)?,
+                        version: None,
+                    })
+                },
+            )?;
+            let first = badges.first().map_or(0, |card| card.person_id);
+            match (input.badge_person_id, &input.badges) {
+                (Some(other), _) if other != first => {
+                    let mine = (other != 0).then_some(Card {
+                        person_id: other,
+                        version: input.badge_person_version,
+                    });
+                    // The others keep their places. One of them may be the one that comes first now.
+                    badges.retain(|card| ![first, other].contains(&card.person_id));
+                    badges.splice(..0, mine);
+                    save_badges(db, input.user_id, &badges)?;
+                }
+                (_, Some(badges)) => save_badges(db, input.user_id, badges)?,
+                _ => {}
+            }
+        } else {
+            save_badges(db, input.user_id, &[])?;
         }
         let sql = format!("SELECT {} FROM users WHERE id = $1", *rights::COLUMNS);
         let before = db.query_one(&sql, [input.user_id], |row| Rights::from_row(row, 0))?;
@@ -468,7 +542,7 @@ pub async fn list_staff(State(app): State<App>, session: Session) -> ApiResult<J
         .read(|db| {
             let mut staff: Vec<Value> = db
                 .query(&format!(
-                    "SELECT id, username, active, version, badge_person_id, {} FROM users WHERE role = 'staff' AND NOT phone ORDER BY username",
+                    "SELECT id, username, active, version, {} FROM users WHERE role = 'staff' AND NOT phone ORDER BY username",
                     *rights::COLUMNS
                 ), (), |row| {
                     let mut person = json!({
@@ -477,8 +551,7 @@ pub async fn list_staff(State(app): State<App>, session: Session) -> ApiResult<J
                         "active": row.get::<bool>(2)?,
                         "version": row.get::<i64>(3)?,
                     });
-                    person["badge_person_id"] = json!(row.get::<Option<i64>>(4)?);
-                    Rights::from_row(row, 5)?.show(&mut person);
+                    Rights::from_row(row, 4)?.show(&mut person);
                     Ok(person)
                 })?;
             for person in &mut staff {
@@ -486,6 +559,14 @@ pub async fn list_staff(State(app): State<App>, session: Session) -> ApiResult<J
                     .query(
                         "SELECT shop_id FROM user_shops WHERE user_id = $1 ORDER BY shop_id", [person["id"].as_i64()], |row| row.get(0))?;
                 person["shop_ids"] = json!(shops);
+                let badges: Vec<Value> = db.query(
+                    "SELECT person_id FROM user_badges WHERE user_id = $1 ORDER BY place, id",
+                    [person["id"].as_i64()],
+                    object,
+                )?;
+                // Apps from before `badges` read the first one.
+                person["badge_person_id"] = json!(badges.first().map(|card| &card["person_id"]));
+                person["badges"] = json!(badges);
             }
             Ok(Json(json!(staff)))
         })

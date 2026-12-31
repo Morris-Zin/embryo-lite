@@ -1,14 +1,16 @@
-//! A card opens only the staff account explicitly linked by the owner. The camera
-//! challenge deters a still photo, not a different person with a copy of the card.
-mod pose;
+//! A card opens only the staff account explicitly linked by the owner. One photo is taken with
+//! every sign-in, for the owner to look at afterwards. Nothing judges it, so whoever holds the
+//! card, or a copy of it, gets in.
 
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::io::Cursor;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
 use axum::http::StatusCode;
 use axum::{Json, extract::State};
+use image::{ImageDecoder, codecs::jpeg::JpegDecoder};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -24,12 +26,12 @@ use crate::{
 
 const LIFETIME: Duration = Duration::from_secs(60);
 const LIMIT: usize = 1024;
-static DETECTOR: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(1)));
+/// Reading a photo takes memory, so one at a time.
+static READER: Semaphore = Semaphore::const_new(1);
 
 struct Attempt {
-    user: i64,
-    version: i64,
-    left: bool,
+    /// Of `user_badges`. A card that is taken off and linked again gets another one.
+    link: i64,
     started: Instant,
 }
 
@@ -37,9 +39,6 @@ struct Attempt {
 pub(super) struct Challenges {
     pending: Mutex<HashMap<String, Attempt>>,
     guesses: Guesses,
-    // Only short-lived digests. Prevent reusing exactly the
-    // same approved front frame with another challenge on this server.
-    used: Mutex<HashMap<String, Instant>>,
 }
 
 impl Challenges {
@@ -50,19 +49,6 @@ impl Challenges {
             .remove(challenge)
             .filter(|a| a.started.elapsed() < LIFETIME)
             .ok_or_else(refused)
-    }
-
-    fn remember(&self, fingerprint: String) -> ApiResult<()> {
-        let mut used = self.used.lock().map_err(ApiError::internal)?;
-        used.retain(|_, time| time.elapsed() < Duration::from_secs(300));
-        if used.contains_key(&fingerprint) {
-            return Err(refused());
-        }
-        if used.len() >= LIMIT {
-            return Err(ApiError::busy());
-        }
-        used.insert(fingerprint, Instant::now());
-        Ok(())
     }
 }
 
@@ -83,29 +69,25 @@ pub(super) async fn begin(
 ) -> ApiResult<Json<Value>> {
     let hash = auth::badge_hash(&scan.badge);
     let key = hash.clone();
-    let account = app
+    let link: Option<i64> = app
         .db
         .read(move |db| {
             Ok(db.query_opt(
-                "SELECT u.id, u.version FROM users u JOIN people p ON p.id = u.badge_person_id
+                "SELECT b.id FROM user_badges b JOIN users u ON u.id = b.user_id
+                     JOIN people p ON p.id = b.person_id
                  WHERE p.active AND p.badge_hash = $1 AND u.active AND NOT u.phone AND u.role = 'staff'
                  AND EXISTS (SELECT 1 FROM user_shops WHERE user_id = u.id)",
                 [&hash],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| row.get(0),
             )?)
         })
         .await?;
-    app.badges
-        .guesses
-        .check(client, &key, || account.is_some())?;
-    let (user, version) = account.ok_or_else(refused)?;
+    app.badges.guesses.check(client, &key, || link.is_some())?;
+    let link = link.ok_or_else(refused)?;
     let challenge = auth::new_token()?;
-    let mut random = [0];
-    getrandom::fill(&mut random).map_err(ApiError::internal)?;
-    let left = random[0] & 1 == 0;
     let mut pending = app.badges.pending.lock().map_err(ApiError::internal)?;
     pending.retain(|_, attempt| attempt.started.elapsed() < LIFETIME);
-    if pending.len() >= LIMIT || pending.values().filter(|a| a.user == user).count() >= 5 {
+    if pending.len() >= LIMIT || pending.values().filter(|a| a.link == link).count() >= 5 {
         return Err(ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "try_again_later",
@@ -114,13 +96,12 @@ pub(super) async fn begin(
     pending.insert(
         challenge.clone(),
         Attempt {
-            user,
-            version,
-            left,
+            link,
             started: Instant::now(),
         },
     );
-    Ok(Json(json!({"challenge": challenge, "left": left})))
+    // Apps from before api 46 ask for a turned head and need to hear a side.
+    Ok(Json(json!({"challenge": challenge, "left": true})))
 }
 
 #[derive(Deserialize)]
@@ -128,7 +109,9 @@ pub(super) async fn begin(
 pub(super) struct Pictures {
     challenge: String,
     front: String,
-    turned: String,
+    /// Sent by apps from before api 46. Not looked at.
+    #[serde(rename = "turned")]
+    _turned: Option<String>,
 }
 
 pub(super) async fn verify(
@@ -138,27 +121,35 @@ pub(super) async fn verify(
 ) -> ApiResult<Json<Value>> {
     // Consume before doing any work. Two requests cannot use the same challenge.
     let attempt = app.badges.take(&pictures.challenge)?;
-    let turn = tokio::time::timeout(Duration::from_secs(3), DETECTOR.clone().acquire_owned())
+    let turn = tokio::time::timeout(Duration::from_secs(3), READER.acquire())
         .await
         .map_err(|_| ApiError::busy())?
         .map_err(ApiError::internal)?;
     let badges = app.clone();
-    let accepted: ApiResult<(String, Picture)> = tokio::task::spawn_blocking(move || {
+    let face = tokio::task::spawn_blocking(move || {
         let _turn = turn;
+        let mut face = None;
         // Counted apart from the cards, so that scanning a good card again clears nothing.
-        let who = format!("turn of {}", attempt.user);
+        let who = format!("photo of {}", attempt.link);
         badges.badges.guesses.check(client, &who, || {
-            pose::matches(&pictures.front, &pictures.turned, attempt.left)
+            face = read(&pictures.front);
+            face.is_some()
         })?;
-        let front = hex::decode(&pictures.front).map_err(|_| refused())?;
-        let face = Picture::read(front.into()).map_err(|_| refused())?;
-        Ok((auth::token_hash(&pictures.front.to_ascii_lowercase()), face))
+        face.ok_or_else(refused)
     })
     .await
-    .map_err(ApiError::internal)?;
-    let (fingerprint, face) = accepted?;
-    app.badges.remember(fingerprint)?;
+    .map_err(ApiError::internal)??;
     issue(&app, attempt, face).await
+}
+
+/// The apps send 320 by 240. Anything much larger would only cost memory, so it is not opened.
+fn read(photo: &str) -> Option<Picture> {
+    let photo = hex::decode(photo).ok()?;
+    let (width, height) = JpegDecoder::new(Cursor::new(&photo)).ok()?.dimensions();
+    if width > 640 || height > 640 {
+        return None;
+    }
+    Picture::read(photo.into()).ok()
 }
 
 async fn issue(app: &App, attempt: Attempt, face: Picture) -> ApiResult<Json<Value>> {
@@ -168,18 +159,18 @@ async fn issue(app: &App, attempt: Attempt, face: Picture) -> ApiResult<Json<Val
         .db
         .write(move |db| {
             activity::told(db, || {
-                // Account edits, including card replacement, bump the version. Hold it through
-                // issuance so that a concurrent revocation also ends this session.
-                let person: Option<i64> = db.query_opt(
-                    "SELECT badge_person_id FROM users WHERE id = $1 AND version = $2 AND active AND NOT phone
-                     AND role = 'staff' AND badge_person_id IS NOT NULL FOR SHARE",
-                    params![attempt.user, attempt.version],
-                    |row| row.get(0),
+                // Taking a card off, replacing it and switching off its worker or the account all
+                // delete this row. Held through issuance, so that whoever does it meanwhile also
+                // ends this session.
+                let link: Option<(i64, i64)> = db.query_opt(
+                    "SELECT user_id, person_id FROM user_badges WHERE id = $1 FOR SHARE",
+                    [attempt.link],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;
-                let person = person.ok_or_else(refused)?;
+                let (user, person) = link.ok_or_else(refused)?;
                 let shops: Vec<i64> = db.query(
                     "SELECT shop_id FROM user_shops WHERE user_id = $1 ORDER BY shop_id",
-                    [attempt.user],
+                    [user],
                     |row| row.get(0),
                 )?;
                 let shop = *shops.first().ok_or_else(refused)?;
@@ -189,9 +180,9 @@ async fn issue(app: &App, attempt: Attempt, face: Picture) -> ApiResult<Json<Val
                 let now = clock::now();
                 db.execute("DELETE FROM sessions WHERE expires_at <= $1", [now])?;
                 db.execute(
-                    "INSERT INTO sessions (token_hash, user_id, shop_id, expires_at, by_badge)
-                     VALUES ($1, $2, $3, $4, true)",
-                    params![hash, attempt.user, shop, now + auth::SESSION_SECONDS],
+                    "INSERT INTO sessions (token_hash, user_id, shop_id, expires_at, badge_id)
+                     VALUES ($1, $2, $3, $4, $5)",
+                    params![hash, user, shop, now + auth::SESSION_SECONDS, attempt.link],
                 )?;
                 let session = auth::Session::load(db, hash.clone())?;
                 let did = Did::new("sign_in")
@@ -216,15 +207,13 @@ mod tests {
 
     fn attempt() -> Attempt {
         Attempt {
-            user: 1,
-            version: 1,
-            left: true,
+            link: 1,
             started: Instant::now(),
         }
     }
 
     #[test]
-    fn the_challenge_expires_and_neither_it_nor_a_front_frame_can_be_used_twice() {
+    fn a_challenge_expires_and_is_used_once() {
         let checks = Challenges::default();
         let mut old = attempt();
         old.started -= LIFETIME;
@@ -235,8 +224,20 @@ mod tests {
         assert!(checks.take("old").is_err());
         assert!(checks.take("new").is_ok());
         assert!(checks.take("new").is_err());
-        assert!(checks.remember("first".into()).is_ok());
-        assert!(checks.remember("first".into()).is_err());
+    }
+
+    #[test]
+    fn only_a_small_photo_is_opened() {
+        let photo = |width, height| {
+            let mut bytes = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+                .encode_image(&image::RgbImage::new(width, height))
+                .unwrap();
+            hex::encode(bytes)
+        };
+        assert!(read(&photo(320, 240)).is_some());
+        assert!(read(&photo(1000, 200)).is_none());
+        assert!(read("0102").is_none() && read("no hex").is_none());
     }
 
     #[tokio::test]
@@ -253,7 +254,8 @@ mod tests {
             let db = db::prepare(&address, true).unwrap();
             db.batch("INSERT INTO shops(code,name) VALUES ('A','Shop A'),('B','Shop B');
                 INSERT INTO people(name,shop_id,joined,badge_hash) VALUES ('Person A',1,CURRENT_DATE,'example');
-                INSERT INTO users(username,password_hash,role,badge_person_id) VALUES ('counter','','staff',1);
+                INSERT INTO users(username,password_hash,role) VALUES ('counter','','staff');
+                INSERT INTO user_badges(user_id,person_id) VALUES (1,1);
                 INSERT INTO user_shops(user_id,shop_id) VALUES (1,2)").unwrap();
         });
         let app = App::open_existing(&address).unwrap();
@@ -266,7 +268,7 @@ mod tests {
         let hash = auth::token_hash(reply["token"].as_str().unwrap());
         db::apart(|| {
             let db = Connection::open(&address).unwrap();
-            assert!(db.exists("SELECT 1 FROM sessions WHERE token_hash=$1 AND by_badge AND user_id=1 AND shop_id=2",[&hash]).unwrap());
+            assert!(db.exists("SELECT 1 FROM sessions WHERE token_hash=$1 AND badge_id=1 AND user_id=1 AND shop_id=2",[&hash]).unwrap());
             db.batch("UPDATE people SET active=false").unwrap();
             assert!(!db.exists("SELECT 1 FROM sessions", ()).unwrap());
         });
@@ -321,7 +323,8 @@ mod tests {
             let db = db::prepare(&address, true).unwrap();
             db.batch("INSERT INTO shops(code,name) VALUES ('A','Shop A');
                 INSERT INTO people(name,shop_id,joined,badge_hash) VALUES ('Person A',1,CURRENT_DATE,'example');
-                INSERT INTO users(username,password_hash,role,badge_person_id) VALUES ('counter','','staff',1);
+                INSERT INTO users(username,password_hash,role) VALUES ('counter','','staff');
+                INSERT INTO user_badges(user_id,person_id) VALUES (1,1);
                 INSERT INTO users(username,password_hash,role) VALUES ('owner','','owner');
                 INSERT INTO user_shops(user_id,shop_id) VALUES (1,1)").unwrap();
             db.execute(
