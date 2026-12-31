@@ -1822,6 +1822,20 @@ fn routes(world: &World) -> Vec<Line> {
             reason,
         ),
         ("GET", "/voids", Owner, "", null.clone()),
+        (
+            "GET",
+            "/parties/{kind}/{id}",
+            Owner,
+            "/parties/customers/1",
+            null.clone(),
+        ),
+        (
+            "GET",
+            "/parties/{kind}/{id}",
+            Owner,
+            "/parties/suppliers/1",
+            null.clone(),
+        ),
         ("GET", "/activity", Owner, "", null.clone()),
         ("GET", "/activity/accounts", Owner, "", null.clone()),
         (

@@ -438,6 +438,13 @@ pub struct Filter {
     /// `true` for all unusual ones, or the name of one sort.
     unusual: Option<String>,
     before_id: Option<i64>,
+    id: Option<i64>,
+    #[serde(default)]
+    compact: bool,
+    known: Option<String>,
+    #[serde(default)]
+    live: bool,
+    watch: Option<String>,
 }
 
 /// The longest time that one question can cover.
@@ -489,6 +496,47 @@ impl Filter {
     }
 }
 
+fn known_ids(text: &str) -> ApiResult<Vec<i64>> {
+    let mut ids = Vec::new();
+    if !text.is_empty() {
+        for word in text.split(',') {
+            let id = word
+                .parse::<i64>()
+                .map_err(|_| ApiError::invalid("invalid_request"))?;
+            if ids.len() == 100 || id <= 0 {
+                return Err(ApiError::invalid("invalid_request"));
+            }
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
+/// Watch just one header by primary key even when its payments would be
+/// excluded by the activity filters. No per-screen state on the server.
+fn watch(value: Option<&str>) -> ApiResult<(&'static str, i64, &str)> {
+    let Some(value) = value else {
+        return Ok(("SELECT $9::bigint::text", 0, "0"));
+    };
+    let invalid = || ApiError::invalid("invalid_request");
+    let (kind, rest) = value.split_once(',').ok_or_else(invalid)?;
+    let (id, amounts) = rest.split_once(',').ok_or_else(invalid)?;
+    let id = id.parse::<i64>().map_err(|_| invalid())?;
+    let sql = match kind {
+        "sale" => {
+            "SELECT concat_ws(',',paid_cents,credited_cents,returned_cents,0) FROM sales WHERE id=$9"
+        }
+        "purchase" => {
+            "SELECT concat_ws(',',paid_cents,credited_cents,0,voided::int) FROM purchases WHERE id=$9"
+        }
+        "purchase_return" => {
+            "SELECT concat_ws(',',received_cents,credited_cents,0,voided::int) FROM purchase_returns WHERE id=$9"
+        }
+        _ => return Err(invalid()),
+    };
+    Ok((sql, id, amounts))
+}
+
 /// What was done, the newest first. A live list asks for this page again and again: a line that
 /// is saved late can have an earlier time than one that is already shown.
 pub async fn list(
@@ -499,14 +547,16 @@ pub async fn list(
     session.require_owner()?;
     let (from, to) = filter.seconds()?;
     let (kinds, unusual) = (filter.kinds()?, filter.unusual()?);
-    let sql = format!(
-        "SELECT a.id, a.at, a.user_id, u.username, u.role = 'owner' AS owner, a.shop_id,
-                s.name AS shop, a.kind, a.ref_id, a.label, a.about, a.amount_cents, a.detail,
-                ARRAY_TO_JSON(a.unusual) AS unusual
-         FROM activity a JOIN users u ON u.id = a.user_id LEFT JOIN shops s ON s.id = a.shop_id
-         WHERE a.at BETWEEN $1 AND $2 AND ($3::BIGINT IS NULL OR a.user_id = $3)
+    // A high-water mark would miss late commits. Compare the entire ordered window,
+    // without reading names, large JSON details or keeping per-client state.
+    let known = filter.known.as_deref().map(known_ids).transpose()?;
+    if filter.live && to != clock::day_end(clock::today()) {
+        return Ok(Json(json!({"today": clock::text(clock::today())})));
+    }
+    let window = format!(
+        "WHERE a.at BETWEEN $1 AND $2 AND ($3::BIGINT IS NULL OR a.user_id = $3)
            AND ($4::BIGINT IS NULL OR a.shop_id = $4) AND ($5::TEXT[] IS NULL OR a.kind = ANY($5))
-           AND (a.at < $2 OR a.id < $6)
+           AND (a.at < $2 OR a.id < $6) AND ($7::BIGINT IS NULL OR a.id = $7)
            AND {unusual}
          ORDER BY a.at DESC, a.id DESC LIMIT 100"
     );
@@ -526,12 +576,79 @@ pub async fn list(
                 Some((at, id)) if at <= to => (at, id),
                 _ => (to, i64::MAX),
             };
-            let rows: Vec<Value> = db.query(
+            let refresh = if let Some(ids) = &known {
+                let (header, id, amounts) = watch(filter.watch.as_deref())?;
+                let check = format!(
+                    "SELECT ARRAY(SELECT a.id FROM activity a {window}) = $8::bigint[],
+                    ({header}) IS DISTINCT FROM $10::text"
+                );
+                let (same, refresh): (bool, bool) = db.query_one(
+                    &check,
+                    params![
+                        from,
+                        to,
+                        filter.user_id,
+                        filter.shop_id,
+                        kinds,
+                        before,
+                        filter.id,
+                        ids,
+                        id,
+                        amounts
+                    ],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                if same {
+                    return Ok(Json(if refresh {
+                        json!({"refresh":true})
+                    } else {
+                        Value::Null
+                    }));
+                }
+                refresh
+            } else {
+                false
+            };
+            // Limit before the joins. An idle check never builds the detail query.
+            let fields = if filter.compact {
+                // Some older payments recorded only the unique voucher number.
+                "COALESCE(a.ref_id, CASE a.kind
+                    WHEN 'receipt' THEN (SELECT id FROM receipts WHERE number=a.label AND shop_id=a.shop_id)
+                    WHEN 'supplier_payment' THEN (SELECT id FROM supplier_payments WHERE number=a.label AND shop_id=a.shop_id)
+                    WHEN 'supplier_refund' THEN (SELECT id FROM supplier_refunds WHERE number=a.label AND shop_id=a.shop_id)
+                 END) AS ref_id,
+                 CASE WHEN octet_length(a.detail::text) > 1024 THEN '{\"deferred\":true}'::json
+                      ELSE a.detail END AS detail"
+            } else {
+                "a.ref_id, a.detail"
+            };
+            let sql = format!(
+                "SELECT a.id, a.at, a.user_id, u.username, u.role = 'owner' AS owner, a.shop_id,
+                        s.name AS shop, a.kind, {fields}, a.label, a.about, a.amount_cents,
+                        ARRAY_TO_JSON(a.unusual) AS unusual
+                 FROM (SELECT a.* FROM activity a {window}) a
+                 JOIN users u ON u.id = a.user_id LEFT JOIN shops s ON s.id = a.shop_id
+                 ORDER BY a.at DESC, a.id DESC"
+            );
+            let rows = db.query(
                 &sql,
-                params![from, to, filter.user_id, filter.shop_id, kinds, before],
+                params![
+                    from,
+                    to,
+                    filter.user_id,
+                    filter.shop_id,
+                    kinds,
+                    before,
+                    filter.id
+                ],
                 object,
             )?;
-            Ok(Json(json!(rows)))
+            if refresh {
+                let mut reply = json!({"refresh":true});
+                reply["rows"] = Value::Array(rows);
+                return Ok(Json(reply));
+            }
+            Ok(Json(Value::Array(rows)))
         })
         .await
 }
@@ -559,6 +676,11 @@ pub async fn accounts(
         kind: None,
         unusual: None,
         before_id: None,
+        known: None,
+        live: false,
+        watch: None,
+        compact: false,
+        id: None,
     };
     let (from, to) = days.seconds()?;
     app.db
@@ -577,7 +699,7 @@ pub async fn accounts(
                 params![from, to, days.shop_id],
                 object,
             )?;
-            Ok(Json(json!(rows)))
+            Ok(Json(Value::Array(rows)))
         })
         .await
 }

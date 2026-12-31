@@ -715,7 +715,7 @@ Use `/parties/suppliers` for suppliers. Searching suppliers needs `can_purchase`
 | `POST /purchases/{id}/payments` **key** | `amount_cents`, `method_id` and `seen_due_cents`, for money paid later. Needs `can_pay_suppliers` |
 | `GET /suppliers/{id}/unpaid` | The purchases this shop still owes for, the oldest day first. Needs `can_pay_suppliers` |
 | `GET /supplier-payments` | List |
-| `POST /supplier-payments/{id}/void` **key** | `{"reason"}` |
+| `POST /supplier-payments/{id}/void` **key** | `{"reason"}`. From History the owner sends `activity_id` too. A different payment, purchase or amount gives `changed_since` |
 
 ```json
 {
@@ -852,6 +852,16 @@ A line has
 | `below_zero` | A sale took the stock of something below zero. Later sales of it do not count until there is stock again |
 | `without_voucher` | Goods came back without the sale they are from |
 | `late_expense` | An expense was posted to an earlier day |
+
+From API 47, the owner can read one party with `GET /parties/customers/{id}` or `GET /parties/suppliers/{id}`. These return the editable fields and version without computing debts.
+
+On a conditional request, `live=true` returns `{"today":"YYYY-MM-DD"}` if the end date has rolled over. Optionally pass `watch=kind,id,paid,credited,returned,voided` using cents and a final 0 or 1. Use `sale`, `purchase` or `purchase_return`, with received in place of paid for supplier returns and zero for absent amounts. An unchanged list with a changed voucher returns `{"refresh":true}`. If both changed, this object also contains the new array under `rows`.
+
+For an owner voiding a purchase or purchase return from history, include `seen_settlement` with the ordered `ids` of the active payments or refunds, `paid_cents` (received on returns), `credited_cents` and `freight_cents` (zero on returns). A different settlement at save time returns 409 `changed_since`. Read it again before confirming.
+
+From API 47, deleting an empty product group or subgroup records the original creation fields in `detail.before`. To restore it, submit those fields through the usual group or subgroup creation route with a new request key. The new record has its own ID. An old deletion with no snapshot cannot be restored this way.
+
+From API 47, `compact=true` replaces details over 1,024 bytes with `{"deferred":true}` and fills missing payment references from the unique voucher number in the same shop. Fetch that one line with `id=` and the same dates without `compact` for full details. For a repeat read, send `known=` with the comma-separated IDs of that page in order (empty for an empty page, at most 100 positive IDs). The answer is JSON `null` if the IDs match, otherwise the normal array. This checks membership and order only. Omit it to refresh names.
 
 A live list asks for the newest page again every few seconds and shows the lines whose `id` it does not have. Asking only for what is newer would miss a line: one that takes longer to save can appear below a newer one.
 
