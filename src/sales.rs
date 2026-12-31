@@ -1113,12 +1113,25 @@ pub async fn list(
     app.db
         .read_or_list(filter.takes_long(), move |db| {
             let session = caller.ask(db)?.done()?;
-            let shops = history::shops(db, &session, filter.shop_id)?;
+            let across = filter.across_shops(&session)? && only_own(&session).is_none();
             let today = clock::text(clock::today());
             let from = checked_date(filter.from.as_deref(), today.clone())?;
             let to = checked_date(filter.to.as_deref(), today)?;
             let older = Before::beside(Side::Sales, false, &session, &filter);
             let mixed = Mixed::start(db, "sales", older.map(Before::table), to.clone(), filter.before_id, filter.before_old)?;
+            if across {
+                let sql = history::across_shops_sql("sales", Sale::SELECT, "s", filter.most());
+                let sales = db.ask(&sql, params![from, mixed.day, mixed.new], |row| {
+                    Ok((Sale::from_row(row)?, row.get::<String>(21)?))
+                })?.all()?;
+                let page: Vec<_> = sales.iter().map(|(sale, shop)| Listed {
+                    sale: sale.shown(&session),
+                    shop_id: sale.shop_id,
+                    shop,
+                }).collect();
+                return Ok(Json(page).into_response());
+            }
+            let shops = history::shops(db, &session, filter.shop_id)?;
             let asked = filter.condition(
                 &["s.number", "o.number", "c.search_text", "c.phone", "s.remark"],
                 Some("s.total_cents"),

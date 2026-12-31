@@ -93,9 +93,11 @@ pub async fn list(
                 db.query(&MOVES, params![holder, shop, before, page], object)?;
             let more = moves.len() > PAGE;
             moves.truncate(PAGE);
-            Ok(Json(json!({
-                "shop_id": shop, "product_id": holder, "unit": unit, "moves": moves, "more": more
-            })))
+            let mut answer = json!({
+                "shop_id": shop, "product_id": holder, "unit": unit, "more": more
+            });
+            answer["moves"] = Value::Array(moves);
+            Ok(Json(answer))
         })
         .await
 }
@@ -107,37 +109,46 @@ const SINCE: &str = "
     WHERE product_id = $1 AND ($2::BIGINT IS NULL OR shop_id = $2) AND business_date >= $3
       AND qty <> 0";
 
+// Count the movements once. Look up only the matching sale lines by primary
+// key so even a popular product does not cause a scan of all sales.
 static SUMS: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "WITH since AS ({SINCE}),
-              kinds AS (SELECT kind, COALESCE(SUM(qty) FILTER (WHERE qty > 0), 0) AS came,
-                               COALESCE(-SUM(qty) FILTER (WHERE qty < 0), 0) AS went
-                        FROM since WHERE business_date <= $4 GROUP BY kind),
-              held AS (SELECT COALESCE(SUM(qty), 0) AS qty FROM stock
-                       WHERE product_id = $1 AND ($2::BIGINT IS NULL OR shop_id = $2))
-         SELECT (h.qty - COALESCE((SELECT SUM(qty) FROM since), 0))::BIGINT AS opening_qty,
-                (h.qty - COALESCE((SELECT SUM(qty) FROM since WHERE business_date > $4), 0))::BIGINT
-                    AS closing_qty,
-                (SELECT COALESCE(JSON_OBJECT_AGG(kind,
-                            JSON_BUILD_OBJECT('in_qty', came, 'out_qty', went)), '{{}}')
-                 FROM kinds) AS totals,
-                (SELECT COALESCE(SUM(l.amount_cents), 0)::BIGINT
-                 FROM since m JOIN sale_lines l ON l.id = m.line_id
-                 WHERE m.kind = 'sale' AND m.business_date <= $4) AS sold_cents
-         FROM held h"
+        "WITH kinds AS (
+             SELECT kind, SUM(qty) AS change,
+                    SUM(qty) FILTER (WHERE business_date > $4) AS later,
+                    COALESCE(SUM(qty) FILTER (WHERE business_date <= $4 AND qty > 0), 0) AS came,
+                    COALESCE(-SUM(qty) FILTER (WHERE business_date <= $4 AND qty < 0), 0) AS went,
+                    SUM((SELECT amount_cents FROM sale_lines WHERE id = m.line_id))
+                        FILTER (WHERE kind = 'sale' AND business_date <= $4) AS sold
+             FROM ({SINCE}) m GROUP BY kind),
+         held AS (SELECT COALESCE(SUM(qty), 0) AS qty FROM stock
+                  WHERE product_id = $1 AND ($2::BIGINT IS NULL OR shop_id = $2))
+         SELECT (h.qty - COALESCE(SUM(change), 0))::BIGINT AS opening_qty,
+                (h.qty - COALESCE(SUM(later), 0))::BIGINT AS closing_qty,
+                COALESCE(JSON_OBJECT_AGG(kind, JSON_BUILD_OBJECT('in_qty', came, 'out_qty', went))
+                    FILTER (WHERE came > 0 OR went > 0), '{{}}') AS totals,
+                COALESCE(SUM(sold), 0)::BIGINT AS sold_cents
+         FROM held h LEFT JOIN kinds ON true GROUP BY h.qty"
     )
 });
 
 /// `$6` lines before the line `$5`, by day and time: a sale made while the server was away
-/// arrives late, but belongs where the goods were sold. `$7` is what was there at first.
+/// arrives late, but belongs where the goods were sold. `$7` is the closing quantity.
+/// Count backwards in display order. For the first page only the newest rows
+/// affect the balances. Later pages also need the rows ahead of the cursor.
 ///
 /// `goods` is what the voucher says about them, in the codes and units that were typed.
 static LEDGER: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "WITH counted AS (
-             SELECT *, ($7::BIGINT + SUM(qty) OVER (ORDER BY business_date, created_at, id
-                                            ROWS UNBOUNDED PRECEDING))::BIGINT AS balance
-             FROM ({SINCE}) since WHERE business_date <= $4),
+        "WITH newest AS (
+             SELECT * FROM ({SINCE}) since WHERE business_date <= $4
+             ORDER BY business_date DESC, created_at DESC, id DESC
+             LIMIT CASE WHEN $5::BIGINT IS NULL THEN $6::BIGINT END),
+         counted AS (
+             SELECT *, ($7::BIGINT - COALESCE(SUM(qty) OVER (
+                 ORDER BY business_date DESC, created_at DESC, id DESC
+                 ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0))::BIGINT AS balance
+             FROM newest),
          page AS (
              SELECT * FROM counted
              WHERE $5::BIGINT IS NULL OR (business_date, created_at, id) <
@@ -282,11 +293,11 @@ pub async fn ledger(
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
             let mut answer = db.query_one(&SUMS, params![holder, shop, from, to], object)?;
-            let first = answer["opening_qty"].as_i64();
+            let closing = answer["closing_qty"].as_i64();
             let page = LEDGER_PAGE as i64 + 1;
             let mut moves: Vec<Value> = db.query(
                 &LEDGER,
-                params![holder, shop, from, to, days.before_id, page, first],
+                params![holder, shop, from, to, days.before_id, page, closing],
                 object,
             )?;
             answer["more"] = json!(moves.len() > LEDGER_PAGE);
@@ -305,7 +316,7 @@ pub async fn ledger(
                 ("shop_id", json!(shop)),
                 ("from", json!(from)),
                 ("to", json!(to)),
-                ("moves", json!(moves)),
+                ("moves", Value::Array(moves)),
             ] {
                 answer[name] = value;
             }

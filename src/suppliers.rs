@@ -7,6 +7,7 @@ use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use crate::App;
@@ -288,7 +289,7 @@ pub async fn unpaid(
                 [supplier, shop],
                 object,
             )?;
-            Ok(Json(json!(rows)))
+            Ok(Json(Value::Array(rows)))
         })
         .await
 }
@@ -311,7 +312,7 @@ pub async fn open_returns(
                 [supplier, shop],
                 object,
             )?;
-            Ok(Json(json!(rows)))
+            Ok(Json(Value::Array(rows)))
         })
         .await
 }
@@ -343,7 +344,7 @@ pub async fn debts(State(app): State<App>, session: Session) -> ApiResult<Json<V
                 [only],
                 object,
             )?;
-            Ok(Json(json!(rows)))
+            Ok(Json(Value::Array(rows)))
         })
         .await
 }
@@ -448,33 +449,43 @@ pub enum Side {
     Return,
 }
 
-/// Money that suppliers gave one shop for returned goods between two dates, both included.
-pub fn refunded(db: &Connection, shop: i64, from: &str, to: &str) -> ApiResult<i64> {
-    Ok(db.query_one(
-        "SELECT COALESCE(SUM(amount_cents), 0) FROM supplier_refunds
-             WHERE shop_id = $1 AND NOT voided AND business_date BETWEEN $2 AND $3",
-        params![shop, from, to],
-        |row| row.get(0),
-    )?)
+#[derive(Default)]
+pub struct Payments {
+    pub paid: i64,
+    pub refunded: i64,
+    pub freight: i64,
 }
 
-/// Money that one shop paid for transport between two dates, both included.
-pub fn freight_paid(db: &Connection, shop: i64, from: &str, to: &str) -> ApiResult<i64> {
-    Ok(db.query_one(
-        "SELECT COALESCE(SUM(freight_cents), 0)::BIGINT FROM purchases
-             WHERE shop_id = $1 AND NOT voided AND freight_cents > 0
-               AND freight_date BETWEEN $2 AND $3",
+/// Each source has its own dates and may have many rows per shop. Add
+/// them independently so joining a payment to several refunds cannot
+/// multiply it. Fetch all requested shops in one trip.
+pub fn payments(
+    db: &Connection,
+    shop: Option<i64>,
+    from: &str,
+    to: &str,
+) -> ApiResult<HashMap<i64, Payments>> {
+    let rows = db.query(
+        "SELECT h.id,
+            (SELECT COALESCE(SUM(amount_cents), 0) FROM supplier_payments
+             WHERE shop_id = h.id AND NOT voided AND business_date BETWEEN $2 AND $3),
+            (SELECT COALESCE(SUM(amount_cents), 0) FROM supplier_refunds
+             WHERE shop_id = h.id AND NOT voided AND business_date BETWEEN $2 AND $3),
+            (SELECT COALESCE(SUM(freight_cents), 0)::BIGINT FROM purchases
+             WHERE shop_id = h.id AND NOT voided AND freight_cents > 0
+               AND freight_date BETWEEN $2 AND $3)
+         FROM shops h WHERE $1::BIGINT IS NULL OR h.id = $1",
         params![shop, from, to],
-        |row| row.get(0),
-    )?)
-}
-
-/// Money that went to suppliers from one shop between two dates, both included.
-pub fn paid(db: &Connection, shop: i64, from: &str, to: &str) -> ApiResult<i64> {
-    Ok(db.query_one(
-        "SELECT COALESCE(SUM(amount_cents), 0) FROM supplier_payments
-             WHERE shop_id = $1 AND NOT voided AND business_date BETWEEN $2 AND $3",
-        params![shop, from, to],
-        |row| row.get(0),
-    )?)
+        |row| {
+            Ok((
+                row.get(0)?,
+                Payments {
+                    paid: row.get(1)?,
+                    refunded: row.get(2)?,
+                    freight: row.get(3)?,
+                },
+            ))
+        },
+    )?;
+    Ok(rows.into_iter().collect())
 }
