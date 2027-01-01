@@ -7,6 +7,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::App;
+use crate::ahead;
 use crate::auth::Session;
 use crate::carried;
 use crate::clock;
@@ -74,6 +75,15 @@ struct DebtRow {
     number: String,
     date: String,
     due: String,
+}
+
+/// What a customer had paid ahead in the program that was used before.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AheadRow {
+    phone: String,
+    name: String,
+    amount: String,
 }
 
 /// One line of a voucher of the program that was used before. What belongs to the whole voucher
@@ -295,6 +305,10 @@ fn import_rows(
                 add_stock(db, &owner, shop, &row, &mut before)
             })
         }
+        "ahead" => {
+            let shop = shop_id(db, kind, shop)?;
+            each(db, bytes, |row: AheadRow| add_ahead(db, &owner, shop, &row))
+        }
         "debts" | "supplier-debts" => {
             let side = match kind {
                 "debts" => Side::Customers,
@@ -414,28 +428,44 @@ fn seller(db: &Connection, row: &SellerRow) -> Result<(i64, i64), String> {
     }
 }
 
-fn old_debt(db: &Connection, side: Side, row: &DebtRow) -> Result<Debt, String> {
-    let name = &*row.name;
-    unspoiled([&*row.phone, name, &row.number])?;
-    let due = kyat(&row.due)?;
+fn add_ahead(db: &Connection, owner: &Session, shop: i64, row: &AheadRow) -> Result<(), String> {
+    unspoiled([&*row.phone, &*row.name])?;
+    let amount = kyat(&row.amount)?;
+    let result = || -> ApiResult<()> {
+        let customer = old_party(db, Side::Customers, &row.phone, &row.name)?;
+        lock::customer(db, customer)?;
+        ahead::enter(db, owner, customer, shop, amount)
+    };
+    result().map_err(|error| format!("{} {}: {}", row.name, row.phone, error.code))
+}
+
+/// Phone and name must both fit, because two of them can share a phone.
+fn old_party(db: &Connection, side: Side, phone: &str, name: &str) -> ApiResult<i64> {
     let (table, unknown, several) = match side {
         Side::Customers => ("customers", "unknown_customer", "more_than_one_customer"),
         Side::Suppliers => ("suppliers", "unknown_supplier", "more_than_one_supplier"),
     };
+    let found: Vec<i64> = db.query(
+        &format!(
+            "SELECT id FROM {table} WHERE phone = $1 AND search_text = $2 ORDER BY id LIMIT 2"
+        ),
+        [normal_phone(phone), text::search_text([name])],
+        |row| row.get(0),
+    )?;
+    match found[..] {
+        [party] => Ok(party),
+        [] => Err(ApiError::invalid(unknown)),
+        _ => Err(ApiError::invalid(several)),
+    }
+}
+
+fn old_debt(db: &Connection, side: Side, row: &DebtRow) -> Result<Debt, String> {
+    let name = &*row.name;
+    unspoiled([&*row.phone, name, &row.number])?;
+    let due = kyat(&row.due)?;
     let result = || -> ApiResult<Debt> {
-        let found: Vec<i64> = db.query(
-            &format!(
-                "SELECT id FROM {table}
-                 WHERE phone = $1 AND search_text = $2 ORDER BY id LIMIT 2"
-            ),
-            [normal_phone(&row.phone), text::search_text([name])],
-            |row| row.get(0),
-        )?;
-        match found[..] {
-            [party] => Debt::new(party, &row.number, &row.date, due),
-            [] => Err(ApiError::invalid(unknown)),
-            _ => Err(ApiError::invalid(several)),
-        }
+        let party = old_party(db, side, &row.phone, name)?;
+        Debt::new(party, &row.number, &row.date, due)
     };
     result().map_err(|error| format!("{} {name} {}: {}", row.number, row.phone, error.code))
 }
@@ -788,14 +818,33 @@ const CHECKS: &[(&str, &str)] = &[
     ),
     (
         "a payment for several sales is not divided among sales of that customer",
-        "SELECT COUNT(*) FROM receipts r WHERE customer_id IS NOT NULL AND amount_cents IS DISTINCT FROM
-             (SELECT SUM(p.amount_cents) FROM receipt_shares p JOIN sales s ON s.id = p.sale_id
+        "SELECT COUNT(*) FROM receipts r WHERE customer_id IS NOT NULL AND amount_cents - ahead_cents <>
+             (SELECT COALESCE(SUM(p.amount_cents), 0) FROM receipt_shares p JOIN sales s ON s.id = p.sale_id
               WHERE p.receipt_id = r.id AND s.customer_id = r.customer_id)",
     ),
     (
-        "what returns took off sales does not match the returns",
+        "what customers have ahead does not match what they paid, used and got back",
+        "SELECT COUNT(*) FROM (SELECT 1 FROM (
+             SELECT customer_id, shop_id, -amount_cents AS amount FROM customer_ahead
+             UNION ALL SELECT customer_id, shop_id, amount_cents FROM old_ahead
+             UNION ALL SELECT customer_id, shop_id, ahead_cents FROM receipts
+                       WHERE ahead_cents > 0 AND NOT voided
+             UNION ALL SELECT s.customer_id, s.shop_id, -u.amount_cents
+                       FROM ahead_uses u JOIN sales s ON s.id = u.sale_id
+             UNION ALL SELECT customer_id, shop_id, -amount_cents FROM ahead_paybacks) a
+         GROUP BY customer_id, shop_id HAVING SUM(amount) <> 0) wrong",
+    ),
+    (
+        "customers have money ahead in a shop that they owe something",
+        "SELECT COUNT(*) FROM customer_ahead a WHERE amount_cents > 0 AND EXISTS
+             (SELECT 1 FROM sales s WHERE s.customer_id = a.customer_id AND s.shop_id = a.shop_id
+                AND s.paid_cents + s.credited_cents < s.total_cents)",
+    ),
+    (
+        "what returns and money paid ahead took off sales does not match them",
         "SELECT COUNT(*) FROM sales s WHERE credited_cents <>
-             (SELECT COALESCE(SUM(amount_cents), 0) FROM sale_credits WHERE sale_id = s.id)",
+             (SELECT COALESCE(SUM(amount_cents), 0) FROM sale_credits WHERE sale_id = s.id)
+             + COALESCE((SELECT amount_cents FROM ahead_uses WHERE sale_id = s.id), 0)",
     ),
     (
         "a return is not divided into money back and debts of that customer",
@@ -1067,9 +1116,11 @@ const CHECKS: &[(&str, &str)] = &[
                                SUM(total_cents - paid_cents - credited_cents) AS due,
                                SUM(paid_cents) AS paid, SUM(discount_cents) AS discounts
                         FROM sales WHERE NOT old_debt GROUP BY 1, 2) s USING (shop_id, business_date)
-             FULL JOIN (SELECT shop_id, business_date, SUM(total_cents) AS returns,
-                               SUM(refund_cents) AS refunds
-                        FROM sale_returns GROUP BY 1, 2) r USING (shop_id, business_date)
+             FULL JOIN (SELECT shop_id, business_date, SUM(total) AS returns, SUM(money) AS refunds
+                        FROM (SELECT shop_id, business_date, total_cents AS total,
+                                     refund_cents AS money FROM sale_returns
+                              UNION ALL SELECT shop_id, business_date, 0, amount_cents
+                              FROM ahead_paybacks) g GROUP BY 1, 2) r USING (shop_id, business_date)
              FULL JOIN (SELECT shop_id, business_date,
                                SUM(amount_cents) FILTER (WHERE NOT voided) AS receipts
                         FROM receipts GROUP BY 1, 2) p USING (shop_id, business_date)

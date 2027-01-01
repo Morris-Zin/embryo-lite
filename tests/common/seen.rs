@@ -56,6 +56,18 @@ pub fn look(db: &Database, method: &str, path: &str, body: &mut Value) {
                        WHERE customer_id =";
             add(body, "seen_due_cents", number(format!("{sql} {id}")));
         }
+        ("POST", ["customers", id, "paybacks"]) => {
+            let sql = "SELECT COALESCE(SUM(amount_cents), 0)::BIGINT FROM customer_ahead WHERE customer_id =";
+            add(body, "seen_ahead_cents", number(format!("{sql} {id}")));
+        }
+        ("POST", ["old-ahead"]) => {
+            let (customer, shop) = (of(body, "customer_id"), of(body, "shop_id"));
+            let before = number(format!(
+                "SELECT COALESCE(SUM(amount_cents), 0)::BIGINT FROM old_ahead
+                 WHERE customer_id = {customer} AND shop_id = {shop}"
+            ));
+            add(body, "seen_amount_cents", before);
+        }
         ("POST", ["purchases", id, "payments"]) => {
             let sql = "SELECT goods_cents - paid_cents - credited_cents FROM purchases WHERE id =";
             add(body, "seen_due_cents", number(format!("{sql} {id}")));

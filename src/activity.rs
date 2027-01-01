@@ -26,6 +26,8 @@ pub const KINDS: &[&str] = &[
     "correction_refused",
     "correction_withdrawn",
     "receipt",
+    "payback",
+    "old_ahead",
     "old_debt",
     "old_debt_change",
     "sale_step",

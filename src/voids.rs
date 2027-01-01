@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use crate::App;
 use crate::activity::{Did, Name, Unusual};
+use crate::ahead::Less;
 use crate::auth::Session;
 use crate::clock;
 use crate::costs;
@@ -381,8 +382,10 @@ fn mark_voided(
     id: i64,
     reason: &str,
 ) -> ApiResult<()> {
+    let mut rest = None;
     if let Kind::Receipt = kind {
-        lock_days_of(db, id)?;
+        rest = debts::rest_of(db, id)?;
+        lock_days_of(db, id, rest.as_ref())?;
     }
     let voided = db.exists(
         &format!("SELECT 1 FROM {} WHERE id = $1 AND voided", kind.table()),
@@ -421,7 +424,7 @@ fn mark_voided(
             suppliers::unsettle(db, Side::Purchase, id)?;
         }
         Kind::SupplierRefund => purchase_returns::owed_again(db, id)?,
-        Kind::Receipt => debts::owe_again(db, id)?,
+        Kind::Receipt => debts::owe_again(db, id, rest)?,
         Kind::SupplierPayment => suppliers::owe_again(db, id)?,
         Kind::Expense | Kind::CashMove | Kind::PurchaseReturn => {}
     }
@@ -432,15 +435,17 @@ fn mark_voided(
     Ok(())
 }
 
-/// The days that a payment counts in: its own, and those of the sales it was for.
-fn lock_days_of(db: &Connection, receipt: i64) -> ApiResult<()> {
-    let places: Vec<(i64, String)> = db.query(
+/// The days that a payment counts in: its own, and those of the sales it was for, also of those
+/// that what was left of it paid later.
+fn lock_days_of(db: &Connection, receipt: i64, rest: Option<&Less>) -> ApiResult<()> {
+    let mut places: Vec<(i64, String)> = db.query(
         "SELECT shop_id, business_date FROM receipts WHERE id = $1
          UNION SELECT s.shop_id, s.business_date FROM receipt_parts p JOIN sales s ON s.id = p.sale_id
          WHERE p.receipt_id = $1",
         [receipt],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    places.extend(rest.iter().flat_map(|rest| rest.days()));
     let places: Vec<(i64, &str)> = places
         .iter()
         .map(|(shop, day)| (*shop, day.as_str()))
