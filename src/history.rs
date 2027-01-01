@@ -287,7 +287,7 @@ const RETURNS: Kind = Kind {
     table: "sale_returns",
     select: "SELECT v.id, v.number, v.business_date AS date, v.created_at, v.sale_id,
         s.number AS sale_number, v.customer_id,
-        c.name AS customer, v.total_cents, v.refund_cents,
+        c.name AS customer, v.total_cents, v.refund_cents, v.ahead_cents,
         m.name AS refund_method, u.username AS entered_by
     FROM sale_returns v JOIN users u ON u.id = v.user_id
         JOIN payment_methods m ON m.id = v.refund_method_id LEFT JOIN sales s ON s.id = v.sale_id

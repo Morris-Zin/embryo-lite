@@ -1,7 +1,7 @@
-//! Money that customers left with a shop: the rest of a payment that was more than they owed, and
-//! what they had paid ahead before a shop began to use this system. It pays their next unpaid
-//! sales in that shop by itself, or goes back to them. So nobody has money ahead in a shop and
-//! owes it something at the same time.
+//! Money that customers left with a shop: the rest of a payment that was more than they owed, what
+//! goods that they brought back were worth, and what they had paid ahead before a shop began to
+//! use this system. It pays their next unpaid sales in that shop by itself, or goes back to them.
+//! So nobody has money ahead in a shop and owes it something at the same time.
 
 use std::sync::LazyLock;
 
@@ -190,6 +190,9 @@ pub async fn show(
                      UNION ALL
                      SELECT 'paid', number, business_date, ahead_cents, id FROM receipts
                      WHERE customer_id = $1 AND shop_id = $2 AND ahead_cents > 0 AND NOT voided
+                     UNION ALL
+                     SELECT 'returned', number, business_date, ahead_cents, id FROM sale_returns
+                     WHERE customer_id = $1 AND shop_id = $2 AND ahead_cents > 0
                      UNION ALL
                      SELECT 'used', s.number, s.business_date, -u.amount_cents, s.id
                      FROM ahead_uses u JOIN sales s ON s.id = u.sale_id
