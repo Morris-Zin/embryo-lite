@@ -15,13 +15,9 @@ use embryo_lite::{App, admin, ops, router};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-/// What only one of these seeds reaches, and the fixed steps do not: 13 lowers an old supplier debt
-/// below what was paid and counts higher after miscounted units were taken back, 147 finds goods
-/// the receiver has none of, 1001 tells old goods before less than paid, 2020 makes an added
-/// payment like the newest, 3010 joins a corrected sale for another customer to its order, 4000
-/// takes goods back without a voucher by someone who only takes returns, and sends one again after
-/// the switch went off, and 4003 corrects many products of which several have changed. A new kind
-/// of operation, or another rule, changes what each seed reaches.
+/// What only one of these seeds reaches, and the fixed steps do not: 5042 caps what a supplier gives
+/// for a return at what is left of its line. A new kind of operation, or another rule, changes what
+/// each seed reaches.
 const SEEDS: [u64; 25] = [
     6,
     13,
@@ -29,7 +25,7 @@ const SEEDS: [u64; 25] = [
     147,
     151,
     187,
-    521,
+    5042,
     1234,
     2020,
     5010,
@@ -288,6 +284,8 @@ struct Return {
     number: String,
     shop: usize,
     refund: i64,
+    /// What was not handed over but left with the shop, as money ahead.
+    kept: i64,
     credits: Vec<(usize, i64)>,
     value: i64,
     /// Whether the goods came back without their sale.
@@ -414,6 +412,18 @@ fn some_only(rng: &Rng) -> Option<bool> {
         0..55 => None,
         55..65 => Some(false),
         _ => Some(true),
+    }
+}
+
+/// What a return sends as `keep_rest`: left out, or no, which means the same, or yes. Seldom yes
+/// together with `only`, which is refused. Its own numbers, as above.
+fn some_keep(rng: &Rng, only: bool) -> Option<bool> {
+    let mut aside = Rng(rng.0 ^ 0x2EE9_2E57_2EE9_2E57);
+    match aside.below(100) {
+        0..8 => Some(true),
+        8..18 => Some(false),
+        18..45 if !only => Some(true),
+        _ => None,
     }
 }
 
@@ -1638,12 +1648,13 @@ enum Op {
     Offline(Vec<Item>, Option<usize>),
     /// Sale index, lines of (sale line index, quantity, whether broken), the refund method, and
     /// how far off the refund that was seen is, where one is sent. Last whether only this sale is
-    /// touched, where that is sent.
+    /// touched, and whether the rest stays with the shop, where that is sent.
     Return(
         usize,
         Vec<(usize, i64, bool)>,
         Method,
         Option<i64>,
+        Option<bool>,
         Option<bool>,
     ),
     Purchase(Buying),
@@ -1698,12 +1709,14 @@ enum Op {
     /// Code and lines of (price level, its own price, or nothing or 0 to remove it).
     Prices(usize, Vec<(usize, Option<i64>)>),
     /// A return without its sale: lines of (product, quantity, unit price, whether broken), and
-    /// the customer if one is named, the refund method, and the refund that was seen as above.
+    /// the customer if one is named, the refund method, and the refund that was seen and whether
+    /// the rest stays with the shop as above.
     Loose(
         Vec<(usize, i64, i64, bool)>,
         Option<usize>,
         Method,
         Option<i64>,
+        Option<bool>,
     ),
     /// Debts from before as (customer, number as typed, date, what is owed), and whether staff
     /// try to enter them.
@@ -2233,7 +2246,17 @@ impl Model {
             self.ahead[shop][who] -= part;
             used += part;
         }
+        if used > 0 && self.uses_kept(shop, who) {
+            self.meet("debt or sale paid with the rest of a return");
+        }
         used
+    }
+
+    /// Whether some of what returns left here must be used by now, as less than that is there.
+    fn uses_kept(&self, shop: usize, who: usize) -> bool {
+        let theirs = self.returns.iter();
+        let theirs = theirs.filter(|r| (r.shop, r.customer) == (shop, Some(who)));
+        self.ahead[shop][who] < theirs.map(|r| r.kept).sum()
     }
 
     /// Takes away money that is not the customer's any more: first what is still there, then what
@@ -2320,6 +2343,9 @@ impl Model {
         } else {
             "part of the money ahead given back"
         });
+        if self.uses_kept(shop, who) {
+            self.meet("rest of a return given back in money");
+        }
         self.totals[shop].refunded += amount;
         self.take_money(shop, method.unwrap_or(CASH), Flow::Refunded, -amount);
         self.paybacks.push(Payback {
@@ -2496,17 +2522,20 @@ impl Model {
         Some(worth)
     }
 
-    /// The worth of a return comes off the customer's debts, and the rest is handed back.
-    /// `from` is the sale whose goods these are, where that is known.
+    /// The worth of a return comes off the customer's debts, and the rest is handed back, or with
+    /// `keep` added to what the customer has ahead in this shop. `from` is the sale whose goods
+    /// these are, where that is known.
     fn give_back(
         &mut self,
         shop: usize,
         who: Option<usize>,
         from: Option<usize>,
         value: i64,
+        keep: bool,
     ) -> (i64, Value) {
         let parts = who.map_or(Vec::new(), |who| self.share_out(shop, who, value));
-        let refund = value - parts.iter().map(|part| part.1).sum::<i64>();
+        let rest = value - parts.iter().map(|part| part.1).sum::<i64>();
+        let (refund, kept) = if keep { (0, rest) } else { (rest, 0) };
         self.note_old(shop, &parts, "return taken off an old debt");
         for &(i, amount) in &parts {
             self.sales[i].credited += amount;
@@ -2523,9 +2552,9 @@ impl Model {
             self.noted.insert("return taken off several sales");
         }
         if value > 0 {
-            if refund == 0 {
+            if rest == 0 {
                 self.noted.insert("return wholly taken off debts");
-            } else if !parts.is_empty() {
+            } else if !parts.is_empty() && !keep {
                 self.noted
                     .insert("return partly taken off and partly handed back");
             }
@@ -2542,6 +2571,9 @@ impl Model {
         if from.is_none() && who.is_none() {
             self.noted.insert("return without a sale or a customer");
         }
+        if let Some(who) = who.filter(|_| keep) {
+            self.keep_rest(shop, who, from, kept, &parts);
+        }
         let credits = parts.iter().map(|&(i, amount)| self.went_to(i, amount));
         let credits = credits.collect::<Vec<_>>().into();
         self.returns.push(Return {
@@ -2549,6 +2581,7 @@ impl Model {
             number: String::new(),
             shop,
             refund,
+            kept,
             credits: parts,
             value,
             loose: from.is_none(),
@@ -2557,6 +2590,47 @@ impl Model {
             corrects: false,
         });
         (refund, credits)
+    }
+
+    /// What a return leaves after the debts that it cleared stays with the shop. No money moves.
+    fn keep_rest(
+        &mut self,
+        shop: usize,
+        who: usize,
+        from: Option<usize>,
+        rest: i64,
+        cleared: &[(usize, i64)],
+    ) {
+        if rest == 0 {
+            self.meet("return that may leave a rest and does not");
+            return;
+        }
+        self.meet(if from.is_none() {
+            "rest of a return without a sale kept"
+        } else {
+            "rest of a return of a sale kept"
+        });
+        self.meet(if cleared.is_empty() {
+            "rest of a return kept for somebody who owes nothing"
+        } else {
+            "rest of a return kept after clearing debts"
+        });
+        if cleared.iter().any(|&(i, _)| self.sales[i].shop != shop) {
+            self.meet("rest of a return kept after clearing another shop's sale");
+        }
+        if from.is_some_and(|own| self.sales[own].ahead > 0) {
+            self.meet("rest of a return of a sale paid with money ahead kept");
+        }
+        if self.takes_all[shop] {
+            self.meet("rest of a return kept where payments for all shops are taken");
+        }
+        if self.owes_elsewhere(shop, who) {
+            self.meet("rest of a return kept while another shop is owed");
+        }
+        if self.ahead[shop][who] > 0 {
+            self.meet("rest of a return kept beside money ahead");
+        }
+        self.ahead[shop][who] += rest;
     }
 
     /// The worth of goods of one sale comes off what that sale still owes, and all of the rest is
@@ -2605,6 +2679,7 @@ impl Model {
             number: String::new(),
             shop,
             refund,
+            kept: 0,
             credits: parts,
             value,
             loose: false,
@@ -2748,6 +2823,9 @@ impl Model {
                 });
                 if !receipt.parts.is_empty() {
                     self.meet("void of a payment of debts with a rest");
+                }
+                if there > 0 && self.uses_kept(receipt.shop, who) {
+                    self.meet("used rest of a voided payment made up for by a return");
                 }
             }
             // What is owed again is paid with other money that is there.
@@ -3780,11 +3858,26 @@ impl Model {
             Op::CorrectOldPurchase(index, goods, saw, staff) => {
                 self.correct_old_purchase(*index, *goods, *saw, *staff)
             }
-            Op::Return(sale, lines, method, seeing, only) => {
-                let fields = self.take_back(shop, *sale, lines, only.unwrap_or(false), false)?;
-                if seeing.is_some_and(|off| off != 0) {
-                    return Err(vec!["refund_changed"]);
+            Op::Return(sale, lines, method, seeing, only, keep) => {
+                let (only, keep) = (only.unwrap_or(false), keep.unwrap_or(false));
+                // Told before anything of the voucher is looked at.
+                if only && keep {
+                    return Err(vec!["invalid_request"]);
                 }
+                let mut wrong = Vec::new();
+                if keep && self.sales[*sale].customer.is_none() {
+                    wrong.push("credit_needs_customer");
+                }
+                let done = self.take_back(shop, *sale, lines, (only, keep), false);
+                if let Err(codes) = &done {
+                    wrong.extend(codes);
+                } else if seeing.is_some_and(|off| off != 0) {
+                    wrong.push("refund_changed");
+                }
+                if !wrong.is_empty() {
+                    return Err(wrong);
+                }
+                let fields = done?;
                 if seeing.is_some() {
                     self.noted.insert("return with the right refund seen");
                 }
@@ -3987,8 +4080,12 @@ impl Model {
                 }
                 Ok(json!({}))
             }
-            Op::Loose(lines, who, method, seeing) => {
+            Op::Loose(lines, who, method, seeing, keep) => {
+                let keep = keep.unwrap_or(false);
                 let mut broken = Vec::new();
+                if keep && who.is_none() {
+                    broken.push("credit_needs_customer");
+                }
                 if seeing.is_some_and(|off| off != 0) {
                     broken.push("refund_changed");
                 }
@@ -4032,13 +4129,17 @@ impl Model {
                 if seeing.is_some() {
                     self.noted.insert("return with the right refund seen");
                 }
-                let (refund, credits) = self.give_back(shop, *who, None, total);
+                let (refund, credits) = self.give_back(shop, *who, None, total, keep);
+                let kept = self.returns.last().unwrap().kept;
                 let totals = &mut self.totals[shop];
                 totals.returns += total;
                 totals.refunded += refund;
                 totals.cost -= cost;
                 self.take_money(shop, method.unwrap_or(CASH), Flow::Refunded, -refund);
-                Ok(json!({ "total_cents": total, "refund_cents": refund, "credits": credits }))
+                Ok(
+                    json!({ "total_cents": total, "refund_cents": refund, "ahead_cents": kept,
+                    "credits": credits }),
+                )
             }
             Op::Adjust(code, change, unit, count) => {
                 self.adjust(shop, *code, *change, Some(*unit), *count)
@@ -4912,7 +5013,7 @@ impl Model {
         let (mut back, mut sold) = (None, None);
         // Goods that came back meanwhile are told before anything is taken back.
         if !asked.less.is_empty() && !self.has_moved(&wish) {
-            let fields = self.take_back(shop, own, &wish.less(), true, true)?;
+            let fields = self.take_back(shop, own, &wish.less(), (true, false), true)?;
             let refund = fields["refund_cents"].as_i64().unwrap();
             let method = asked.method.unwrap_or(CASH);
             self.take_money(shop, method, Flow::Refunded, -refund);
@@ -5050,7 +5151,7 @@ impl Model {
         shop: usize,
         sale: usize,
         lines: &[(usize, i64, bool)],
-        only: bool,
+        (only, keep): (bool, bool),
         less: bool,
     ) -> Outcome {
         let mut record = self.sales[sale].clone();
@@ -5167,7 +5268,7 @@ impl Model {
             assert!(given.0 <= covered.max(0), "handed back more than came in");
             given
         } else {
-            self.give_back(shop, who, Some(sale), total)
+            self.give_back(shop, who, Some(sale), total, keep)
         };
         if self.sales[sale].ahead > 0 {
             self.meet(if less {
@@ -5183,7 +5284,11 @@ impl Model {
         totals.returns += total;
         totals.refunded += refund;
         totals.cost -= cost;
-        Ok(json!({ "total_cents": total, "refund_cents": refund, "credits": credits }))
+        let kept = self.returns.last().unwrap().kept;
+        Ok(
+            json!({ "total_cents": total, "refund_cents": refund, "ahead_cents": kept,
+            "credits": credits }),
+        )
     }
 
     /// Which cases of goods coming back on their voucher this is.
@@ -6863,9 +6968,58 @@ impl Model {
                 let items = items.collect();
                 Op::Offline(items, rng.chance(90).then_some(who))
             }
+            30..32 => return self.generate_kept(rng, |sale| sale.ahead > 0),
+            32..33 => {
+                let fits = |sale: &Sale| self.takes_all[sale.shop] && sale.customer.is_some();
+                return self.generate_kept(rng, fits);
+            }
+            33..35 => {
+                // Often where debts to other shops are cleared first.
+                let all: Vec<usize> = (0..SHOPS).filter(|&s| self.takes_all[s]).collect();
+                if !all.is_empty() && rng.chance(60) {
+                    shop = rng.pick(&all);
+                }
+                let line = (
+                    rng.below(UNITS.len()),
+                    rng.pick(&[1, 1, 3]),
+                    rng.pick(&PRICES),
+                    rng.chance(15),
+                );
+                let (method, seeing) = (some_method(rng), some_seen(rng));
+                Op::Loose(vec![line], Some(who), method, seeing, Some(true))
+            }
+            // Both are always refused.
+            35..36 => return self.generate_kept(rng, |sale| sale.customer.is_none()),
+            36..37 => {
+                let (shop, mut op) = self.generate_kept(rng, |_| true)?;
+                if let Op::Return(.., only, _) = &mut op {
+                    *only = Some(true);
+                }
+                return Some((shop, op));
+            }
             _ => return None,
         };
         Some((shop, op))
+    }
+
+    /// Goods of one of the sales that fit come back, and the rest stays with the shop.
+    fn generate_kept(&self, rng: &mut Rng, fits: impl Fn(&Sale) -> bool) -> Option<(usize, Op)> {
+        let open = |line: &Line| line.qty - line.returned;
+        let lines: Vec<(usize, usize)> = (0..self.sales.len())
+            .filter(|&i| fits(&self.sales[i]))
+            .flat_map(|i| (0..self.sales[i].lines.len()).map(move |line| (i, line)))
+            .filter(|&(i, line)| open(&self.sales[i].lines[line]) > 0)
+            .collect();
+        if lines.is_empty() {
+            return None;
+        }
+        let (sale, index) = lines[rng.index(lines.len())];
+        let left = open(&self.sales[sale].lines[index]);
+        let qty = rng.pick(&[left, left, 1, left / 2 + 1]);
+        let back = vec![(index, qty, rng.chance(15))];
+        let (method, seeing) = (some_method(rng), some_seen(rng));
+        let op = Op::Return(sale, back, method, seeing, None, Some(true));
+        Some((self.sales[sale].shop, op))
     }
 
     /// One to three debts from before, sometimes under a number that was entered already.
@@ -7339,7 +7493,7 @@ impl Model {
                 }
                 let lines = vec![(rng.pick(&left), 1, rng.chance(20))];
                 let only = rng.pick(&[None, Some(true)]);
-                let back = Op::Return(sale, lines, some_method(rng), None, only);
+                let back = Op::Return(sale, lines, some_method(rng), None, only, None);
                 Some((self.sales[sale].shop, back))
             }
             27..29 if !open.is_empty() => {
@@ -7509,7 +7663,9 @@ impl Model {
                     })
                     .collect();
                 let (method, seeing) = (some_method(rng), some_seen(rng));
-                Op::Return(sale, lines, method, seeing, some_only(rng))
+                let only = some_only(rng);
+                let keep = some_keep(rng, only == Some(true));
+                Op::Return(sale, lines, method, seeing, only, keep)
             }
             38..45 => {
                 let mut lines: Vec<(usize, i64, i64, bool)> = Vec::new();
@@ -7530,7 +7686,8 @@ impl Model {
                     45..75 => Some(1),
                     _ => None,
                 };
-                Op::Loose(lines, who, some_method(rng), some_seen(rng))
+                let (method, seeing) = (some_method(rng), some_seen(rng));
+                Op::Loose(lines, who, method, seeing, some_keep(rng, false))
             }
             45..58 => Op::Purchase(self.generate_purchase(rng)),
             58..69 if !self.purchases.is_empty() => {
@@ -8244,19 +8401,20 @@ impl Server {
                         "another_supplier",
                         "forbidden",
                         "unknown_line",
+                        "invalid_request",
                     ]
                     .contains(code)
                 })
                 .collect();
             // The lines of a return of a sale are looked at one after the other.
-            if let Op::Return(sale, lines, _, _, only) = op
+            if let Op::Return(sale, lines, _, _, only, _) = op
                 && model
                     .clone()
                     .take_back(
                         shop,
                         *sale,
                         &lines[..old.line],
-                        only.unwrap_or(false),
+                        (only.unwrap_or(false), false),
                         false,
                     )
                     .is_err()
@@ -8638,7 +8796,7 @@ impl Server {
                 let id = self.customers.get(*who).copied().unwrap_or(MISSING);
                 (format!("/customers/{id}/receipts"), body)
             }
-            Op::Return(index, lines, method, seeing, only) => {
+            Op::Return(index, lines, method, seeing, only, keep) => {
                 let worth = model.worth(*index, lines);
                 let sale = &model.sales[*index];
                 let own = only.unwrap_or(false);
@@ -8658,6 +8816,9 @@ impl Server {
                 }
                 if let Some(only) = only {
                     body["only_this_sale"] = (*only).into();
+                }
+                if let Some(keep) = keep {
+                    body["keep_rest"] = (*keep).into();
                 }
                 named(&mut body, "refund_method_id", method);
                 ("/returns".into(), body)
@@ -8938,7 +9099,7 @@ impl Server {
                     body.into(),
                 )
             }
-            Op::Loose(lines, who, method, seeing) => {
+            Op::Loose(lines, who, method, seeing, keep) => {
                 let line = |&(p, qty, price, broken): &(usize, i64, i64, bool)| {
                     let mut line = json!({ "product_id": self.products[p], "qty": qty,
                         "unit_price_cents": price });
@@ -8959,6 +9120,9 @@ impl Server {
                     };
                     let refund = model.refund_of(shop, *who, value);
                     body["seen_refund_cents"] = seen_sent(refund, *off).into();
+                }
+                if let Some(keep) = keep {
+                    body["keep_rest"] = (*keep).into();
                 }
                 named(&mut body, "refund_method_id", method);
                 ("/returns".into(), body)
@@ -9743,7 +9907,7 @@ impl Server {
         }
     }
 
-    /// What a return handed back, and which sales it came off.
+    /// What a return handed back or left with the shop, and which sales it came off.
     async fn check_return(&self, model: &Model, back: &Return) {
         let shown = self.get(back.shop, &format!("/returns/{}", back.id)).await;
         let credits: Vec<Value> = back
@@ -9751,8 +9915,31 @@ impl Server {
             .iter()
             .map(|&(i, amount)| model.went_to(i, amount))
             .collect();
-        let expected = json!({ "refund_cents": back.refund, "credits": credits });
+        let expected = json!({ "refund_cents": back.refund, "ahead_cents": back.kept,
+            "credits": credits });
         assert_subset(&expected, &shown);
+    }
+
+    /// Every return a shop took today is in its list once, with what it handed back and what it
+    /// left with the shop.
+    async fn check_return_list(&self, model: &Model, shop: usize) {
+        let mut listed: Vec<Value> = Vec::new();
+        let mut path = "/returns".to_owned();
+        loop {
+            let page = self.get(shop, &path).await;
+            let page = page.as_array().expect("returns");
+            let Some(last) = page.last() else { break };
+            path = format!("/returns?before_id={}", last["id"]);
+            listed.extend(page.iter().cloned());
+            assert!(listed.len() <= model.returns.len(), "too many: {listed:?}");
+        }
+        for back in model.returns.iter().filter(|back| back.shop == shop) {
+            let rows: Vec<&Value> = listed.iter().filter(|r| r["id"] == back.id).collect();
+            assert_eq!(rows.len(), 1, "return {}: {listed:?}", back.id);
+            let expected = json!({ "number": back.number, "total_cents": back.value,
+                "refund_cents": back.refund, "ahead_cents": back.kept });
+            assert_subset(&expected, rows[0]);
+        }
     }
 
     /// What anybody who sees a correction is told of it. `by` is who looks.
@@ -10233,6 +10420,9 @@ impl Server {
                 if back.loose {
                     assert_eq!(line["detail"]["refund_cents"], back.refund, "{line}");
                     assert_eq!(line["detail"]["without_voucher"], true, "{line}");
+                    // Only said if money was left with the shop.
+                    let kept = line["detail"]["ahead_cents"].as_i64();
+                    assert_eq!(kept.unwrap_or(0), back.kept, "{line}");
                     let about = back.customer.map(|who| CUSTOMER_NAMES[who]);
                     assert_eq!(line["about"], json!(about), "{line}");
                 }
@@ -10326,6 +10516,12 @@ impl Server {
                     sales
                         .filter(|sale| (sale.shop, sale.customer) == (s, Some(who)))
                         .map(|sale| ("used", sale.number.as_str(), -sale.ahead)),
+                );
+                let returns = model.returns.iter();
+                made.extend(
+                    returns
+                        .filter(|r| (r.shop, r.customer) == (s, Some(who)))
+                        .map(|r| ("returned", r.number.as_str(), r.kept)),
                 );
                 let back = model.paybacks.iter();
                 made.extend(
@@ -10624,6 +10820,7 @@ impl Server {
         self.check_voucher_report(model).await;
         for shop in 0..SHOPS {
             self.check_receipts(model, shop).await;
+            self.check_return_list(model, shop).await;
             for who in 0..CUSTOMERS {
                 for product in 0..UNITS.len() {
                     self.check_history(model, shop, who, product).await;
@@ -10946,8 +11143,8 @@ fn goods_coming_in_cover_what_is_owed() {
 /// shop 1 then holds of product 4, worked out by hand. The shop has none of it at first, and none
 /// of product 2. `sale` and `purchase` are the numbers of the next ones.
 fn early_steps(sale: usize, purchase: usize) -> Vec<(Op, Layer)> {
-    let back = |nth, qty| Op::Return(sale + nth, vec![(0, qty, false)], None, None, None);
-    let broken = |nth, qty| Op::Return(sale + nth, vec![(0, qty, true)], None, None, None);
+    let back = |nth, qty| Op::Return(sale + nth, vec![(0, qty, false)], None, None, None, None);
+    let broken = |nth, qty| Op::Return(sale + nth, vec![(0, qty, true)], None, None, None, None);
     let void = |nth| Op::VoidPurchase(purchase + nth);
     let mut thirds = bought(4, 3, 334);
     if let Op::Purchase(buying) = &mut thirds {
@@ -11064,8 +11261,8 @@ type Step<const N: usize> = (usize, Op, Option<&'static str>, [Layer; N]);
 /// was linked, worked out by hand, and for money from a supplier that is undone. They start with
 /// empty shops, and tell the stock of `LINKED`. Product 4 becomes a pack of product 2, and product 2 one of product 0.
 fn linked_steps() -> Vec<Step<3>> {
-    let back = |sale, qty| Op::Return(sale, vec![(0, qty, false)], None, None, None);
-    let broken = |sale, qty| Op::Return(sale, vec![(0, qty, true)], None, None, None);
+    let back = |sale, qty| Op::Return(sale, vec![(0, qty, false)], None, None, None, None);
+    let broken = |sale, qty| Op::Return(sale, vec![(0, qty, true)], None, None, None, None);
     let good = |entry| Op::Check(entry, 1, Outcomes::Good);
     let less = |sale| {
         Op::Ask(Asking {
@@ -11131,7 +11328,7 @@ fn linked_steps() -> Vec<Step<3>> {
         ok(0, bought(2, 12, 350), [(3, 3_600), (12, 4_200), none]),
         ok(
             0,
-            Op::Loose(vec![(4, 2, 101, true)], Some(1), None, None),
+            Op::Loose(vec![(4, 2, 101, true)], Some(1), None, None, None),
             [(3, 3_600), (12, 4_200), none],
         ),
         ok(0, broken(3, 1), [(3, 3_600), (12, 4_200), none]),
@@ -11145,7 +11342,7 @@ fn linked_steps() -> Vec<Step<3>> {
         ok(0, broken(4, 1), [none, (15, 6_600), none]),
         ok(
             0,
-            Op::Loose(vec![(4, 2, 101, true)], Some(1), None, None),
+            Op::Loose(vec![(4, 2, 101, true)], Some(1), None, None, None),
             [none, (15, 6_600), none],
         ),
         // A pack of five. All that was sold, bought or taken back before stays three pieces.
@@ -11300,8 +11497,8 @@ fn goods_stay_what_a_link_made_of_them() {
 /// Fixed steps for goods that come back without their sale before anybody knew a cost, worked out
 /// by hand. They start with empty shops, and tell what shop 1 holds of product 4.
 fn costless_steps() -> Vec<Step<1>> {
-    let back = |qty| Op::Loose(vec![(4, qty, 101, false)], Some(1), None, None);
-    let broken = Op::Loose(vec![(4, 2, 101, true)], Some(1), None, None);
+    let back = |qty| Op::Loose(vec![(4, qty, 101, false)], Some(1), None, None, None);
+    let broken = Op::Loose(vec![(4, 2, 101, true)], Some(1), None, None, None);
     let added = |change| {
         let line = Correction {
             code: 4,
@@ -11396,7 +11593,7 @@ fn round_steps() -> [(&'static str, Vec<Step<2>>); 3] {
         buying.items[0].discount = Some(price * qty - total);
         Op::Purchase(buying)
     };
-    let broken = |qty| Op::Return(0, vec![(0, qty, true)], None, None, None);
+    let broken = |qty| Op::Return(0, vec![(0, qty, true)], None, None, None, None);
     let good = |entry| Op::Check(entry, 1, Outcomes::Good);
     let link = |code, base, units| Op::Link(code, Some((base, units)));
     let alone = |code| Op::Link(code, None);
@@ -11556,7 +11753,7 @@ async fn script_by_hand<const N: usize>(
 
 #[test]
 fn a_return_leaves_the_place_of_other_missing_pieces() {
-    let back = |sale, qty| Op::Return(sale, vec![(0, qty, false)], None, None, None);
+    let back = |sale, qty| Op::Return(sale, vec![(0, qty, false)], None, None, None, None);
     let mut model = after(&[
         (0, bought(2, 1, 100)),
         (0, sold(3)),
@@ -11603,7 +11800,7 @@ fn a_return_of_only_its_sale_leaves_other_debts() {
         unreachable!()
     };
     let half_paid = Op::Sale(items, None, None, 300, Some(0), Vec::new());
-    let back = |qty| Op::Return(1, vec![(0, qty, false)], None, None, Some(true));
+    let back = |qty| Op::Return(1, vec![(0, qty, false)], None, None, Some(true), None);
     let mut model = after(&[(0, bought(2, 10, 100)), (0, sold(3)), (0, half_paid)]);
     let first = model.apply(0, &back(2)).unwrap();
     assert_eq!(first["refund_cents"], 100);
@@ -11647,6 +11844,312 @@ fn money_taken_away_is_owed_again_for_the_newest_sales() {
     assert_eq!(model.expected(0) - model.opening[0], -1_000 + 1_300 - 100);
 }
 
+/// What customer 0 has ahead in each shop after a step, what they owe there, and how much more
+/// each drawer holds than in the beginning.
+type Kept = [[i64; SHOPS]; 3];
+
+/// Fixed steps for returns whose rest stays with the shop, worked out by hand. They start with
+/// empty shops, tell the stock of product 2, and need a server of their own. Every piece costs 100
+/// and is sold for 200. The middle shop takes payments for all shops.
+fn kept_steps() -> Vec<(Step<1>, Kept)> {
+    let yes = Some(true);
+    let pay = |amount| Op::CustomerPays(0, amount, 0, None, yes);
+    let back = |sale, qty, off| {
+        let lines = vec![(0, qty, false)];
+        Op::Return(sale, lines, Some(1), Some(off), None, yes)
+    };
+    let loose = |qty, who| {
+        let lines = vec![(2, qty, 200, false)];
+        Op::Loose(lines, who, None, Some(0), yes)
+    };
+    let payback = |amount| Op::Payback(0, amount, 0, None);
+    let to_nobody = |foc| {
+        let Op::Sale(mut items, ..) = sold(1) else {
+            unreachable!()
+        };
+        items[0].foc = foc;
+        if foc {
+            items[0].price = None;
+        }
+        let paid = if foc { 0 } else { 200 };
+        Op::Sale(items, None, None, paid, None, Vec::new())
+    };
+    let with_only = |qty, only, keep| {
+        let lines = vec![(0, qty, false)];
+        Op::Return(0, lines, None, None, only, keep)
+    };
+    let (changed, both) = (Some("refund_changed"), Some("invalid_request"));
+    let nobody = Some("credit_needs_customer");
+    // The shop, what is done, what is refused, how many pieces the shop then holds, and the money.
+    let steps = [
+        (
+            0,
+            bought(2, 10, 100),
+            None,
+            10,
+            [[0; 3], [0; 3], [-1_000, 0, 0]],
+        ),
+        (
+            1,
+            bought(2, 10, 100),
+            None,
+            10,
+            [[0; 3], [0; 3], [-1_000, -1_000, 0]],
+        ),
+        (
+            0,
+            pay(600),
+            None,
+            10,
+            [[600, 0, 0], [0; 3], [-400, -1_000, 0]],
+        ),
+        (0, sold(3), None, 7, [[0; 3], [0; 3], [-400, -1_000, 0]]),
+        // One piece of a sale that was paid with money ahead.
+        (
+            0,
+            back(0, 1, 1),
+            changed,
+            7,
+            [[0; 3], [0; 3], [-400, -1_000, 0]],
+        ),
+        (
+            0,
+            back(0, 1, 0),
+            None,
+            8,
+            [[200, 0, 0], [0; 3], [-400, -1_000, 0]],
+        ),
+        // Told before anything else, also of more pieces than were sold.
+        (
+            0,
+            with_only(1, yes, yes),
+            both,
+            8,
+            [[200, 0, 0], [0; 3], [-400, -1_000, 0]],
+        ),
+        (
+            0,
+            with_only(9, yes, yes),
+            both,
+            8,
+            [[200, 0, 0], [0; 3], [-400, -1_000, 0]],
+        ),
+        // It pays half of the next sale. The other two pieces pay the other half, and 200 stay.
+        (
+            0,
+            sold(2),
+            None,
+            6,
+            [[0; 3], [200, 0, 0], [-400, -1_000, 0]],
+        ),
+        (
+            0,
+            back(0, 2, 0),
+            None,
+            8,
+            [[200, 0, 0], [0; 3], [-400, -1_000, 0]],
+        ),
+        // Of 600, 200 are there, 200 come back from the newer sale and 200 from the first.
+        (
+            0,
+            Op::VoidReceipt(0),
+            None,
+            8,
+            [[0; 3], [400, 0, 0], [-1_000, -1_000, 0]],
+        ),
+        // Another shop clears both sales, and keeps the rest itself.
+        (
+            1,
+            loose(3, Some(0)),
+            None,
+            13,
+            [[0, 200, 0], [0; 3], [-1_000, -1_000, 0]],
+        ),
+        (
+            1,
+            pay(300),
+            None,
+            13,
+            [[0, 500, 0], [0; 3], [-1_000, -700, 0]],
+        ),
+        (
+            1,
+            sold(2),
+            None,
+            11,
+            [[0, 100, 0], [0; 3], [-1_000, -700, 0]],
+        ),
+        (
+            1,
+            loose(1, Some(0)),
+            None,
+            12,
+            [[0, 300, 0], [0; 3], [-1_000, -700, 0]],
+        ),
+        // At least 100 of that payment were used. What came back makes up for them.
+        (
+            1,
+            Op::VoidReceipt(1),
+            None,
+            12,
+            [[0; 3], [0; 3], [-1_000, -1_000, 0]],
+        ),
+        (
+            1,
+            loose(2, Some(0)),
+            None,
+            14,
+            [[0, 400, 0], [0; 3], [-1_000, -1_000, 0]],
+        ),
+        (
+            1,
+            payback(150),
+            None,
+            14,
+            [[0, 250, 0], [0; 3], [-1_000, -1_150, 0]],
+        ),
+        (
+            1,
+            payback(250),
+            None,
+            14,
+            [[0; 3], [0; 3], [-1_000, -1_400, 0]],
+        ),
+        // Nobody can have money ahead, even where nothing would be left.
+        (
+            1,
+            to_nobody(false),
+            None,
+            13,
+            [[0; 3], [0; 3], [-1_000, -1_200, 0]],
+        ),
+        (
+            1,
+            back(3, 1, 0),
+            nobody,
+            13,
+            [[0; 3], [0; 3], [-1_000, -1_200, 0]],
+        ),
+        (
+            1,
+            loose(1, None),
+            nobody,
+            13,
+            [[0; 3], [0; 3], [-1_000, -1_200, 0]],
+        ),
+        (
+            1,
+            to_nobody(true),
+            None,
+            12,
+            [[0; 3], [0; 3], [-1_000, -1_200, 0]],
+        ),
+        (
+            1,
+            back(4, 1, 0),
+            nobody,
+            12,
+            [[0; 3], [0; 3], [-1_000, -1_200, 0]],
+        ),
+        // All of it comes off the debt.
+        (
+            1,
+            sold(1),
+            None,
+            11,
+            [[0; 3], [0, 200, 0], [-1_000, -1_200, 0]],
+        ),
+        (
+            1,
+            back(5, 1, 0),
+            None,
+            12,
+            [[0; 3], [0; 3], [-1_000, -1_200, 0]],
+        ),
+        // A shop that takes only its own keeps all, whatever is owed elsewhere.
+        (
+            0,
+            sold(1),
+            None,
+            7,
+            [[0; 3], [200, 0, 0], [-1_000, -1_200, 0]],
+        ),
+        (
+            2,
+            loose(1, Some(0)),
+            None,
+            1,
+            [[0, 0, 200], [200, 0, 0], [-1_000, -1_200, 0]],
+        ),
+        (
+            2,
+            sold(1),
+            None,
+            0,
+            [[0; 3], [200, 0, 0], [-1_000, -1_200, 0]],
+        ),
+        // No is like leaving it out.
+        (
+            2,
+            with_rest_out(),
+            None,
+            1,
+            [[0; 3], [200, 0, 0], [-1_000, -1_200, -200]],
+        ),
+    ];
+    let with_cost = |(shop, op, refused, held, money)| {
+        let step: Step<1> = (shop, op, refused, [(held, 100 * held)]);
+        (step, money)
+    };
+    steps.into_iter().map(with_cost).collect()
+}
+
+/// A piece without its sale, whose worth is handed out as the request says no to keeping it.
+fn with_rest_out() -> Op {
+    Op::Loose(
+        vec![(2, 1, 200, false)],
+        Some(0),
+        None,
+        Some(0),
+        Some(false),
+    )
+}
+
+#[test]
+fn what_a_return_leaves_is_money_ahead() {
+    let mut model = starting_model(0);
+    for (i, ((shop, op, refused, held), money)) in kept_steps().into_iter().enumerate() {
+        let mut next = model.clone();
+        let done = next.apply(shop, &op);
+        assert_eq!(done.err(), refused.map(|code| vec![code]), "step {i}");
+        if refused.is_none() {
+            model = next;
+        }
+        let owed = |s| {
+            model
+                .own_debts(s, 0)
+                .iter()
+                .map(|&i| model.sales[i].due())
+                .sum()
+        };
+        let drawer = |s| model.expected(s) - model.opening[s];
+        let now = [
+            std::array::from_fn(|s| model.ahead[s][0]),
+            std::array::from_fn(owed),
+            std::array::from_fn(drawer),
+        ];
+        assert_eq!(now, money, "step {i}");
+        assert_eq!([model.stock[shop][2].total()], held, "step {i}");
+    }
+    let kept: Vec<i64> = model.returns.iter().map(|r| r.kept).collect();
+    assert_eq!(kept, [200, 200, 200, 200, 400, 0, 200, 0]);
+    let handed: Vec<i64> = model.returns.iter().map(|r| r.refund).collect();
+    assert_eq!(handed, [0, 0, 0, 0, 0, 0, 0, 200]);
+    // The goods count as returned whatever became of the money.
+    let returned = model.totals.each_ref().map(|t| t.returns);
+    assert_eq!(returned, [600, 1_400, 400]);
+}
+
 /// Fixed steps for what random ones reach too seldom, above all a correction upwards on goods
 /// still on the way, a count of exactly the added number, and a void that re-costs both.
 async fn script(seen: &mut Seen) {
@@ -11657,6 +12160,12 @@ async fn script(seen: &mut Seen) {
     model.today.clone_from(&server.today);
     let mut rng = Rng(0);
     let mut posted = Vec::new();
+    let several_changed = [(2, 1), (4, 0), (0, -1)].map(|(code, off)| Correction {
+        code,
+        change: 1,
+        unit: Some(101),
+        off,
+    });
     // Product 2 has one piece in a purchase unit.
     let steps = [
         (0, bought(2, 7, 97)),
@@ -11687,15 +12196,20 @@ async fn script(seen: &mut Seen) {
         // Transport that keeps its method on a correction, and broken goods decided in part.
         (0, freight_by_bank(None)),
         (0, freight_by_bank(Some(6))),
-        (0, Op::Loose(vec![(2, 3, 101, true)], Some(1), None, None)),
+        (
+            0,
+            Op::Loose(vec![(2, 3, 101, true)], Some(1), None, None, None),
+        ),
         (0, Op::Check(0, 1, Outcomes::Damaged)),
         // Three of a sale whose cost does not share out evenly, decided one at a time.
         (0, bought(4, 1, 100)),
         (0, bought(4, 2, 101)),
         (0, sold_of(4, 3)),
-        (0, Op::Return(0, vec![(0, 3, true)], None, None, None)),
+        (0, Op::Return(0, vec![(0, 3, true)], None, None, None, None)),
         (0, Op::Check(1, 1, Outcomes::Good)),
         (0, Op::Check(1, 1, Outcomes::Good)),
+        // Two of three products have changed since the screen was opened.
+        (0, Op::AdjustMany(several_changed.to_vec(), true)),
     ];
     let mut steps = VecDeque::from(steps);
     let trace_seed = u64::MAX;
@@ -11761,7 +12275,7 @@ fn only_steps(first: usize) -> Vec<(usize, Op)> {
         Op::Sale(items, None, None, paid, Some(1), Vec::new())
     };
     let back = |sale, qty, method, off, only| {
-        Op::Return(first + sale, vec![(0, qty, false)], method, off, only)
+        Op::Return(first + sale, vec![(0, qty, false)], method, off, only, None)
     };
     [
         bought(4, 12, 100),
@@ -12559,7 +13073,8 @@ async fn perform(
     }
     // Now and then someone with an old screen comes first. Not before a request that is already
     // about an old debt, as what is right is taken from the request, nor before a correction with
-    // a negative amount, as it is not said which is told first.
+    // a negative amount, nor before a return that needs a customer, as it is not said which is told
+    // first.
     if aside.chance(10)
         && !matches!(op, Op::CustomerPays(_, _, off, ..) | Op::Payback(_, _, off, _)
             | Op::OldAhead(_, _, off, _) if off != 0)
@@ -12569,6 +13084,10 @@ async fn perform(
         ) && expected.as_ref().is_err_and(|codes| {
             codes.contains(&"due_changed") || codes.contains(&"invalid_amount")
         }))
+        && !(matches!(op, Op::Return(..))
+            && expected
+                .as_ref()
+                .is_err_and(|codes| codes.contains(&"credit_needs_customer")))
         && let Some(old) = server.outdated(model, &op, &call, &mut aside)
     {
         server
@@ -12605,6 +13124,7 @@ async fn perform(
         assert_blind(&body);
     }
     seen.insert((op.kind(), expected.is_ok()));
+    let keeps = matches!(op, Op::Return(.., Some(true)) | Op::Loose(.., Some(true)));
     let about = match &op {
         Op::Ask(_) => next.wishes.len().checked_sub(1),
         Op::Approve(index, ..) | Op::Refuse(index, ..) | Op::Withdraw(index) => Some(*index),
@@ -12640,6 +13160,12 @@ async fn perform(
                 model.meet("sale of an order paid with money ahead");
             }
             server.learn_ids(model, &op, &body).await;
+            if keeps {
+                // The money is added once, however often the request comes. What is there is
+                // compared below.
+                let again = server.post(&call).await;
+                assert_eq!(again, (200, body.clone()), "kept rest again");
+            }
             if let Some(i) = sold_order {
                 server.check_order(model, i, seen).await;
                 server.check_missed(model, shop, None, seen).await;
@@ -12902,7 +13428,7 @@ async fn perform(
                     seen.insert(("customer payment above what is owed", false));
                     Some(json!({ "due_cents": model.owed(shop, *who) }))
                 }
-                Op::Return(sale, lines, _, _, only) if code == "refund_changed" => {
+                Op::Return(sale, lines, _, _, only, _) if code == "refund_changed" => {
                     let only = only.unwrap_or(false);
                     seen.insert(if only {
                         ("old refund of a return of only its sale", false)
@@ -12971,6 +13497,24 @@ async fn perform(
                     _ => "refused payback to an unknown customer",
                 });
                 server.check_ahead(model).await;
+            }
+            if keeps {
+                let name = match code {
+                    "invalid_request" => {
+                        assert_eq!(status, 422, "{body}");
+                        "kept rest of a return of only its sale"
+                    }
+                    "credit_needs_customer" => match op {
+                        Op::Loose(..) => "kept rest without a sale or a customer",
+                        _ => "kept rest of a sale without a customer",
+                    },
+                    "refund_changed" => "old refund of a return that leaves the rest",
+                    _ => "kept rest of more than was sold",
+                };
+                model.meet(name);
+                seen.insert((name, false));
+                server.check_ahead(model).await;
+                server.check_debts(model);
             }
             if matches!(op, Op::AdjustMany(..)) {
                 let told = next.refused.iter().find(|r| r.0 == code);
@@ -13129,7 +13673,7 @@ async fn an_older_sale_needs_the_right_to_old_returns() {
         .run("UPDATE sales SET business_date = business_date - 1");
     assert_eq!(model.without_voucher[..2], [false, true]);
     for shop in 0..2 {
-        let back = Op::Return(shop, vec![(0, 1, false)], None, None, None);
+        let back = Op::Return(shop, vec![(0, 1, false)], None, None, None, None);
         for (h, helper) in HELPERS.iter().enumerate() {
             let mut call = server.call(&model, shop, &back, format!("older-{shop}-by-{h}"));
             call.sender = Sender::Helper(h);
@@ -13271,6 +13815,8 @@ fn the_server_agrees_with_the_reference_model() {
     runtime.block_on(script_by_hand(&mut seen, "early", [4], early));
     runtime.block_on(script_by_hand(&mut seen, "linked", LINKED, linked_steps()));
     runtime.block_on(script_by_hand(&mut seen, "costless", [4], costless_steps()));
+    let kept = kept_steps().into_iter().map(|(step, _)| step);
+    runtime.block_on(script_by_hand(&mut seen, "kept", [2], kept));
     for (name, steps) in round_steps() {
         runtime.block_on(script_by_hand(&mut seen, name, ROUND, steps));
     }
@@ -13366,6 +13912,11 @@ fn the_server_agrees_with_the_reference_model() {
         "old refund of a return of a sale",
         "old refund of a return of only its sale",
         "return of only its sale without a sale",
+        "kept rest of a return of only its sale",
+        "kept rest of a sale without a customer",
+        "kept rest without a sale or a customer",
+        "kept rest of more than was sold",
+        "old refund of a return that leaves the rest",
         "old refund of a return without a sale",
         "old due of a customer",
         "void of money of a sale without a customer",
@@ -13474,6 +14025,19 @@ fn the_server_agrees_with_the_reference_model() {
         "correction of a sale paid with money ahead",
         "return of a sale paid with money ahead",
         "return handed out in money beside money ahead",
+        "return that may leave a rest and does not",
+        "rest of a return of a sale kept",
+        "rest of a return without a sale kept",
+        "rest of a return kept for somebody who owes nothing",
+        "rest of a return kept after clearing debts",
+        "rest of a return kept after clearing another shop's sale",
+        "rest of a return of a sale paid with money ahead kept",
+        "rest of a return kept where payments for all shops are taken",
+        "rest of a return kept while another shop is owed",
+        "rest of a return kept beside money ahead",
+        "debt or sale paid with the rest of a return",
+        "rest of a return given back in money",
+        "used rest of a voided payment made up for by a return",
         "old debt paid with money ahead when it was entered",
         "old debts entered for more than the money ahead",
         "sale of an order paid with money ahead",

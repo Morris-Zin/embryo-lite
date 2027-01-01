@@ -1073,6 +1073,13 @@ impl World {
                         "lines": [{ "product_id": PEN, "qty": 1, "unit_price_cents": 900 }] }),
             ),
             post(
+                "leave the money of a return here",
+                b,
+                "/returns".into(),
+                json!({ "customer_id": ids.ahead_customer, "keep_rest": true,
+                        "lines": [{ "product_id": PEN, "qty": 2, "unit_price_cents": 900 }] }),
+            ),
+            post(
                 "void a receipt for several sales",
                 b,
                 format!("/receipts/{}/void", ids.shared_receipt),

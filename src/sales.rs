@@ -864,6 +864,8 @@ struct Sale {
     steps: String,
     salesperson_id: Option<i64>,
     salesperson: Option<String>,
+    /// The part of `credited` that the customer had paid ahead.
+    from_ahead: i64,
 }
 
 /// A sale as the caller may see it. A list from just one shop can send these
@@ -885,6 +887,7 @@ struct ShownSale<'a> {
     returned_cents: i64,
     paid_cents: i64,
     credited_cents: i64,
+    from_ahead_cents: i64,
     due_cents: i64,
     offline_number: Option<&'a str>,
     old_debt: bool,
@@ -910,7 +913,8 @@ impl Sale {
                                       'marked_at', t.marked_at, 'marked_by', m.username) ORDER BY t.id), '[]')
                                   FROM sale_steps t JOIN users m ON m.id = t.marked_by
                                   WHERE t.sale_id = s.id AND t.taken_back_at IS NULL)::TEXT,
-                                 s.salesperson_id, w.name
+                                 s.salesperson_id, w.name,
+                                 COALESCE((SELECT a.amount_cents FROM ahead_uses a WHERE a.sale_id = s.id), 0)
                           FROM sales s JOIN users u ON u.id = s.user_id LEFT JOIN customers c ON c.id = s.customer_id
                               LEFT JOIN offline_sales o ON o.sale_id = s.id
                               LEFT JOIN people w ON w.id = s.salesperson_id";
@@ -938,6 +942,7 @@ impl Sale {
             steps: row.get(18)?,
             salesperson_id: row.get(19)?,
             salesperson: row.get(20)?,
+            from_ahead: row.get(21)?,
         })
     }
 
@@ -994,6 +999,7 @@ impl Sale {
             returned_cents: self.returned,
             paid_cents: self.paid,
             credited_cents: self.credited,
+            from_ahead_cents: self.from_ahead,
             due_cents: self.due(),
             offline_number: self.offline_number.as_deref(),
             old_debt: self.old_debt,
@@ -1184,7 +1190,7 @@ pub async fn list(
             let older = Before::beside(Side::Sales, false, &session, &filter);
             let mixed = Mixed::start(db, "sales", older.map(Before::table), to.clone(), filter.before_id, filter.before_old)?;
             if filter.unfiltered() && only_own(&session).is_none() {
-                let read = |row: &Row| Ok((Sale::from_row(row)?, row.get::<String>(21)?));
+                let read = |row: &Row| Ok((Sale::from_row(row)?, row.get::<String>(22)?));
                 let most = filter.most();
                 let sales = if let Some(shop) = shop {
                     let from = from.max(session.earliest_visible(db, shop)?);
@@ -1402,11 +1408,6 @@ fn with_lines(db: &Connection, session: &Session, sale: &Sale) -> ApiResult<hist
     } else {
         None
     };
-    let from_ahead = db.ask(
-        "SELECT COALESCE((SELECT amount_cents FROM ahead_uses WHERE sale_id = $1), 0)",
-        [sale.id],
-        |row| row.get::<i64>(0),
-    )?;
     let mut result = sale.json(session);
     // Queue the small related reads first so they travel with the item query.
     let items = history::Items::read(
@@ -1421,7 +1422,6 @@ fn with_lines(db: &Connection, session: &Session, sale: &Sale) -> ApiResult<hist
              WHERE l.sale_id = $1 ORDER BY l.id",
         sale.id,
     )?;
-    result["from_ahead_cents"] = json!(from_ahead.one()?);
     let mut payments = payments.all()?;
     if let Some(credits) = credits {
         result["credits"] = Value::Array(credits.all()?);
@@ -1521,6 +1521,9 @@ enum NewReturn {
         /// Mends a sale that was typed wrong today, and leaves the customer's other debts alone.
         #[serde(default)]
         only_this_sale: bool,
+        /// The customer leaves what would be handed out with the shop, for the next time.
+        #[serde(default)]
+        keep_rest: bool,
     },
     /// Goods without a voucher. The price must be given, and the customer if there is one.
     Unlinked {
@@ -1531,6 +1534,8 @@ enum NewReturn {
         /// There is no sale, so it can only be false.
         #[serde(default)]
         only_this_sale: bool,
+        #[serde(default)]
+        keep_rest: bool,
     },
 }
 
@@ -1563,6 +1568,8 @@ pub struct Refund {
     pub seen: Option<i64>,
     /// Comes off what is owed for the sale of the goods, and off no other.
     pub only_this_sale: bool,
+    /// Stays with the shop for what the customer buys next.
+    pub keep_rest: bool,
     /// Somebody trusted looked at it then, so the last one also works after the day of the sale.
     pub allowed: Option<Moment>,
 }
@@ -1601,6 +1608,16 @@ pub async fn give_back(
             ApiError::invalid("invalid_request").with("only_this_sale needs sale_id".into())
         );
     }
+    // The customer's other debts would take it at once, and they are to stay as they are.
+    if let NewReturn::Linked {
+        only_this_sale: true,
+        keep_rest: true,
+        ..
+    } = input
+    {
+        return Err(ApiError::invalid("invalid_request")
+            .with("keep_rest does not go with only_this_sale".into()));
+    }
     let lookups = app.lookups.clone();
     let sees_debts = session.may(Right::CollectDebts);
     let Json(mut answer) = post_once(
@@ -1616,11 +1633,13 @@ pub async fn give_back(
                 refund_method_id,
                 seen_refund_cents,
                 only_this_sale,
+                keep_rest,
             } => {
                 let refund = Refund {
                     method: *refund_method_id,
                     seen: *seen_refund_cents,
                     only_this_sale: *only_this_sale,
+                    keep_rest: *keep_rest,
                     allowed: None,
                 };
                 told(
@@ -1634,12 +1653,14 @@ pub async fn give_back(
                 lines,
                 refund_method_id,
                 seen_refund_cents,
+                keep_rest,
                 ..
             } => {
                 let refund = Refund {
                     method: *refund_method_id,
                     seen: *seen_refund_cents,
                     only_this_sale: false,
+                    keep_rest: *keep_rest,
                     allowed: None,
                 };
                 told(
@@ -1900,8 +1921,9 @@ fn post_unlinked_return(
 static RETURN: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO sale_returns (number, shop_id, sale_id, customer_id, user_id, business_date,
-                                   total_cents, cost_cents, refund_cents, refund_method_id, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, {}, $10) RETURNING id",
+                                   total_cents, cost_cents, refund_cents, refund_method_id, created_at,
+                                   ahead_cents)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, {}, $10, $11) RETURNING id",
         cash::method("$9")
     )
 });
@@ -1939,6 +1961,12 @@ fn save_return(
         (None, Some(customer)) => debts::has_others(db, session, customer, shop),
         (None, None) => Ok(false),
     })?;
+    // Nothing is owed here any more if something is left, so it is there for the next sale.
+    let (money, kept) = match (refund.keep_rest, customer) {
+        (true, None) => return Err(ApiError::invalid("credit_needs_customer")),
+        (true, Some(_)) => (0, credit.refund),
+        (false, _) => (credit.refund, 0),
+    };
     credit.lock_days(db, (shop, &date))?;
     let id = db.insert(
         &RETURN,
@@ -1950,12 +1978,16 @@ fn save_return(
             session.user_id,
             date,
             total,
-            credit.refund,
+            money,
             refund.method,
-            at
+            at,
+            kept
         ],
     )?;
     credit.save(db, id)?;
+    if let Some(customer) = customer.filter(|_| kept > 0) {
+        ahead::add(db, customer, shop, kept)?;
+    }
     // Broken goods have no stock movement that tells which links their pieces went through.
     let last_conversion: i64 = db.query_one(
         "SELECT COALESCE(MAX(id), 0) FROM product_conversions",
@@ -2026,12 +2058,13 @@ fn save_return(
         .about(customer.map(Name::Customer))
         .worth(total)
         .with("lines", lines.len())
-        .with("refund_cents", credit.refund)
+        .with("refund_cents", money)
+        .with("ahead_cents", (kept > 0).then_some(kept))
         .with("without_voucher", sale.is_none().then_some(true))
         .unusual(Unusual::WithoutVoucher, sale.is_none());
     let broken = lines.iter().filter(|line| line.broken).count();
     did = did.with("broken", (broken > 0).then_some(broken));
     let answer = json!({ "id": id, "number": number, "total_cents": total,
-                         "refund_cents": credit.refund, "credits": credit.shown() });
+                         "refund_cents": money, "ahead_cents": kept, "credits": credit.shown() });
     Ok((answer, did))
 }

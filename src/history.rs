@@ -235,14 +235,19 @@ pub fn among(
 /// gets that long.
 fn numbered(db: &Connection, money: Money, typed: &str) -> ApiResult<bool> {
     const LONG: usize = 9;
+    // The numbers of several sales that were paid at once are joined with it.
+    if money == Money::In && typed.contains('/') {
+        return Ok(true);
+    }
     if typed.bytes().all(|byte| byte.is_ascii_digit()) {
         // An amount never starts with a zero.
         let amount = money == Money::Owed && !typed.starts_with('0');
         if amount || typed.len() < LONG {
             return Ok(true);
         }
-        let sql = "SELECT EXISTS (SELECT 1 FROM counters WHERE LENGTH(last::TEXT) >= $1)";
-        return Ok(db.query_one(sql, [typed.len() as i64], |row| row.get(0))?);
+        let sql = "SELECT EXISTS (SELECT 1 FROM counters WHERE LENGTH(last::TEXT) >= LENGTH($1))
+                       OR EXISTS (SELECT 1 FROM shops WHERE STRPOS(code, $1) > 0)";
+        return Ok(db.query_one(sql, [typed], |row| row.get(0))?);
     }
     let codes: Option<String> =
         db.query_one("SELECT LOWER(STRING_AGG(code, '')) FROM shops", (), |row| {
@@ -282,7 +287,7 @@ const RETURNS: Kind = Kind {
     table: "sale_returns",
     select: "SELECT v.id, v.number, v.business_date AS date, v.created_at, v.sale_id,
         s.number AS sale_number, v.customer_id,
-        c.name AS customer, v.total_cents, v.refund_cents,
+        c.name AS customer, v.total_cents, v.refund_cents, v.ahead_cents,
         m.name AS refund_method, u.username AS entered_by
     FROM sale_returns v JOIN users u ON u.id = v.user_id
         JOIN payment_methods m ON m.id = v.refund_method_id LEFT JOIN sales s ON s.id = v.sale_id

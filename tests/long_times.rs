@@ -227,16 +227,22 @@ async fn a_ledger_of_years_is_right() {
     for span in [(800, 0), (0, 0)] {
         shops.right_ledger(&owner, 1, None, span).await;
     }
-    let wrong = || {
+    let wrong = |what: &str| {
         let found = ops::check(&shops.db.address).unwrap();
-        let sums = |line: &String| line.contains("added up stock movements");
-        found.iter().any(sums)
+        found.iter().any(|line| line.contains(what))
     };
-    assert!(!wrong());
+    let (sums, gap) = ("added up stock movements", "are in no block");
+    assert!(!wrong(sums) && !wrong(gap));
+    // The others are right, so only the gap tells.
+    shops.db.run(
+        "DELETE FROM move_blocks WHERE product_id = 1 AND last_move =
+             (SELECT MIN(last_move) FROM move_blocks WHERE product_id = 1)",
+    );
+    assert!(!wrong(sums) && wrong(gap));
     shops
         .db
         .run("UPDATE move_blocks SET sold_cents = sold_cents + 1 WHERE shop_id = 2");
-    assert!(wrong());
+    assert!(wrong(sums));
 }
 
 /// Every sale and payment is moved this many days back.
@@ -376,6 +382,16 @@ async fn words_are_found_years_later() {
     assert_eq!(found("/sales?q=0977777777").await, [old[1]]);
     assert_eq!(found("/receipts?q=inv/42").await, settled);
     assert_eq!(found("/receipts?q=0977777777").await, settled[..1]);
+
+    // It paid for two, whose numbers are shown together.
+    assert_eq!(found("/receipts?q=/old").await, settled[..1]);
+
+    // A shop's code can look like a phone number.
+    shops.db.run(&format!(
+        "UPDATE shops SET code = '012345678' WHERE id = 2;
+         UPDATE sales SET number = '012345678-S-000001' WHERE id = {two}"
+    ));
+    assert_eq!(found("/sales?q=012345678").await, [two]);
 
     // A counter can get as long as a phone number.
     shops.db.run(&format!(

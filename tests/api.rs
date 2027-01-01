@@ -553,7 +553,7 @@ async fn the_sales_page_agrees_with_one_voucher_and_the_list_of_all_shops() {
     let path = format!("/sales/{}", page[0]["id"]);
     let mut detail = t.ok("GET", &path, &staff, Value::Null).await;
     let fields = detail.as_object_mut().unwrap();
-    for extra in ["payments", "credits", "lines", "from_ahead_cents"] {
+    for extra in ["payments", "credits", "lines"] {
         fields.remove(extra);
     }
     detail["shop"] = json!("Shop A");
@@ -2626,6 +2626,24 @@ async fn money_paid_ahead_pays_what_the_customer_buys_next() {
     let shown = t.ok("GET", &path, &staff, Value::Null).await;
     assert_eq!(shown["from_ahead_cents"], 2_000);
     assert_eq!(shown["due_cents"], 1_000);
+    let report = format!("/reports/sales-profit?shop_id={}", t.retail);
+    let report = t.ok("GET", &report, &t.owner, Value::Null).await;
+    let listed = [
+        t.ok("GET", "/sales", &staff, Value::Null).await,
+        t.ok("GET", "/sales", &t.owner, Value::Null).await,
+        t.ok(
+            "GET",
+            &format!("/sales?customer_id={customer}"),
+            &staff,
+            Value::Null,
+        )
+        .await,
+        report["vouchers"].clone(),
+    ];
+    for list in listed {
+        let used = |at: usize| list[at]["from_ahead_cents"].clone();
+        assert_eq!([used(0), used(1), used(2)], [2_000, 1_500, 0], "{list}");
+    }
     assert_adds_up(&t);
 
     // Without the payment, the newest sales that its rest paid are owed again.
@@ -2734,6 +2752,145 @@ async fn nobody_finds_out_what_everybody_paid_ahead_by_trying_to_give_it_back() 
     t.refused("POST", &back, &owner, body.clone(), code).await;
     t.ok("POST", &back, &owner, json!({ "amount_cents": 700 }))
         .await;
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn the_money_of_a_return_can_stay_for_the_next_purchase() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 1_000 })).await;
+    t.opening(t.retail, pen, 90, 60).await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    let customer = t.party("customers", "09111111").await;
+    let sale = |qty: i64, paid: i64| {
+        json!({ "customer_id": customer, "paid_cents": paid, "due_cents": qty * 1_000 - paid,
+                "lines": [{ "product_id": pen, "qty": qty }] })
+    };
+    let paid = t.ok("POST", "/sales", &staff, sale(6, 6_000)).await;
+    let shown = format!("/sales/{}", paid["id"]);
+    let line = t.ok("GET", &shown, &staff, Value::Null).await["lines"][0]["id"].clone();
+    t.ok("POST", "/sales", &staff, sale(2, 500)).await;
+    let back = |qty: i64, before: i64, seen: i64, keep: bool| {
+        json!({ "sale_id": paid["id"], "seen_refund_cents": seen, "keep_rest": keep,
+                "lines": [{ "sale_line_id": line, "qty": qty, "seen_returned_qty": before }] })
+    };
+
+    // What is owed comes first. All of the rest stays, and no money leaves the drawer.
+    let changed = t
+        .refused(
+            "POST",
+            "/returns",
+            &staff,
+            back(4, 0, 0, true),
+            "refund_changed",
+        )
+        .await;
+    assert_eq!(changed["seen_refund_cents"], 2_500);
+    let kept = t
+        .ok("POST", "/returns", &staff, back(4, 0, 2_500, true))
+        .await;
+    assert_eq!(kept["total_cents"], 4_000);
+    assert_eq!(kept["refund_cents"], 0);
+    assert_eq!(kept["ahead_cents"], 2_500);
+    assert_eq!(ahead(&t, &staff, customer).await, 2_500);
+    let listed = t.ok("GET", "/returns", &staff, Value::Null).await;
+    assert_eq!(listed[0]["refund_cents"], 0);
+    assert_eq!(listed[0]["ahead_cents"], 2_500);
+    let moves = format!("/customers/{customer}/ahead");
+    let moves = t.ok("GET", &moves, &staff, Value::Null).await;
+    assert_eq!(moves["moves"][0]["kind"], "returned");
+    assert_eq!(moves["moves"][0]["number"], kept["number"]);
+    let day = t.ok("GET", &t.today(), &t.owner, Value::Null).await;
+    assert_eq!(day["refunded_cents"], 0, "{day}");
+    assert_adds_up(&t);
+
+    // The next purchase takes it, and what comes back of that can stay or be handed out again.
+    let next = t.ok("POST", "/sales", &staff, sale(2, 0)).await;
+    assert_eq!(next["from_ahead_cents"], 2_000);
+    assert_eq!(next["due_cents"], 0);
+    let handed = t
+        .ok("POST", "/returns", &staff, back(1, 4, 1_000, false))
+        .await;
+    assert_eq!(handed["refund_cents"], 1_000);
+    assert_eq!(handed["ahead_cents"], 0);
+    let give = format!("/customers/{customer}/paybacks");
+    let all = json!({ "amount_cents": 500, "seen_ahead_cents": 500 });
+    t.ok("POST", &give, &staff, all).await;
+    let day = t.ok("GET", &t.today(), &t.owner, Value::Null).await;
+    assert_eq!(day["refunded_cents"], 1_500);
+    assert_adds_up(&t);
+
+    // Where nothing is left after the debts, nothing stays.
+    t.ok("POST", "/sales", &staff, sale(3, 0)).await;
+    let none = t.ok("POST", "/returns", &staff, back(1, 5, 0, true)).await;
+    assert_eq!(none["ahead_cents"], 0);
+    assert_eq!(ahead(&t, &staff, customer).await, 0);
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn the_money_of_a_return_stays_only_for_a_known_customer() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 1_000 })).await;
+    t.opening(t.retail, pen, 90, 60).await;
+    let owner = t.login("owner", "owner-password", Some(t.retail)).await;
+    let customer = t.party("customers", "09111111").await;
+    let loose = |who: Value| {
+        json!({ "customer_id": who, "keep_rest": true,
+                "lines": [{ "product_id": pen, "qty": 3, "unit_price_cents": 1_000 }] })
+    };
+    let nobody = loose(Value::Null);
+    t.refused("POST", "/returns", &owner, nobody, "credit_needs_customer")
+        .await;
+    let mut mended = json!({ "only_this_sale": true, "keep_rest": true });
+    let sale = json!({ "customer_id": customer, "paid_cents": 1_000, "due_cents": 0,
+                       "lines": [{ "product_id": pen, "qty": 1 }] });
+    mended["sale_id"] = t.ok("POST", "/sales", &owner, sale).await["id"].clone();
+    mended["lines"] = json!([{ "sale_line_id": 1, "qty": 1, "seen_returned_qty": 0 }]);
+    t.refused("POST", "/returns", &owner, mended, "invalid_request")
+        .await;
+    assert_eq!(t.number("SELECT COUNT(*) FROM sale_returns"), 0);
+    assert_adds_up(&t);
+
+    // The same once more counts once.
+    let mut first = Value::Null;
+    for _ in 0..2 {
+        let body = loose(json!(customer));
+        let sent = t.send("POST", "/returns", &owner, "kept-once", body);
+        let (status, answer) = sent.await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["ahead_cents"], 3_000);
+        assert!(first.is_null() || first == answer);
+        first = answer;
+    }
+    assert_eq!(ahead(&t, &owner, customer).await, 3_000);
+    assert_adds_up(&t);
+}
+
+/// What a voided payment left here is made up with what a return left, before sales are owed again.
+#[tokio::test]
+async fn a_voided_payment_takes_only_its_own_rest_of_what_returns_left() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 1_000 })).await;
+    t.opening(t.retail, pen, 90, 60).await;
+    let owner = t.login("owner", "owner-password", Some(t.retail)).await;
+    let customer = t.party("customers", "09111111").await;
+    let pay = format!("/customers/{customer}/receipts");
+    let money = json!({ "amount_cents": 2_000, "keep_rest": true });
+    let paid = t.ok("POST", &pay, &owner, money).await;
+    let back = json!({ "customer_id": customer, "keep_rest": true,
+                       "lines": [{ "product_id": pen, "qty": 3, "unit_price_cents": 1_000 }] });
+    t.ok("POST", "/returns", &owner, back).await;
+    let sale = json!({ "customer_id": customer, "paid_cents": 0, "due_cents": 4_000,
+                       "lines": [{ "product_id": pen, "qty": 4 }] });
+    let sale = t.ok("POST", "/sales", &owner, sale).await;
+    assert_eq!(sale["from_ahead_cents"], 4_000);
+    let void = format!("/receipts/{}/void", paid["id"]);
+    t.ok("POST", &void, &owner, json!({ "reason": "never paid" }))
+        .await;
+    let due = format!("/customers/{customer}/due");
+    let due = t.ok("GET", &due, &owner, Value::Null).await;
+    assert_eq!(due, json!({ "due_cents": 1_000, "ahead_cents": 0 }));
     assert_adds_up(&t);
 }
 
@@ -6828,7 +6985,7 @@ async fn earnings_keep_every_field_of_a_sale_at_a_typed_price() {
             "customer": null, "entered_by": "owner", "remark": null,
             "salesperson_id": null, "salesperson": null,
             "subtotal_cents": 510, "discount_cents": 7, "total_cents": 503,
-            "returned_cents": 0, "paid_cents": 503, "credited_cents": 0, "due_cents": 0,
+            "returned_cents": 0, "paid_cents": 503, "from_ahead_cents": 0, "credited_cents": 0, "due_cents": 0,
             "cost_cents": 300, "gross_profit_cents": 203,
             "lines": [{
                 "sale_id": sold["id"], "id": saved["lines"][0]["id"], "product_id": pen,

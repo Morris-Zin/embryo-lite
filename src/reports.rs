@@ -567,6 +567,7 @@ struct EarnedVoucher {
     discount_cents: i64,
     due_cents: i64,
     entered_by: String,
+    from_ahead_cents: i64,
     gross_profit_cents: Option<i64>,
     id: i64,
     lines: Vec<EarnedLine>,
@@ -782,7 +783,8 @@ impl Of<'_> {
                 v.total_cents + v.discount_cents AS subtotal_cents, v.discount_cents, v.total_cents,
                 v.returned_cents, v.paid_cents, v.credited_cents,
                 v.total_cents - v.paid_cents - v.credited_cents AS due_cents,
-                v.salesperson_id, w.name AS salesperson
+                v.salesperson_id, w.name AS salesperson,
+                COALESCE((SELECT a.amount_cents FROM ahead_uses a WHERE a.sale_id = v.id), 0)
          FROM (SELECT s.*, h.name AS shop FROM shops h CROSS JOIN LATERAL (
                    SELECT * FROM sales
                    WHERE shop_id = h.id AND business_date >= $2 AND NOT old_debt
@@ -823,6 +825,7 @@ impl Of<'_> {
                     due_cents: row.get(15)?,
                     salesperson_id: row.get(16)?,
                     salesperson: row.get(17)?,
+                    from_ahead_cents: row.get(18)?,
                     old_program: false,
                     other_cents: None,
                     cost_cents: Some(0),
@@ -892,6 +895,7 @@ impl Of<'_> {
                     returned_cents: 0,
                     paid_cents: (total - due).max(0),
                     credited_cents: 0,
+                    from_ahead_cents: 0,
                     due_cents: due,
                     salesperson_id: None,
                     salesperson: None,

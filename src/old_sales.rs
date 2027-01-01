@@ -508,11 +508,12 @@ impl Before {
                 "NULLIF(v.phone, '') AS customer_phone, NULL AS remark, NULL AS sold_by,
                  {goods} AS subtotal_cents, v.discount_cents, v.other_cents, v.total_cents,
                  0 AS returned_cents, {paid} AS paid_cents, 0 AS credited_cents,
+                 0 AS from_ahead_cents,
                  {due} AS due_cents, d.id AS debt_id, false AS old_debt, NULL AS offline_number,
                  NULL AS steps, NULL AS salesperson, NULL AS salesperson_id"
             ),
             (Side::Sales, true) => "NULL AS sale_id, NULL AS sale_number, v.total_cents,
-                 v.paid_cents AS refund_cents, NULL AS refund_method, NULL AS entered_by"
+                 v.paid_cents AS refund_cents, NULL AS ahead_cents, NULL AS refund_method, NULL AS entered_by"
                 .to_owned(),
             (Side::Purchases, false) => format!(
                 "{goods} AS subtotal_cents, v.discount_cents,

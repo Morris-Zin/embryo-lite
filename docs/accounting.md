@@ -53,7 +53,7 @@ This finds money that is lost or made up. It does not find a voucher that is wro
 | A discount on a voucher is shared among its lines, and the parts add up to it | | Proved for whole numbers of any size: the cents that rounding leaves over are never more than the lines that lost some (`proofs/share.smt2`). That the program hands them out right is tried in full for small amounts (`src/layers_every_case.rs`) |
 | Bringing back everything gives back exactly what it cost, in however many parts | 3 for 1,000: 333, 333 and 334 | Proved for whole numbers of any size (`proofs/share.smt2`) |
 | A customer's oldest debt is paid first. Goods that come back clear debts first, and only the rest is paid out | | Tested |
-| Money that a customer paid ahead is a debt of the shop, and no sale. It pays what they owe that shop, or goes back to them. So nobody has money ahead in a shop and owes it something | | Tested. `check` looks for it |
+| Money that a customer paid ahead, or left with the shop when goods came back, is a debt of the shop, and no sale. It pays what they owe that shop, or goes back to them. So nobody has money ahead in a shop and owes it something | | Tested. `check` looks for it |
 | A shop and a supplier never both owe each other | | Tested. `check` looks for it |
 | Money that the owner puts in or takes out, or that goes to another shop, is neither profit nor a cost | | Tested |
 | Paying a supplier is no cost. The goods are, once they are sold | | Tested |

@@ -806,6 +806,15 @@ const CHECKS: &[(&str, &str)] = &[
              UNION ALL (SELECT * FROM move_blocks EXCEPT SELECT * FROM summed))",
     ),
     (
+        // The ledger would leave them out.
+        "stock movements that should be added up are in no block",
+        "SELECT COUNT(*) FROM (
+             SELECT product_id, MAX(last_move) AS last, COUNT(DISTINCT last_move) * 500 AS moves
+             FROM move_blocks GROUP BY product_id) b
+         WHERE moves <> (SELECT COUNT(*) FROM stock_moves m
+                         WHERE m.product_id = b.product_id AND m.id <= b.last)",
+    ),
+    (
         "sales made offline do not match who sold them, where and when",
         "SELECT COUNT(*) FROM offline_sales o JOIN sales s ON s.id = o.sale_id
              JOIN offline_passes p ON p.id = o.pass_id
@@ -906,6 +915,8 @@ const CHECKS: &[(&str, &str)] = &[
              UNION ALL SELECT customer_id, shop_id, amount_cents FROM old_ahead
              UNION ALL SELECT customer_id, shop_id, ahead_cents FROM receipts
                        WHERE ahead_cents > 0 AND NOT voided
+             UNION ALL SELECT customer_id, shop_id, ahead_cents FROM sale_returns
+                       WHERE ahead_cents > 0
              UNION ALL SELECT s.customer_id, s.shop_id, -u.amount_cents
                        FROM ahead_uses u JOIN sales s ON s.id = u.sale_id
              UNION ALL SELECT customer_id, shop_id, -amount_cents FROM ahead_paybacks) a
@@ -924,8 +935,9 @@ const CHECKS: &[(&str, &str)] = &[
              + COALESCE((SELECT amount_cents FROM ahead_uses WHERE sale_id = s.id), 0)",
     ),
     (
-        "a return is not divided into money back and debts of that customer",
-        "SELECT COUNT(*) FROM sale_returns v WHERE refund_cents < 0 OR total_cents - refund_cents <>
+        "a return is not divided into money back, money left here and debts of that customer",
+        "SELECT COUNT(*) FROM sale_returns v WHERE refund_cents < 0
+             OR total_cents - refund_cents - ahead_cents <>
              (SELECT COALESCE(SUM(c.amount_cents), 0) FROM sale_credits c JOIN sales s ON s.id = c.sale_id
               WHERE c.return_id = v.id AND s.customer_id = v.customer_id)",
     ),
