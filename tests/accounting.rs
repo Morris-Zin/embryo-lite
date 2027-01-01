@@ -301,9 +301,9 @@ fn next(dice: &mut Dice, shops: &Shops) -> Option<Ask> {
     let other = 1 + any % SHOPS;
     let (qty, amount) = (1 + dice.below(5), dice.amount(1_500));
     let method = 1 + dice.below(2);
-    let kind = dice.below(64);
+    let kind = dice.below(67);
     let mut choose = |sql: &str| {
-        let found = shops.db.query(&format!("{sql} ORDER BY 1"), |row| {
+        let found = shops.db.query(&format!("{sql} ORDER BY 1, 2"), |row| {
             (row.get::<_, i64>(0), row.get::<_, i64>(1))
         });
         dice.of(&found)
@@ -570,9 +570,10 @@ fn next(dice: &mut Dice, shops: &Shops) -> Option<Ask> {
                 json!({ "amount_cents": amount * 9, "method_id": method, "keep_rest": true });
             post("pay ahead", any, path, body)
         }
-        61 => {
+        61..=64 => {
             let (customer, shop) =
                 choose("SELECT customer_id, shop_id FROM customer_ahead WHERE amount_cents > 0")?;
+            // Sometimes more than there is, which is refused.
             let body = json!({ "amount_cents": amount, "method_id": method });
             post(
                 "pay back what was paid ahead",
