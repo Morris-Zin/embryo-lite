@@ -572,8 +572,13 @@ async fn the_upgrade_corrects_what_a_turned_link_made_wrong() {
          DROP TABLE ahead_paybacks, ahead_uses, old_ahead, customer_ahead CASCADE;
          DROP FUNCTION payback_added()",
     );
+    // Version 43 also predates the index for matching payment proofs.
+    t.db.run("DROP INDEX noted_payments_by_shop");
     t.db.disconnect();
     assert_eq!(upgrades::upgrade(&t.db.address), Ok(43));
+    let rebuilt = "SELECT COUNT(*) FROM pg_indexes WHERE schemaname = 'public'
+                   AND tablename = 'noted_payments' AND indexname = 'noted_payments_by_shop'";
+    assert_eq!(t.number(rebuilt), 1);
     assert_eq!(t.stock_here(product, t.empty), (144, 100));
     assert_adds_up(&t);
     let corrected = "SELECT SUM(value_cents)::BIGINT FROM stock_moves WHERE kind = 'correction'";
