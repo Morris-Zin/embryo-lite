@@ -1,5 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte'
+  import { watchSuggestions, type Suggestions } from '../lib/assortment-suggestions.ts'
   import { problem } from '../lib/api.ts'
   import { take, taken, type Line, type Suggested } from '../lib/order.ts'
   import { suggest, type Customer } from '../lib/pages.svelte.ts'
@@ -9,27 +10,12 @@
   const { line, customer, words, change, close }: Props = $props()
 
   let query = $state(untrack(() => words))
-  let found = $state.raw<Suggested[] | null>(null)
-  let told = $state('')
+  let result = $state.raw<Suggestions<Suggested>>({ kind: 'empty' })
 
-  // Each look counts, so it waits until somebody stops typing.
   $effect(() => {
-    const [wanted, buyer] = [query.trim(), customer]
-    if (!wanted) return void (found = null)
-    let left = false
-    const timer = setTimeout(async () => {
-      told = ''
-      try {
-        const next = await suggest(wanted, buyer)
-        if (!left) found = next
-      } catch (error) {
-        if (!left) told = problem(error)
-      }
-    }, 500)
-    return () => {
-      left = true
-      clearTimeout(timer)
-    }
+    const wanted = query.trim()
+    const buyer = customer
+    return watchSuggestions(wanted, () => suggest(wanted, buyer), (next) => (result = next))
   })
 
   const chosen = (id: number) => line.parts.find((part) => part.id === id)?.qty ?? ''
@@ -40,10 +26,11 @@
 </script>
 
 <input type="search" bind:value={query} placeholder="ထုတ်ဝေသူ သို့မဟုတ် အမည်" aria-label="အစုံထဲမှ ပစ္စည်း ရှာရန်" autocomplete="off" spellcheck="false" />
-{#if told}<p class="note bad" role="alert">{told}</p>{/if}
-{#if found}
+{#if result.kind === 'waiting'}<p class="note" role="status">ရှာဖွေနေသည်…</p>{/if}
+{#if result.kind === 'failed'}<p class="note bad" role="alert">{problem(result.cause)}</p>{/if}
+{#if result.kind === 'found'}
   <p class="note">ရောင်းအားအကောင်းဆုံးမှ စပြထားသည်</p>
-  {#each found as product (product.id)}
+  {#each result.rows as product (product.id)}
     <label class="part">
       <span>
         {product.name}
