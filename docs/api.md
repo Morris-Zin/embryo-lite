@@ -109,7 +109,7 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `offline_number_used` | Another sale has this number on its slip | |
 | `parked_gone` | The parked voucher was already saved or deleted | |
 | `too_many_parked` | 100 vouchers are parked already | |
-| `too_many_lookups` | Within an hour, 30 looks at sales of other people or other shops: by number, by a customer's unpaid sales, by what a customer bought, or by a refused return or payment | |
+| `too_many_lookups` | Within an hour, 30 looks at sales of other people or other shops: by number, by a customer's unpaid sales, by what a customer bought, what a customer has ahead, or by a refused return, payment or money given back | |
 | `invalid_link`, `link_too_deep` | A code linked to itself, or to or from another packing code | |
 | `linked_since` | A transfer counted or corrected under a code that became a packing code after it was sent. Send a new transfer instead | `product_id` |
 | `goods_on_the_way` | A code to be linked is in an unfinished transfer | `product_id` |
@@ -254,7 +254,7 @@ An arrival and its purchase must be of the same supplier, and an order and its s
 
 ### Money paid ahead
 
-From `api` 47 on. A customer can leave money with a shop. It pays what that customer buys later in the same shop and does not pay at once. So nobody has money ahead in a shop and owes it something at the same time.
+From `api` 48 on. A customer can leave money with a shop. It pays what that customer buys later in the same shop and does not pay at once. So nobody has money ahead in a shop and owes it something at the same time.
 
 | Route | Body |
 |---|---|

@@ -56,6 +56,7 @@ pub fn look(db: &Database, method: &str, path: &str, body: &mut Value) {
                        WHERE customer_id =";
             add(body, "seen_due_cents", number(format!("{sql} {id}")));
         }
+        // Only for somebody who has money with one shop. Otherwise the test says what it saw.
         ("POST", ["customers", id, "paybacks"]) => {
             let sql = "SELECT COALESCE(SUM(amount_cents), 0)::BIGINT FROM customer_ahead WHERE customer_id =";
             add(body, "seen_ahead_cents", number(format!("{sql} {id}")));

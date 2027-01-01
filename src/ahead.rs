@@ -264,6 +264,7 @@ pub async fn pay_back(
 ) -> ApiResult<Json<Value>> {
     let input: NewPayback = parse(&body)?;
     let route = format!("payback/{customer}");
+    let lookups = app.lookups.clone();
     post_once(&app, session, &headers, &route, body, move |db, session| {
         session.require(Right::CollectDebts)?;
         lock::customer(db, customer)?;
@@ -272,18 +273,27 @@ pub async fn pay_back(
         }
         let shop = session.shop()?;
         let ahead = held(db, customer, shop)?;
+        // Trying amounts would find out what everybody has here.
+        let guesses = ahead > 0 && only_own(session).is_some();
+        if guesses {
+            lookups.check(session.user_id)?;
+        }
         let amount = money::check_cents(input.amount_cents)?;
         if amount == 0 {
             return Err(ApiError::invalid("invalid_amount"));
         }
-        still(
-            "ahead_changed",
-            "seen_ahead_cents",
-            input.seen_ahead_cents,
-            ahead,
-        )?;
-        if amount > ahead {
-            return Err(ApiError::invalid("more_than_ahead").with(json!({ "ahead_cents": ahead })));
+        let (seen, field) = (input.seen_ahead_cents, "seen_ahead_cents");
+        let refused = match still("ahead_changed", field, seen, ahead) {
+            Ok(()) if amount > ahead => {
+                Some(ApiError::invalid("more_than_ahead").with(json!({ "ahead_cents": ahead })))
+            }
+            answer => answer.err(),
+        };
+        if let Some(error) = refused {
+            return Err(match guesses {
+                true => lookups.count(session.user_id).err().unwrap_or(error),
+                false => error,
+            });
         }
         let number = next_number(db, shop, "PB")?;
         let (day, at) = clock::dated_now();
@@ -358,7 +368,21 @@ fn from_before(db: &Connection, customer: i64, shop: i64) -> ApiResult<i64> {
     Ok(found.unwrap_or(0))
 }
 
-/// The first time, from a file. The customer must be locked.
+/// Locks all customers of a file together, and the days of what they owe here.
+pub fn hold(db: &Connection, shop: i64, customers: &[i64]) -> ApiResult<()> {
+    lock::customers(db, customers)?;
+    let days: Vec<String> = db.query(
+        "SELECT DISTINCT business_date FROM sales
+         WHERE customer_id = ANY($1) AND shop_id = $2
+           AND paid_cents + credited_cents < total_cents",
+        params![customers, shop],
+        |row| row.get(0),
+    )?;
+    let days: Vec<(i64, &str)> = days.iter().map(|day| (shop, &**day)).collect();
+    Ok(lock::days(db, &days)?)
+}
+
+/// The first time, from a file. Everything must be locked with `hold`.
 pub fn enter(
     db: &Connection,
     owner: &Session,

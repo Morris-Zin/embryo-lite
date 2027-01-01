@@ -2695,6 +2695,43 @@ async fn money_paid_ahead_can_be_given_back_but_only_once() {
 }
 
 #[tokio::test]
+async fn nobody_finds_out_what_everybody_paid_ahead_by_trying_to_give_it_back() {
+    let t = Shops::open().await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    let customer = t.party("customers", "09111111").await;
+    let before = json!({ "shop_id": t.retail, "customer_id": customer, "amount_cents": 700 });
+    t.ok("POST", "/old-ahead", &t.owner, before).await;
+    let back = format!("/customers/{customer}/paybacks");
+    let wrong = [
+        (
+            json!({ "amount_cents": 1, "seen_ahead_cents": -1 }),
+            "ahead_changed",
+        ),
+        (
+            json!({ "amount_cents": 701, "seen_ahead_cents": 700 }),
+            "more_than_ahead",
+        ),
+    ];
+    for (body, code) in wrong.iter().cycle().take(30) {
+        t.refused("POST", &back, &staff, body.clone(), code).await;
+    }
+    for (body, _) in &wrong {
+        let detail = t.refused("POST", &back, &staff, body.clone(), "too_many_lookups");
+        assert_eq!(detail.await, Value::Null);
+    }
+    assert_eq!(
+        t.number("SELECT SUM(amount_cents)::BIGINT FROM customer_ahead"),
+        700
+    );
+    let owner = t.login("owner", "owner-password", Some(t.retail)).await;
+    let (body, code) = &wrong[0];
+    t.refused("POST", &back, &owner, body.clone(), code).await;
+    t.ok("POST", &back, &owner, json!({ "amount_cents": 700 }))
+        .await;
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
 async fn money_paid_ahead_stays_in_its_shop() {
     let t = Shops::open().await;
     let pen = t.product("PEN", json!({ "1": 1_000, "2": 1_000 })).await;
@@ -3907,6 +3944,64 @@ async fn old_debts_can_be_imported() {
     let debts = t.ok("GET", "/old-debts", &t.owner, Value::Null).await;
     assert_eq!(debts[0]["customer"], "Ba");
     assert_eq!(debts[0]["due_cents"], 150_000);
+    assert_adds_up(&t);
+}
+
+/// The files hold the customers in another order than the tills meet them.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_customers_owe_and_paid_ahead_can_be_imported_while_shops_sell() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 1_000 })).await;
+    t.sql("UPDATE shops SET sell_without_stock = true");
+    let mut people = Vec::new();
+    for n in 0..30 {
+        let phone = format!("0911111{n:03}");
+        people.push((t.party("customers", &phone).await, phone));
+    }
+    let name = t.db.query("SELECT name FROM customers LIMIT 1", |row| {
+        row.get::<_, String>(0)
+    });
+    let (till, state) = (
+        t.login("owner", "owner-password", Some(t.retail)).await,
+        App::open(&t.db.address).unwrap(),
+    );
+    let (shops, people, till, state) = (&t, &people, &till, &state);
+    let sell = |till_number: usize| async move {
+        for n in 0..40 {
+            let (customer, _) = people[29 - (n * 7 + till_number * 13) % 30];
+            let sale = json!({ "customer_id": customer, "paid_cents": 0, "due_cents": 1_000,
+                               "lines": [{ "product_id": pen, "qty": 1 }] });
+            shops.ok("POST", "/sales", till, sale).await;
+        }
+    };
+    let name = &name[0];
+    let load = async move {
+        for (round, kind) in ["debts", "ahead", "debts"].into_iter().enumerate() {
+            let mut rows = match kind {
+                "debts" => "phone,name,number,date,due\n".to_owned(),
+                _ => "phone,name,amount\n".to_owned(),
+            };
+            for (n, (_, phone)) in people.iter().enumerate() {
+                rows += &match kind {
+                    "debts" => format!(
+                        "{phone},{name},R{round}-{n},2020-01-{:02},50\n",
+                        28 - n % 28
+                    ),
+                    _ => format!("{phone},{name},75\n"),
+                };
+            }
+            let file = shops.dir.path().join(format!("{round}.csv"));
+            std::fs::write(&file, rows).unwrap();
+            assert_eq!(
+                ops::import(state, kind, Some("A"), &file).await,
+                Ok(30),
+                "{kind}"
+            );
+        }
+    };
+    tokio::join!(sell(1), sell(2), load, sell(3));
+    let deadlocks = "SELECT deadlocks FROM pg_stat_database WHERE datname = current_database()";
+    assert_eq!(t.number(deadlocks), 0);
     assert_adds_up(&t);
 }
 

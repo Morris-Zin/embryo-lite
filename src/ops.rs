@@ -190,8 +190,17 @@ pub async fn import(
     app.db
         .write(move |db| {
             // Nobody sells meanwhile, because a file touches many products in any order. What is only
-            // looked up touches none.
-            if !["old-sales", "old-purchases", "old-records"].contains(&&*kind) {
+            // looked up touches none, and neither does what somebody owes or paid ahead. Those
+            // take customers or suppliers, who come before this lock.
+            let no_goods = [
+                "old-sales",
+                "old-purchases",
+                "old-records",
+                "debts",
+                "supplier-debts",
+                "ahead",
+            ];
+            if !no_goods.contains(&&*kind) {
                 lock::change_links(db)?;
             }
             // The message travels as the detail, so that a bad file undoes everything.
@@ -307,7 +316,18 @@ fn import_rows(
         }
         "ahead" => {
             let shop = shop_id(db, kind, shop)?;
-            each(db, bytes, |row: AheadRow| add_ahead(db, &owner, shop, &row))
+            let mut all = Vec::new();
+            let count = each(db, bytes, |row: AheadRow| {
+                all.push(paid_ahead(db, &row)?);
+                Ok(())
+            })?;
+            let customers: Vec<i64> = all.iter().map(|(customer, ..)| *customer).collect();
+            ahead::hold(db, shop, &customers).map_err(|error| error.code.to_owned())?;
+            for (customer, amount, who) in all {
+                ahead::enter(db, &owner, customer, shop, amount)
+                    .map_err(|error| format!("{who}: {}", error.code))?;
+            }
+            Ok(count)
         }
         "debts" | "supplier-debts" => {
             let side = match kind {
@@ -428,15 +448,15 @@ fn seller(db: &Connection, row: &SellerRow) -> Result<(i64, i64), String> {
     }
 }
 
-fn add_ahead(db: &Connection, owner: &Session, shop: i64, row: &AheadRow) -> Result<(), String> {
+/// The customer, the amount, and the row's words for it.
+fn paid_ahead(db: &Connection, row: &AheadRow) -> Result<(i64, i64, String), String> {
     unspoiled([&*row.phone, &*row.name])?;
     let amount = kyat(&row.amount)?;
-    let result = || -> ApiResult<()> {
-        let customer = old_party(db, Side::Customers, &row.phone, &row.name)?;
-        lock::customer(db, customer)?;
-        ahead::enter(db, owner, customer, shop, amount)
-    };
-    result().map_err(|error| format!("{} {}: {}", row.name, row.phone, error.code))
+    let who = format!("{} {}", row.name, row.phone);
+    match old_party(db, Side::Customers, &row.phone, &row.name) {
+        Ok(customer) => Ok((customer, amount, who)),
+        Err(error) => Err(format!("{who}: {}", error.code)),
+    }
 }
 
 /// Phone and name must both fit, because two of them can share a phone.
