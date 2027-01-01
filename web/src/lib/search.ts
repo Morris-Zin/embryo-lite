@@ -75,7 +75,14 @@ export async function newSearch(): Promise<Search> {
 async function load(): Promise<WebAssembly.Module> {
   const kept = await globalThis.caches?.open('search').catch(() => undefined)
   const own = await kept?.match(address).catch(() => undefined)
-  if (own) return compile(await own.arrayBuffer())
+  if (own) {
+    try {
+      return await compile(await own.arrayBuffer())
+    } catch {
+      // An unreadable or incomplete cached response should not defeat every later retry.
+      // Only replace it after a fresh download compiles successfully.
+    }
+  }
   const bytes = await download()
   const module = await compile(bytes)
   // The phone can be full. It is fetched again next time.
