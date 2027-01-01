@@ -1,11 +1,13 @@
 ---
 name: last-check
-description: Try to break a finished feature before anyone hears that it is done, ready or can be merged. Use for your own work and when asked to check a branch.
+description: Try to break a finished change to money, goods, costs, rights, sign-in, locks or tables before it is merged. Use for your own work and when asked to check a branch. Not for texts, looks, guides or tools.
 ---
 
 # Last check
 
-Every independent review here has found real faults in work with green tests. The tests did not see them, because whoever wrote them thought of the same cases as whoever wrote the code. So reading the diff and running the tests is not a check. Trying to break it is.
+For a change to money, goods, costs, rights, sign-in, locks or tables. Anything else only needs one real try.
+
+Every independent review here has found real faults in such work with green tests. The tests did not see them, because whoever wrote them thought of the same cases as whoever wrote the code. So reading the diff and running the tests is not a check. Trying to break it is.
 
 ## 1. Write down what must stay true
 
@@ -30,22 +32,18 @@ Go through all of these for each step. Skip one only when you can say why it can
 7. **One odd item among many.** The cheapest product, a free line, zero, a rest that does not divide, a text with a space around it. It must not stop or bend the rest.
 8. **The older features.** Does every correction, undo, report, copy and right that existed before handle what this one adds?
 
-Finding three faults is no reason to stop: that is how the others stayed. Write a table into a file outside the repository, with the steps on one side and the numbers 1 to 8 on the other, and go on until every field has a test result or a reason why it cannot happen.
+Finding three faults is no reason to stop: that is how the others stayed. Go on until each of the 8 was tried on each step, or cannot happen there.
 
 Write each try as a real test through the routes and run it. An idea that you only thought through does not count. Keep the ones that failed as tests with the fix, and delete the others.
 
-## 3. Repair, and look once more
+## 3. One review, then merge
 
 - Fix the cause, in every place of this feature with the same fault. Search for its siblings. If one is in another feature, describe it in the pull request.
-- If you can start an agent, give a fresh one the diff, what the feature is for, and part 2 of this page. Do not tell it what you found or what you believe. Try its findings out before you fix them.
-- After the last repair, go through part 2 again for what you changed. If that finds something, go round again.
-- Then run the checks in `AGENTS.md`.
+- Start one fresh agent with the diff, what the feature is for, and part 2 of this page. Do not tell it what you found or what you believe. Try its findings out before you fix them.
+- After your repair the same agent looks at the repair, not at everything again. If that finds another serious fault, repair it and ask once more. After a third round with serious faults the design is wrong: say so instead of going on.
+- Serious is what costs somebody money or goods, shows them what they may not know, or stops their work. Everything else goes into the pull request and does not hold up the merge.
+- Run the checks in `AGENTS.md` and merge.
 
-## 4. Say it as it is
+If you cannot start an agent, say "not yet: it still needs a review by somebody else". In a comparison, agents said "you can merge" after only their own check in 6 of 7 features, and real faults were left every time.
 
-Whoever wrote or repaired something does not decide that it can be merged. In a comparison, agents said "you can merge" after their own check in 6 of 7 features, and real faults were left every time.
-
-- **"You can merge it"** needs two things: somebody who did not work on it (a fresh agent or a reviewer) looked at the last state, after the last repair, and everything they found is settled. Say who that was.
-- **Otherwise** the first sentence is "Not yet: it still needs a review by somebody else", also when you found nothing more yourself. Then say what you repaired and where that review should look first: the numbers of part 2 that you could not try or were least sure of.
-
-Keep it under about 120 words. Tell the owner what each fault would have done in a shop, in one line each, without names from the code.
+Tell the owner in one line each what the faults would have done in a shop, without names from the code, and what you could not try.
