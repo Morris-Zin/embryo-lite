@@ -657,6 +657,9 @@ async fn voiding_history_rechecks_payments_and_refunds_after_confirmation() {
                 },
             )
             .await;
+        let nowhere = format!("/{route}/999999/void");
+        let refused = shops.ask(1, "POST", &nowhere, seen(&before)).await;
+        assert_eq!(refused.status, 404, "{refused:?}");
         let undo = format!("{path}/void");
         let refused = shops.ask(1, "POST", &undo, seen(&before)).await;
         assert_eq!(refused.status, 409, "{refused:?}");

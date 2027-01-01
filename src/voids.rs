@@ -54,7 +54,7 @@ impl Settlement {
                 FROM purchase_returns WHERE id=$1",
             _ => return Err(ApiError::invalid("invalid_request")),
         };
-        let same = db.query_one(sql, [id], |row| {
+        let same = db.query_opt(sql, [id], |row| {
             let (paid, credited, freight, ids): (i64, i64, i64, Vec<i64>) =
                 (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?);
             Ok(paid == self.paid_cents
@@ -62,7 +62,7 @@ impl Settlement {
                 && freight == self.freight_cents
                 && ids == self.ids)
         })?;
-        if !same {
+        if !same.ok_or_else(ApiError::not_found)? {
             return Err(ApiError::conflict("changed_since"));
         }
         Ok(())

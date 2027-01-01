@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::App;
-use crate::activity::{Did, Name};
+use crate::activity::{self, Did, Name};
 use crate::auth::Session;
 use crate::cash;
 use crate::clock;
@@ -408,6 +408,10 @@ fn change_from_before(
     after: i64,
 ) -> ApiResult<()> {
     let after = money::check_cents(after)?;
+    if after == before {
+        activity::nothing_new(db);
+        return Ok(());
+    }
     let less = match after < before {
         true => Some(Less::find(db, customer, shop, before - after)?),
         false => None,

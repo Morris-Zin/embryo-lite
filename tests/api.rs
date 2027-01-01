@@ -2804,6 +2804,11 @@ async fn what_was_paid_ahead_before_is_entered_and_corrected_by_the_owner() {
         t.refused("POST", "/old-ahead", &t.owner, wrong, code).await;
     }
     t.ok("POST", "/old-ahead", &t.owner, set(2_400, 0)).await;
+    // The same once more changes nothing, and the list of changes does not show it.
+    t.ok("POST", "/old-ahead", &t.owner, set(2_400, 2_400))
+        .await;
+    let told = "SELECT COUNT(*) FROM activity WHERE kind = 'old_ahead'";
+    assert_eq!(t.number(told), 1);
     let (owner, was) = (&t.owner, set(1, 0));
     let changed = t.refused("POST", "/old-ahead", owner, was, "amount_changed");
     assert_eq!(changed.await["seen_amount_cents"], 2_400);
@@ -10938,34 +10943,41 @@ async fn undoing_a_purchase_waits_for_sales_of_other_shops_that_are_not_saved_ye
     let bought = json!({ "supplier_id": supplier,
         "lines": [{ "product_id": pen, "qty": 3, "unit_price_cents": 70 }] });
     let bought = t.ok("POST", "/purchases", &a, bought).await["id"].clone();
-    // The first shop's sale has the number of its movement and then takes a while.
+    // The first shop's sale has the number of its movement and then waits for us.
     t.db.run(&format!(
         "CREATE FUNCTION linger() RETURNS TRIGGER LANGUAGE plpgsql AS
-             $$ BEGIN PERFORM pg_sleep(1); RETURN NULL; END $$;
+             $$ BEGIN PERFORM pg_advisory_xact_lock(-7); RETURN NULL; END $$;
          CREATE TRIGGER linger AFTER INSERT ON stock_moves FOR EACH ROW
-             WHEN (NEW.kind = 'sale' AND NEW.shop_id = {}) EXECUTE FUNCTION linger()",
+             WHEN (NEW.kind = 'sale' AND NEW.shop_id = {}) EXECUTE FUNCTION linger();
+         SELECT pg_advisory_lock(-7)",
         t.retail
     ));
     let sale = json!({ "lines": [{ "product_id": pen, "qty": 1 }], "paid_cents": 100 });
-    let lingers = async || {
-        for _ in 0..500 {
+    let waiting = async |many: i64| {
+        let asleep = "SELECT COUNT(*) FROM pg_stat_activity
+                      WHERE datname = CURRENT_DATABASE() AND wait_event = 'advisory'";
+        for _ in 0..1000 {
             t.db.run("SELECT pg_stat_clear_snapshot()");
-            let asleep = "SELECT COUNT(*) FROM pg_stat_activity
-                          WHERE datname = CURRENT_DATABASE() AND wait_event = 'PgSleep'";
-            if t.number(asleep) > 0 {
+            if t.number(asleep) == many {
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        panic!("the first sale did not wait");
+        t.db.run("SELECT pg_advisory_unlock(-7)");
+        panic!("nobody waits");
     };
+    let void = format!("/purchases/{bought}/void");
     tokio::join!(t.ok("POST", "/sales", &a, sale.clone()), async {
-        lingers().await;
+        waiting(1).await;
         t.ok("POST", "/sales", &b, sale).await;
         assert_eq!(t.number("SELECT COUNT(*) FROM sales"), 1);
-        let void = format!("/purchases/{bought}/void");
-        t.ok("POST", &void, &t.owner, json!({ "reason": "typo" }))
-            .await;
+        tokio::join!(
+            t.ok("POST", &void, &t.owner, json!({ "reason": "typo" })),
+            async {
+                waiting(2).await;
+                t.db.run("SELECT pg_advisory_unlock(-7)");
+            }
+        );
     });
     assert_eq!(t.stock(pen, t.retail).await, 4);
     assert_eq!(t.stock(pen, t.wholesale).await, 4);

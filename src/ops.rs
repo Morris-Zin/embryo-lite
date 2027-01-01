@@ -839,8 +839,9 @@ const CHECKS: &[(&str, &str)] = &[
     (
         "a payment for several sales is not divided among sales of that customer",
         "SELECT COUNT(*) FROM receipts r WHERE customer_id IS NOT NULL AND amount_cents - ahead_cents <>
-             (SELECT COALESCE(SUM(p.amount_cents), 0) FROM receipt_shares p JOIN sales s ON s.id = p.sale_id
-              WHERE p.receipt_id = r.id AND s.customer_id = r.customer_id)",
+             (SELECT COALESCE(SUM(p.amount_cents), 0) FROM receipt_shares p WHERE p.receipt_id = r.id)
+             OR EXISTS (SELECT 1 FROM receipt_shares p JOIN sales s ON s.id = p.sale_id
+                        WHERE p.receipt_id = r.id AND s.customer_id IS DISTINCT FROM r.customer_id)",
     ),
     (
         "what customers have ahead does not match what they paid, used and got back",

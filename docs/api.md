@@ -885,7 +885,7 @@ On a conditional request, `live=true` returns `{"today":"YYYY-MM-DD"}` if the en
 
 For an owner voiding a purchase or purchase return from history, include `seen_settlement` with the ordered `ids` of the active payments or refunds, `paid_cents` (received on returns), `credited_cents` and `freight_cents` (zero on returns). A different settlement at save time returns 409 `changed_since`. Read it again before confirming.
 
-From API 47, deleting an empty product group or subgroup records the original creation fields in `detail.before`. To restore it, submit those fields through the usual group or subgroup creation route with a new request key. The new record has its own ID. An old deletion with no snapshot cannot be restored this way.
+From API 47, deleting an empty product group or subgroup records the original creation fields in `detail.before`. To restore it, submit those fields through the usual group or subgroup creation route with a new request key. The new record has its own ID. If its group was deleted too, restore the group first and send the new group's ID as `group_id`. An old deletion with no snapshot cannot be restored this way.
 
 From API 47, `compact=true` replaces details over 1,024 bytes with `{"deferred":true}` and fills missing payment references from the unique voucher number in the same shop. Fetch that one line with `id=` and the same dates without `compact` for full details. For a repeat read, send `known=` with the comma-separated IDs of that page in order (empty for an empty page, at most 100 positive IDs). The answer is JSON `null` if the IDs match, otherwise the normal array. This checks membership and order only. Omit it to refresh names.
 
