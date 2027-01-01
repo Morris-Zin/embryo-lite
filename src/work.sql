@@ -854,6 +854,8 @@ CREATE INDEX noted_payments_day ON noted_payments(shop_id, business_date, id);
 CREATE INDEX noted_payments_reference ON noted_payments(method_id, reference) WHERE NOT voided;
 CREATE INDEX noted_payments_amount ON noted_payments(method_id, business_date, amount_cents, paid_at, id)
     WHERE NOT voided;
+CREATE INDEX noted_payments_by_shop ON noted_payments(method_id, business_date, amount_cents, shop_id)
+    WHERE NOT voided;
 CREATE INDEX noted_payments_photo ON noted_payments(photo_id) WHERE photo_id IS NOT NULL;
 CREATE UNIQUE INDEX noted_payments_live_photo ON noted_payments(photo_id)
     WHERE photo_id IS NOT NULL AND NOT voided;

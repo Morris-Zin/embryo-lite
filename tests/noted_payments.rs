@@ -969,3 +969,54 @@ async fn staff_at_a_desk_note_only_what_comes_in_today() {
     assert!(send(&s.app, &office, "other", &other).await.worked());
     s.no_money();
 }
+
+#[tokio::test]
+async fn the_last_five_proofs_merge_shops_and_break_ties_by_id() {
+    let s = Shops::open().await;
+    let setup = Setup::new(&s.app, &s.db);
+    setup
+        .ok(
+            &s.owner,
+            "POST",
+            "/shops",
+            json!({"code":"C","name":"Shop C"}),
+        )
+        .await;
+    let third = setup.login("owner", Some(3)).await;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut ask = request(
+        "POST",
+        PATH,
+        json!({
+            "method_id":2, "amount_cents":1000, "paid_at":now, "reviewed":true
+        }),
+    );
+    for i in 0..16 {
+        let who = if i >= 14 {
+            &third
+        } else if i % 2 == 0 {
+            &s.a
+        } else {
+            &s.b
+        };
+        ask.body["note"] = json!(i.to_string());
+        let result = send(&s.app, who, &format!("proof-{i}"), &ask).await;
+        assert!(result.worked(), "{result:?}");
+    }
+    ask.body["reviewed"] = json!(false);
+    let warning = send(&s.app, &third, "next-proof", &ask).await;
+    assert_eq!(warning.body["error"], "amount_already_noted");
+    let expected: Vec<_> = (9..=13)
+        .rev()
+        .map(|i| {
+            json!({
+                "shop": if i % 2 == 0 { "Shop A" } else { "Shop B" },
+                "note":i.to_string(), "paid_at":now,"amount_cents":1000
+            })
+        })
+        .collect();
+    assert_eq!(warning.body["detail"], json!({"earlier":expected}));
+}
