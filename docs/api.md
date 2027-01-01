@@ -336,13 +336,15 @@ What else the shops wrote down in a program they used before, and that has no go
 
 Staff only get their own shop, within its `history_days`, and nothing that was deleted. An owner also gets what belongs to no single shop, with `shop_id` `null`.
 
-A record has `id`, `kind`, `shop_id`, `shop`, `date`, `happened_at` in seconds since 1970 or `null`, `amount_cents` or `null`, `title`, `status`, `note`, `details`, which are names with texts, `deleted`, and `"old_program": true`. Show a clear mark that it is from the program before. The amount of the first three kinds below is what was spent, taken out or moved, or below zero if that much came back. For all other kinds an amount below zero is money that went out. Photos are those of `old_record`, see [Photos](#photos).
+A record has `id`, `kind`, `shop_id`, `shop`, `date`, `happened_at` in seconds since 1970 or `null`, `amount_cents` or `null`, `title`, `status`, `note`, `details`, which are names with texts, `deleted`, and `"old_program": true`. Show a clear mark that it is from the program before. The amount of `ledger_expense`, `ledger_withdrawal`, `money_move` and `ledger_purchase_cost` is what was spent, taken out or moved, or below zero if that much came back. `ledger_debt` is what the customer owed. For all other kinds an amount below zero is money that went out. Photos are those of `old_record`, see [Photos](#photos).
 
 | `kind` | Also needs |
 |---|---|
 | `ledger_expense`, money that was spent | `can_enter_expenses` |
 | `ledger_withdrawal`, money the owner took out, and `money_move`, money moved from one account to another | Owner |
 | `transfer` of goods from its shop to another, without the goods | |
+| `ledger_payment`, money that a customer paid, on a debt or ahead, and `ledger_debt`, what a customer owed on a voucher without goods | |
+| `ledger_purchase_cost`, money paid for a purchase beside the goods, such as transport. No report counts it, because it is in the cost of the goods | `can_see_costs` |
 | `payment`, `delivery`, `stock_check` | |
 | `expense` | `can_enter_expenses` |
 | `cash`, money put into the drawer or taken out | `can_move_cash` |

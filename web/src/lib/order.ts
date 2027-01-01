@@ -44,6 +44,8 @@ export type Line = {
   qty: number | null
   /** The number is the person's own, so choosing another product leaves it. */
   typed: boolean
+  /** Unlike a manually typed sale-unit count, an explicit unit conversion is specific to one product. */
+  unitChosen?: boolean
   /** What an assortment is made of. Empty for every other line. */
   parts: Part[]
   /** The person takes the assortment as it is, with another number than on the page. */
@@ -73,6 +75,11 @@ function unitOf(value: string | null): string {
   return unit === 'boxes' ? 'box' : unit.replace(/s$/, '')
 }
 const same = (one: string, other: string) => one === other || CONTAINERS.some((names) => names.test(one) && names.test(other))
+/** The typed and structured order editors must agree when two labels denote the selling unit. */
+export function sameOrderUnit(one: string, other: string): boolean {
+  return same(unitOf(one), unitOf(other))
+}
+
 const holdsMany = (unit: string) => PACK.test(unit) || CONTAINERS.some((names) => names.test(unit))
 
 const split = (value: string) => code(value).toLowerCase().split(/[\s()/,၊.-]+/).filter(Boolean)
@@ -165,6 +172,9 @@ export function prepare(key: number, read: ReadLine, found: Choice[]): Line {
 
 /** The person says which product it is. */
 export function choose(line: Line, product: Choice): Line {
+  if (line.unitChosen && line.product?.id !== product.id) {
+    return { ...line, product, parts: [], qty: null, typed: false, unitChosen: false, doubt: 'quantity' }
+  }
   return { ...line, product, parts: [], ...(line.typed ? { doubt: null } : pieces(line.read, product)) }
 }
 
@@ -190,6 +200,12 @@ export function matches({ read, parts }: Line): boolean {
 }
 
 const fits = (qty: number) => Number.isInteger(qty) && qty > 0 && qty <= 1_000_000
+
+/** Apply only to the unresolved row/product the chooser belongs to, never to a replacement. */
+export function confirmUnit(line: Line, productId: number, qty: number): Line {
+  if (!line.kept || line.parts.length || line.product?.id !== productId || line.qty !== null || !fits(qty)) return line
+  return { ...line, qty, typed: true, unitChosen: true, doubt: null }
+}
 
 export function ready(line: Line): boolean {
   if (!line.kept) return true

@@ -1,9 +1,10 @@
 <script lang="ts">
   import { problem } from '../lib/api.ts'
   import type { Choice, Line } from '../lib/order.ts'
-  import { matches, ready, shared, taken } from '../lib/order.ts'
+  import { confirmUnit, matches, ready, shared, taken } from '../lib/order.ts'
   import { find, pages, type Customer, type Order } from '../lib/pages.svelte.ts'
   import { session } from '../lib/session.svelte.ts'
+  import UnitQuantity from './UnitQuantity.svelte'
   import Assortment from './Assortment.svelte'
   import { count } from '../lib/show.ts'
 
@@ -73,7 +74,7 @@
   }
   function typed(order: Order, line: Line, value: string): void {
     const qty = value.trim() && Number.isInteger(Number(value)) ? Number(value) : null
-    order.change(line.key, (line) => ({ ...line, qty, typed: qty !== null }))
+    order.change(line.key, (line) => ({ ...line, qty, typed: qty !== null, unitChosen: false }))
   }
 </script>
 
@@ -137,6 +138,11 @@
           </button>
           {#if line.doubt === 'assorted' && !line.product}
             <b class="sum">{count(taken(line))}{line.read.qty ? ` / ${count(line.read.qty)} ${line.read.unit ?? ''}` : ''}</b>
+          {:else if order.state === 'open' && line.product && line.product.sale_unit.trim() && line.qty === null}
+            {#key line.product.id}
+              <UnitQuantity product={line.product} initial={line.doubt === 'pack' ? line.read.qty : null}
+                apply={(qty, productId) => order.change(line.key, (current) => confirmUnit(current, productId, qty))} />
+            {/key}
           {:else}<input
             inputmode="numeric"
             aria-label="အရေအတွက်"
@@ -144,7 +150,7 @@
             disabled={order.state !== 'open' || !line.product}
             oninput={(event) => typed(order, line, event.currentTarget.value)}
           />{/if}
-          {#if line.product && line.qty === null}<small class="bad why">{WHY[line.doubt === 'pack' ? 'pack' : 'quantity']}</small>{/if}
+          {#if line.product && line.qty === null && (order.state !== 'open' || !line.product.sale_unit.trim())}<small class="bad why">{WHY[line.doubt === 'pack' ? 'pack' : 'quantity']}</small>{/if}
         {/if}
         <button class="leave" disabled={order.state !== 'open'} onclick={() => order.change(line.key, (line) => ({ ...line, kept: !line.kept }))}>
           {line.kept ? 'ဖယ်မည်' : 'ပြန်ထည့်မည်'}
