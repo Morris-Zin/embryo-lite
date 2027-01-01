@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { inSaleUnits, quantityUnits } from '../src/lib/order-quantity.ts'
-import { choose, confirmUnit, prepare, type Choice } from '../src/lib/order.ts'
+import { choose, confirmUnit, pieces, prepare, type Choice } from '../src/lib/order.ts'
 
 const pen: Choice = { id: 1, name: 'Test pen', code: 'T1', sale_unit: 'piece', purchase_unit: 'box', units_per_purchase_unit: 12, active: true, exact: true }
 const read = { text: 'T1', qty: 2, unit: 'carton', crossed_out: false, available: null }
@@ -14,6 +14,22 @@ describe('explicit order units', () => {
     expect(quantityUnits({ ...pen, purchase_unit: ' PIECE ' })).toHaveLength(1)
     expect(quantityUnits({ ...pen, purchase_unit: ' ' })).toHaveLength(1)
     expect(quantityUnits({ ...pen, sale_unit: ' ' })).toEqual([])
+  })
+
+  it('does not multiply a sale unit just because its configured purchase name is an alias', () => {
+    for (const [sold, bought] of [
+      ['box', 'boxes'], ['BOXES', 'box'], ['box', 'ဘူး'], ['ဗူး', 'bx'],
+      ['ctn', 'cartons'], ['အဖာ', 'carton'], ['bag', 'အိတ်'],
+    ] as const) {
+      const product = { ...pen, sale_unit: sold, purchase_unit: bought }
+      const units = quantityUnits(product)
+      expect(units).toEqual([{ id: 'sale', label: sold, factor: 1 }])
+      expect(inSaleUnits('2', 'purchase', units)).toBeNull()
+      expect(inSaleUnits('2', 'sale', units)).toBe(pieces({ ...read, unit: bought }, product).qty)
+    }
+    // Distinct physical containers still offer the configured factor when explicitly chosen.
+    const distinct = { ...pen, sale_unit: 'box', purchase_unit: 'carton' }
+    expect(inSaleUnits('2', 'purchase', quantityUnits(distinct))).toBe(24)
   })
 
   it('requires both a whole count and an explicit unit, including after clearing a field', () => {
