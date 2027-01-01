@@ -143,14 +143,13 @@ struct Other {
     id: i64,
     number: String,
     date: String,
-    /// All of it was paid at once, and nothing with money that the customer had paid ahead.
+    /// All of it was paid at once.
     paid: bool,
 }
 
 fn sent_before(db: &Connection, session: &Session, key: &str) -> ApiResult<Option<Other>> {
     let found = db.query_opt(
         "SELECT s.id, s.number, s.business_date, (r.answer ->> 'due_cents')::BIGINT = 0
-                AND COALESCE((r.answer ->> 'from_ahead_cents')::BIGINT, 0) = 0
          FROM (SELECT response::JSONB AS answer FROM requests WHERE key = $1) r
          JOIN sales s ON s.id = (r.answer ->> 'id')::BIGINT AND s.number = r.answer ->> 'number'
          WHERE s.user_id = $2 AND s.shop_id = $3 AND r.answer ->> 'offline_number' IS NULL",

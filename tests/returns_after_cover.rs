@@ -566,12 +566,6 @@ async fn the_upgrade_corrects_what_a_turned_link_made_wrong() {
          DROP FUNCTION forget_badge()",
     );
     t.db.run(include_str!("../src/upgrades/badge.sql"));
-    // Nobody could pay ahead.
-    t.db.run(
-        "ALTER TABLE receipts DROP COLUMN ahead_cents CASCADE;
-         DROP TABLE ahead_paybacks, ahead_uses, old_ahead, customer_ahead CASCADE;
-         DROP FUNCTION payback_added()",
-    );
     t.db.disconnect();
     assert_eq!(upgrades::upgrade(&t.db.address), Ok(43));
     assert_eq!(t.stock_here(product, t.empty), (144, 100));

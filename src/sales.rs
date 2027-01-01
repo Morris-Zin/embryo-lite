@@ -11,7 +11,6 @@ use std::sync::LazyLock;
 
 use crate::App;
 use crate::activity::{self, Did, Name, Unusual, is_big_discount};
-use crate::ahead;
 use crate::auth::{Caller, Session};
 use crate::cash;
 use crate::clock;
@@ -32,7 +31,7 @@ use crate::rights::Right;
 use crate::sent;
 use crate::stock::{Source, Stock};
 use crate::text;
-use crate::vouchers::{NUMBER, Sent, Then, next_number, parse, post_once};
+use crate::vouchers::{Sent, Then, ask_numbers, next_number, parse, post_once};
 
 pub const MAX_LINES: usize = 500;
 
@@ -159,10 +158,7 @@ pub async fn create(
     match create_by(&app, caller.clone(), headers, body).await {
         Err(error) => Err(caller.refusal(&app, error).await),
         Ok(saved) => {
-            let look = async |id| {
-                let voucher = show_for(&app, caller, id).await?;
-                voucher.nested()
-            };
+            let look = async |id| show_for(&app, caller, id).await;
             Ok(then.show(saved, look).await)
         }
     }
@@ -199,11 +195,10 @@ async fn create_by(
                     return saved.reply(db, &sent).map(|(answer, _)| Json(answer));
                 }
                 let first = sent.ask_first(db)?;
-                hold_buyer(db, &input)?;
                 let goods = Goods::read(db, &input)?;
                 sent.if_first(db, first, || {
                     let when = When::now();
-                    let ready = goods.lock(db, &session, &input, &when, true)?;
+                    let ready = goods.lock(db, &session, &input, &when)?;
                     told(db, &session, post(db, &session, &input, &when, ready)?)
                 })
                 .map(Json)
@@ -300,20 +295,11 @@ pub fn sell(
     when: &When,
 ) -> ApiResult<(Value, Did)> {
     check_lines(&input.lines)?;
-    hold_buyer(db, input)?;
     if let Some(order) = input.order_id {
         orders::to_sell(db, session, order, input.customer_id, input.seen_sales)?;
     }
-    let ready = Goods::read(db, input)?.lock(db, session, input, when, false)?;
+    let ready = Goods::read(db, input)?.lock(db, session, input, when)?;
     post(db, session, input, when, ready)
-}
-
-/// Who buys on credit may have paid ahead, and that money must not be used twice.
-fn hold_buyer(db: &Connection, input: &NewSale) -> ApiResult<()> {
-    match input.customer_id.filter(|_| input.due_cents > 0) {
-        Some(customer) => Ok(lock::customer_later(db, customer)?),
-        None => Ok(()),
-    }
 }
 
 /// The codes and prices of what is sold.
@@ -327,8 +313,6 @@ struct Ready<'a> {
     settings: Settings,
     goods: Goods,
     stock: Stock<'a>,
-    /// What the customer has paid ahead here, if something is left to pay.
-    ahead: i64,
 }
 
 impl Goods {
@@ -387,20 +371,12 @@ impl Goods {
         session: &Session,
         input: &NewSale,
         when: &'a When,
-        standalone: bool,
     ) -> ApiResult<Ready<'a>> {
         let shop = session.shop()?;
         let settings = Settings::ask(db, shop, input.customer_id)?;
-        let buyer = input.customer_id.filter(|_| input.due_cents > 0);
-        let ahead = buyer.map(|customer| ahead::ask(db, customer, shop));
-        let ahead = ahead.transpose()?;
         parked::finish(db, session, parked::Kind::Sale, input.parked_id)?;
         let holders: BTreeSet<i64> = self.codes.values().map(|code| code.holder.id).collect();
-        let mut stock = if standalone {
-            Stock::checkout(db, session.user_id, &when.date, shop, holders)?
-        } else {
-            Stock::lock(db, session.user_id, &when.date, &[shop], holders)?
-        };
+        let mut stock = Stock::lock(db, session.user_id, &when.date, &[shop], holders)?;
         if when.over {
             stock.moved_at(when.at);
         }
@@ -410,7 +386,6 @@ impl Goods {
             settings,
             goods: self,
             stock,
-            ahead: ahead.map(|ahead| ahead.one()).transpose()?.unwrap_or(0),
         })
     }
 }
@@ -429,7 +404,6 @@ fn post(
             codes,
         },
         mut stock,
-        ahead,
     } = ready;
     let shop = session.shop()?;
     if !when.over {
@@ -470,19 +444,27 @@ fn post(
         paid,
         due,
     } = add_up(input, &priced)?;
-    let from_ahead = ahead.min(due);
-    let due = due - from_ahead;
 
     // Different products can be taken in parallel, even at the same shop. Save their
     // shelves before taking the counter. The sale and movement IDs stay in number order.
-    let mut below_zero = false;
+    let there: Vec<i64> = (priced.iter().map(|line| line.holder.id))
+        .filter(|holder| stock.on_hand(shop, *holder) >= 0)
+        .collect();
     let mut costs = Vec::with_capacity(priced.len());
     for line in &priced {
-        let holder = line.holder.id;
+        let source = Source {
+            shop,
+            kind: "sale",
+            ref_id: None,
+            line: None,
+            adjustment: None,
+        };
         let pieces = line.holder.pieces(line.qty)?;
-        let (cost, crossed) = stock.sell(shop, holder, pieces, settings.below_zero)?;
-        below_zero |= crossed;
-        costs.push(cost);
+        let taken = match settings.below_zero {
+            true => stock.take_below_zero(source, line.holder.id, pieces)?,
+            false => stock.take(source, line.holder.id, pieces)?,
+        };
+        costs.push(taken.value());
     }
     // Free goods and prices typed below the list are a discount too.
     let full: i64 = (priced.iter().enumerate())
@@ -493,13 +475,27 @@ fn post(
         })
         .fold(0, i64::saturating_add);
     let discount = full.saturating_sub(total);
-    let moved_at = stock.finish_sale()?;
-    let numbers = |of: fn(&Priced) -> i64| priced.iter().map(of).collect::<Vec<_>>();
-    let maybe = |of: fn(&Priced) -> Option<i64>| priced.iter().map(of).collect::<Vec<_>>();
-    let foc: Vec<bool> = priced.iter().map(|line| line.foc).collect();
-    let saved = db.query(
-        &SAVE_SALE,
+    // Only the first time, or goods that are never counted would hide everything else.
+    let below_zero = there.iter().any(|holder| stock.on_hand(shop, *holder) < 0);
+    stock.save_shelves()?;
+
+    // From here on the shop's next sale waits, so everything else travels in one go.
+    let ids = db.ask_ids("sale_lines", priced.len())?;
+    let numbers = ask_numbers(db, shop, &[("S", 1), ("R", parts.len())])?;
+    let sale: i64 = db.query_one(
+        "SELECT NEXTVAL(PG_GET_SERIAL_SEQUENCE('sales', 'id'))",
+        (),
+        |row| row.get(0),
+    )?;
+    let (ids, mut numbers) = (ids.one()?, numbers.all()?.into_iter());
+    let number = numbers.next().ok_or(db::Error::NoRow)?;
+    db.later(
+        "INSERT INTO sales (id, number, shop_id, customer_id, user_id, business_date, created_at,
+                            total_cents, paid_cents, discount_cents, remark, salesperson_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
         params![
+            sale,
+            number,
             shop,
             input.customer_id,
             session.user_id,
@@ -509,63 +505,33 @@ fn post(
             paid,
             input.discount_cents,
             remark,
-            input.salesperson_id,
-            numbers(|line| line.product),
-            numbers(|line| line.qty),
-            maybe(|line| line.list_price),
-            numbers(|line| line.unit_price),
-            numbers(|line| line.amount),
-            shares,
-            costs,
-            maybe(|line| line.level),
-            numbers(|line| line.discount),
-            foc,
-            maybe(|line| line.holder.stored(line.product)),
-            numbers(|line| line.holder.units),
-            moved_at,
-            parts.len() as i64,
-            from_ahead
+            input.salesperson_id
         ],
-        |row| {
-            Ok((
-                row.get::<i64>(0)?,
-                row.get::<String>(1)?,
-                row.get::<Option<String>>(2)?,
-            ))
-        },
     )?;
-    let (sale, number, _) = saved.first().ok_or(db::Error::NoRow)?;
-    let sale = *sale;
-    if let Some(customer) = input.customer_id.filter(|_| from_ahead > 0) {
-        ahead::used(db, customer, shop, sale, from_ahead)?;
-    }
     if let Some(order) = input.order_id {
         sent::join(db, order, sale)?;
     }
+    save_lines(db, sale, &ids, &priced, &shares, &costs)?;
+    stock.finish_sale(sale, &ids)?;
     let did = Did::new("sale")
         .of(sale)
-        .numbered(number)
+        .numbered(&number)
         .about(input.customer_id.map(Name::Customer))
         .worth(total)
         .with("lines", priced.len())
         .with("discount_cents", (discount > 0).then_some(discount))
         .with("due_cents", (due > 0).then_some(due))
-        .with("from_ahead_cents", (from_ahead > 0).then_some(from_ahead))
         .with("sold_at", when.over.then_some(when.at))
         .unusual(Unusual::BigDiscount, is_big_discount(full, discount))
         .unusual(Unusual::BelowZero, below_zero);
-    // Use a fresh statement after waiting for the counters. A payment
-    // method may have been switched off while another till was saving.
-    let mut receipts = saved.iter().filter_map(|row| row.2.as_deref());
-    for (method, amount) in parts {
-        let receipt = receipts.next().ok_or(db::Error::NoRow)?;
-        record_receipt(db, session, receipt, sale, method, amount, date)?;
+    for (number, (method, amount)) in numbers.zip(parts) {
+        record_receipt(db, session, &number, sale, method, amount, date)?;
     }
     photos::attach(db, session, Kind::Sale, sale, &input.photos)?;
     let answer = json!({
         "id": sale, "number": number, "subtotal_cents": subtotal,
         "discount_cents": input.discount_cents, "total_cents": total,
-        "paid_cents": paid, "from_ahead_cents": from_ahead, "due_cents": due,
+        "paid_cents": paid, "due_cents": due,
     });
     Ok((answer, did))
 }
@@ -735,55 +701,47 @@ fn price(
     })
 }
 
-// Once the counter is taken every other till at the same shop waits for
-// this transaction. Send the whole priced sale before taking it. As in
-// ask_numbers, lock counters in kind order and skip receipts on credit.
-// RETURNING passes generated ids directly to dependants. Neither the order
-// of RETURNING nor consecutive ids can be assumed with concurrent tills.
-static SAVE_SALE: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "WITH taken AS (
-            INSERT INTO counters AS c (shop_id, kind, last)
-            SELECT $1, kind, count FROM (VALUES ('R', $24::BIGINT), ('S', 1)) w(kind, count)
-            WHERE count > 0 ORDER BY kind
-            ON CONFLICT (shop_id, kind) DO UPDATE SET last = c.last + excluded.last
-            RETURNING kind, last
-         ), numbers AS (
-            SELECT w.kind, n, {NUMBER} AS number
-            FROM taken w JOIN shops s ON s.id = $1
-            CROSS JOIN LATERAL GENERATE_SERIES(
-                CASE WHEN w.kind = 'R' THEN w.last - $24 + 1 ELSE w.last END, w.last) n
-         ), sold AS (
-            INSERT INTO sales (number, shop_id, customer_id, user_id, business_date, created_at,
-                               total_cents, paid_cents, discount_cents, remark, salesperson_id,
-                               credited_cents)
-            SELECT number, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $25
-            FROM numbers WHERE kind = 'S'
-            RETURNING id, number
-         ), lines AS (
-            INSERT INTO sale_lines (sale_id, product_id, qty, list_price_cents, unit_price_cents,
-                                    amount_cents, cost_cents, price_level, discount_cents,
-                                    voucher_discount_cents, foc, stock_product_id, units)
-            SELECT sold.id, l.product, l.qty, l.list_price, l.unit_price, l.amount - l.share, l.cost,
-                   l.level, l.discount, l.share, l.foc, l.holder, l.units
-            FROM sold CROSS JOIN UNNEST($11::BIGINT[], $12::BIGINT[], $13::BIGINT[], $14::BIGINT[],
-                    $15::BIGINT[], $16::BIGINT[], $17::BIGINT[], $18::BIGINT[], $19::BIGINT[],
-                    $20::BOOLEAN[], $21::BIGINT[], $22::BIGINT[]) WITH ORDINALITY
-                 AS l(product, qty, list_price, unit_price, amount, share, cost, level, discount,
-                      foc, holder, units, place)
-            ORDER BY l.place
-            RETURNING id, sale_id, COALESCE(stock_product_id, product_id) AS holder,
-                      qty * units AS pieces, cost_cents
-         ), moved AS (
-            INSERT INTO stock_moves (shop_id, product_id, business_date, kind, ref_id, line_id,
-                                     qty, value_cents, user_id, created_at)
-            SELECT $1, holder, $4, 'sale', sale_id, id, -pieces, -cost_cents, $3, $23
-            FROM lines ORDER BY id
-         )
-         SELECT sold.id, sold.number, r.number
-         FROM sold LEFT JOIN numbers r ON r.kind = 'R' ORDER BY r.n"
-    )
-});
+fn save_lines(
+    db: &Connection,
+    sale: i64,
+    ids: &[i64],
+    lines: &[Priced],
+    shares: &[i64],
+    costs: &[i64],
+) -> ApiResult<()> {
+    let numbers = |of: fn(&Priced) -> i64| lines.iter().map(of).collect::<Vec<i64>>();
+    let maybe = |of: fn(&Priced) -> Option<i64>| lines.iter().map(of).collect::<Vec<_>>();
+    let foc: Vec<bool> = lines.iter().map(|line| line.foc).collect();
+    db.later(
+        "INSERT INTO sale_lines (sale_id, id, product_id, qty, list_price_cents, unit_price_cents,
+                                 amount_cents, cost_cents, price_level, discount_cents,
+                                 voucher_discount_cents, foc, stock_product_id, units)
+         SELECT $1, l.id, l.product, l.qty, l.list_price, l.unit_price, l.amount - l.share, l.cost,
+                l.level, l.discount, l.share, l.foc, l.holder, l.units
+         FROM UNNEST($2::BIGINT[], $3::BIGINT[], $4::BIGINT[], $5::BIGINT[], $6::BIGINT[],
+                     $7::BIGINT[], $8::BIGINT[], $9::BIGINT[], $10::BIGINT[], $11::BIGINT[],
+                     $12::BOOLEAN[], $13::BIGINT[], $14::BIGINT[])
+             AS l(id, product, qty, list_price, unit_price, amount, share, cost, level, discount,
+                  foc, holder, units)",
+        params![
+            sale,
+            ids,
+            numbers(|line| line.product),
+            numbers(|line| line.qty),
+            maybe(|line| line.list_price),
+            numbers(|line| line.unit_price),
+            numbers(|line| line.amount),
+            shares,
+            costs,
+            maybe(|line| line.level),
+            numbers(|line| line.discount),
+            foc,
+            maybe(|line| line.holder.stored(line.product)),
+            numbers(|line| line.holder.units)
+        ],
+    )?;
+    Ok(())
+}
 
 static RECEIPT: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -819,16 +777,9 @@ fn record_receipt(
 
 /// Keeps what the customer of a sale owes as it is. A sale never changes its customer.
 pub fn lock_buyer(db: &Connection, sale: i64) -> ApiResult<()> {
-    lock_buyers(db, sale, None)
-}
-
-/// The same together with another customer.
-pub fn lock_buyers(db: &Connection, sale: i64, other: Option<i64>) -> ApiResult<()> {
     let sql = "SELECT customer_id FROM sales WHERE id = $1";
-    let buyer: Option<Option<i64>> = db.query_opt(sql, [sale], |row| row.get(0))?;
-    let buyers: Vec<i64> = buyer.flatten().into_iter().chain(other).collect();
-    if !buyers.is_empty() {
-        lock::customers(db, &buyers)?;
+    if let Some(Some(customer)) = db.query_opt(sql, [sale], |row| row.get(0))? {
+        lock::customer(db, customer)?;
     }
     Ok(())
 }
@@ -1137,7 +1088,7 @@ pub async fn find_for_return(
     State(app): State<App>,
     session: Session,
     Path(number): Path<String>,
-) -> ApiResult<impl IntoResponse> {
+) -> ApiResult<Json<Value>> {
     session.require(Right::TakeReturns)?;
     let lookups = app.lookups.clone();
     app.db
@@ -1155,7 +1106,7 @@ pub async fn find_for_return(
                 // Numbers run in order, so without a limit this would show a whole day.
                 lookups.count(session.user_id)?;
             }
-            with_lines(db, &session, &sale)
+            with_lines(db, &session, &sale).map(Json)
         })
         .await
 }
@@ -1359,23 +1310,35 @@ pub async fn show(
     State(app): State<App>,
     session: Session,
     Path(id): Path<i64>,
-) -> ApiResult<impl IntoResponse> {
+) -> ApiResult<Json<Value>> {
     show_for(&app, Caller::Known(session), id).await
 }
 
-async fn show_for(app: &App, caller: Caller, id: i64) -> ApiResult<history::Voucher> {
+async fn show_for(app: &App, caller: Caller, id: i64) -> ApiResult<Json<Value>> {
     app.db
         .read(move |db| {
             // Check the current session again after posting, in the same
             // snapshot as the voucher. A retry may be from another till.
             db.keep_plans();
             let session = caller.ask(db)?.done()?;
-            with_lines(db, &session, &Sale::visible(db, &session, id)?)
+            with_lines(db, &session, &Sale::visible(db, &session, id)?).map(Json)
         })
         .await
 }
 
-fn with_lines(db: &Connection, session: &Session, sale: &Sale) -> ApiResult<history::Voucher> {
+fn with_lines(db: &Connection, session: &Session, sale: &Sale) -> ApiResult<Value> {
+    let lines = db.ask(
+        "SELECT l.id, l.product_id, p.code, p.name, p.product_group AS \"group\", p.subgroup,
+                    p.sale_unit AS unit, l.qty, l.price_level, l.unit_price_cents, l.foc,
+                    l.discount_cents, l.voucher_discount_cents, l.returned_qty,
+                    l.amount_cents + l.voucher_discount_cents AS amount_cents,
+                    l.amount_cents - (SELECT COALESCE(SUM(b.amount_cents), 0)::BIGINT
+                        FROM sale_return_lines b WHERE b.sale_line_id = l.id) AS refundable_cents
+             FROM sale_lines l JOIN products p ON p.id = l.product_id
+             WHERE l.sale_id = $1 ORDER BY l.id",
+        [sale.id],
+        object,
+    )?;
     let payments = db.ask(
         "SELECT r.id, r.number, r.business_date AS date, r.method_id, m.name AS method,
                 p.amount_cents, r.amount_cents AS receipt_cents
@@ -1396,26 +1359,8 @@ fn with_lines(db: &Connection, session: &Session, sale: &Sale) -> ApiResult<hist
     } else {
         None
     };
-    let from_ahead = db.ask(
-        "SELECT COALESCE((SELECT amount_cents FROM ahead_uses WHERE sale_id = $1), 0)",
-        [sale.id],
-        |row| row.get::<i64>(0),
-    )?;
     let mut result = sale.json(session);
-    // Queue the small related reads first so they travel with the item query.
-    let items = history::Items::read(
-        db,
-        "SELECT l.id, l.product_id, p.code, p.name, p.product_group AS \"group\", p.subgroup,
-                    p.sale_unit AS unit, l.qty, l.price_level, l.unit_price_cents, l.foc,
-                    l.discount_cents, l.voucher_discount_cents, l.returned_qty,
-                    l.amount_cents + l.voucher_discount_cents AS amount_cents,
-                    l.amount_cents - (SELECT COALESCE(SUM(b.amount_cents), 0)::BIGINT
-                        FROM sale_return_lines b WHERE b.sale_line_id = l.id) AS refundable_cents
-             FROM sale_lines l JOIN products p ON p.id = l.product_id
-             WHERE l.sale_id = $1 ORDER BY l.id",
-        sale.id,
-    )?;
-    result["from_ahead_cents"] = json!(from_ahead.one()?);
+    result["lines"] = Value::Array(lines.all()?);
     let mut payments = payments.all()?;
     if let Some(credits) = credits {
         result["credits"] = Value::Array(credits.all()?);
@@ -1426,7 +1371,7 @@ fn with_lines(db: &Connection, session: &Session, sale: &Sale) -> ApiResult<hist
         }
     }
     result["payments"] = Value::Array(payments);
-    items.finish(result)
+    Ok(result)
 }
 
 #[derive(Deserialize)]

@@ -44,14 +44,6 @@ export function dayAgo(days: number, at = now()): string {
 
 export type Days = { from: string; to: string }
 
-/** Native date inputs emit an ISO date or an empty string. Publish only completed, past-or-present ranges. */
-export function reportRange(draft: Days, today: string): Days | null {
-  const { from, to } = draft
-  // Fixed-width dates compare chronologically; extended years must not slip past the maximum.
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to)) return null
-  return from <= to && to <= today ? { from, to } : null
-}
-
 export const PERIODS = ['ယနေ့', 'မနေ့က', '၇ ရက်အတွင်း', 'ဤလ', 'ယခင်လ'] as const
 
 export function period(index: number, at = now()): Days {

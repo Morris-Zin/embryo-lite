@@ -456,36 +456,6 @@ async fn a_sale_that_changed_after_the_first_attempt_is_written_down_too() {
     t.books_are_right();
 }
 
-/// Money that the customer had paid ahead paid the first attempt, so it took no cash.
-#[tokio::test(flavor = "multi_thread")]
-async fn cash_for_a_sale_first_paid_with_money_from_before_is_not_lost() {
-    let t = Lab::open().await;
-    let pass = t.pass(CLERK).await;
-    let (clerk, owner) = (t.token(CLERK).to_owned(), t.token(OWNER_IN[1]).to_owned());
-    let who = json!({ "name": "Z", "phone": "0977" });
-    let call = ("POST", "/parties/customers");
-    let who = ask(&t.app, &owner, "who", call, who).await.body["id"].clone();
-    let before = json!({ "shop_id": 2, "customer_id": who, "amount_cents": 1_500,
-                         "seen_amount_cents": 0 });
-    let before = ask(&t.app, &owner, "before", ("POST", "/old-ahead"), before).await;
-    assert!(before.worked(), "{before:?}");
-    let cash = "SELECT COALESCE(SUM(amount_cents), 0)::BIGINT FROM money_moves";
-    let before = t.number(cash);
-    let usual = json!({ "customer_id": who, "paid_cents": 0, "due_cents": 1_000,
-                        "lines": [{ "product_id": PEN, "qty": 1 }] });
-    let first = ask(&t.app, &clerk, "one sale", ("POST", "/sales"), usual).await;
-    assert_eq!(first.body["from_ahead_cents"], 1_000, "{first:?}");
-    let mut slip = pens(1, 1);
-    slip["customer_id"] = who;
-    let call = ("POST", "/offline-sales");
-    let second = ask(&t.app, &pass.token, "one sale", call, slip).await;
-    assert!(second.worked(), "{second:?}");
-    assert_ne!(second.body["id"], first.body["id"]);
-    assert_eq!(t.number(cash), before + 1_000);
-    assert_eq!(kinds(&t.newest().await), ["sent_twice"]);
-    t.books_are_right();
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sale_queued_before_a_change_of_shop_is_kept_for_review() {
     let t = Lab::open().await;

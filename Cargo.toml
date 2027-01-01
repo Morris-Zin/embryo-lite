@@ -37,11 +37,6 @@ lto = "thin"
 codegen-units = 1
 strip = true
 
-# Enough to name the line of a failure. Complete debug information made every test program three
-# times as big, and building all of them took half as long again.
-[profile.dev]
-debug = "line-tables-only"
-
 # The tests spend much of their time in these: reading JSON and talking to PostgreSQL.
 [profile.dev.package."*"]
 opt-level = 1

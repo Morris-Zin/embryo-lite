@@ -11,11 +11,10 @@ use serde_json::{Value, json};
 
 use crate::App;
 use crate::activity::{Did, Name};
-use crate::ahead::{self, Less};
 use crate::auth::Session;
 use crate::cash;
 use crate::clock;
-use crate::db::{self, Connection, Row, lock, params};
+use crate::db::{Connection, lock, params};
 use crate::error::{ApiError, ApiResult};
 use crate::guesses::Lookups;
 use crate::history::object;
@@ -37,45 +36,32 @@ pub struct Debt {
     pub due: i64,
 }
 
-impl Debt {
-    pub fn from_row(row: &Row) -> db::Result<Self> {
-        Ok(Self {
-            sale: row.get(0)?,
-            number: row.get(1)?,
-            shop: row.get(2)?,
-            date: row.get(3)?,
-            due: row.get(4)?,
-        })
-    }
-}
-
 /// What a customer owes that `shop` takes money for, in the order in which it is cleared.
 pub fn of_customer(db: &Connection, customer: i64, shop: i64) -> ApiResult<Vec<Debt>> {
-    unpaid_where(db, customer, shop, IN_REACH)
-}
-
-/// The same for the shop's own vouchers alone.
-pub fn in_shop(db: &Connection, customer: i64, shop: i64) -> ApiResult<Vec<Debt>> {
-    unpaid_where(db, customer, shop, "s.shop_id = $2")
-}
-
-fn unpaid_where(db: &Connection, customer: i64, shop: i64, which: &str) -> ApiResult<Vec<Debt>> {
     Ok(db.query(
         &format!(
             "SELECT s.id, s.number, s.shop_id, s.business_date,
                     s.total_cents - s.paid_cents - s.credited_cents
-             FROM sales s WHERE s.customer_id = $1 AND {which}
+             FROM sales s WHERE s.customer_id = $1 AND {IN_REACH}
                AND s.paid_cents + s.credited_cents < s.total_cents
              ORDER BY s.business_date, s.id"
         ),
         [customer, shop],
-        Debt::from_row,
+        |row| {
+            Ok(Debt {
+                sale: row.get(0)?,
+                number: row.get(1)?,
+                shop: row.get(2)?,
+                date: row.get(3)?,
+                due: row.get(4)?,
+            })
+        },
     )?)
 }
 
 /// Uses up `amount` on these debts in order. Gives how much each one gets, without those that
 /// get nothing.
-pub fn clear(debts: Vec<Debt>, mut amount: i64) -> Vec<(Debt, i64)> {
+fn clear(debts: Vec<Debt>, mut amount: i64) -> Vec<(Debt, i64)> {
     let mut cleared = Vec::new();
     for debt in debts {
         let part = debt.due.min(amount);
@@ -89,7 +75,7 @@ pub fn clear(debts: Vec<Debt>, mut amount: i64) -> Vec<(Debt, i64)> {
 }
 
 /// Sale ids and amounts, as two lists for the database.
-pub fn columns(cleared: &[(Debt, i64)]) -> (Vec<i64>, Vec<i64>) {
+fn columns(cleared: &[(Debt, i64)]) -> (Vec<i64>, Vec<i64>) {
     cleared
         .iter()
         .map(|(debt, part)| (debt.sale, *part))
@@ -235,15 +221,12 @@ pub async fn due(
     app.db
         .read(move |db| {
             let shop = session.shop()?;
-            let ahead = ahead::ask(db, customer, shop)?.one()?;
-            if has_others(db, &session, customer, shop)?
-                || (ahead > 0 && only_own(&session).is_some())
-            {
+            if has_others(db, &session, customer, shop)? {
                 lookups.count(session.user_id)?;
             }
             let debts = of_customer(db, customer, shop)?;
             let due: i64 = debts.iter().map(|debt| debt.due).sum();
-            Ok(Json(json!({ "due_cents": due, "ahead_cents": ahead })))
+            Ok(Json(json!({ "due_cents": due })))
         })
         .await
 }
@@ -256,16 +239,13 @@ struct NewReceipt {
     seen_due_cents: i64,
     /// How it was paid. Left out: in cash.
     method_id: Option<i64>,
-    /// The customer paid more than they owe and leaves the rest with the shop.
-    #[serde(default)]
-    keep_rest: bool,
 }
 
 static RECEIPT: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO receipts (number, shop_id, customer_id, user_id, business_date, amount_cents,
-                               ahead_cents, method_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $8, {}) RETURNING id",
+                               method_id)
+         VALUES ($1, $2, $3, $4, $5, $6, {}) RETURNING id",
         cash::method("$7")
     )
 });
@@ -302,7 +282,7 @@ pub async fn pay(
         let due: i64 = debts.iter().map(|debt| debt.due).sum();
         let refused = if input.seen_due_cents != due {
             Some(ApiError::conflict("due_changed").with(json!({ "seen_due_cents": due })))
-        } else if amount > due && !input.keep_rest {
+        } else if amount > due {
             Some(ApiError::invalid("paid_more_than_due").with(json!({ "due_cents": due })))
         } else {
             None
@@ -316,7 +296,6 @@ pub async fn pay(
         // Even a payment allocated entirely here can include other shops in the balance.
         let across_shops = debts.iter().any(|debt| debt.shop != shop);
         let cleared = clear(debts, amount);
-        let rest = (amount - due).max(0);
         let date = clock::text(clock::today());
         let number = next_number(db, shop, "R")?;
         lock_days(db, &cleared, (shop, &date))?;
@@ -329,8 +308,7 @@ pub async fn pay(
                 session.user_id,
                 date,
                 amount,
-                input.method_id,
-                rest
+                input.method_id
             ],
         )?;
         let (sales, parts) = columns(&cleared);
@@ -344,9 +322,6 @@ pub async fn pay(
              FROM UNNEST($1::BIGINT[], $2::BIGINT[]) t(sale, part) WHERE id = sale",
             params![sales, parts],
         )?;
-        if rest > 0 {
-            ahead::add(db, customer, shop, rest)?;
-        }
         let paid: Vec<Value> = cleared
             .iter()
             .map(|(debt, part)| {
@@ -363,11 +338,9 @@ pub async fn pay(
             .about(Name::Customer(customer))
             .worth(amount)
             .with("sales", numbers)
-            .with("ahead_cents", (rest > 0).then_some(rest))
             .save(db, session)?;
         Ok(
-            json!({ "id": id, "number": number, "due_cents": due - amount + rest,
-                    "ahead_cents": rest, "sales": paid,
+            json!({ "id": id, "number": number, "due_cents": due - amount, "sales": paid,
                     "_across_shops": across_shops }),
         )
     };
@@ -411,20 +384,8 @@ pub fn lock_payer(db: &Connection, receipt: i64) -> ApiResult<()> {
     Ok(())
 }
 
-/// What a payment that is undone had left with the shop, if anything. Its customer must be locked.
-pub fn rest_of(db: &Connection, receipt: i64) -> ApiResult<Option<Less>> {
-    let rest: Option<(i64, i64, i64)> = db.query_opt(
-        "SELECT customer_id, shop_id, ahead_cents FROM receipts
-         WHERE id = $1 AND ahead_cents > 0 AND NOT voided",
-        [receipt],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
-    rest.map(|(customer, shop, amount)| Less::find(db, customer, shop, amount))
-        .transpose()
-}
-
 /// Puts the money of a payment that is undone back on what the customer owes.
-pub fn owe_again(db: &Connection, receipt: i64, rest: Option<Less>) -> ApiResult<()> {
+pub fn owe_again(db: &Connection, receipt: i64) -> ApiResult<()> {
     let nobody = db.exists(
         "SELECT 1 FROM receipts r JOIN sales s ON s.id = r.sale_id
          WHERE r.id = $1 AND s.customer_id IS NULL",
@@ -438,19 +399,7 @@ pub fn owe_again(db: &Connection, receipt: i64, rest: Option<Less>) -> ApiResult
          FROM receipt_parts p WHERE p.receipt_id = $1 AND s.id = p.sale_id",
         [receipt],
     )?;
-    if let Some(rest) = rest {
-        rest.save(db)?;
-    }
-    let payer: Option<i64> = db.query_one(
-        "SELECT COALESCE(r.customer_id, s.customer_id)
-         FROM receipts r LEFT JOIN sales s ON s.id = r.sale_id WHERE r.id = $1",
-        [receipt],
-        |row| row.get(0),
-    )?;
-    match payer {
-        Some(customer) => ahead::settle(db, customer),
-        None => Ok(()),
-    }
+    Ok(())
 }
 
 /// When a customer bought a product in this shop, how many and on which voucher, to decide

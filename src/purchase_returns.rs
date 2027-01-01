@@ -576,21 +576,25 @@ pub async fn show(
     State(app): State<App>,
     session: Session,
     Path(id): Path<i64>,
-) -> ApiResult<history::Voucher> {
+) -> ApiResult<Json<Value>> {
     app.db
         .read(move |db| {
             let mut voucher = history::visible(db, &session, &PURCHASE_RETURNS, id)?;
-            // Omit costs in the query itself. They must never enter a restricted response.
-            let cost = if session.may(Right::SeeCosts) { ", l.cost_cents" } else { "" };
-            let items = history::Items::read(
+            let mut rows = history::lines(
                 db,
-                &format!("SELECT l.id, l.purchase_line_id, l.product_id, p.code, p.name, p.purchase_unit,
+                "SELECT l.id, l.purchase_line_id, l.product_id, p.code, p.name, p.purchase_unit,
                         p.sale_unit, l.qty, CASE WHEN l.in_sale_units THEN 'sale' ELSE 'purchase' END AS unit,
-                        l.stock_qty, l.unit_price_cents, l.amount_cents{cost}
+                        l.stock_qty, l.unit_price_cents, l.amount_cents, l.cost_cents
                  FROM purchase_return_lines l JOIN products p ON p.id = l.product_id
-                 WHERE l.return_id = $1 ORDER BY l.id"),
+                 WHERE l.return_id = $1 ORDER BY l.id",
                 id,
             )?;
+            if !session.may(Right::SeeCosts) {
+                for row in rows.as_array_mut().into_iter().flatten() {
+                    row.as_object_mut().and_then(|fields| fields.remove("cost_cents"));
+                }
+            }
+            voucher["lines"] = rows;
             voucher["refunds"] = history::lines(
                 db,
                 "SELECT v.id, v.number, v.business_date AS date, v.method_id, m.name AS method,
@@ -599,17 +603,15 @@ pub async fn show(
                  WHERE v.return_id = $1 AND NOT v.voided ORDER BY v.id",
                 id,
             )?;
-            if session.may(Right::PaySuppliers) {
-                voucher["credits"] = history::lines(
-                    db,
-                    "SELECT c.purchase_id, v.number AS purchase_number, c.amount_cents
-                     FROM supplier_credits c JOIN purchases v ON v.id = c.purchase_id
-                     WHERE c.return_id = $1 ORDER BY c.purchase_id",
-                    id,
-                )?;
-            }
+            voucher["credits"] = history::lines(
+                db,
+                "SELECT c.purchase_id, v.number AS purchase_number, c.amount_cents
+                 FROM supplier_credits c JOIN purchases v ON v.id = c.purchase_id
+                 WHERE c.return_id = $1 ORDER BY c.purchase_id",
+                id,
+            )?;
             hide_debts(&session, &mut voucher);
-            items.finish(voucher)
+            Ok(Json(voucher))
         })
         .await
 }

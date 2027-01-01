@@ -12,7 +12,6 @@ use serde_json::{Value, json};
 
 use crate::App;
 use crate::activity::{Did, Name};
-use crate::ahead;
 use crate::auth::Session;
 use crate::clock;
 use crate::db::{Connection, lock, params};
@@ -102,13 +101,11 @@ impl Side {
         Ok(())
     }
 
-    /// A supplier that still had to give something for returned goods gives it by this debt. Money
-    /// that a customer paid ahead pays it.
+    /// A supplier that still had to give something for returned goods gives it by this debt.
     fn settle(self, db: &Connection, shop: i64, parties: &[i64]) -> ApiResult<()> {
-        for party in BTreeSet::from_iter(parties) {
-            match self {
-                Self::Customers => ahead::settle(db, *party)?,
-                Self::Suppliers => suppliers::settle(db, *party, shop, None)?,
+        if self == Self::Suppliers {
+            for supplier in BTreeSet::from_iter(parties) {
+                suppliers::settle(db, *supplier, shop, None)?;
             }
         }
         Ok(())
@@ -405,13 +402,7 @@ pub async fn correct(
             [id, wanted],
         )?;
         write_down(db, session, Side::Customers, (id, customer, shop), due, wanted)?;
-        ahead::settle(db, customer)?;
-        let due: i64 = db.query_one(
-            "SELECT total_cents - paid_cents - credited_cents FROM sales WHERE id = $1",
-            [id],
-            |row| row.get(0),
-        )?;
-        Ok(json!({ "id": id, "due_cents": due }))
+        Ok(json!({ "id": id, "due_cents": wanted }))
     })
     .await
 }

@@ -72,8 +72,6 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `product_off_sale` | | `product_id` |
 | `credit_needs_customer` | Money is due but no customer is named | |
 | `paid_more_than_due` | Also for payments to suppliers | `due_cents`, unless it is someone else's sale |
-| `more_than_ahead` | More is given back than the customer has [paid ahead](#money-paid-ahead) | `ahead_cents` |
-| `money_given_back` | A payment, or money from before, is taken away, but the customer got it back already | `missing_cents` |
 | `already_asked` | Another correction of this sale waits for an answer | `asked_by` |
 | `pack_changed` | A code holds another number of pieces than when somebody asked for the correction. Refuse it and ask again | `product_id` |
 | `returned_more_than_sold` | | `sale_line_id`, `returnable`, unless it is someone else's sale |
@@ -109,7 +107,7 @@ These are the ones staff can meet. Others point to a mistake in the app.
 | `offline_number_used` | Another sale has this number on its slip | |
 | `parked_gone` | The parked voucher was already saved or deleted | |
 | `too_many_parked` | 100 vouchers are parked already | |
-| `too_many_lookups` | Within an hour, 30 looks at sales of other people or other shops: by number, by a customer's unpaid sales, by what a customer bought, what a customer has ahead, or by a refused return, payment or money given back | |
+| `too_many_lookups` | Within an hour, 30 looks at sales of other people or other shops: by number, by a customer's unpaid sales, by what a customer bought, or by a refused return or payment | |
 | `invalid_link`, `link_too_deep` | A code linked to itself, or to or from another packing code | |
 | `linked_since` | A transfer counted or corrected under a code that became a packing code after it was sent. Send a new transfer instead | `product_id` |
 | `goods_on_the_way` | A code to be linked is in an unfinished transfer | `product_id` |
@@ -193,8 +191,6 @@ Two people can work on the same thing without knowing of each other. So whoever 
 | `POST /old-debts/{id}/correct` | `seen_due_cents`, and `seen_total_cents`, which may be left out | its `due_cents` and `total_cents` | `due_changed`, with both |
 | `POST /old-supplier-debts/{id}/correct` | `seen_goods_cents` | its `goods_cents` | `due_changed`, with `seen_goods_cents` |
 | `POST /customers/{id}/receipts` | `seen_due_cents` | the sum of `due_cents` in `GET /customers/{id}/unpaid` | `due_changed`, with `seen_due_cents` |
-| `POST /customers/{id}/paybacks` | `seen_ahead_cents` | `ahead_cents` in `GET /customers/{id}/ahead` | `ahead_changed`, with `seen_ahead_cents` |
-| `POST /old-ahead` | `seen_amount_cents` | `from_before_cents` in `GET /reports/ahead`, or 0 | `amount_changed`, with `seen_amount_cents` |
 | `POST /purchase-returns/{id}/receive` | `seen_open_cents` | `open_cents` | `due_changed`, with `seen_open_cents` |
 | `POST /returns`, on every line with a `sale_line_id` | `seen_returned_qty` | The line's `returned_qty` | `returned_changed`, with `sale_line_id` and `seen_returned_qty` |
 | `POST /purchase-returns`, on every line with a `purchase_line_id` | `seen_returned_stock_qty` | The line's `returned_stock_qty` | `returned_changed`, with `purchase_line_id` and `seen_returned_stock_qty` |
@@ -218,7 +214,7 @@ An arrival and its purchase must be of the same supplier, and an order and its s
 | `GET /sales` | List. See [Lists](#lists) |
 | `GET /sales/{id}` | One sale with its lines |
 | `POST /sales/{id}/receipts` **key** | `amount_cents`, `method_id` and `seen_due_cents`, for money paid later for this sale |
-| `POST /customers/{id}/receipts` **key** | The same, for money that clears the customer's oldest sales. With `keep_rest`, also for more than that. See [Money paid ahead](#money-paid-ahead) |
+| `POST /customers/{id}/receipts` **key** | The same, for money that clears the customer's oldest sales |
 | `GET /customers/{id}/unpaid` | What this customer still owes this shop, in the order in which it is cleared |
 | `GET /receipts` | List |
 | `POST /receipts/{id}/void` **key** | `{"reason"}`. See [Undoing](#undoing-a-voucher) |
@@ -243,7 +239,7 @@ An arrival and its purchase must be of the same supplier, and an order and its s
 - Stock comes from the shop the person signed in to. See [Selling below zero](#selling-below-zero).
 - `remark` is free text of up to 500 characters, shown on the sale and in the list.
 - A sale cannot be voided. Correct it with a return, or [ask for a correction](#corrections-of-a-sale). One with `old_debt` is a [debt from before](#debts-from-before).
-- In `GET /sales/{id}`, `due_cents` is what is owed now: `total_cents` minus `paid_cents` minus `credited_cents`, which is what the customer's returns and money paid ahead took off this sale. `from_ahead_cents` is the part that was [paid ahead](#money-paid-ahead). `returned_cents` is the value of its own goods that came back. Each line has an `id`, which returns need, a `returned_qty`, and the product's `group` and `subgroup`. `payments` lists the money taken for it, with `date`, `method_id`, `method` and `amount_cents`. People with `can_collect_debts` also get `receipt_cents`, the whole payment, which may have cleared other sales too, and `credits`, the returns that took something off this one, with `return_id`, `number`, `date` and `amount_cents`. Money that was given back is only on the return.
+- In `GET /sales/{id}`, `due_cents` is what is owed now: `total_cents` minus `paid_cents` minus `credited_cents`, which is what the customer's returns took off this sale. `returned_cents` is the value of its own goods that came back. Each line has an `id`, which returns need, a `returned_qty`, and the product's `group` and `subgroup`. `payments` lists the money taken for it, with `date`, `method_id`, `method` and `amount_cents`. People with `can_collect_debts` also get `receipt_cents`, the whole payment, which may have cleared other sales too, and `credits`, the returns that took something off this one, with `return_id`, `number`, `date` and `amount_cents`. Money that was given back is only on the return.
 - A line's `price_level` is `null` when the price was typed and is not the price of the chosen number, and for sales made before this was recorded.
 - `salesperson_id` is who served the customer, one of the [people](#people-and-attendance) and not an account. It can be left out, and it gives nobody a right to see the sale. Somebody who left since can still be sent. Sales have `salesperson_id` and `salesperson`, the name, in the list too, both `null` where `sold_by` is.
 - Sales have `sold_by`, the username, or `null` when a return finds someone else's sale, and `customer_phone`, in the list too. Purchases have `supplier_phone`, `old_debt`, and `group` and `subgroup` on each line.
@@ -251,28 +247,6 @@ An arrival and its purchase must be of the same supplier, and an order and its s
 - `POST /sales/{id}/receipts` returns the receipt's `number` and what is still due.
 - `POST /customers/{id}/receipts` takes one payment for several sales. It clears the sale of the oldest day first, then the next, and the last one maybe only in part. It returns the receipt's `id` and `number`, `due_cents`, which is what is still due on all, and `sales` with `sale_id`, `number`, `date`, `amount_cents` and the sale's own `due_cents`. It is one receipt, so it is voided as a whole, and a bank statement shows it as one amount.
 - In `GET /receipts`, `customer_id` is who paid, `null` when the sale names nobody, and `sales` has the `sale_id`, `number` and `amount_cents` of every sale that a payment was for. `sale_id` and `sale_number` are `null` when the payment was made for the customer and not for one sale.
-
-### Money paid ahead
-
-From `api` 48 on. A customer can leave money with a shop. It pays what that customer buys later in the same shop and does not pay at once. So nobody has money ahead in a shop and owes it something at the same time.
-
-| Route | Body |
-|---|---|
-| `GET /customers/{id}/ahead` | `ahead_cents`, what the customer has in this shop, and `moves`, the newest 100 that made it so. Needs `can_collect_debts` |
-| `POST /customers/{id}/paybacks` **key** | `amount_cents`, `seen_ahead_cents` and `method_id`, to give money back. Returns `id`, `number` and `ahead_cents`, what is left. Needs `can_collect_debts` |
-| `POST /old-ahead` **key** | `shop_id`, `customer_id`, `amount_cents` and `seen_amount_cents`, for what somebody had paid ahead before the shop began to use this system. Returns both `amount_cents` and the `ahead_cents` that there is now. Only the owner |
-| `GET /reports/ahead` | Everybody who has money with a shop, or had some from before: `customer_id`, `customer`, `phone`, `shop_id`, `shop`, `ahead_cents` and `from_before_cents`. Needs `can_see_profit`. Staff only get their own shop |
-
-- More than the customer owes is refused with `paid_more_than_due`. If the customer really leaves the rest there, ask the person, and send it again with `"keep_rest": true`. The reply and `GET /receipts` have the rest as `ahead_cents`. Somebody who owes nothing can pay ahead in the same way.
-- Send a sale as always: `paid_cents` is the money taken now, and `due_cents` the rest. What the customer has ahead then pays the rest, as far as it goes. The reply has `from_ahead_cents`, and `due_cents` is what is still owed after it. So show it before the sale is saved (`ahead_cents` in `GET /customers/{id}/due`), or the person at the counter asks for too much.
-- A debt from before, or one that is owed again because a payment was voided, is paid from it too.
-- The money counts in the drawer on the day it came, and on the day it was given back, where it is part of `refunded_cents`. When it pays a sale, no money moves.
-- Voiding a payment takes its rest away too. If that was used already, the newest sales that it paid are owed again. If it was given back in money, the answer is `money_given_back`.
-- Money given back cannot be voided. If it was entered by mistake, take it in again with `keep_rest`.
-- `moves` have `kind`, `number`, `date` and `amount_cents`, below zero when it became less. `from_before` was there at the start and has the day on which it was first entered, `paid` has the number of the payment, `used` that of the sale, with the date of the sale, and `handed_back` that of the money given back. After a void, what was undone is no longer there.
-- Goods that come back never become money ahead. They clear what the customer owes, and the rest is handed out.
-- In `GET /receipts`, a payment that was all kept has empty `sales`, and its `sale` in `GET /bank-day` is `null`.
-- `amount_cents` of `POST /old-ahead` takes the place of what was entered for this customer and shop before, and `seen_amount_cents` is that, 0 the first time. 0 takes it away. A longer list goes in with [a file](#csv-files).
 
 ### Debts from before
 
@@ -455,7 +429,7 @@ Goods that were not found go back into the stock of the computer, where they wer
 | `POST /returns` **key** | One of the two forms below |
 | `GET /returns`, `GET /returns/{id}` | |
 | `GET /sales/by-number/{number}` | Finds the sale printed on a customer's receipt |
-| `GET /customers/{id}/due` | What this customer owes, as one sum, and `ahead_cents`, what they have [paid ahead](#money-paid-ahead) here |
+| `GET /customers/{id}/due` | What this customer owes, as one sum |
 | `GET /customers/{id}/products/{product}` | When this customer bought this product here, how many and on which sale |
 
 ```json
@@ -724,7 +698,7 @@ Who sells a product:
 
 All of them are in the answers of `GET`. A right is only needed for a value that changes, so a form can send everything back. A field of the other kind is refused unless it is `null`.
 
-To warn before a sale, add its `due_cents` to the one in `GET /customers/{id}/due` and compare with `credit_limit_cents`. What the customer has [ahead](#money-paid-ahead) comes off it.
+To warn before a sale, add its `due_cents` to the one in `GET /customers/{id}/due` and compare with `credit_limit_cents`.
 
 `due_cents` is what is still owed to the caller's shop, or to every shop for an owner signed in without one. A shop with `takes_all_payments` also sees only its own here, and finds one customer's debts in all shops with `GET /customers/{id}/unpaid`. For suppliers it needs `can_pay_suppliers`.
 
@@ -741,7 +715,7 @@ Use `/parties/suppliers` for suppliers. Searching suppliers needs `can_purchase`
 | `POST /purchases/{id}/payments` **key** | `amount_cents`, `method_id` and `seen_due_cents`, for money paid later. Needs `can_pay_suppliers` |
 | `GET /suppliers/{id}/unpaid` | The purchases this shop still owes for, the oldest day first. Needs `can_pay_suppliers` |
 | `GET /supplier-payments` | List |
-| `POST /supplier-payments/{id}/void` **key** | `{"reason"}`. From History the owner sends `activity_id` too. A different payment, purchase or amount gives `changed_since` |
+| `POST /supplier-payments/{id}/void` **key** | `{"reason"}` |
 
 ```json
 {
@@ -878,16 +852,6 @@ A line has
 | `below_zero` | A sale took the stock of something below zero. Later sales of it do not count until there is stock again |
 | `without_voucher` | Goods came back without the sale they are from |
 | `late_expense` | An expense was posted to an earlier day |
-
-From API 47, the owner can read one party with `GET /parties/customers/{id}` or `GET /parties/suppliers/{id}`. These return the editable fields and version without computing debts.
-
-On a conditional request, `live=true` returns `{"today":"YYYY-MM-DD"}` if the end date has rolled over. Optionally pass `watch=kind,id,paid,credited,returned,voided` using cents and a final 0 or 1. Use `sale`, `purchase` or `purchase_return`, with received in place of paid for supplier returns and zero for absent amounts. An unchanged list with a changed voucher returns `{"refresh":true}`. If both changed, this object also contains the new array under `rows`.
-
-For an owner voiding a purchase or purchase return from history, include `seen_settlement` with the ordered `ids` of the active payments or refunds, `paid_cents` (received on returns), `credited_cents` and `freight_cents` (zero on returns). A different settlement at save time returns 409 `changed_since`. Read it again before confirming.
-
-From API 47, deleting an empty product group or subgroup records the original creation fields in `detail.before`. To restore it, submit those fields through the usual group or subgroup creation route with a new request key. The new record has its own ID. If its group was deleted too, restore the group first and send the new group's ID as `group_id`. An old deletion with no snapshot cannot be restored this way.
-
-From API 47, `compact=true` replaces details over 1,024 bytes with `{"deferred":true}` and fills missing payment references from the unique voucher number in the same shop. Fetch that one line with `id=` and the same dates without `compact` for full details. For a repeat read, send `known=` with the comma-separated IDs of that page in order (empty for an empty page, at most 100 positive IDs). The answer is JSON `null` if the IDs match, otherwise the normal array. This checks membership and order only. Omit it to refresh names.
 
 A live list asks for the newest page again every few seconds and shows the lines whose `id` it does not have. Asking only for what is newer would miss a line: one that takes longer to save can appear below a newer one.
 
@@ -1490,7 +1454,6 @@ The first row must hold these exact column names. Columns can be in any order. A
 | customers, suppliers | `name`, `phone` | `address` |
 | stock | `code`, `qty`, `unit_cost` | |
 | sellers | `code`, `supplier`, which is the supplier's name | `phone`, needed only where two suppliers have the same name |
-| ahead | `phone`, `name`, `amount`, what the customer had [paid ahead](#money-paid-ahead). Phone and name must both fit. A customer who has some from before in this shop is refused with `already_exists` | |
 | debts, supplier-debts | `phone`, `name`, `number`, `date`, `due`. Phone and name must both fit the customer or supplier | |
 | old-sales | `number`, `kind`, which is `sale` or `return`, `date`, `total`, `paid`, `code`, `qty`, `price`, `amount` | `time`, such as `16:05`, `customer`, `phone`, `discount`, `other`, `name`, `cost` |
 | old-purchases | The same, with `purchase` for `sale` | The same, with `supplier` instead of `customer`, and `note` |

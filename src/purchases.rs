@@ -289,11 +289,7 @@ pub async fn create(
         move |db, session| post_purchase(db, session, &input),
     )
     .await?;
-    let look = async |id| {
-        history::show_purchase(State(app), session, Path(id))
-            .await?
-            .nested()
-    };
+    let look = |id| history::show_purchase(State(app), session, Path(id));
     Ok(then.show(saved, look).await)
 }
 

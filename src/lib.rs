@@ -1,7 +1,6 @@
 mod activity;
 pub mod admin;
 mod agents;
-mod ahead;
 mod arrivals;
 mod assorted;
 mod auth;
@@ -207,7 +206,7 @@ impl App {
 
 /// What an app can rely on. Goes up by one with every change of a request or an answer that a newer
 /// app needs. An app only updates itself once the server in use offers what it needs.
-pub const API: u32 = 48;
+pub const API: u32 = 46;
 /// Apps that were written for less than this are refused. While shops use the app, they must go on
 /// working, so raise this only when none of them runs such an app any more.
 pub const OLDEST: u32 = 3;
@@ -383,10 +382,7 @@ fn masters() -> Router<App> {
             "/parties/{kind}",
             get(parties::search).post(parties::create),
         )
-        .route(
-            "/parties/{kind}/{id}",
-            get(parties::for_history).put(parties::update),
-        )
+        .route("/parties/{kind}/{id}", put(parties::update))
         .route("/products", get(products::search).post(products::create))
         .route("/copy", get(copies::changes))
         .route("/products/choices", get(products::choices))
@@ -456,9 +452,6 @@ fn selling() -> Router<App> {
         .route("/customers/{id}/unpaid", get(debts::unpaid))
         .route("/customers/{id}/due", get(debts::due))
         .route("/customers/{id}/receipts", post(debts::pay))
-        .route("/customers/{id}/ahead", get(ahead::show))
-        .route("/customers/{id}/paybacks", post(ahead::pay_back))
-        .route("/old-ahead", post(ahead::set_from_before))
         .route("/customers/{id}/products/{product}", get(debts::bought))
         .route("/old-debts", get(old_debts::list).post(old_debts::create))
         .route("/old-debts/{id}/correct", post(old_debts::correct))
@@ -589,7 +582,6 @@ fn money_out_and_reports() -> Router<App> {
         .route("/reports/profit", get(reports::profit))
         .route("/reports/sales-profit", get(reports::sales_profit))
         .route("/reports/debts", get(reports::debts))
-        .route("/reports/ahead", get(ahead::list))
         .route("/old-records", get(old_records::list))
         .route("/old-records/totals", get(old_records::totals))
         .route("/old-records/{id}", get(old_records::show))

@@ -1,24 +1,25 @@
-//! Proofs about money, cost and pack units, for Kani (`cargo kani`). Nothing here is in the
-//! program. docs/verification.md says in plain words what they show, and what they don't.
+//! Proofs about money, cost and pack units, for Kani (`cargo kani -Z stubbing`). Nothing here
+//! is in the program. docs/verification.md says in plain words what they show, and what they don't.
 //!
 //! A proof covers every value its `any` functions allow, not samples. It also fails on any
 //! overflow, division by zero or panic on the way.
 //!
 //! The solver cannot divide two unknown 128-bit numbers together with anything else, and runs
 //! out of memory on lists of goods. So what `share` promises is proved for whole numbers of any
-//! size in proofs/share.smt2, and src/layers_every_case.rs tries every short history of goods.
+//! size in proofs/share.smt2, src/layers_proofs.rs is about single steps of a few goods, and
+//! src/layers_every_case.rs tries every short history of them.
 
 use crate::error::ApiResult;
 use crate::links::Holder;
 use crate::money::{self, MAX_CENTS, MAX_QTY, MAX_STOCK_CENTS};
 
-fn any_up_to(max: i64) -> i64 {
+pub fn any_up_to(max: i64) -> i64 {
     let value = kani::any();
     kani::assume((0..=max).contains(&value));
     value
 }
 
-fn any_from_one_to(max: i64) -> i64 {
+pub fn any_from_one_to(max: i64) -> i64 {
     let value = any_up_to(max);
     kani::assume(value > 0);
     value

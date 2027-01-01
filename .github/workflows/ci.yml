@@ -3,9 +3,9 @@ name: CI
 on:
   push:
     branches: [main]
-  # The web app is checked in web.yml. Nothing here reads it, or the guides for agents.
+  # The web app is checked in web.yml. Nothing here reads it.
   pull_request:
-    paths-ignore: ["web/**", ".claude/**", "AGENTS.md"]
+    paths-ignore: ["web/**"]
 
 permissions:
   contents: read
@@ -16,8 +16,8 @@ concurrency:
 
 jobs:
   # Everything runs on every change. It is split over machines so that nobody waits for the
-  # sum of it. A new test file lands in one of the thirds of `main` by itself. The other parts
-  # share out what is left so that all take about as long: the connection cuts are 1/2 and 2/2.
+  # sum of it. A new test file lands in `main` by itself. The other parts share out what is
+  # left so that all take about as long: the connection cuts are 1/2 and 2/2.
   test:
     name: ${{ matrix.part }}
     # The restore rehearsal runs this program in PostgreSQL's image, whose C library is older than
@@ -28,35 +28,19 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - part: main, first third
-            third: 0
-            run: cargo test --locked $TESTS -- --exact --skip the_server_agrees_with_the_reference_model
-          - part: main, second third
-            third: 1
-            run: cargo test --locked $TESTS -- --exact --skip the_server_agrees_with_the_reference_model
-          - part: main, third third
-            third: 2
-            run: cargo test --locked --lib --bins $TESTS -- --exact --skip the_server_agrees_with_the_reference_model
-          - part: model
-            run: cargo test --locked --test model -- --exact the_server_agrees_with_the_reference_model
-          - part: broken connections
+          - part: main
+            run: cargo test --locked -- --exact --skip the_server_agrees_with_the_reference_model
+          - part: model and broken connections
             cuts: 2/2
-            run: cargo test --locked --test faults -- --ignored
+            run: cargo test --locked --no-fail-fast --test model --test faults -- --include-ignored
           - part: lints, broken connections and a killed database
             cuts: 1/2
             lints: true
             run: cargo test --locked --no-fail-fast --test faults --test crash -- --ignored
-          - part: overlaps, first quarter
-            quarter: 0
+          - part: overlaps, first half
             run: cargo test --locked --test overlap -- --ignored
-          - part: overlaps, second quarter
-            quarter: 40
-            run: cargo test --locked --test overlap -- --ignored
-          - part: overlaps, third quarter
-            quarter: 80
-            run: cargo test --locked --test overlap -- --ignored
-          - part: overlaps, fourth quarter
-            quarter: 120
+          - part: overlaps, second half
+            half: 40
             run: cargo test --locked --test overlap -- --ignored
     env:
       EMBRYO_TEST_DB: postgresql://embryo@localhost/postgres
@@ -82,14 +66,7 @@ jobs:
         run: |
           cargo build --locked
           bash tests/restore.sh
-      # Another fortieth of the overlaps each time, in four quarters: of 160 parts, one and those
-      # that are 40, 80 and 120 further. The log says which.
-      - run: echo "OVERLAP_PART=$((GITHUB_RUN_NUMBER % 40 + 1 + ${{ matrix.quarter || 0 }}))/160" | tee -a "$GITHUB_ENV"
-      # Every third test file, by name.
-      - if: startsWith(matrix.part, 'main')
-        run: |
-          cargo metadata --no-deps --format-version 1 --locked |
-            jq -r '.packages[].targets[] | select(.kind[0] == "test").name' | sort |
-            awk 'NR % 3 == ${{ matrix.third || 0 }} { printf "--test %s ", $0 } BEGIN { printf "TESTS=" } END { print "" }' |
-            tee -a "$GITHUB_ENV"
+      # Another fortieth of the overlaps each time, in two halves: of 80 parts, one and the
+      # one that is 40 further. The log says which.
+      - run: echo "OVERLAP_PART=$((GITHUB_RUN_NUMBER % 40 + 1 + ${{ matrix.half || 0 }}))/80" | tee -a "$GITHUB_ENV"
       - run: ${{ matrix.run }}

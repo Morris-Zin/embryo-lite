@@ -10,7 +10,6 @@ use serde_json::{Value, json};
 
 use crate::App;
 use crate::activity::{Did, Name, Unusual};
-use crate::ahead::Less;
 use crate::auth::Session;
 use crate::clock;
 use crate::costs;
@@ -28,45 +27,6 @@ use crate::vouchers::{parse, post_once};
 #[serde(deny_unknown_fields)]
 struct Void {
     reason: String,
-    activity_id: Option<i64>,
-    seen_settlement: Option<Settlement>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Settlement {
-    ids: Vec<i64>,
-    paid_cents: i64,
-    credited_cents: i64,
-    freight_cents: i64,
-}
-
-impl Settlement {
-    /// Recheck under the supplier lock. A replacement payment for the same
-    /// amount is a different voucher and needs fresh confirmation too.
-    fn check(&self, db: &Connection, kind: Kind, id: i64) -> ApiResult<()> {
-        let sql = match kind {
-            Kind::Purchase => "SELECT paid_cents, credited_cents, freight_cents,
-                ARRAY(SELECT id FROM supplier_payments WHERE purchase_id=$1 AND NOT voided ORDER BY id)
-                FROM purchases WHERE id=$1",
-            Kind::PurchaseReturn => "SELECT received_cents, credited_cents, 0::bigint,
-                ARRAY(SELECT id FROM supplier_refunds WHERE return_id=$1 AND NOT voided ORDER BY id)
-                FROM purchase_returns WHERE id=$1",
-            _ => return Err(ApiError::invalid("invalid_request")),
-        };
-        let same = db.query_opt(sql, [id], |row| {
-            let (paid, credited, freight, ids): (i64, i64, i64, Vec<i64>) =
-                (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?);
-            Ok(paid == self.paid_cents
-                && credited == self.credited_cents
-                && freight == self.freight_cents
-                && ids == self.ids)
-        })?;
-        if !same.ok_or_else(ApiError::not_found)? {
-            return Err(ApiError::conflict("changed_since"));
-        }
-        Ok(())
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -364,28 +324,6 @@ async fn void(
         }
         lock::row(db, kind.table(), id)?;
         check_voidable(db, session, kind, id)?;
-        if let Some(seen) = &input.seen_settlement {
-            session.require_owner()?;
-            seen.check(db,kind,id)?;
-        }
-        if let Some(event) = input.activity_id {
-            session.require_owner()?;
-            if !matches!(kind, Kind::SupplierPayment) {
-                return Err(ApiError::invalid("invalid_request"));
-            }
-            // A corrected purchase can keep the payment ID and number but move
-            // the money to another supplier. Check after both locks, never before.
-            let same = db.exists(
-                "SELECT 1 FROM supplier_payments p JOIN purchases b ON b.id=p.purchase_id
-                 JOIN activity a ON a.id=$2 AND a.kind='supplier_payment'
-                 WHERE p.id=$1 AND a.label=p.number AND a.shop_id=p.shop_id
-                   AND a.amount_cents=p.amount_cents AND a.detail->>'purchase'=b.number",
-                [id,event],
-            )?;
-            if !same {
-                return Err(ApiError::conflict("changed_since"));
-            }
-        }
         match kind {
             Kind::Purchase => {
                 let undo = PurchaseUndo::prepare(db, id)?;
@@ -443,10 +381,8 @@ fn mark_voided(
     id: i64,
     reason: &str,
 ) -> ApiResult<()> {
-    let mut rest = None;
     if let Kind::Receipt = kind {
-        rest = debts::rest_of(db, id)?;
-        lock_days_of(db, id, rest.as_ref())?;
+        lock_days_of(db, id)?;
     }
     let voided = db.exists(
         &format!("SELECT 1 FROM {} WHERE id = $1 AND voided", kind.table()),
@@ -485,7 +421,7 @@ fn mark_voided(
             suppliers::unsettle(db, Side::Purchase, id)?;
         }
         Kind::SupplierRefund => purchase_returns::owed_again(db, id)?,
-        Kind::Receipt => debts::owe_again(db, id, rest)?,
+        Kind::Receipt => debts::owe_again(db, id)?,
         Kind::SupplierPayment => suppliers::owe_again(db, id)?,
         Kind::Expense | Kind::CashMove | Kind::PurchaseReturn => {}
     }
@@ -496,17 +432,15 @@ fn mark_voided(
     Ok(())
 }
 
-/// The days that a payment counts in: its own, and those of the sales it was for, also of those
-/// that what was left of it paid later.
-fn lock_days_of(db: &Connection, receipt: i64, rest: Option<&Less>) -> ApiResult<()> {
-    let mut places: Vec<(i64, String)> = db.query(
+/// The days that a payment counts in: its own, and those of the sales it was for.
+fn lock_days_of(db: &Connection, receipt: i64) -> ApiResult<()> {
+    let places: Vec<(i64, String)> = db.query(
         "SELECT shop_id, business_date FROM receipts WHERE id = $1
          UNION SELECT s.shop_id, s.business_date FROM receipt_parts p JOIN sales s ON s.id = p.sale_id
          WHERE p.receipt_id = $1",
         [receipt],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    places.extend(rest.iter().flat_map(|rest| rest.days()));
     let places: Vec<(i64, &str)> = places
         .iter()
         .map(|(shop, day)| (*shop, day.as_str()))

@@ -28,7 +28,6 @@ The server listens on `127.0.0.1:8088`. Change that with `EMBRYO_BIND`. `EMBRYO_
 | `import products\|customers\|suppliers\|sellers <file.csv>` | Adds every row, or none if any row is wrong. `sellers` says which suppliers sell goods that were never bought here |
 | `import stock <shop code> <file.csv>` | Adds opening stock for one shop |
 | `import debts <shop code> <file.csv>` | Adds what customers already owed one shop, a row for each unpaid voucher |
-| `import ahead <shop code> <file.csv>` | Adds what customers had paid ahead in one shop, a row for each customer |
 | `import old-sales <shop code> <file.csv>` | Adds what one shop sold with the program it used before, only for looking up |
 | `import people\|attendance\|arrivals\|owed-goods\|photos <file.csv>` | Brings over what the shops still work with from the program they used before. The same file can come again |
 | `import changes\|brought <file.csv>` | For shops that went back to that program for a while and come here again |
@@ -70,6 +69,7 @@ EMBRYO_TEST_DB='postgresql://embryo@localhost/postgres' cargo test
 - [A second server that takes over](docs/standby.md)
 - [Measured speed and memory](docs/performance.md)
 - [What is proven, tested and still open](docs/verification.md)
+- [Rules of accounting, and how each is checked](docs/accounting.md)
 - [Adding something that changes the books](docs/safe-changes.md)
 
 ## Licence

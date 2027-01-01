@@ -21,7 +21,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::rights::Right;
 
 /// How a voucher's number is written: `s` is its shop, `w.kind` its kind, `n` counts.
-pub(crate) const NUMBER: &str = "s.code || '-' || w.kind || '-'
+const NUMBER: &str = "s.code || '-' || w.kind || '-'
     || LPAD(n::TEXT, GREATEST(6, LENGTH(n::TEXT)), '0')";
 
 pub fn next_number(db: &Connection, shop: i64, kind: &str) -> ApiResult<String> {
