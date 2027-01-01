@@ -198,6 +198,8 @@ pub fn among(
                  AND ($3::BIGINT IS NULL OR shop_id = $3)
                  AND STRPOS(LOWER(REPLACE(remark, ' ', '')), $4) > 0
              UNION
+             SELECT id FROM sales WHERE old_debt AND STRPOS(LOWER(REPLACE(number, ' ', '')), $4) > 0
+             UNION
              SELECT sale_id FROM offline_sales
              WHERE STRPOS(LOWER(REPLACE(number, ' ', '')), $4) > 0"
         }
@@ -211,7 +213,10 @@ pub fn among(
                  SELECT v.id FROM sales s JOIN receipts v ON v.sale_id = s.id
                  WHERE s.customer_id = p.id AND v.business_date >= $2
                      AND ($3::BIGINT IS NULL OR v.shop_id = $3) OFFSET 0) r
-             WHERE $4::TEXT IS NOT NULL"
+             UNION
+             SELECT p.receipt_id FROM sales s CROSS JOIN LATERAL (
+                 SELECT receipt_id FROM receipt_parts WHERE sale_id = s.id OFFSET 0) p
+             WHERE s.old_debt AND STRPOS(LOWER(REPLACE(s.number, ' ', '')), $4) > 0"
         }
     };
     let found: Vec<i64> = db.query(
@@ -222,7 +227,8 @@ pub fn among(
     Ok((found.len() <= VOUCHERS).then_some(found))
 }
 
-/// Whether what was typed could be part of a voucher's number, or of its amount.
+/// Whether what was typed could be part of a number that this system gave a voucher, or of an
+/// amount. Debts from before have other numbers, see `old_debts`.
 ///
 /// A number is made of the shop's code, a letter for its kind and a counter with six digits or
 /// more. So a word with another letter is in none, and a phone number only once the counter

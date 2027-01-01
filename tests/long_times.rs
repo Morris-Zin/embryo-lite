@@ -350,6 +350,33 @@ async fn words_are_found_years_later() {
             .collect::<Vec<i64>>()
     );
 
+    // Debts from before keep the number of the program or book that they were in.
+    let old = json!({ "shop_id": 1, "debts": [
+        { "customer_id": 3, "number": "INV/42", "date": "2020-01-02", "due_cents": 10_000 },
+        { "customer_id": 3, "number": "0977777777", "date": "2020-01-03", "due_cents": 9_000 }] });
+    let old = setup.ok(&owner, "POST", "/old-debts", old).await;
+    let old: Vec<i64> = (old["ids"].as_array().unwrap().iter())
+        .map(|id| id.as_i64().unwrap())
+        .collect();
+    shops.db.run(&format!(
+        "UPDATE sales SET business_date = {TODAY} - 300 WHERE old_debt"
+    ));
+    let pay = json!({ "amount_cents": 500 });
+    let path = format!("/sales/{}/receipts", old[0]);
+    setup.ok(&owner, "POST", &path, pay).await;
+    let pay = json!({ "amount_cents": 15_000 });
+    setup.ok(&owner, "POST", "/customers/3/receipts", pay).await;
+    let settled = numbers(
+        "receipts",
+        "id > 0 AND (SELECT COUNT(*) FROM receipt_parts p JOIN sales s
+        ON s.id = p.sale_id WHERE p.receipt_id = v.id AND s.old_debt) > 0",
+    );
+    assert_eq!(settled.len(), 2);
+    assert_eq!(found("/sales?q=inv").await, [old[0]]);
+    assert_eq!(found("/sales?q=0977777777").await, [old[1]]);
+    assert_eq!(found("/receipts?q=inv/42").await, settled);
+    assert_eq!(found("/receipts?q=0977777777").await, settled[..1]);
+
     // A counter can get as long as a phone number.
     shops.db.run(&format!(
         "UPDATE counters SET last = 2091234567 WHERE kind = 'S' AND shop_id = 1;
