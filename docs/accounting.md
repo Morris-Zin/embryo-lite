@@ -58,7 +58,7 @@ This finds money that is lost or made up. It does not find a voucher that is wro
 | Money that the owner puts in or takes out, or that goes to another shop, is neither profit nor a cost | | Tested |
 | Paying a supplier is no cost. The goods are, once they are sold | | Tested |
 | Debts and goods from before count as what the shop began with, and not as profit | | Tested |
-| Quantity times price is exact, or the voucher is refused. Where an amount is divided, each part is less than a cent off, and the parts add up to the amount | | The first is proved on the program's own code (`src/proofs.rs`), the second for whole numbers of any size (`proofs/share.smt2`) |
+| Quantity times price is exact, or the voucher is refused. Where an amount is divided, each part is less than a cent off, or less than one kyat where whole kyat are divided, and the parts add up to the amount | | The first is proved on the program's own code (`src/proofs.rs`), the second for whole numbers of any size (`proofs/share.smt2`) |
 
 ## Profit
 
