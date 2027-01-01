@@ -1,11 +1,11 @@
 ---
 name: last-check
-description: Try to break a finished change to money, goods, costs, rights, sign-in, locks or tables before it is merged. Use for your own work and when asked to check a branch. Not for texts, looks, guides or tools.
+description: Try to break a finished change to money, goods, costs, rights, sign-in, locks, tables or upgrade steps before it is merged. Use for your own work and when asked to check a branch. Not for texts, looks, guides or tools.
 ---
 
 # Last check
 
-For a change to money, goods, costs, rights, sign-in, locks or tables. Anything else only needs one real try.
+For a change to money, goods, costs, rights, sign-in, locks, tables or upgrade steps. Anything else only needs one real try.
 
 Every independent review here has found real faults in such work with green tests. The tests did not see them, because whoever wrote them thought of the same cases as whoever wrote the code. So reading the diff and running the tests is not a check. Trying to break it is.
 

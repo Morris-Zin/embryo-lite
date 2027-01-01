@@ -28,7 +28,7 @@ Whoever builds a change also brings it into `main`. Most of a change's life here
 | Anything else | Try the changed thing once, for real |
 
 - Both need the checks on GitHub green on the last commit. Start the fresh agent at the same time as they start, not after them. Read what the review bots wrote by then. Do not wait for a bot that has said nothing when the checks are done.
-- After a repair, the same agent looks at the repair only. Merge when nothing is left that would cost somebody money, goods or access, or stop their work. Put the rest in the pull request.
+- After a repair, the same agent looks at the repair only. Merge when nothing is left that would cost somebody money, goods or access, show them what they may not know, or stop their work. Put the rest in the pull request.
 - Nobody waits for the checks on `main` after a merge. Whoever sees them red repairs them first.
 - Two open changes in the same files: whoever merges second joins `main`, runs the tests of both, and has the fresh agent look at the joined place.
 - Write down only what the code, the pull request and the history do not say.
