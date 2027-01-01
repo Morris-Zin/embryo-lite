@@ -10532,3 +10532,51 @@ async fn a_new_shop_cannot_save_an_old_count_during_a_resize() {
     assert_eq!(scan[0]["base"]["units"], 5);
     assert_eq!(t.number("SELECT COUNT(*) FROM stock"), 1);
 }
+
+/// A movement can be saved after one with a higher number from another shop. Undoing a purchase
+/// must wait for both, or the replay would miss the first.
+#[tokio::test(flavor = "multi_thread")]
+async fn undoing_a_purchase_waits_for_sales_of_other_shops_that_are_not_saved_yet() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100, "2": 100 })).await;
+    t.opening(t.retail, pen, 5, 60).await;
+    t.opening(t.wholesale, pen, 5, 60).await;
+    let supplier = t.party("suppliers", "09222222").await;
+    let a = t.staff("a", &[t.retail], false).await;
+    let b = t.staff("b", &[t.wholesale], false).await;
+    let bought = json!({ "supplier_id": supplier,
+        "lines": [{ "product_id": pen, "qty": 3, "unit_price_cents": 70 }] });
+    let bought = t.ok("POST", "/purchases", &a, bought).await["id"].clone();
+    // The first shop's sale has the number of its movement and then takes a while.
+    t.db.run(&format!(
+        "CREATE FUNCTION linger() RETURNS TRIGGER LANGUAGE plpgsql AS
+             $$ BEGIN PERFORM pg_sleep(1); RETURN NULL; END $$;
+         CREATE TRIGGER linger AFTER INSERT ON stock_moves FOR EACH ROW
+             WHEN (NEW.kind = 'sale' AND NEW.shop_id = {}) EXECUTE FUNCTION linger()",
+        t.retail
+    ));
+    let sale = json!({ "lines": [{ "product_id": pen, "qty": 1 }], "paid_cents": 100 });
+    let lingers = async || {
+        for _ in 0..500 {
+            t.db.run("SELECT pg_stat_clear_snapshot()");
+            let asleep = "SELECT COUNT(*) FROM pg_stat_activity
+                          WHERE datname = CURRENT_DATABASE() AND wait_event = 'PgSleep'";
+            if t.number(asleep) > 0 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("the first sale did not wait");
+    };
+    tokio::join!(t.ok("POST", "/sales", &a, sale.clone()), async {
+        lingers().await;
+        t.ok("POST", "/sales", &b, sale).await;
+        assert_eq!(t.number("SELECT COUNT(*) FROM sales"), 1);
+        let void = format!("/purchases/{bought}/void");
+        t.ok("POST", &void, &t.owner, json!({ "reason": "typo" }))
+            .await;
+    });
+    assert_eq!(t.stock(pen, t.retail).await, 4);
+    assert_eq!(t.stock(pen, t.wholesale).await, 4);
+    assert_adds_up(&t);
+}
