@@ -552,23 +552,26 @@ async fn activity_page_preserves_escaped_text_nulls_and_nested_json_when_a_balan
 
 #[tokio::test(flavor = "multi_thread")]
 async fn history_cannot_void_money_moved_to_a_corrected_purchase() {
-    let shops = Shops::open().await;
-    let events = shops.list("?kind=supplier_payment&compact=true").await;
-    let payment = shops.world.ids.supplier_payment;
-    let event = events.iter().find(|a| a["ref_id"] == payment).unwrap();
-    let path = format!("/supplier-payments/{payment}/void");
-    let body = json!({"reason":"duplicate","activity_id":event["id"]});
-    let correction = json!({"supplier_id":1,"replaces_id":shops.world.ids.debt_purchase,
-        "reason":"wrong quantity","paid_cents":300,
-        "lines":[{"product_id":PEN,"qty":4,"unit_price_cents":401}]});
-    let new = shops.ok(1, "POST", "/purchases", correction).await;
-    let denied = shops.ask(1, "POST", &path, body).await;
-    assert_eq!(denied.body["error"], "changed_since");
-    let bought = shops
-        .ok(1, "GET", &format!("/purchases/{}", new["id"]), Value::Null)
-        .await;
-    assert_eq!(bought["paid_cents"], 300);
-    assert_eq!(bought["payments"][0]["id"], payment);
+    // Another amount, and the same one: then only the purchase tells that it is another payment.
+    for paid in [300, 500] {
+        let shops = Shops::open().await;
+        let events = shops.list("?kind=supplier_payment&compact=true").await;
+        let payment = shops.world.ids.supplier_payment;
+        let event = events.iter().find(|a| a["ref_id"] == payment).unwrap();
+        let path = format!("/supplier-payments/{payment}/void");
+        let body = json!({"reason":"duplicate","activity_id":event["id"]});
+        let correction = json!({"supplier_id":1,"replaces_id":shops.world.ids.debt_purchase,
+            "reason":"wrong quantity","paid_cents":paid,
+            "lines":[{"product_id":PEN,"qty":4,"unit_price_cents":401}]});
+        let new = shops.ok(1, "POST", "/purchases", correction).await;
+        let denied = shops.ask(1, "POST", &path, body).await;
+        assert_eq!(denied.body["error"], "changed_since");
+        let bought = shops
+            .ok(1, "GET", &format!("/purchases/{}", new["id"]), Value::Null)
+            .await;
+        assert_eq!(bought["paid_cents"], paid);
+        assert_eq!(bought["payments"][0]["id"], payment);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
