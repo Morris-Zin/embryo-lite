@@ -158,7 +158,10 @@ pub async fn create(
     match create_by(&app, caller.clone(), headers, body).await {
         Err(error) => Err(caller.refusal(&app, error).await),
         Ok(saved) => {
-            let look = async |id| show_for(&app, caller, id).await;
+            let look = async |id| {
+                let voucher = show_for(&app, caller, id).await?;
+                voucher.nested()
+            };
             Ok(then.show(saved, look).await)
         }
     }
@@ -1088,7 +1091,7 @@ pub async fn find_for_return(
     State(app): State<App>,
     session: Session,
     Path(number): Path<String>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<impl IntoResponse> {
     session.require(Right::TakeReturns)?;
     let lookups = app.lookups.clone();
     app.db
@@ -1106,7 +1109,7 @@ pub async fn find_for_return(
                 // Numbers run in order, so without a limit this would show a whole day.
                 lookups.count(session.user_id)?;
             }
-            with_lines(db, &session, &sale).map(Json)
+            with_lines(db, &session, &sale)
         })
         .await
 }
@@ -1310,35 +1313,23 @@ pub async fn show(
     State(app): State<App>,
     session: Session,
     Path(id): Path<i64>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<impl IntoResponse> {
     show_for(&app, Caller::Known(session), id).await
 }
 
-async fn show_for(app: &App, caller: Caller, id: i64) -> ApiResult<Json<Value>> {
+async fn show_for(app: &App, caller: Caller, id: i64) -> ApiResult<history::Voucher> {
     app.db
         .read(move |db| {
             // Check the current session again after posting, in the same
             // snapshot as the voucher. A retry may be from another till.
             db.keep_plans();
             let session = caller.ask(db)?.done()?;
-            with_lines(db, &session, &Sale::visible(db, &session, id)?).map(Json)
+            with_lines(db, &session, &Sale::visible(db, &session, id)?)
         })
         .await
 }
 
-fn with_lines(db: &Connection, session: &Session, sale: &Sale) -> ApiResult<Value> {
-    let lines = db.ask(
-        "SELECT l.id, l.product_id, p.code, p.name, p.product_group AS \"group\", p.subgroup,
-                    p.sale_unit AS unit, l.qty, l.price_level, l.unit_price_cents, l.foc,
-                    l.discount_cents, l.voucher_discount_cents, l.returned_qty,
-                    l.amount_cents + l.voucher_discount_cents AS amount_cents,
-                    l.amount_cents - (SELECT COALESCE(SUM(b.amount_cents), 0)::BIGINT
-                        FROM sale_return_lines b WHERE b.sale_line_id = l.id) AS refundable_cents
-             FROM sale_lines l JOIN products p ON p.id = l.product_id
-             WHERE l.sale_id = $1 ORDER BY l.id",
-        [sale.id],
-        object,
-    )?;
+fn with_lines(db: &Connection, session: &Session, sale: &Sale) -> ApiResult<history::Voucher> {
     let payments = db.ask(
         "SELECT r.id, r.number, r.business_date AS date, r.method_id, m.name AS method,
                 p.amount_cents, r.amount_cents AS receipt_cents
@@ -1360,7 +1351,19 @@ fn with_lines(db: &Connection, session: &Session, sale: &Sale) -> ApiResult<Valu
         None
     };
     let mut result = sale.json(session);
-    result["lines"] = Value::Array(lines.all()?);
+    // Queue the small related reads first so they travel with the item query.
+    let items = history::Items::read(
+        db,
+        "SELECT l.id, l.product_id, p.code, p.name, p.product_group AS \"group\", p.subgroup,
+                    p.sale_unit AS unit, l.qty, l.price_level, l.unit_price_cents, l.foc,
+                    l.discount_cents, l.voucher_discount_cents, l.returned_qty,
+                    l.amount_cents + l.voucher_discount_cents AS amount_cents,
+                    l.amount_cents - (SELECT COALESCE(SUM(b.amount_cents), 0)::BIGINT
+                        FROM sale_return_lines b WHERE b.sale_line_id = l.id) AS refundable_cents
+             FROM sale_lines l JOIN products p ON p.id = l.product_id
+             WHERE l.sale_id = $1 ORDER BY l.id",
+        sale.id,
+    )?;
     let mut payments = payments.all()?;
     if let Some(credits) = credits {
         result["credits"] = Value::Array(credits.all()?);
@@ -1371,7 +1374,7 @@ fn with_lines(db: &Connection, session: &Session, sale: &Sale) -> ApiResult<Valu
         }
     }
     result["payments"] = Value::Array(payments);
-    Ok(result)
+    items.finish(result)
 }
 
 #[derive(Deserialize)]

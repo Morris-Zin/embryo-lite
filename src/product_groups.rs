@@ -173,8 +173,14 @@ pub async fn delete(
             let left = json!({ "products": products, "subgroups": subgroups });
             return Err(ApiError::conflict("group_in_use").with(left));
         }
-        db.execute("DELETE FROM product_groups WHERE id = $1", [id])?;
+        let before: Value = db.query_one(
+            "DELETE FROM product_groups WHERE id = $1 RETURNING json_build_object(
+                'code', code, 'name', name, 'remark', remark)",
+            [id],
+            |row| row.get(0),
+        )?;
         Did::new("product_group_delete")
+            .with("before", before)
             .of(id)
             .numbered(&shown)
             .save(db, session)?;
@@ -254,8 +260,14 @@ pub async fn delete_subgroup(
         if products > 0 {
             return Err(ApiError::conflict("group_in_use").with(json!({ "products": products })));
         }
-        db.execute("DELETE FROM product_subgroups WHERE id = $1", [id])?;
+        let before: Value = db.query_one(
+            "DELETE FROM product_subgroups WHERE id = $1 RETURNING json_build_object(
+                'group_id', group_id, 'name', name)",
+            [id],
+            |row| row.get(0),
+        )?;
         Did::new("product_subgroup_delete")
+            .with("before", before)
             .of(id)
             .numbered(&name)
             .with("group", group)

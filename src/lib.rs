@@ -206,7 +206,7 @@ impl App {
 
 /// What an app can rely on. Goes up by one with every change of a request or an answer that a newer
 /// app needs. An app only updates itself once the server in use offers what it needs.
-pub const API: u32 = 46;
+pub const API: u32 = 47;
 /// Apps that were written for less than this are refused. While shops use the app, they must go on
 /// working, so raise this only when none of them runs such an app any more.
 pub const OLDEST: u32 = 3;
@@ -382,7 +382,10 @@ fn masters() -> Router<App> {
             "/parties/{kind}",
             get(parties::search).post(parties::create),
         )
-        .route("/parties/{kind}/{id}", put(parties::update))
+        .route(
+            "/parties/{kind}/{id}",
+            get(parties::for_history).put(parties::update),
+        )
         .route("/products", get(products::search).post(products::create))
         .route("/copy", get(copies::changes))
         .route("/products/choices", get(products::choices))

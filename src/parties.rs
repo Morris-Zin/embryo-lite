@@ -620,6 +620,24 @@ pub async fn search(
         .await
 }
 
+/// A history entry identifies a party even after a rename. No search or debt totals.
+pub async fn for_history(
+    State(app): State<App>,
+    session: Session,
+    Path((kind, id)): Path<(String, i64)>,
+) -> ApiResult<Json<Value>> {
+    session.require_owner()?;
+    let kind = Kind::parse(&kind)?;
+    app.db
+        .read(move |db| {
+            find(db, kind, "id = $1", "id", 1, [id])?
+                .pop()
+                .map(Json)
+                .ok_or_else(ApiError::not_found)
+        })
+        .await
+}
+
 pub async fn update(
     State(app): State<App>,
     session: Session,
