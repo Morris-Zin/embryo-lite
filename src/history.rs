@@ -194,9 +194,10 @@ const RECEIPTS: Kind = Kind {
     table: "receipts",
     select: "SELECT v.id, v.number, v.business_date AS date, v.sale_id,
         s.number AS sale_number, c.id AS customer_id, c.name AS customer, v.amount_cents,
+        v.ahead_cents,
         m.name AS method, v.method_id, v.revision, v.voided, u.username AS entered_by,
-        (SELECT JSON_AGG(JSON_BUILD_OBJECT('sale_id', o.id, 'number', o.number,
-                    'amount_cents', p.amount_cents) ORDER BY o.business_date, o.id)
+        (SELECT COALESCE(JSON_AGG(JSON_BUILD_OBJECT('sale_id', o.id, 'number', o.number,
+                    'amount_cents', p.amount_cents) ORDER BY o.business_date, o.id), '[]')
          FROM receipt_parts p JOIN sales o ON o.id = p.sale_id WHERE p.receipt_id = v.id) AS sales
     FROM receipts v JOIN users u ON u.id = v.user_id JOIN payment_methods m ON m.id = v.method_id
         LEFT JOIN sales s ON s.id = v.sale_id

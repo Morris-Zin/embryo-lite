@@ -33,7 +33,7 @@ use crate::clock;
 use crate::error::{ApiError, ApiResult};
 use crate::unflushed::Unflushed;
 
-pub const SCHEMA_VERSION: i64 = 46;
+pub const SCHEMA_VERSION: i64 = 47;
 
 /// Vouchers saved at the same time. Fewer keep two processor cores and the disk busy, but on a
 /// busy day several wait for goods that another voucher is just taking, and they must not keep a
@@ -1294,10 +1294,18 @@ pub mod lock {
     }
 
     /// What a customer owes. Whoever changes any of it takes this first, because a payment or
-    /// goods that come back clear the oldest voucher, whichever that is. A new sale does not
-    /// wait for it.
+    /// goods that come back clear the oldest voucher, whichever that is. A new sale
+    /// takes it only if something is left to pay, because money paid ahead may pay that.
     pub fn customer(db: &Connection, id: i64) -> Result<()> {
         row(db, "customers", id)
+    }
+
+    /// The same, without waiting for the answer before the next question is sent.
+    pub fn customer_later(db: &Connection, id: i64) -> Result<()> {
+        db.later(
+            "SELECT 1 FROM customers WHERE id = $1 FOR NO KEY UPDATE",
+            [id],
+        )
     }
 
     /// The same for several.

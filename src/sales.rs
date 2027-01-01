@@ -11,6 +11,7 @@ use std::sync::LazyLock;
 
 use crate::App;
 use crate::activity::{self, Did, Name, Unusual, is_big_discount};
+use crate::ahead;
 use crate::auth::{Caller, Session};
 use crate::cash;
 use crate::clock;
@@ -198,6 +199,7 @@ async fn create_by(
                     return saved.reply(db, &sent).map(|(answer, _)| Json(answer));
                 }
                 let first = sent.ask_first(db)?;
+                hold_buyer(db, &input)?;
                 let goods = Goods::read(db, &input)?;
                 sent.if_first(db, first, || {
                     let when = When::now();
@@ -298,11 +300,20 @@ pub fn sell(
     when: &When,
 ) -> ApiResult<(Value, Did)> {
     check_lines(&input.lines)?;
+    hold_buyer(db, input)?;
     if let Some(order) = input.order_id {
         orders::to_sell(db, session, order, input.customer_id, input.seen_sales)?;
     }
     let ready = Goods::read(db, input)?.lock(db, session, input, when, false)?;
     post(db, session, input, when, ready)
+}
+
+/// Who buys on credit may have paid ahead, and that money must not be used twice.
+fn hold_buyer(db: &Connection, input: &NewSale) -> ApiResult<()> {
+    match input.customer_id.filter(|_| input.due_cents > 0) {
+        Some(customer) => Ok(lock::customer_later(db, customer)?),
+        None => Ok(()),
+    }
 }
 
 /// The codes and prices of what is sold.
@@ -316,6 +327,8 @@ struct Ready<'a> {
     settings: Settings,
     goods: Goods,
     stock: Stock<'a>,
+    /// What the customer has paid ahead here, if something is left to pay.
+    ahead: i64,
 }
 
 impl Goods {
@@ -378,6 +391,9 @@ impl Goods {
     ) -> ApiResult<Ready<'a>> {
         let shop = session.shop()?;
         let settings = Settings::ask(db, shop, input.customer_id)?;
+        let buyer = input.customer_id.filter(|_| input.due_cents > 0);
+        let ahead = buyer.map(|customer| ahead::ask(db, customer, shop));
+        let ahead = ahead.transpose()?;
         parked::finish(db, session, parked::Kind::Sale, input.parked_id)?;
         let holders: BTreeSet<i64> = self.codes.values().map(|code| code.holder.id).collect();
         let mut stock = if standalone {
@@ -394,6 +410,7 @@ impl Goods {
             settings,
             goods: self,
             stock,
+            ahead: ahead.map(|ahead| ahead.one()).transpose()?.unwrap_or(0),
         })
     }
 }
@@ -412,6 +429,7 @@ fn post(
             codes,
         },
         mut stock,
+        ahead,
     } = ready;
     let shop = session.shop()?;
     if !when.over {
@@ -452,6 +470,8 @@ fn post(
         paid,
         due,
     } = add_up(input, &priced)?;
+    let from_ahead = ahead.min(due);
+    let due = due - from_ahead;
 
     // Different products can be taken in parallel, even at the same shop. Save their
     // shelves before taking the counter. The sale and movement IDs stay in number order.
@@ -503,7 +523,8 @@ fn post(
             maybe(|line| line.holder.stored(line.product)),
             numbers(|line| line.holder.units),
             moved_at,
-            parts.len() as i64
+            parts.len() as i64,
+            from_ahead
         ],
         |row| {
             Ok((
@@ -515,6 +536,9 @@ fn post(
     )?;
     let (sale, number, _) = saved.first().ok_or(db::Error::NoRow)?;
     let sale = *sale;
+    if let Some(customer) = input.customer_id.filter(|_| from_ahead > 0) {
+        ahead::used(db, customer, shop, sale, from_ahead)?;
+    }
     if let Some(order) = input.order_id {
         sent::join(db, order, sale)?;
     }
@@ -526,6 +550,7 @@ fn post(
         .with("lines", priced.len())
         .with("discount_cents", (discount > 0).then_some(discount))
         .with("due_cents", (due > 0).then_some(due))
+        .with("from_ahead_cents", (from_ahead > 0).then_some(from_ahead))
         .with("sold_at", when.over.then_some(when.at))
         .unusual(Unusual::BigDiscount, is_big_discount(full, discount))
         .unusual(Unusual::BelowZero, below_zero);
@@ -540,7 +565,7 @@ fn post(
     let answer = json!({
         "id": sale, "number": number, "subtotal_cents": subtotal,
         "discount_cents": input.discount_cents, "total_cents": total,
-        "paid_cents": paid, "due_cents": due,
+        "paid_cents": paid, "from_ahead_cents": from_ahead, "due_cents": due,
     });
     Ok((answer, did))
 }
@@ -730,8 +755,9 @@ static SAVE_SALE: LazyLock<String> = LazyLock::new(|| {
                 CASE WHEN w.kind = 'R' THEN w.last - $24 + 1 ELSE w.last END, w.last) n
          ), sold AS (
             INSERT INTO sales (number, shop_id, customer_id, user_id, business_date, created_at,
-                               total_cents, paid_cents, discount_cents, remark, salesperson_id)
-            SELECT number, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
+                               total_cents, paid_cents, discount_cents, remark, salesperson_id,
+                               credited_cents)
+            SELECT number, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $25
             FROM numbers WHERE kind = 'S'
             RETURNING id, number
          ), lines AS (
@@ -793,9 +819,16 @@ fn record_receipt(
 
 /// Keeps what the customer of a sale owes as it is. A sale never changes its customer.
 pub fn lock_buyer(db: &Connection, sale: i64) -> ApiResult<()> {
+    lock_buyers(db, sale, None)
+}
+
+/// The same together with another customer.
+pub fn lock_buyers(db: &Connection, sale: i64, other: Option<i64>) -> ApiResult<()> {
     let sql = "SELECT customer_id FROM sales WHERE id = $1";
-    if let Some(Some(customer)) = db.query_opt(sql, [sale], |row| row.get(0))? {
-        lock::customer(db, customer)?;
+    let buyer: Option<Option<i64>> = db.query_opt(sql, [sale], |row| row.get(0))?;
+    let buyers: Vec<i64> = buyer.flatten().into_iter().chain(other).collect();
+    if !buyers.is_empty() {
+        lock::customers(db, &buyers)?;
     }
     Ok(())
 }
@@ -1363,6 +1396,11 @@ fn with_lines(db: &Connection, session: &Session, sale: &Sale) -> ApiResult<hist
     } else {
         None
     };
+    let from_ahead = db.ask(
+        "SELECT COALESCE((SELECT amount_cents FROM ahead_uses WHERE sale_id = $1), 0)",
+        [sale.id],
+        |row| row.get::<i64>(0),
+    )?;
     let mut result = sale.json(session);
     // Queue the small related reads first so they travel with the item query.
     let items = history::Items::read(
@@ -1377,6 +1415,7 @@ fn with_lines(db: &Connection, session: &Session, sale: &Sale) -> ApiResult<hist
              WHERE l.sale_id = $1 ORDER BY l.id",
         sale.id,
     )?;
+    result["from_ahead_cents"] = json!(from_ahead.one()?);
     let mut payments = payments.all()?;
     if let Some(credits) = credits {
         result["credits"] = Value::Array(credits.all()?);

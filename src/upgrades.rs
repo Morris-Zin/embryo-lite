@@ -66,6 +66,7 @@ const STEPS: &[&str] = &[
      FROM products WHERE base_product_id IS NOT NULL ORDER BY id;
      ALTER TABLE sale_return_lines ADD COLUMN last_conversion_id BIGINT NOT NULL DEFAULT 0",
     include_str!("upgrades/badges.sql"),
+    include_str!("upgrades/ahead.sql"),
 ];
 
 const _: () = assert!(
