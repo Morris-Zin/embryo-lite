@@ -759,7 +759,7 @@ impl Eyes {
                 let (one, from, product, missing): (i64, i64, i64, i64) =
                     (row.get(0), row.get(1), row.get(2), row.get(3));
                 let outcome = match missing > 0 {
-                    true => ["back_to_sender", "lost"][dice.pick(2)],
+                    true => ["back_to_sender", "lost_by_sender", "lost_by_receiver"][dice.pick(3)],
                     false => "also_sent",
                 };
                 let who = OWNER_IN[usize::try_from(from - 1).unwrap()];
@@ -1257,7 +1257,9 @@ fn books(shops: &Copy) -> String {
             Some(rest) => format!("requests {}\n", rest.split(',').next().unwrap()),
             None => format!("{line}\n"),
         });
-    lines.collect()
+    let mut lines: Vec<String> = lines.collect();
+    lines.sort();
+    lines.concat()
 }
 
 fn set(name: &str, usual: u64) -> u64 {

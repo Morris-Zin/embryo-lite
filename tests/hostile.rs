@@ -240,7 +240,13 @@ fn looks() -> Vec<String> {
             .replace("{number}", "1");
         for id in 1..=if path.contains("{id}") { 3 } else { 1 } {
             let path = path.replace("{id}", &id.to_string());
-            for filter in ["", "?from=2000-01-01&to=2100-01-01", "?shop_id=2&q=1"] {
+            for filter in [
+                "",
+                "?from=2000-01-01&to=2100-01-01",
+                "?shop_id=2&q=1",
+                // The days of the bank need one way of paying.
+                "?method_id=2",
+            ] {
                 found.push(format!("{path}{filter}"));
             }
         }
@@ -260,6 +266,8 @@ struct Seat<'a> {
 struct Count {
     asked: u64,
     accepted: u64,
+    /// Sent again with a key that the server had kept.
+    keyed: u64,
     refused: BTreeMap<String, u64>,
     slowest: Duration,
 }
@@ -294,8 +302,15 @@ impl Seat<'_> {
                 },
             }
         });
-        count.slowest = count.slowest.max(began.elapsed());
-        answer
+        let took = began.elapsed();
+        count.slowest = count.slowest.max(took);
+        match took > SLOW && answer.status < 500 {
+            true => Answer {
+                status: 597,
+                body: json!(format!("slow, {took:?}")),
+            },
+            false => answer,
+        }
     }
 
     /// One copy of the shops, until enough was accepted or asked.
@@ -323,9 +338,7 @@ impl Seat<'_> {
             }
             book.batch_execute("TRUNCATE lab.touched").unwrap();
             let key = format!("{seed}-{asked}");
-            let began = Instant::now();
             let answer = self.send(&shops, &key, &ask, count);
-            let took = began.elapsed();
             let line = format!(
                 "{} as {}: {} {} {} -> {} {}",
                 ask.name,
@@ -341,9 +354,6 @@ impl Seat<'_> {
                 |what: &str| Err(format!("{what}, seed {seed}\n{line}\nbefore it:\n{before}"));
             if answer.status >= 500 {
                 return fault("a fault of the server");
-            }
-            if took > SLOW {
-                return fault(&format!("slow, {took:?}"));
             }
             if plant == "trace" && answer.status == 422 && asked > 50 {
                 book.batch_execute("UPDATE stock SET qty = qty").unwrap();
@@ -370,20 +380,28 @@ impl Seat<'_> {
                 .unwrap();
             }
             if dice.chance(20) {
-                // Sent again with the same key: the same answer, or a refusal, and no new voucher.
+                // Sent again with the same key. Where the server keeps the key, this gives the same
+                // answer or a refusal, and writes nothing at all.
+                let keyed = book
+                    .query_opt("SELECT 1 FROM requests WHERE key LIKE '%' || $1", &[&key])
+                    .unwrap()
+                    .is_some();
+                count.keyed += u64::from(keyed);
                 book.batch_execute("TRUNCATE lab.touched").unwrap();
-                let vouchers = self.vouchers(&mut book);
-                let again = self.send(&shops, &key, &ask, count);
+                let once_more = match plant == "twice" && ask.path.ends_with("/receipts") {
+                    true => format!("{key}-other"),
+                    false => key,
+                };
+                let again = self.send(&shops, &once_more, &ask, count);
+                let traces = self.traces(&mut book);
                 if again.status >= 500 {
                     return fault(&format!("sent again: {} {}", again.status, again.body));
                 }
-                if KEYED.iter().any(|end| ask.path.ends_with(end))
-                    && vouchers != self.vouchers(&mut book)
-                {
-                    return fault(&format!(
-                        "sent again and done twice: {}",
-                        self.traces(&mut book)
-                    ));
+                if (keyed || !again.worked()) && !traces.is_empty() {
+                    return fault(&format!("sent again and written again: {traces}"));
+                }
+                if keyed && again.worked() && again.body != answer.body {
+                    return fault(&format!("sent again, another answer: {}", again.body));
                 }
             }
         }
@@ -403,7 +421,8 @@ impl Seat<'_> {
                 body: Value::Null,
             };
             let answer = self.send(&shops, "", &look, count);
-            if answer.status >= 500 {
+            let bank = path.starts_with("/bank-day") && path.ends_with("?method_id=2");
+            if answer.status >= 500 || (bank && !answer.worked()) {
                 return Err(format!(
                     "can no longer be opened, seed {seed}: {path} -> {} {}\nbefore it:\n{story}",
                     answer.status, answer.body
@@ -427,29 +446,7 @@ impl Seat<'_> {
         let rows: Vec<String> = rows.map(|(name, many)| format!("{name} {many}")).collect();
         rows.join(", ")
     }
-
-    fn vouchers(&self, book: &mut Client) -> i64 {
-        book.query_one(
-            "SELECT (SELECT COUNT(*) FROM sales) + (SELECT COUNT(*) FROM stock_moves)
-                  + (SELECT COUNT(*) FROM purchases) + (SELECT COUNT(*) FROM expenses)",
-            &[],
-        )
-        .unwrap()
-        .get(0)
-    }
 }
-
-/// Paths whose key makes a second sending harmless.
-const KEYED: &[&str] = &[
-    "/sales",
-    "/returns",
-    "/purchases",
-    "/purchase-returns",
-    "/transfers",
-    "/expenses",
-    "/receipts",
-    "/stock-adjustments",
-];
 
 #[tokio::test]
 async fn whatever_is_sent_nothing_breaks() {
@@ -485,6 +482,7 @@ async fn whatever_is_sent_nothing_breaks() {
                     let mut all = done.lock().unwrap();
                     all.asked += count.asked;
                     all.accepted += count.accepted;
+                    all.keyed += count.keyed;
                     all.slowest = all.slowest.max(count.slowest);
                     for (why, many) in count.refused {
                         *all.refused.entry(why).or_default() += many;
@@ -509,9 +507,10 @@ async fn whatever_is_sent_nothing_breaks() {
     });
     let (done, faults) = (done.into_inner().unwrap(), faults.into_inner().unwrap());
     println!(
-        "{} asked, {} accepted, slowest {:?}, refused for {} reasons: {:?}",
+        "{} asked, {} accepted, {} sent again with a kept key, slowest {:?}, refused for {} reasons: {:?}",
         done.asked,
         done.accepted,
+        done.keyed,
         done.slowest,
         done.refused.len(),
         done.refused
@@ -519,6 +518,6 @@ async fn whatever_is_sent_nothing_breaks() {
     for (many, fault) in faults.values() {
         println!("\n===== {many} times: {fault}");
     }
-    assert!(done.accepted > 0 && done.refused.len() > 10);
+    assert!(done.keyed > 0 && done.refused.len() > 10);
     assert!(faults.is_empty(), "{} kinds of faults", faults.len());
 }
