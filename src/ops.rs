@@ -806,6 +806,15 @@ const CHECKS: &[(&str, &str)] = &[
              UNION ALL (SELECT * FROM move_blocks EXCEPT SELECT * FROM summed))",
     ),
     (
+        // The ledger would leave them out.
+        "stock movements that should be added up are in no block",
+        "SELECT COUNT(*) FROM (
+             SELECT product_id, MAX(last_move) AS last, COUNT(DISTINCT last_move) * 500 AS moves
+             FROM move_blocks GROUP BY product_id) b
+         WHERE moves <> (SELECT COUNT(*) FROM stock_moves m
+                         WHERE m.product_id = b.product_id AND m.id <= b.last)",
+    ),
+    (
         "sales made offline do not match who sold them, where and when",
         "SELECT COUNT(*) FROM offline_sales o JOIN sales s ON s.id = o.sale_id
              JOIN offline_passes p ON p.id = o.pass_id

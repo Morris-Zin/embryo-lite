@@ -227,16 +227,22 @@ async fn a_ledger_of_years_is_right() {
     for span in [(800, 0), (0, 0)] {
         shops.right_ledger(&owner, 1, None, span).await;
     }
-    let wrong = || {
+    let wrong = |what: &str| {
         let found = ops::check(&shops.db.address).unwrap();
-        let sums = |line: &String| line.contains("added up stock movements");
-        found.iter().any(sums)
+        found.iter().any(|line| line.contains(what))
     };
-    assert!(!wrong());
+    let (sums, gap) = ("added up stock movements", "are in no block");
+    assert!(!wrong(sums) && !wrong(gap));
+    // The others are right, so only the gap tells.
+    shops.db.run(
+        "DELETE FROM move_blocks WHERE product_id = 1 AND last_move =
+             (SELECT MIN(last_move) FROM move_blocks WHERE product_id = 1)",
+    );
+    assert!(!wrong(sums) && wrong(gap));
     shops
         .db
         .run("UPDATE move_blocks SET sold_cents = sold_cents + 1 WHERE shop_id = 2");
-    assert!(wrong());
+    assert!(wrong(sums));
 }
 
 /// Every sale and payment is moved this many days back.
