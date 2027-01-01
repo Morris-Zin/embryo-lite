@@ -333,7 +333,14 @@ async fn everyone_at_the_door_sees_who_is_here_today() {
     let managed = t
         .get(&format!("/attendance?shop_id={}", t.a), &t.owner)
         .await;
-    assert_eq!(only(&managed)["came_photo"], Value::Null);
+    let mut public = only(&managed).clone();
+    for field in ["came_photo", "left_photo"] {
+        assert_eq!(
+            public.as_object_mut().unwrap().remove(field),
+            Some(Value::Null)
+        );
+    }
+    assert_eq!(&public, only(&seen));
 }
 
 #[tokio::test]
