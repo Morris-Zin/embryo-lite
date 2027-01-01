@@ -104,7 +104,7 @@ DAYS_SEEDS=100 cargo test --test days
 SHELF_STEPS=4 cargo test --test shelf
 ACCOUNTING_SEEDS=100 cargo test --test accounting
 z3 proofs/share.smt2                                   # "unsat" six times
-z3 proofs/books.smt2                                   # "unsat" 15 times
+z3 proofs/books.smt2                                   # "unsat" 17 times
 cargo kani -Z stubbing                                 # Kani 0.69
 ```
 

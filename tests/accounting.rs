@@ -144,6 +144,7 @@ impl Shops {
 
     async fn ask(&mut self, ask: &Ask) -> Answer {
         let mut ask = ask.clone();
+        self.look_in_this_shop(&mut ask);
         seen::look(&self.db, ask.method, &ask.path, &mut ask.body);
         if let Some(wish) = ask.path.strip_suffix("/approve") {
             let now = self.read(wish).await["now"]["refund_cents"].clone();
@@ -154,6 +155,34 @@ impl Shops {
         let answer = send(&self.app, &self.tokens[ask.who], &key, &ask).await;
         assert!(answer.status < 500, "{ask:?}: {answer:?}");
         answer
+    }
+
+    /// What a customer owes or has ahead is asked for as the shop sees it that takes the money.
+    /// `seen::look` adds up all shops, and then the request would be refused.
+    fn look_in_this_shop(&self, ask: &mut Ask) {
+        let shop = ask.who + 1;
+        let Some(path) = ask.path.strip_prefix("/customers/") else {
+            return;
+        };
+        let (field, sql) = match path.split_once('/') {
+            Some((customer, "receipts")) => (
+                "seen_due_cents",
+                format!(
+                    "SELECT COALESCE(SUM(total_cents - paid_cents - credited_cents), 0)::BIGINT
+                     FROM sales WHERE customer_id = {customer} AND (shop_id = {shop}
+                         OR (SELECT takes_all_payments FROM shops WHERE id = {shop}))"
+                ),
+            ),
+            Some((customer, "paybacks")) => (
+                "seen_ahead_cents",
+                format!(
+                    "SELECT COALESCE(SUM(amount_cents), 0)::BIGINT FROM customer_ahead
+                     WHERE customer_id = {customer} AND shop_id = {shop}"
+                ),
+            ),
+            _ => return,
+        };
+        ask.body[field] = json!(self.number(&sql));
     }
 
     async fn read(&self, path: &str) -> Value {

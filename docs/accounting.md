@@ -58,7 +58,7 @@ This finds money that is lost or made up. It does not find a voucher that is wro
 | Money that the owner puts in or takes out, or that goes to another shop, is neither profit nor a cost | | Tested |
 | Paying a supplier is no cost. The goods are, once they are sold | | Tested |
 | Debts and goods from before count as what the shop began with, and not as profit | | Tested |
-| No amount is rounded in secret: it is exact, or the voucher is refused | | Proved on the program's own code (`src/proofs.rs`) |
+| Quantity times price is exact, or the voucher is refused. Where an amount is divided, each part is less than a cent off, and the parts add up to the amount | | The first is proved on the program's own code (`src/proofs.rs`), the second for whole numbers of any size (`proofs/share.smt2`) |
 
 ## Profit
 
@@ -85,7 +85,7 @@ These are choices, and the books balance with each of them. Somebody who reads t
 
 ## When something new is added
 
-A new table that holds goods, money or a debt belongs in the first check in `src/ops.rs`. If it is forgotten, the books do not balance and the tests say so. A new kind of voucher belongs in `proofs/books.smt2` and in `next()` of `tests/accounting.rs`.
+A new table that holds goods, money or a debt belongs in the first check in `src/ops.rs`. If it is forgotten, the books usually do not balance and the tests say so. They stay silent when a voucher changes two forgotten amounts by the same, or when no test has such a voucher. So add it to `figures()` in `tests/accounting.rs` too, with a voucher that uses it. A new kind of voucher belongs in `proofs/books.smt2` and in `next()` of `tests/accounting.rs`.
 
 ```bash
 cargo test --test accounting
