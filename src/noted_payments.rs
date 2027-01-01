@@ -108,12 +108,14 @@ impl Proof {
         if date < earliest || (staff && date != clock::text(clock::today())) {
             return Err(ApiError::forbidden());
         }
+        // Follow the shop/date index even with a generic plan. A shop that
+        // has no sales must not scan the other shops' sales under the bank lock.
         if db.exists(
             "SELECT 1 FROM sales s
              WHERE s.shop_id = $1 AND s.business_date <= $2 AND NOT s.old_debt
                AND EXISTS (SELECT 1 FROM sale_lines l
                            WHERE l.sale_id = s.id AND l.returned_qty < l.qty)
-             LIMIT 1",
+             ORDER BY s.business_date DESC, s.id DESC LIMIT 1",
             params![shop, date],
         )? {
             return Err(ApiError::conflict("shop_already_selling"));
