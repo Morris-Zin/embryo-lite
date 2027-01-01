@@ -32,7 +32,7 @@ describe('loading the local search program', () => {
   })
 
   it('keeps a failed replacement out of the cache and can retry later', async () => {
-    const put = vi.fn()
+    const put = vi.fn(async () => {})
     vi.stubGlobal('caches', { open: async () => ({ match: async () => new Response(new Uint8Array([0])), put }) })
     const fetch = vi.fn().mockResolvedValueOnce(new Response(new Uint8Array([0]))).mockResolvedValueOnce(new Response(emptyModule()))
     vi.stubGlobal('fetch', fetch)
