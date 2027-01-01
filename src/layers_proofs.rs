@@ -112,10 +112,9 @@ fn any_cost(_: Cost, _: i64) -> ApiResult<i64> {
     Ok(any_up_to(MAX_STOCK_CENTS / 2))
 }
 
-/// Stands for an error, which is a lot of work for the solver and says nothing about money.
+/// Stands for an error, which is a lot of work for the solver. Nothing here may be refused.
 fn no_error(_: &'static str) -> ApiError {
-    kani::assume(false);
-    unreachable!()
+    panic!("refused")
 }
 
 #[kani::proof]
@@ -133,7 +132,7 @@ fn goods_sold_before_they_came_in_are_owed_at_what_they_were_taken_to_cost() {
     };
     let wanted = any_from_one_to(MAX_QTY);
     let Ok(taken) = shop.take(wanted, || Some((1, 1))) else {
-        return;
+        panic!("refused");
     };
     let (mut held, mut worth) = (-shop.missing.0, -shop.missing.1);
     for layer in shop.layers.0.iter().chain(&taken.0) {

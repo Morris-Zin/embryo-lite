@@ -813,13 +813,16 @@ const KINDS: [&str; 30] = [
 ];
 
 /// One example of every kind of change that `changes()` knows, in random order. So a new kind is
-/// tried here as soon as it has an example.
+/// tried here as soon as it has an example. What an earlier one always got in the way of is tried
+/// alone, so that each of them worked at least once.
 #[tokio::test]
 async fn the_books_balance_after_every_kind_of_change() {
+    let (mut all, mut worked) = (BTreeSet::new(), BTreeSet::new());
     for seed in 0..3 {
         let world = World::open().await;
         let app = router(App::open(&world.db.address).unwrap());
         let (mut dice, mut left) = (Dice::new(seed), world.changes());
+        all.extend(left.iter().map(|ask| ask.name));
         while !left.is_empty() {
             let chosen = dice.below(i64::try_from(left.len()).unwrap());
             let ask = left.swap_remove(usize::try_from(chosen).unwrap());
@@ -830,7 +833,20 @@ async fn the_books_balance_after_every_kind_of_change() {
                 wrong.is_empty(),
                 "seed {seed}: {ask:?}\n{answer:?}\n{wrong:#?}"
             );
+            if answer.worked() {
+                worked.insert(ask.name);
+            }
         }
+    }
+    for name in all.difference(&worked) {
+        let world = World::open().await;
+        let app = router(App::open(&world.db.address).unwrap());
+        let ask = world.changes().into_iter().find(|ask| ask.name == *name);
+        let ask = ask.unwrap();
+        let answer = send(&app, &world.tokens[ask.who], "alone", &ask).await;
+        assert!(answer.worked(), "{ask:?}: {answer:?}");
+        let wrong = ops::check(&world.db.address).unwrap();
+        assert!(wrong.is_empty(), "{ask:?}\n{wrong:#?}");
     }
 }
 

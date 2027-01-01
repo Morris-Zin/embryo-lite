@@ -68,6 +68,9 @@
 (check-sat)
 (pop)
 
+(echo "the supplier pays what it owes for goods that went back")
+(push) (assert (not (balances 0 paid 0 (- paid) 0 0 0))) (check-sat) (pop)
+
 ; What was paid ahead is owed to the customer, so it stands on the side of what the shop owes.
 (echo "a customer pays ahead, that pays a debt, and money paid ahead goes back")
 (push)
@@ -104,6 +107,20 @@
 
 (echo "goods and debts from before: nobody earned them")
 (push) (assert (not (balances cost 0 total 0 credit (- (+ cost total) credit) 0))) (check-sat) (pop)
+
+; Whatever a voucher adds, undoing it takes off again.
+(declare-const a Int)
+(declare-const b Int)
+(declare-const c Int)
+(declare-const d Int)
+(declare-const e Int)
+(declare-const f Int)
+(declare-const g Int)
+(echo "undoing a voucher that balances, of any kind")
+(push)
+(assert (and (balances a b c d e f g) (not (balances (- a) (- b) (- c) (- d) (- e) (- f) (- g)))))
+(check-sat)
+(pop)
 
 ; If every voucher balances, so do the books after any number of them: they began at nothing, and
 ; what balances before a voucher balances after it.

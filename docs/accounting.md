@@ -25,7 +25,7 @@ If one of the two sides is different by a cent, some voucher lost money or made 
 | Rule | How sure |
 |---|---|
 | Every kind of voucher, and undoing it, changes both sides by the same | Proved for the rule, for amounts of any size (`proofs/books.smt2`). Tested in the program: random vouchers of 30 kinds, with the sums of all shops together taken from the reports after each of them (`tests/accounting.rs`) |
-| Each single shop balances too | Tested the same way, and after one example of every kind of change the server knows. `embryo-lite check` adds it up for the real books |
+| Each single shop balances too | Tested after the same vouchers, and after one example of every kind of change the server knows, but with what `embryo-lite check` adds up from the tables and not with the reports. `check` does the same for the real books |
 | A refused voucher changes nothing in these sums | Tested (`tests/accounting.rs`) |
 | A report for several days is the sum of its days, and the profit report and the drawers, the bank and the box tell of the same money | Tested (`tests/accounting.rs`) |
 
@@ -38,7 +38,7 @@ This finds money that is lost or made up. It does not find a voucher that is wro
 | Goods cost what was paid for them after discounts, and their part of the transport. Free goods make the others cheaper | 10 for 5,000 and 300 for transport are 530 each | Tested (`tests/model.rs`, `tests/purchases.rs`) |
 | In each shop the oldest goods are sold first. Each shop has its own line of goods | 5 at 100 and 5 at 120: selling 6 costs 620 | Tried in full for 3.4 million short histories (`src/layers_every_case.rs`), and tested against a second calculation (`tests/model.rs`) |
 | When goods leave, their cost leaves with them. Nothing is lost or added | The 4 left are worth 480 | Proved on the program's own code, for goods of two ages in any quantity and of any value (`src/layers_proofs.rs`) |
-| Goods sold before they were entered are taken to cost what the newest goods cost. Once they are entered, the difference is booked that day | Sold at 100, then entered at 110: 10 less profit | Proved on the program's own code, for goods of one age. Tried in full for the short histories |
+| Goods sold before they were entered are taken to cost what the newest goods cost. Once they are entered, the difference is booked that day | Sold at 100, then entered at 110: 10 less profit | Proved for goods of one age: whatever cost they are taken to have, no cent is lost, and the difference is worked out right. Simpler steps stand for some of the program's own there. Which cost is taken is tried in full for the short histories. That it is booked, and on which day, is tested |
 | Goods that come back have the cost at which they were sold, or their real one if they were sold before they were entered and came in since | | Tested (`tests/model.rs`, `tests/returns_after_cover.rs`) |
 | Goods sent to another shop keep their cost and their order. Nobody earns anything by it | | Tested. `check` adds it up |
 | Undoing a purchase leaves the cost of everything as if it had never been entered. The difference is booked today | | Tested. See [the exception](#what-is-only-nearly-right) |
@@ -62,7 +62,7 @@ This finds money that is lost or made up. It does not find a voucher that is wro
 
 ## Profit
 
-> sales − goods brought back − their cost − expenses ± goods lost or found ± corrected costs ± goods sent back to suppliers
+> sales − goods brought back − (what the sold goods cost − what those brought back cost) − expenses ± goods lost or found ± corrected costs ± goods sent back to suppliers
 
 - What was sold on a day that is over, and what it cost, never changes. A later correction counts on the day it is made. Tested (`tests/days.rs`).
 - An expense that is undone is taken off the day it was entered, so the profit of that day does change. The same is so for the money of a payment that is undone.
@@ -90,6 +90,6 @@ A new table that holds goods, money or a debt belongs in the first check in `src
 ```bash
 cargo test --test accounting
 ACCOUNTING_SEEDS=100 cargo test --test accounting   # longer
-z3 proofs/books.smt2                                # "unsat" 15 times
+z3 proofs/books.smt2                                # "unsat" 17 times
 cargo kani -Z stubbing
 ```
