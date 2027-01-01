@@ -215,3 +215,7 @@ mod tests {
         assert_eq!(layers.numbers(), [3, 30, 3, 31, 3, 31]);
     }
 }
+
+#[cfg(kani)]
+#[path = "layers_proofs.rs"]
+mod proofs;

@@ -70,6 +70,7 @@ EMBRYO_TEST_DB='postgresql://embryo@localhost/postgres' cargo test
 - [A second server that takes over](docs/standby.md)
 - [Measured speed and memory](docs/performance.md)
 - [What is proven, tested and still open](docs/verification.md)
+- [Rules of accounting, and how each is checked](docs/accounting.md)
 - [Adding something that changes the books](docs/safe-changes.md)
 
 ## Licence
