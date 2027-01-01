@@ -149,10 +149,16 @@ impl Proof {
         if !self.reviewed {
             // A customer may show one proof in two shops. Only these four details
             // of up to five payments in the other shops may be compared.
+            // If the smallest and largest shop ids for this amount are ours,
+            // avoid walking every matching entry to discover nobody else took it.
+            // Keep the test and the warning on the same statement snapshot.
             let earlier = db.query(
                 "SELECT s.name AS shop, n.amount_cents, n.note, n.paid_at
                  FROM noted_payments n JOIN shops s ON s.id = n.shop_id
-                 WHERE n.shop_id <> $1 AND n.business_date = $2 AND n.method_id = $3
+                 WHERE (SELECT MIN(shop_id) <> $1 OR MAX(shop_id) <> $1
+                        FROM noted_payments WHERE method_id = $3 AND business_date = $2
+                            AND amount_cents = $4 AND NOT voided)
+                     AND n.shop_id <> $1 AND n.business_date = $2 AND n.method_id = $3
                      AND n.amount_cents = $4 AND NOT n.voided
                  ORDER BY n.paid_at DESC, n.id DESC LIMIT 5",
                 params![shop, date, self.method_id, self.amount_cents],

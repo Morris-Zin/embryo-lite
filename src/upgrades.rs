@@ -67,6 +67,8 @@ const STEPS: &[&str] = &[
      ALTER TABLE sale_return_lines ADD COLUMN last_conversion_id BIGINT NOT NULL DEFAULT 0",
     include_str!("upgrades/badges.sql"),
     include_str!("upgrades/ahead.sql"),
+    "CREATE INDEX noted_payments_by_shop ON noted_payments(method_id, business_date, amount_cents, shop_id)
+         WHERE NOT voided;",
 ];
 
 const _: () = assert!(
