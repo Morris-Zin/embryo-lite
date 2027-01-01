@@ -1,7 +1,8 @@
 ; The books balance, proved for amounts of any size. Run: z3 proofs/books.smt2
 ; Each part asks for a voucher that leaves the books out of balance. "unsat" means none does.
 ;
-; A shop has goods, money and what customers and suppliers owe it, less what it owes suppliers.
+; A shop has goods, money and what customers and suppliers owe it, less what it owes suppliers
+; and customers who paid ahead.
 ; That is always what it began with, what came from elsewhere, and what it earned. Each part
 ; below is one kind of voucher, and says what it adds to each of these. It is the rule that is
 ; proved here, not the program. That the program writes the same is tested after every voucher in
@@ -64,6 +65,14 @@
 (echo "goods go back to the supplier, for money, for less debt, or for what it then owes")
 (push)
 (assert (not (balances (- cost) paid 0 (- total paid credit) (- credit) 0 (- total cost))))
+(check-sat)
+(pop)
+
+; What was paid ahead is owed to the customer, so it stands on the side of what the shop owes.
+(echo "a customer pays ahead, that pays a debt, and money paid ahead goes back")
+(push)
+(assert (or (not (balances 0 paid 0 0 paid 0 0)) (not (balances 0 0 (- paid) 0 (- paid) 0 0))
+            (not (balances 0 (- paid) 0 0 (- paid) 0 0))))
 (check-sat)
 (pop)
 

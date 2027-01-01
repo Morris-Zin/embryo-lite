@@ -448,3 +448,234 @@ async fn what_changes_nothing_on_the_screen_yet_is_told_of_too() {
         assert_eq!(told[(kind != "sale") as usize]["kind"], "sale");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_window_checks_order_and_fetches_one_large_change() {
+    let shops = Shops::open().await;
+    let path = "/activity?from=1970-01-12&to=1970-01-12&kind=sale";
+    let get = |suffix: &str| {
+        let path = format!("{path}{suffix}");
+        let shops = &shops;
+        async move { shops.ok(0, "GET", &path, Value::Null).await }
+    };
+    assert_eq!(get("&known=").await, Value::Null);
+    shops.world.db.run(
+        "INSERT INTO activity (at,user_id,kind,detail)
+         SELECT 1000000+n,1,'sale',json_build_object('note', repeat('x',2000))
+         FROM generate_series(1,101) n",
+    );
+    let page = get("&compact=true&known=").await;
+    assert_eq!(page.as_array().unwrap().len(), 100);
+    assert_eq!(page[0]["detail"], json!({"deferred":true}));
+    let first = get(&format!("&id={}", page[0]["id"])).await;
+    assert_eq!(first.as_array().unwrap().len(), 1);
+    assert_eq!(first[0]["detail"]["note"], "x".repeat(2000));
+    let ids = page
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let known = format!("&compact=true&known={ids}");
+    assert_eq!(get(&known).await, Value::Null);
+    assert_eq!(get(&format!("{known}&shop_id=1")).await, json!([]));
+    assert!(get(&format!("{known}&live=true")).await["today"].is_string());
+    let sale = shops.world.ids.credit_sale;
+    let sold = shops
+        .ok(0, "GET", &format!("/sales/{sale}"), Value::Null)
+        .await;
+    let watch = format!(
+        "{known}&watch=sale,{sale},{},{},{}",
+        sold["paid_cents"], sold["credited_cents"], sold["returned_cents"]
+    );
+    assert_eq!(get(&format!("{watch},0")).await, Value::Null);
+    assert_eq!(get(&format!("{watch},1")).await, json!({"refresh":true}));
+    let other = shops
+        .ask(CLERK, "GET", &format!("{path}{known}"), Value::Null)
+        .await;
+    assert_eq!(other.status, 403);
+    shops
+        .world
+        .db
+        .run("INSERT INTO activity(at,user_id,kind) VALUES(1000099,1,'sale')");
+    let changed = get(&known).await;
+    assert_eq!(changed[0], page[0]);
+    assert_ne!(changed[2], page[2]);
+    assert_eq!(changed, get("&compact=true").await);
+    for bad in ["-1", "1,,2", "0", "1,2,x", &format!("{ids},1")] {
+        assert_eq!(
+            shops
+                .ask(0, "GET", &format!("{path}&known={bad}"), Value::Null)
+                .await
+                .status,
+            422
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn activity_page_preserves_escaped_text_nulls_and_nested_json_when_a_balance_changes() {
+    let shops = Shops::open().await;
+    shops.world.db.run(
+        r#"INSERT INTO activity(at,user_id,kind,label,detail,unusual)
+        VALUES (1000001,1,'sale','စာအုပ် "A"', '{"items":[null,{"a":"b\\c"}]}', ARRAY['big_discount']),
+               (1000000,1,'sale',NULL,NULL,NULL)"#,
+    );
+    let path = "/activity?from=1970-01-12&to=1970-01-12&kind=sale";
+    let rows = shops.ok(0, "GET", path, Value::Null).await;
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    assert_eq!(rows[0]["label"], "စာအုပ် \"A\"");
+    assert_eq!(rows[0]["detail"], json!({"items":[null,{"a":"b\\c"}]}));
+    assert_eq!(rows[0]["unusual"], json!(["big_discount"]));
+    for field in [
+        "shop",
+        "shop_id",
+        "detail",
+        "unusual",
+        "amount_cents",
+        "label",
+        "about",
+        "ref_id",
+    ] {
+        assert_eq!(rows[1].get(field), Some(&Value::Null));
+    }
+    let refresh = format!(
+        "{path}&compact=true&known=&watch=sale,{},0,0,0,1",
+        shops.world.ids.credit_sale
+    );
+    assert_eq!(
+        shops.ok(0, "GET", &refresh, Value::Null).await,
+        json!({"refresh":true,"rows":rows})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn history_cannot_void_money_moved_to_a_corrected_purchase() {
+    // Another amount, and the same one: then only the purchase tells that it is another payment.
+    for paid in [300, 500] {
+        let shops = Shops::open().await;
+        let events = shops.list("?kind=supplier_payment&compact=true").await;
+        let payment = shops.world.ids.supplier_payment;
+        let event = events.iter().find(|a| a["ref_id"] == payment).unwrap();
+        let path = format!("/supplier-payments/{payment}/void");
+        let body = json!({"reason":"duplicate","activity_id":event["id"]});
+        let correction = json!({"supplier_id":1,"replaces_id":shops.world.ids.debt_purchase,
+            "reason":"wrong quantity","paid_cents":paid,
+            "lines":[{"product_id":PEN,"qty":4,"unit_price_cents":401}]});
+        let new = shops.ok(1, "POST", "/purchases", correction).await;
+        let denied = shops.ask(1, "POST", &path, body).await;
+        assert_eq!(denied.body["error"], "changed_since");
+        let bought = shops
+            .ok(1, "GET", &format!("/purchases/{}", new["id"]), Value::Null)
+            .await;
+        assert_eq!(bought["paid_cents"], paid);
+        assert_eq!(bought["payments"][0]["id"], payment);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleted_group_history_preserves_ambiguous_names_and_empty_values() {
+    let shops = Shops::open().await;
+    let group = json!({"name":"A - Goods","code":"","remark":"Shelf B"});
+    let id = shops.ok(0, "POST", "/product-groups", group.clone()).await["id"].clone();
+    let sub = json!({"name":"Blue","group_id":id});
+    let child = shops.ok(0, "POST", "/product-subgroups", sub.clone()).await["id"].clone();
+    let delete = |route: &str, id: &Value| format!("/{route}/{id}?version=1");
+    shops
+        .ok(
+            0,
+            "DELETE",
+            &delete("product-subgroups", &child),
+            Value::Null,
+        )
+        .await;
+    let before = shops.list("?kind=product_subgroup_delete").await[0]["detail"]["before"].clone();
+    assert_eq!(before, sub);
+    let restored = shops.ok(0, "POST", "/product-subgroups", before).await;
+    shops
+        .ok(
+            0,
+            "DELETE",
+            &delete("product-subgroups", &restored["id"]),
+            Value::Null,
+        )
+        .await;
+    shops
+        .ok(0, "DELETE", &delete("product-groups", &id), Value::Null)
+        .await;
+    let before = shops.list("?kind=product_group_delete").await[0]["detail"]["before"].clone();
+    assert_eq!(before, group);
+    let restored = shops.ok(0, "POST", "/product-groups", before).await;
+    assert_ne!(restored["id"], id);
+    assert_eq!(restored["group"], group["name"]);
+    assert!(
+        !shops
+            .ask(0, "POST", "/product-groups", group)
+            .await
+            .worked()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn voiding_history_rechecks_payments_and_refunds_after_confirmation() {
+    let shops = Shops::open().await;
+    let ids = &shops.world.ids;
+    for (route, id, children, paid) in [
+        ("purchases", ids.debt_purchase, "payments", "paid_cents"),
+        (
+            "purchase-returns",
+            ids.open_return,
+            "refunds",
+            "received_cents",
+        ),
+    ] {
+        let path = format!("/{route}/{id}");
+        let seen = |v: &Value| {
+            json!({"reason":"wrong order","seen_settlement":{
+            "ids":v[children].as_array().unwrap().iter().map(|p| &p["id"]).collect::<Vec<_>>(),
+            "paid_cents":v[paid],"credited_cents":v["credited_cents"],
+            "freight_cents":v["freight_cents"].as_i64().unwrap_or_default()}})
+        };
+        let before = shops.ok(1, "GET", &path, Value::Null).await;
+        shops
+            .ok(
+                1,
+                "POST",
+                &format!(
+                    "{path}/{}",
+                    if children == "refunds" {
+                        "receive"
+                    } else {
+                        children
+                    }
+                ),
+                if children == "payments" {
+                    json!({"amount_cents":10,"seen_due_cents":before["due_cents"]})
+                } else {
+                    json!({"amount_cents":10,"seen_open_cents":before["open_cents"]})
+                },
+            )
+            .await;
+        let nowhere = format!("/{route}/999999/void");
+        let refused = shops.ask(1, "POST", &nowhere, seen(&before)).await;
+        assert_eq!(refused.status, 404, "{refused:?}");
+        let undo = format!("{path}/void");
+        let refused = shops.ask(1, "POST", &undo, seen(&before)).await;
+        assert_eq!(refused.status, 409, "{refused:?}");
+        let after = shops.ok(1, "GET", &path, Value::Null).await;
+        assert_eq!(after[paid], before[paid].as_i64().unwrap() + 10);
+        shops.ok(1, "POST", &undo, seen(&after)).await;
+        assert_eq!(shops.ok(1, "GET", &path, Value::Null).await["voided"], true);
+    }
+    for kind in ["customers", "suppliers"] {
+        let path = format!("/parties/{kind}/1");
+        let exact = shops.ok(0, "GET", &path, Value::Null).await;
+        assert_eq!(exact["id"], 1);
+        assert!(exact["version"].is_i64());
+        assert_eq!(
+            shops.ask(CLERK, "GET", &path, Value::Null).await.status,
+            403
+        );
+    }
+}

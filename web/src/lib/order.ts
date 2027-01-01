@@ -68,7 +68,10 @@ export function shared(read: ReadLine): string {
   return code(read.text).toLowerCase().replace(ASSORTED, ' ').trim().replace(/\s+/g, ' ')
 }
 
-const unitOf = (value: string | null) => code(value ?? '').toLowerCase().replace(/s$/, '')
+function unitOf(value: string | null): string {
+  const unit = code(value ?? '').toLowerCase()
+  return unit === 'boxes' ? 'box' : unit.replace(/s$/, '')
+}
 const same = (one: string, other: string) => one === other || CONTAINERS.some((names) => names.test(one) && names.test(other))
 const holdsMany = (unit: string) => PACK.test(unit) || CONTAINERS.some((names) => names.test(unit))
 

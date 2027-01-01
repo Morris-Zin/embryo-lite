@@ -61,13 +61,16 @@ struct Figures {
     customers_owe: i64,
     owed_to_suppliers: i64,
     suppliers_owe: i64,
+    paid_ahead: i64,
     profit: i64,
 }
 
 impl Figures {
     /// What the shops have and are owed, less what they owe.
     fn worth(&self) -> i64 {
-        self.goods + self.money + self.customers_owe + self.suppliers_owe - self.owed_to_suppliers
+        self.goods + self.money + self.customers_owe + self.suppliers_owe
+            - self.owed_to_suppliers
+            - self.paid_ahead
     }
 }
 
@@ -192,6 +195,7 @@ async fn figures(app: &Router, owner: &str, db: &Database) -> Figures {
     let profit = read(app, owner, &format!("/reports/profit?from={BEGINNING}")).await;
     let customers = read(app, owner, "/reports/debts").await;
     let suppliers = read(app, owner, "/reports/supplier-debts").await;
+    let ahead = read(app, owner, "/reports/ahead").await;
     let goods = db.query(
         "SELECT ((SELECT COALESCE(SUM(value_cents), 0) FROM stock)
                + (SELECT COALESCE(SUM(left_cents), 0) FROM transfer_lines))::BIGINT",
@@ -203,6 +207,7 @@ async fn figures(app: &Router, owner: &str, db: &Database) -> Figures {
         customers_owe: sum(&customers, "due_cents"),
         owed_to_suppliers: sum(&suppliers, "due_cents"),
         suppliers_owe: sum(&suppliers, "open_cents"),
+        paid_ahead: sum(&ahead, "ahead_cents"),
         profit: sum(&profit["shops"], "net_profit_cents"),
     }
 }
@@ -296,7 +301,7 @@ fn next(dice: &mut Dice, shops: &Shops) -> Option<Ask> {
     let other = 1 + any % SHOPS;
     let (qty, amount) = (1 + dice.below(5), dice.amount(1_500));
     let method = 1 + dice.below(2);
-    let kind = dice.below(60);
+    let kind = dice.below(64);
     let mut choose = |sql: &str| {
         let found = shops.db.query(&format!("{sql} ORDER BY 1"), |row| {
             (row.get::<_, i64>(0), row.get::<_, i64>(1))
@@ -375,7 +380,7 @@ fn next(dice: &mut Dice, shops: &Shops) -> Option<Ask> {
         31 => {
             let customer = 1 + dice.below(2);
             let path = format!("/customers/{customer}/receipts");
-            let body = json!({ "amount_cents": amount, "method_id": method });
+            let body = json!({ "amount_cents": amount, "method_id": method, "keep_rest": true });
             post("collect for several", any, path, body)
         }
         32..=33 => {
@@ -558,6 +563,23 @@ fn next(dice: &mut Dice, shops: &Shops) -> Option<Ask> {
                 "less": [{ "sale_line_id": line, "qty": 1 }],
                 "more": dice.one_in(2).then(|| sale(dice)) });
             post("ask for a correction", shop, "/corrections".into(), body)
+        }
+        59 | 60 => {
+            let path = format!("/customers/{}/receipts", 1 + dice.below(2));
+            let body =
+                json!({ "amount_cents": amount * 9, "method_id": method, "keep_rest": true });
+            post("pay ahead", any, path, body)
+        }
+        61 => {
+            let (customer, shop) =
+                choose("SELECT customer_id, shop_id FROM customer_ahead WHERE amount_cents > 0")?;
+            let body = json!({ "amount_cents": amount, "method_id": method });
+            post(
+                "pay back what was paid ahead",
+                shop,
+                format!("/customers/{customer}/paybacks"),
+                body,
+            )
         }
         _ => {
             let (wish, shop) = choose(
@@ -756,7 +778,7 @@ fn the_books_balance_whatever_the_shops_do() {
     }
 }
 
-const KINDS: [&str; 28] = [
+const KINDS: [&str; 30] = [
     "sell",
     "buy",
     "replace a purchase",
@@ -785,6 +807,8 @@ const KINDS: [&str; 28] = [
     "link a code",
     "ask for a correction",
     "allow a correction",
+    "pay ahead",
+    "pay back what was paid ahead",
 ];
 
 /// One example of every kind of change that `changes()` knows, in random order. So a new kind is

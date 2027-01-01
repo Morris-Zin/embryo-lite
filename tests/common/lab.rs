@@ -92,6 +92,9 @@ pub struct Ids {
     pub receipt: i64,
     /// It cleared a sale and a part of the next one.
     pub shared_receipt: i64,
+    /// Has money with the second shop, from before and from a payment that also paid a sale.
+    pub ahead_customer: i64,
+    pub ahead_receipt: i64,
     group_free: i64,
     group_source: i64,
     group_target: i64,
@@ -572,13 +575,14 @@ impl World {
         let other = json!({ "name": "Other customer", "phone": "0912" });
         setup.ok(b, "POST", "/parties/customers", other).await;
         let more = json!({ "supplier_id": 1,
-            "lines": [{ "product_id": CUP, "qty": 3, "unit_price_cents": 211 }] });
+            "lines": [{ "product_id": CUP, "qty": 5, "unit_price_cents": 211 }] });
         setup.ok(b, "POST", "/purchases", more).await;
         for (qty, due) in [(1, 1_000), (2, 2_000)] {
             let sale = json!({ "customer_id": 2, "paid_cents": 0, "due_cents": due,
                                "lines": [{ "product_id": CUP, "qty": qty }] });
             setup.ok(b, "POST", "/sales", sale).await;
         }
+        Self::paid_ahead(setup, b, &mut ids).await;
         let shared = json!({ "amount_cents": 1_500 });
         let shared = setup.ok(b, "POST", "/customers/2/receipts", shared).await;
         ids.shared_receipt = id(&shared);
@@ -730,6 +734,23 @@ impl World {
         }
         let empty = json!({ "name": "Globes" });
         ids.empty_product_group = id(&setup.ok(b, "POST", "/product-groups", empty).await);
+    }
+
+    async fn paid_ahead(setup: &Setup<'_>, b: &str, ids: &mut Ids) {
+        let who = json!({ "name": "Ahead", "phone": "0913" });
+        ids.ahead_customer = id(&setup.ok(b, "POST", "/parties/customers", who).await);
+        let customer = ids.ahead_customer;
+        let before = json!({ "shop_id": 2, "customer_id": customer, "amount_cents": 300 });
+        setup.ok(b, "POST", "/old-ahead", before).await;
+        let sale = |due: i64| {
+            json!({ "customer_id": customer, "paid_cents": 1_000 - due, "due_cents": due,
+                    "lines": [{ "product_id": CUP, "qty": 1 }] })
+        };
+        setup.ok(b, "POST", "/sales", sale(700)).await;
+        let more = json!({ "amount_cents": 1_500, "keep_rest": true });
+        let path = format!("/customers/{customer}/receipts");
+        ids.ahead_receipt = id(&setup.ok(b, "POST", &path, more).await);
+        setup.ok(b, "POST", "/sales", sale(600)).await;
     }
 
     async fn new_books(setup: &Setup<'_>, b: &str, ids: &mut Ids) {
@@ -984,6 +1005,37 @@ impl World {
                 b,
                 "/customers/1/receipts".into(),
                 json!({ "amount_cents": 2_100, "method_id": 2 }),
+            ),
+            post(
+                "sell to somebody who paid ahead",
+                b,
+                "/sales".into(),
+                json!({ "customer_id": ids.ahead_customer, "paid_cents": 0, "due_cents": 1_000,
+                        "lines": [{ "product_id": PEN, "qty": 1 }] }),
+            ),
+            post(
+                "take more than is owed",
+                b,
+                format!("/customers/{}/receipts", ids.ahead_customer),
+                json!({ "amount_cents": 1_300, "keep_rest": true }),
+            ),
+            post(
+                "give back what was paid ahead",
+                b,
+                format!("/customers/{}/paybacks", ids.ahead_customer),
+                json!({ "amount_cents": 400 }),
+            ),
+            post(
+                "void a payment whose rest was used",
+                b,
+                format!("/receipts/{}/void", ids.ahead_receipt),
+                reason.clone(),
+            ),
+            post(
+                "correct what was paid ahead before",
+                b,
+                "/old-ahead".into(),
+                json!({ "shop_id": 2, "customer_id": ids.ahead_customer, "amount_cents": 200 }),
             ),
             post(
                 "bring over old debts",

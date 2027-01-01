@@ -546,7 +546,10 @@ pub async fn approve(
     let lookups = app.lookups.clone();
     post_once(&app, session, &headers, &route, body, move |db, session| {
         let asked = to_answer(db, session, id)?;
-        sales::lock_buyer(db, asked.sale_id)?;
+        // The new voucher can be for somebody else, who may have paid ahead.
+        let added = asked.added.as_ref();
+        let other = added.and_then(|added| added.sale.customer_id);
+        sales::lock_buyers(db, asked.sale_id, other)?;
         let order = lock_order(db, asked.sale_id)?;
         lock::keep_links(db)?;
         lock::row(db, "corrections", id)?;

@@ -3,7 +3,9 @@
 use crate::db::{self, Connection, Row, params};
 use axum::Json;
 use axum::extract::{Path, Query, State};
-use serde::Deserialize;
+use axum::http::header::CONTENT_TYPE;
+use axum::response::{IntoResponse, Response};
+use serde::{Deserialize, Serializer, ser::SerializeMap};
 use serde_json::{Map, Value, json};
 use tokio_postgres::types::Type;
 
@@ -192,9 +194,10 @@ const RECEIPTS: Kind = Kind {
     table: "receipts",
     select: "SELECT v.id, v.number, v.business_date AS date, v.sale_id,
         s.number AS sale_number, c.id AS customer_id, c.name AS customer, v.amount_cents,
+        v.ahead_cents,
         m.name AS method, v.method_id, v.revision, v.voided, u.username AS entered_by,
-        (SELECT JSON_AGG(JSON_BUILD_OBJECT('sale_id', o.id, 'number', o.number,
-                    'amount_cents', p.amount_cents) ORDER BY o.business_date, o.id)
+        (SELECT COALESCE(JSON_AGG(JSON_BUILD_OBJECT('sale_id', o.id, 'number', o.number,
+                    'amount_cents', p.amount_cents) ORDER BY o.business_date, o.id), '[]')
          FROM receipt_parts p JOIN sales o ON o.id = p.sale_id WHERE p.receipt_id = v.id) AS sales
     FROM receipts v JOIN users u ON u.id = v.user_id JOIN payment_methods m ON m.id = v.method_id
         LEFT JOIN sales s ON s.id = v.sale_id
@@ -554,44 +557,115 @@ pub fn lines(db: &Connection, sql: &str, id: i64) -> ApiResult<Value> {
     Ok(Value::Array(rows))
 }
 
+/// Write each item while its database row is still available. Only the encoded
+/// response survives the read, and no connection waits for the network client.
+pub(crate) struct Items(Vec<u8>);
+
+/// A complete JSON voucher. POST with show=true embeds it in another JSON value.
+pub(crate) struct Voucher(Vec<u8>);
+
+impl IntoResponse for Voucher {
+    fn into_response(self) -> Response {
+        ([(CONTENT_TYPE, "application/json")], self.0).into_response()
+    }
+}
+
+impl Voucher {
+    pub fn nested(self) -> ApiResult<Json<Value>> {
+        serde_json::from_slice(&self.0)
+            .map(Json)
+            .map_err(ApiError::internal)
+    }
+}
+
+impl Items {
+    pub fn read(db: &Connection, sql: &str, id: i64) -> ApiResult<Self> {
+        Self::encode(db, sql, id, false)
+    }
+
+    fn encode(db: &Connection, sql: &str, id: i64, purchase: bool) -> ApiResult<Self> {
+        let mut bytes = Vec::from(&br#"{"lines":["#[..]);
+        db.stream(sql, [id], |row| {
+            if bytes.last() != Some(&b'[') {
+                bytes.push(b',');
+            }
+            let mut serializer = serde_json::Serializer::new(&mut bytes);
+            let mut fields = serializer.serialize_map(None).map_err(ApiError::internal)?;
+            // Purchases start with four private inputs to the landed cost.
+            let skip = if purchase {
+                let units: i64 = row.get(0)?;
+                let pack = row.get::<Option<i64>>(1)?.is_some();
+                let pieces = row.get(2)?;
+                let landed = row.get(3)?;
+                let cost = |n| unit_cost(landed, pieces, n);
+                fields
+                    .serialize_entry("landed_unit_cost_cents", &cost(units))
+                    .map_err(ApiError::internal)?;
+                fields
+                    .serialize_entry("base_unit_cost_cents", &pack.then(|| cost(1)))
+                    .map_err(ApiError::internal)?;
+                4
+            } else {
+                0
+            };
+            for (index, (name, ty)) in row.columns().enumerate().skip(skip) {
+                match *ty {
+                    Type::BOOL => fields.serialize_entry(name, &row.get::<Option<bool>>(index)?),
+                    Type::INT4 | Type::INT8 | Type::NUMERIC => {
+                        fields.serialize_entry(name, &row.get::<Option<i64>>(index)?)
+                    }
+                    _ => fields.serialize_entry(name, &row.optional_text(index)?),
+                }
+                .map_err(ApiError::internal)?;
+            }
+            fields.end().map_err(ApiError::internal)
+        })?;
+        bytes.push(b']');
+        Ok(Self(bytes))
+    }
+
+    pub fn finish(mut self, header: Value) -> ApiResult<Voucher> {
+        let Value::Object(fields) = header else {
+            return Err(ApiError::internal("expected a voucher header"));
+        };
+        for (key, value) in fields {
+            self.0.push(b',');
+            serde_json::to_writer(&mut self.0, &key).map_err(ApiError::internal)?;
+            self.0.push(b':');
+            serde_json::to_writer(&mut self.0, &value).map_err(ApiError::internal)?;
+        }
+        self.0.push(b'}');
+        Ok(Voucher(self.0))
+    }
+}
+
 pub async fn show_purchase(
     State(app): State<App>,
     session: Session,
     Path(id): Path<i64>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Voucher> {
     app.db
         .read(move |db| {
             let mut voucher = visible(db, &session, &PURCHASES, id)?;
             // Paid and free goods of one product came in together, at one cost.
-            let mut rows = lines(
+            let items = Items::encode(
                 db,
-                "SELECT l.id, l.product_id, p.code, p.name, p.product_group AS \"group\", p.subgroup,
+                "SELECT l.units, l.stock_product_id,
+                        SUM(l.stock_qty * l.units) OVER same AS pieces,
+                        SUM(l.amount_cents + l.freight_cents) OVER same AS landed,
+                        l.id, l.product_id, p.code, p.name, p.product_group AS \"group\", p.subgroup,
                         p.purchase_unit, p.sale_unit, l.purchase_qty AS qty, l.stock_qty,
                         l.unit_price_cents, l.foc, l.discount_cents, l.voucher_discount_cents,
                         l.amount_cents + l.voucher_discount_cents AS amount_cents, l.freight_cents,
                         l.freight_cents / l.stock_qty AS unit_freight_cents,
-                        l.units, l.stock_product_id, l.returned_stock_qty,
-                        l.amount_cents - l.returned_cents AS returnable_cents,
-                        SUM(l.stock_qty * l.units) OVER same AS pieces,
-                        SUM(l.amount_cents + l.freight_cents) OVER same AS landed
+                        l.returned_stock_qty, l.amount_cents - l.returned_cents AS returnable_cents
                  FROM purchase_lines l JOIN products p ON p.id = l.product_id
                  WHERE l.purchase_id = $1
                  WINDOW same AS (PARTITION BY COALESCE(l.stock_product_id, l.product_id))
                  ORDER BY l.id",
                 id,
+                true,
             )?;
-            for row in rows.as_array_mut().into_iter().flatten() {
-                let Some(fields) = row.as_object_mut() else {
-                    continue;
-                };
-                let mut take = |name: &str| fields.remove(name).and_then(|value| value.as_i64());
-                let is_pack = take("stock_product_id").is_some();
-                let (units, pieces, landed) = (take("units"), take("pieces"), take("landed"));
-                let cost = |units| Some(unit_cost(landed?, pieces?, units));
-                row["landed_unit_cost_cents"] = json!(units.and_then(cost));
-                row["base_unit_cost_cents"] = json!(if is_pack { cost(1) } else { None });
-            }
-            voucher["lines"] = rows;
             voucher["payments"] = lines(
                 db,
                 "SELECT v.id, v.number, v.business_date AS date, v.method_id, m.name AS method,
@@ -612,7 +686,7 @@ pub async fn show_purchase(
                      (SELECT return_id FROM supplier_credits WHERE purchase_id = $1)) ORDER BY v.id",
                 id,
             )?;
-            Ok(Json(voucher))
+            items.finish(voucher)
         })
         .await
 }
@@ -725,11 +799,11 @@ pub async fn show_return(
     State(app): State<App>,
     session: Session,
     Path(id): Path<i64>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Voucher> {
     app.db
         .read(move |db| {
             let mut voucher = visible(db, &session, &RETURNS, id)?;
-            voucher["lines"] = lines(
+            let items = Items::read(
                 db,
                 "SELECT l.id, l.sale_line_id, l.product_id, p.code, p.name, p.sale_unit AS unit, l.qty, l.amount_cents,
                         l.broken
@@ -746,7 +820,7 @@ pub async fn show_return(
                     id,
                 )?;
             }
-            Ok(Json(voucher))
+            items.finish(voucher)
         })
         .await
 }

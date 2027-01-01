@@ -8,7 +8,7 @@ What the books follow, in plain words, and how each rule is checked. All amounts
 
 What a shop has is always what it began with and what it earned:
 
-> goods + money + what customers owe + what suppliers owe the shop − what the shop owes suppliers
+> goods + money + what customers owe + what suppliers owe the shop − what the shop owes suppliers − what customers paid ahead
 > = what it began with + what came from other shops and the owner + profit
 
 An example. Shop A begins with nothing. The owner puts in 10,000. It buys 10 pens for 5,000, pays 300 for transport, and sells 4 pens for 3,200, of which the customer pays 2,000.
@@ -24,7 +24,7 @@ If one of the two sides is different by a cent, some voucher lost money or made 
 
 | Rule | How sure |
 |---|---|
-| Every kind of voucher, and undoing it, changes both sides by the same | Proved for the rule, for amounts of any size (`proofs/books.smt2`). Tested in the program: random vouchers of 28 kinds, with the sums of all shops together taken from the reports after each of them (`tests/accounting.rs`) |
+| Every kind of voucher, and undoing it, changes both sides by the same | Proved for the rule, for amounts of any size (`proofs/books.smt2`). Tested in the program: random vouchers of 30 kinds, with the sums of all shops together taken from the reports after each of them (`tests/accounting.rs`) |
 | Each single shop balances too | Tested the same way, and after one example of every kind of change the server knows. `embryo-lite check` adds it up for the real books |
 | A refused voucher changes nothing in these sums | Tested (`tests/accounting.rs`) |
 | A report for several days is the sum of its days, and the profit report and the drawers, the bank and the box tell of the same money | Tested (`tests/accounting.rs`) |
@@ -53,6 +53,7 @@ This finds money that is lost or made up. It does not find a voucher that is wro
 | A discount on a voucher is shared among its lines, and the parts add up to it | | Proved for whole numbers of any size (`proofs/share.smt2`), and tried in full for small ones |
 | Bringing back everything gives back exactly what it cost, in however many parts | 3 for 1,000: 333, 333 and 334 | The same |
 | A customer's oldest debt is paid first. Goods that come back clear debts first, and only the rest is paid out | | Tested |
+| Money that a customer paid ahead is a debt of the shop, and no sale. It pays what they owe that shop, or goes back to them. So nobody has money ahead in a shop and owes it something | | Tested. `check` looks for it |
 | A shop and a supplier never both owe each other | | Tested. `check` looks for it |
 | Money that the owner puts in or takes out, or that goes to another shop, is neither profit nor a cost | | Tested |
 | Paying a supplier is no cost. The goods are, once they are sold | | Tested |
@@ -89,6 +90,6 @@ A new table that holds goods, money or a debt belongs in the first check in `src
 ```bash
 cargo test --test accounting
 ACCOUNTING_SEEDS=100 cargo test --test accounting   # longer
-z3 proofs/books.smt2                                # "unsat" 14 times
+z3 proofs/books.smt2                                # "unsat" 15 times
 cargo kani -Z stubbing
 ```
