@@ -50,6 +50,12 @@ async fn found_good(s: &Setup<'_>, clerk: &str) {
 }
 
 async fn change_pack(returned: Return, new_base: i64) {
+    for (original, current) in [(4, 2), (1, 3), (7, 7), (10_000, 1)] {
+        converted(&returned, new_base, original, current).await;
+    }
+}
+
+async fn converted(returned: &Return, new_base: i64, original: i64, current: i64) {
     let (db, app) = open().await;
     let s = Setup::new(&app, &db);
     let (owner, clerk) = stock_codes(&s).await;
@@ -75,13 +81,18 @@ async fn change_pack(returned: Return, new_base: i64) {
         s.ok(&clerk, "POST", "/returns", back(true)).await;
     }
     let link = "/products/1/link";
-    s.ok(&owner, "PUT", link, json!({"base_product_id":2,"units":4}))
-        .await;
     s.ok(
         &owner,
         "PUT",
         link,
-        json!({"base_product_id":new_base,"units":2}),
+        json!({"base_product_id":2,"units":original}),
+    )
+    .await;
+    s.ok(
+        &owner,
+        "PUT",
+        link,
+        json!({"base_product_id":new_base,"units":current}),
     )
     .await;
     let stock = async |code: i64| {
@@ -90,10 +101,13 @@ async fn change_pack(returned: Return, new_base: i64) {
             .as_i64()
             .unwrap()
     };
-    assert_eq!((stock(2).await, stock(3).await), ((bought - 2) * 4, 0));
+    assert_eq!(
+        (stock(2).await, stock(3).await),
+        ((bought - 2) * original, 0)
+    );
     match returned {
         Return::SoldOut => {
-            // No stock moved between the two conversions. Each of four original
+            // No stock moved between the two conversions. Each of the original
             // pieces now stands for three, regardless of the pack's new price or size.
             let pieces = json!({"base_product_id":3,"units":3});
             s.ok(&owner, "PUT", "/products/2/link", pieces).await;
@@ -116,10 +130,16 @@ async fn change_pack(returned: Return, new_base: i64) {
         }
     }
     let restored = match returned {
-        Return::SoldOut => (4, 12),
-        _ => (8, 0),
+        Return::SoldOut => (original, original * 3),
+        _ => (2 * original, 0),
     };
     assert_eq!((stock(2).await, stock(3).await), restored);
+    let history = s
+        .ok(&clerk, "GET", "/products/1/recent-sales", Value::Null)
+        .await;
+    assert_eq!(history[0]["sale_id"], sale);
+    assert_eq!(history[0]["qty"], 2);
+    assert_eq!(history[0]["unit_price_cents"], 600);
     let inventory = db.query("SELECT value_cents FROM stock WHERE qty > 0", |r| {
         r.get::<_, i64>(0)
     });
@@ -130,9 +150,9 @@ async fn change_pack(returned: Return, new_base: i64) {
         let missing = "/not-found-goods";
         let list = s.ok(&clerk, "GET", missing, Value::Null).await;
         assert_eq!(list[0]["qty"], 1);
-        // The stock to count is the four pens that went back, even though
+        // The stock to count is the original pieces that went back, even though
         // today's pack code now refers to cups.
-        let count = json!({"shop_id":1,"product_id":2,"reason":"count","qty_change":-4});
+        let count = json!({"shop_id":1,"product_id":2,"reason":"count","qty_change":-original});
         s.ok(&owner, "POST", "/stock-adjustments", count).await;
         assert_eq!(s.ok(&clerk, "GET", missing, Value::Null).await, json!([]));
     }
@@ -231,41 +251,51 @@ async fn base_with_prior_unrelated_link() {
     assert_eq!(profit["shops"][0]["net_profit_cents"], 0);
 }
 
-/// A pack was 3 pens, the pen was 2 cups, and now the pen stands alone again. What comes back is
-/// 3 pens, broken or not.
+/// Once the pen stands alone again, each returned pack restores its original
+/// number of pens, broken or not, regardless of how many cups a pen once held.
 #[tokio::test]
 async fn a_piece_that_stands_alone_again_keeps_what_comes_back() {
-    for broken in [false, true] {
-        let (db, app) = open().await;
-        let s = Setup::new(&app, &db);
-        let (owner, clerk) = stock_codes(&s).await;
-        let purchase =
-            json!({"supplier_id":1,"lines":[{"product_id":1,"qty":1,"unit_price_cents":600}]});
-        s.ok(&clerk, "POST", "/purchases", purchase).await;
-        let order = json!({"lines":[{"product_id":1,"qty":1}],"paid_cents":600});
-        let sale = id(&s.ok(&clerk, "POST", "/sales", order).await);
-        let invoice = s
-            .ok(&clerk, "GET", &format!("/sales/{sale}"), Value::Null)
-            .await;
-        let back = json!({"sale_id":sale,"lines":[{"sale_line_id":id(&invoice["lines"][0]),
-            "qty":1,"broken":broken}]});
-        let to_pens = json!({"base_product_id":2,"units":3});
-        s.ok(&owner, "PUT", "/products/1/link", to_pens).await;
-        if broken {
-            s.ok(&clerk, "POST", "/returns", back.clone()).await;
+    for (pens, cups) in [(3, 2), (1, 5), (7, 1), (11, 11)] {
+        for broken in [false, true] {
+            return_after_unlink(pens, cups, broken).await;
         }
-        let to_cups = json!({"base_product_id":3,"units":2});
-        // The pen can only become a pack while no code stands for pens.
-        s.ok(&owner, "PUT", "/products/1/link", Value::Null).await;
-        s.ok(&owner, "PUT", "/products/2/link", to_cups).await;
-        s.ok(&owner, "PUT", "/products/2/link", Value::Null).await;
-        let to_pens = json!({"base_product_id":2,"units":3});
-        s.ok(&owner, "PUT", "/products/1/link", to_pens).await;
-        if broken {
-            found_good(&s, &clerk).await;
-        } else {
-            s.ok(&clerk, "POST", "/returns", back).await;
-        }
-        check_stock(&db, (2, 3, 600));
     }
+}
+
+async fn return_after_unlink(pens: i64, cups: i64, broken: bool) {
+    let (db, app) = open().await;
+    let s = Setup::new(&app, &db);
+    let (owner, clerk) = stock_codes(&s).await;
+    let purchase =
+        json!({"supplier_id":1,"lines":[{"product_id":1,"qty":1,"unit_price_cents":600}]});
+    s.ok(&clerk, "POST", "/purchases", purchase).await;
+    let order = json!({"lines":[{"product_id":1,"qty":1}],"paid_cents":600});
+    let sale = id(&s.ok(&clerk, "POST", "/sales", order).await);
+    let invoice = s
+        .ok(&clerk, "GET", &format!("/sales/{sale}"), Value::Null)
+        .await;
+    let back = json!({"sale_id":sale,"lines":[{"sale_line_id":id(&invoice["lines"][0]),
+            "qty":1,"broken":broken}]});
+    let to_pens = json!({"base_product_id":2,"units":pens});
+    s.ok(&owner, "PUT", "/products/1/link", to_pens).await;
+    if broken {
+        s.ok(&clerk, "POST", "/returns", back.clone()).await;
+    }
+    let to_cups = json!({"base_product_id":3,"units":cups});
+    // The pen can only become a pack while no code stands for pens.
+    s.ok(&owner, "PUT", "/products/1/link", Value::Null).await;
+    s.ok(&owner, "PUT", "/products/2/link", to_cups).await;
+    s.ok(&owner, "PUT", "/products/2/link", Value::Null).await;
+    let to_pens = json!({"base_product_id":2,"units":pens});
+    s.ok(&owner, "PUT", "/products/1/link", to_pens).await;
+    if broken {
+        found_good(&s, &clerk).await;
+    } else {
+        s.ok(&clerk, "POST", "/returns", back).await;
+    }
+    check_stock(&db, (2, pens, 600));
+    let sold = s
+        .ok(&clerk, "GET", "/products/1/recent-sales", Value::Null)
+        .await;
+    assert_eq!(sold[0]["sale_id"], sale);
 }

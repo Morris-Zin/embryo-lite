@@ -1183,3 +1183,66 @@ async fn late_sales_do_not_push_newer_ones_out_of_the_history() {
     assert_eq!(found.len(), 30);
     assert_eq!(found[..3], [&sold[1][..], &sold[0], &sold[32]]);
 }
+
+/// A replacement owns its whole interval, including omitted days, but no
+/// other shop or day. Replaying it has the same visible effect.
+#[tokio::test]
+async fn recent_sales_after_replacing_any_part_of_a_month() {
+    let t = Shops::open().await;
+    let boss = t.staff("boss", &["can_see_all_vouchers"]).await;
+    let days: Vec<_> = (0..=32).map(|i| t.day(i)).collect();
+    let row = |prefix: &str, i: usize| {
+        format!(
+            "{prefix}{i},sale,{},,,,,,500,500,PEN,Pen,1,500,500,300",
+            days[i]
+        )
+    };
+    let here = "/products/1/recent-sales?with_old=true";
+    let all = format!("{here}&all_shops=true");
+    t.import("B", &row("B", 1)).await.unwrap();
+    t.import("A", &row("A", 32)).await.unwrap();
+    let mut model = std::collections::BTreeMap::from([(32, "A32".to_owned())]);
+    let mut live = Vec::new();
+    for width in 1..=33 {
+        if width == 2 {
+            let setup = Setup::new(&t.app, &t.db);
+            let body = json!({"paid_cents":100_000,"lines":[{"product_id":1,"qty":1}]});
+            let sale = setup.ok(&boss, "POST", "/sales", body).await;
+            live.push(sale["number"].as_str().unwrap().to_owned());
+        }
+        let start = usize::from(width < 31);
+        let end = start + width - 1;
+        let mut replace = vec![start, end];
+        replace.dedup();
+        let prefix = format!("V{width}-");
+        let rows = replace
+            .iter()
+            .map(|&i| row(&prefix, i))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if width <= 31 {
+            model.retain(|day, _| !(start..=end).contains(day));
+            for &day in &replace {
+                model.insert(day, format!("{prefix}{day}"));
+            }
+        }
+        for _ in 0..2 {
+            let result = t.import("A", &rows).await;
+            if width > 31 {
+                assert!(result.unwrap_err().contains("31"));
+            } else {
+                assert_eq!(result, Ok(replace.len()));
+            }
+            let mut visible = live.clone();
+            visible.extend(model.range(..4).map(|(_, number)| number.clone()));
+            assert_eq!(t.numbers(&boss, here).await, visible, "{width}");
+            let mut expected = model.values().cloned().collect::<Vec<_>>();
+            expected.extend_from_slice(&live);
+            expected.push("B1".to_owned());
+            expected.sort();
+            let mut got = t.numbers(&t.owner, &all).await;
+            got.sort();
+            assert_eq!(got, expected, "{width}");
+        }
+    }
+}

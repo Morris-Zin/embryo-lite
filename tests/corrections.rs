@@ -1228,9 +1228,15 @@ async fn a_cheap_price_of_the_list_is_told_to_the_owner_as_by_hand() {
     );
 }
 
-/// The box held 10 when it was sold, and 50 when somebody asked.
+/// The box held 10 when it was sold and more when somebody asked.
 #[tokio::test]
 async fn a_special_price_is_not_for_a_bigger_pack() {
+    for units in [50, 11, 49, 51, 100] {
+        special_price_after_resize(units).await;
+    }
+}
+
+async fn special_price_after_resize(units: i64) {
     let shops = Shops::open().await;
     let owner = shops.owner_in(1).await;
     // A box of 10 for 5,000 as a favour.
@@ -1249,7 +1255,7 @@ async fn a_special_price_is_not_for_a_bigger_pack() {
             &shops.owner,
             "PUT",
             &format!("/products/{PEN_BOX}/link"),
-            json!({ "base_product_id": PEN, "units": 50 }),
+            json!({ "base_product_id": PEN, "units": units }),
         )
         .await;
     shops.prices(PEN_BOX, json!({ "1": 4_500_000 })).await;
@@ -1263,8 +1269,12 @@ async fn a_special_price_is_not_for_a_bigger_pack() {
     let answer = shops.try_approve(&shops.dan, wish).await;
     assert!(
         !answer.worked(),
-        "40 pens more left for nothing, and nobody was told"
+        "the larger pack of {units} went for the old price"
     );
+    let path = format!("/products/{PEN_BOX}/recent-sales?customer_id=1");
+    let sold = shops.get(&owner, &path).await;
+    assert_eq!(sold[0]["sale_id"], sale);
+    assert_eq!(sold[0]["unit_price_cents"], 500_000);
 }
 
 #[tokio::test]
@@ -1638,17 +1648,19 @@ async fn a_box_of_other_goods_needs_a_new_price() {
     let wish = shops
         .wish(json!({ "sale_id": sale, "reason": "changed_mind", "more": more }))
         .await;
-    let link = json!({ "base_product_id": CUP, "units": 10 });
     let path = format!("/products/{PEN_BOX}/link");
-    shops.ok(&shops.owner, "PUT", &path, link).await;
-    let now = shops.shown(&shops.dan, wish).await["now"].clone();
-    assert_eq!(now["problem"], "pack_changed");
-    let answer = shops.try_approve(&shops.dan, wish).await;
-    assert_eq!(answer.body["error"], "pack_changed");
+    for (base, units) in [(CUP, 10), (CUP, 1), (PEN, 9), (PEN, 11), (PEN, 10_000)] {
+        let link = json!({ "base_product_id": base, "units": units });
+        shops.ok(&shops.owner, "PUT", &path, link).await;
+        let now = shops.shown(&shops.dan, wish).await["now"].clone();
+        assert_eq!(now["problem"], "pack_changed");
+        let answer = shops.try_approve(&shops.dan, wish).await;
+        assert_eq!(answer.body["error"], "pack_changed");
+    }
     shops.close();
 }
 
-/// One box of ten comes off, and one of fifty would go out.
+/// One box of ten comes off, and a larger one would go out.
 #[tokio::test]
 async fn a_bigger_box_off_sale_is_not_the_same_goods() {
     let shops = Shops::open().await;
@@ -1656,18 +1668,26 @@ async fn a_bigger_box_off_sale_is_not_the_same_goods() {
         "lines": [{ "product_id": PEN_BOX, "qty": 1 }] });
     let sale = id(&shops.ok(&shops.ann, "POST", "/sales", sale).await);
     let line = shops.lines(sale).await[0];
-    let link = json!({ "base_product_id": PEN, "units": 50 });
     let path = format!("/products/{PEN_BOX}/link");
-    shops.ok(&shops.owner, "PUT", &path, link).await;
-    shops.db.run(&format!(
-        "UPDATE products SET active = FALSE WHERE id = {PEN_BOX}"
-    ));
-    let mut wish = less(sale, line, 1, "typed_wrong");
-    wish["more"] = json!({ "customer_id": 1, "paid_cents": 900_000, "discount_cents": 0,
-        "lines": [{ "product_id": PEN_BOX, "qty": 1, "unit_price_cents": 900_000 }] });
-    shops
-        .refused(&shops.ann, "/corrections", wish, 422, "product_off_sale")
-        .await;
+    let history = format!("/products/{PEN_BOX}/recent-sales?customer_id=1");
+    let sold = shops.get(&shops.ann, &history).await;
+    assert_eq!(sold[0]["sale_id"], sale);
+    for units in [50, 11, 100, 10_000] {
+        let link = json!({ "base_product_id": PEN, "units": units });
+        shops.ok(&shops.owner, "PUT", &path, link).await;
+        if units == 50 {
+            shops.db.run(&format!(
+                "UPDATE products SET active = FALSE WHERE id = {PEN_BOX}"
+            ));
+        }
+        let mut wish = less(sale, line, 1, "typed_wrong");
+        wish["more"] = json!({ "customer_id": 1, "paid_cents": 900_000, "discount_cents": 0,
+            "lines": [{ "product_id": PEN_BOX, "qty": 1, "unit_price_cents": 900_000 }] });
+        shops
+            .refused(&shops.ann, "/corrections", wish, 422, "product_off_sale")
+            .await;
+        assert_eq!(shops.get(&shops.ann, &history).await, sold, "{units}");
+    }
     shops.close();
 }
 

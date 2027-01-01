@@ -479,6 +479,18 @@ async fn whatever_happens_at_once_the_books_add_up() {
         let worked = outcomes.get(&(what, true)).copied().unwrap_or(0);
         assert!(worked > 0, "too few to prove anything: {what} {outcomes:?}");
     }
+    // Compare the order used for recent prices with the actual movements,
+    // within each shop, including different tills and changes of link.
+    let out_of_order = db.query(
+        "SELECT id FROM (
+            SELECT l.id, m.id AS movement, LAG(m.id) OVER (
+                PARTITION BY m.shop_id, l.product_id ORDER BY l.sale_id, l.id) AS previous
+            FROM sale_lines l LEFT JOIN stock_moves m
+              ON m.kind = 'sale' AND m.ref_id = l.sale_id AND m.line_id = l.id
+         ) ordered WHERE movement IS NULL OR movement <= previous",
+        |row| row.get::<_, i64>(0),
+    );
+    assert!(out_of_order.is_empty(), "sale lines {out_of_order:?}");
     assert_eq!(ops::check(&db.address).unwrap(), Vec::<String>::new());
 }
 

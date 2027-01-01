@@ -10013,6 +10013,93 @@ async fn correcting_a_purchase_needs_a_right_to_change_how_a_colleague_paid() {
     t.ok("POST", "/purchases", &first, other).await;
 }
 
+/// Use the lines we posted as the oracle, independent of where their stock came from.
+/// Change the pack between sales, including changing the piece and taking it apart.
+#[tokio::test]
+async fn recent_prices_follow_the_sold_code_through_every_pair_of_links() {
+    let t = Shops::open().await;
+    let [a, b, pack] = [
+        t.product("A", json!({"1": 100})).await,
+        t.product("B", json!({"1": 100})).await,
+        t.product("BOX", json!({"1": 200})).await,
+    ];
+    let customer = t.party("customers", "09000001").await;
+    let link = format!("/products/{pack}/link");
+    let path = format!("/products/{pack}/recent-sales");
+    let owner = t.login("owner", "owner-password", Some(t.retail)).await;
+    let other = t.login("owner", "owner-password", Some(t.wholesale)).await;
+    let staff = t.staff("till", &[t.retail], false).await;
+    let states = [
+        Value::Null,
+        json!({"base_product_id": a, "units": 2}),
+        json!({"base_product_id": a, "units": 3}),
+        json!({"base_product_id": b, "units": 2}),
+    ];
+    let mut posted = Vec::new();
+    for before in &states {
+        for after in &states {
+            t.ok("PUT", &link, &owner, before.clone()).await;
+            for (seller, buyer) in [
+                (&staff, Some(customer)),
+                (&owner, None),
+                (&other, Some(customer)),
+            ] {
+                let body = json!({"customer_id": buyer, "paid_cents": 700, "price_level": 1,
+                    "lines": [{"product_id": pack, "qty": 1}, {"product_id": a, "qty": 1},
+                              {"product_id": pack, "qty": 2}]});
+                let sale = t.ok("POST", "/sales", seller, body).await;
+                for qty in [1, 2] {
+                    posted.push((seller, buyer, sale["id"].clone(), qty));
+                }
+            }
+            t.ok("PUT", &link, &owner, after.clone()).await;
+            for (reader, all) in [(&staff, false), (&owner, false), (&owner, true)] {
+                for filter in [None, Some(customer)] {
+                    let mut query = format!("{path}?all_shops={all}");
+                    if let Some(id) = filter {
+                        query += &format!("&customer_id={id}");
+                    }
+                    let rows = t.ok("GET", &query, reader, Value::Null).await;
+                    let expected: Vec<_> = posted
+                        .iter()
+                        .rev()
+                        .filter(|(seller, buyer, ..)| {
+                            (all || *seller != &other)
+                                && (reader != &staff || *seller == reader)
+                                && (filter.is_none() || *buyer == filter)
+                        })
+                        .take(30)
+                        .map(|(_, _, id, qty)| json!([id, qty, 200]))
+                        .collect();
+                    let actual: Vec<_> = rows
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|row| json!([row["sale_id"], row["qty"], row["unit_price_cents"]]))
+                        .collect();
+                    assert_eq!(actual, expected, "{before} -> {after}, {query}");
+                }
+            }
+        }
+    }
+
+    // The second shop can finish its sale between the first shop's lines.
+    // Model that schedule by giving the final retail movement the next id.
+    t.db.run(&format!(
+        "UPDATE stock_moves SET id = (SELECT MAX(id) + 1 FROM stock_moves)
+         WHERE id = (SELECT MAX(id) FROM stock_moves WHERE shop_id = {})",
+        t.retail
+    ));
+    let all = format!("{path}?all_shops=true");
+    let rows = t.ok("GET", &all, &owner, Value::Null).await;
+    assert_eq!(rows[0]["shop"], "Shop A");
+    assert_eq!(rows[0]["qty"], 2);
+    assert_eq!(rows[1]["shop"], "Shop B");
+    assert_eq!(rows[1]["qty"], 2);
+    assert_eq!(rows[2]["shop"], "Shop B");
+    assert_eq!(rows[2]["qty"], 1);
+}
+
 #[tokio::test]
 async fn a_linked_box_still_shows_what_it_sold_for_before() {
     let t = Shops::open().await;

@@ -1271,15 +1271,9 @@ pub struct Buyer {
     customer_id: Option<i64>,
 }
 
-/// Where in the history of the stock this shop's sales from this day on begin: none of them has
-/// an earlier movement. `None` if there are no such sales.
-///
-/// A shop's sales wait for each other from before a sale gets its id until it is saved
-/// (`ask_numbers` in `post_sale`), so the one with the lowest id also has the earliest
-/// movements. Its date tells less, because a sale made offline can arrive days later. So this
-/// takes the lowest id of each day, which is one step in the index, and the lowest of those.
+/// The lowest sale id of any visible day. A sale made offline can arrive days
+/// late, so the first by date need not be the first entered.
 fn first_sold(db: &Connection, shop: i64, from: &str) -> ApiResult<Option<i64>> {
-    // Without OFFSET, PostgreSQL may look for the lowest number by reading all movements.
     Ok(db.query_one(
         "WITH RECURSIVE days AS (
              (SELECT business_date, id FROM sales
@@ -1290,8 +1284,7 @@ fn first_sold(db: &Connection, shop: i64, from: &str) -> ApiResult<Option<i64>> 
                  SELECT business_date, id FROM sales
                  WHERE shop_id = $1 AND business_date > d.business_date AND NOT old_debt
                  ORDER BY business_date, id LIMIT 1) next)
-         SELECT MIN(id) FROM (SELECT id FROM stock_moves WHERE kind = 'sale'
-                              AND ref_id = (SELECT MIN(id) FROM days) OFFSET 0) moved",
+         SELECT MIN(id) FROM days",
         params![shop, from],
         |row| row.get(0),
     )?)
@@ -1306,18 +1299,16 @@ pub async fn recent_of_product(
     Query(buyer): Query<Buyer>,
     Query(shops): Query<Shops>,
 ) -> ApiResult<Json<Value>> {
-    // The owner sees all days, so a customer who never bought it means reading its whole history.
-    let long = shops.with_old || session.is_owner() && buyer.customer_id.is_some();
+    // Owners see all days. A shop or customer with no matches can cost
+    // a scan of the entire history of a code sold elsewhere.
+    let long = shops.with_old || session.is_owner();
     app.db
         .read_or_list(long, move |db| {
             let scope = shops.scope(db, &session)?;
-            let (shop_name, most) = (scope.shop_name, history::entered(shops.with_old));
-            let holder = Holder::of(db, product)?;
-            let codes = match holder.id == product {
-                true => "m.product_id = $1 AND $5 = $1",
-                // Older sales may be from before the codes were linked.
-                false => "m.product_id IN ($1, $5)",
-            };
+            let most = history::entered(shops.with_old);
+            if !db.exists("SELECT 1 FROM products WHERE id = $1", [product])? {
+                return Err(ApiError::unknown_product(product));
+            }
             // Often there are no 30 in the days or among the vouchers that this person may see.
             let first = match scope.shop {
                 Some(shop) if !session.is_owner() => first_sold(db, shop, &scope.earliest)?,
@@ -1331,28 +1322,42 @@ pub async fn recent_of_product(
                 return Ok(Json(Value::Array(before)));
             };
             db.plan_each_time();
-            // Read from the newest back, so a busy product's old sales are not touched.
-            // PostgreSQL takes l.product_id = $1 for a rare match, although only linked codes can
-            // differ, and would read them all. The CASE keeps it from guessing.
-            let mut rows: Vec<Value> = db.query(
-                &format!(
-                    "SELECT v.id AS sale_id, v.number, v.business_date AS date, c.name AS customer,
-                            l.qty, l.unit_price_cents, l.foc{shop_name}
-                     FROM stock_moves m JOIN sales v ON v.id = m.ref_id
-                     JOIN sale_lines l ON l.id = m.line_id
-                     LEFT JOIN customers c ON c.id = v.customer_id
-                     WHERE {codes} AND m.kind = 'sale' AND ($2::BIGINT IS NULL OR m.shop_id = $2)
-                       AND CASE WHEN l.product_id = $1 THEN TRUE ELSE FALSE END
-                       AND m.business_date >= $3 AND ($4::BIGINT IS NULL OR v.customer_id = $4)
-                       AND ($6::BIGINT IS NULL OR v.user_id = $6) AND m.id >= $7
+            // A shop serializes its sales at the counter. SAVE_SALE writes
+            // movements in line id order. Different shops can sell in parallel.
+            let (shop, line) = match scope.shop {
+                Some(_) => ("$2", ""),
+                None => ("COALESCE($2, s.id)", ", l.id AS line_id"),
+            };
+            let recent = format!(
+                "SELECT v.id AS sale_id, v.number, v.business_date AS date, c.name AS customer,
+                        l.qty, l.unit_price_cents, l.foc{line}
+                 FROM sale_lines l JOIN sales v ON v.id = l.sale_id
+                 LEFT JOIN customers c ON c.id = v.customer_id
+                 WHERE l.product_id = $1 AND v.shop_id = {shop}
+                   AND v.business_date >= $3 AND ($4::BIGINT IS NULL OR v.customer_id = $4)
+                   AND ($5::BIGINT IS NULL OR v.user_id = $5) AND l.sale_id >= $6
+                 ORDER BY l.sale_id DESC, l.id DESC LIMIT {most}"
+            );
+            // A line outside its shop's first N cannot be in the global first N.
+            // Merge just these candidates in the original movement order.
+            let sql = match scope.shop {
+                Some(_) => recent,
+                None => format!(
+                    "SELECT r.sale_id, r.number, r.date, r.customer, r.qty, r.unit_price_cents,
+                            r.foc, s.name AS shop
+                     FROM shops s CROSS JOIN LATERAL ({recent}) r
+                     JOIN stock_moves m ON m.kind = 'sale' AND m.ref_id = r.sale_id
+                                       AND m.line_id = r.line_id
                      ORDER BY m.id DESC LIMIT {most}"
                 ),
+            };
+            let mut rows: Vec<Value> = db.query(
+                &sql,
                 params![
                     product,
                     scope.shop,
                     scope.earliest,
                     buyer.customer_id,
-                    holder.id,
                     only_own(&session),
                     first
                 ],

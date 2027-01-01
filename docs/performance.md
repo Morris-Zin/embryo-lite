@@ -252,3 +252,55 @@ Scans, customer name searches and posting five lines changed direction between t
 Selling did not change: 16 tills saved 425 sales of ten lines a second before and 414 after, and one till took 5.3 ms before and 5.2 after (means of six turns each).
 
 Old movements are added up in blocks of 500 (`move_blocks`), 19 MB for these three years. The upgrade makes them, in just under two minutes here. Later, whoever opens a ledger with 1,000 movements that are in no block has them added up right afterwards, up to 2,000 at a time, and the product cannot be sold for about 25 ms meanwhile. Searches for a word that cannot be a part of a voucher number start at the customers and the remarks. `embryo-lite check` adds the blocks up again, and took 131 instead of 84 seconds.
+
+## Looking up the last selling price
+
+The till asks `GET /products/{id}/recent-sales` to see what a product sold for. This is one of six lookups in `tests/busy/people.rs`. We have no count of real requests.
+
+We compared release builds of `a3959bf` with and without the change on the same machine, each with its own copy of the data on PostgreSQL 18.7. One client alternated builds, reversing the order each round, with a persistent local HTTP connection to each. Times include reading the full response. Every pair had to give the same JSON. These measurements use fixed pack links. The tests cover cases where changing a link used to hide a sale. Both builds predate the later changes to the ledger and returns on main. Some runs shared the machine with compilation or tests. The timings apply to these fixtures and this machine.
+
+**Made-up history.** Six shops, 5,000 customers, 2,000 codes and 600,000 vouchers at 550 per day, inserted directly for timing. Only the data for the lookup was loaded. For voucher `i` from 1 to 600,000 use shop `1 + i % 6` and customer `1 + (17 * i) % 5000`. If `i % 5 < 2`, sell code `5 + i % 1996`. Otherwise sell a pack of 24, 12 or 6 on multiples of 10007, 1009 or 101 respectively, taking the first match. Sell one piece on the rest. For five-line sales add codes `5 + (17 * i + 47 * j) % 1996` for `j` from 1 to 4. All three packs draw on the same stock as the piece. Of the 60,000 sales from that stock in shop 1, only six were packs of 24.
+
+**One line per sale.** One comparison, three warm-ups, then 21 requests per build for each case. The owner sees the whole history of shop 1. The clerk sees their own sales there within 30 days.
+
+| Code and reader | Median ms before → after | 95th percentile ms before → after |
+|---|---:|---:|
+| Piece, owner | 4.63 → 3.90 | 8.99 → 6.62 |
+| Pack of 6, owner | 28.93 → 7.16 | 40.26 → 13.29 |
+| Pack of 12, owner | 181.26 → 7.83 | 312.73 → 12.45 |
+| Pack of 24, owner | 572.74 → 8.32 | 947.22 → 14.58 |
+| Pack of 6, owner across shops | 11.71 → 9.94 | 44.05 → 24.17 |
+| Piece, clerk | 4.26 → 5.84 | 10.60 → 10.10 |
+| Pack of 6, clerk | 13.01 → 4.18 | 55.83 → 9.15 |
+| Pack of 12, clerk | 16.96 → 6.47 | 39.45 → 15.98 |
+| Pack of 24, clerk | 12.38 → 3.71 | 26.15 → 8.59 |
+
+**Five lines per sale.** The same procedure on three million sale lines. In a preliminary run during compilation, the earlier build exceeded the ten-second statement timeout. We then read both copies of the sale lines and stock movements to warm the cache and repeated the comparison after the other work stopped. The table covers that completed run.
+
+| Code and reader | Median ms before → after | 95th percentile ms before → after |
+|---|---:|---:|
+| Piece, owner | 5.41 → 4.15 | 10.09 → 7.37 |
+| Pack of 6, owner | 50.37 → 5.40 | 88.52 → 21.13 |
+| Pack of 12, owner | 895.04 → 10.09 | 1,346.08 → 24.14 |
+| Pack of 24, owner | 1,920.36 → 6.37 | 2,757.03 → 14.75 |
+| Pack of 6, owner across shops | 18.09 → 11.72 | 25.70 → 19.06 |
+| Piece, clerk | 43.40 → 7.04 | 61.62 → 12.92 |
+| Pack of 6, clerk | 30.50 → 6.94 | 55.11 → 19.98 |
+| Pack of 12, clerk | 31.81 → 5.27 | 52.87 → 16.24 |
+| Pack of 24, clerk | 29.09 → 5.27 | 41.35 → 13.52 |
+
+**Mixed lookups.** Draw 1,050 lines with replacement from the five-line sales in shop 1 (Python Random, seed 47). Look up each line’s code once per build, alternating as above. Discard the first 50. This weights codes by the number of times they sold.
+
+| Reader | Median ms before → after | 95th percentile ms before → after |
+|---|---:|---:|
+| Owner | 7.729 → 7.571 | 18.64 → 17.11 |
+| Clerk | 6.263 → 5.663 | 43.02 → 13.44 |
+
+**Costs.** The extra index used 38 MiB for 600,000 lines and 198 MiB for three million lines when maintained during loading. Allow time and space to build it during upgrade. On the one-line history the client then posted sales, 200 per build after 20 warm-ups at each size.
+
+| Lines posted | Median ms before → after | 95th percentile ms before → after |
+|---|---:|---:|
+| 1 | 7.798 → 8.723 | 17.581 → 19.003 |
+| 10 | 10.655 → 12.72 | 19.959 → 27.872 |
+
+The biggest gains come when few movements for shared stock belong to the requested code. The shop filter happens on the sale. A code sold often elsewhere but rarely here can take longer to find. Across shops the query can repeat that work per shop. Owner requests use the list queue so a slow lookup does not occupy a till reader.

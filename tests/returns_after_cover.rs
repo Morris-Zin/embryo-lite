@@ -553,6 +553,7 @@ async fn the_upgrade_corrects_what_a_turned_link_made_wrong() {
          FROM stock_moves WHERE kind = 'void';
          UPDATE stock SET value_cents = 14400, layers = '{{144,14400}}'
          WHERE shop_id = {} AND product_id = {product};
+         DROP INDEX sale_lines_product;
          DROP TABLE product_conversions;
          ALTER TABLE sale_return_lines DROP COLUMN old_rule, DROP COLUMN last_conversion_id;
          UPDATE schema_version SET version = 43",

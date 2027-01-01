@@ -709,8 +709,12 @@ async fn a_pack_that_went_keeps_its_pieces_when_it_holds_others_later() {
         sell(customer, Value::Null, pack, 1).await;
     }
     // 100 - 10 - 12 are here, and nobody waits for any.
-    for units in [6, 2, 13] {
+    let path = format!("/products/{pack}/recent-sales");
+    let sold = shop.ok(&shop.clerk, "GET", &path, Value::Null).await;
+    assert_eq!(sold.as_array().unwrap().len(), 3);
+    for units in [6, 2, 13, 1, 78, 79, 10_000] {
         holds(units).await;
+        assert_eq!(shop.ok(&shop.clerk, "GET", &path, Value::Null).await, sold);
         assert_eq!(shop.count(&singles, "free_qty").await, 78, "{units}");
         assert_eq!(shop.count(&packs, "free_qty").await, 78 / units, "{units}");
     }
@@ -881,8 +885,12 @@ async fn a_pack_that_went_counts_for_its_goods_of_that_day_only() {
                        "lines": [{ "product_id": pack, "qty": 1 }] });
     shop.ok(&shop.clerk, "POST", "/sales", sale).await;
     // Of the first all ten went. Of the other six are still to go.
-    for base in [1, other] {
+    let path = format!("/products/{pack}/recent-sales?customer_id=1");
+    let sold = shop.ok(&shop.clerk, "GET", &path, Value::Null).await;
+    assert_eq!(sold.as_array().unwrap().len(), 1);
+    for base in [1, other, 1, other] {
         link(base).await;
+        assert_eq!(shop.ok(&shop.clerk, "GET", &path, Value::Null).await, sold);
         assert_eq!(shop.count(&books[0], "free_qty").await, 40);
         assert_eq!(shop.count(&books[1], "free_qty").await, 40);
     }
