@@ -149,6 +149,105 @@ pub fn across_shops_sql(table: &str, select: &str, alias: &str, most: usize) -> 
     )
 }
 
+/// Which vouchers of customers are looked for.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Money {
+    Owed,
+    In,
+}
+
+/// The vouchers that what was typed can be found in, so that a search over years does not read
+/// every voucher of those years. `None` if it has to: the words could be part of a number or an
+/// amount, or so many vouchers have them that the newest hundred are soon found.
+///
+/// There can be too many, never too few. Whoever asks still looks for the words in each, and
+/// still has to choose the shop, the days and whose vouchers they are.
+pub fn among(
+    db: &Connection,
+    money: Money,
+    filter: &Filter,
+    from: &str,
+) -> ApiResult<Option<Vec<i64>>> {
+    const PEOPLE: usize = 500;
+    const VOUCHERS: usize = 5000;
+    let typed = filter.typed();
+    if typed.is_empty() || !filter.takes_long() || numbered(db, money, &typed)? {
+        return Ok(None);
+    }
+    let people: Vec<i64> = db.query(
+        &format!(
+            "SELECT id FROM customers
+             WHERE STRPOS(LOWER(REPLACE(search_text, ' ', '')), $1) > 0
+                OR STRPOS(LOWER(REPLACE(phone, ' ', '')), $1) > 0
+             LIMIT {PEOPLE} + 1"
+        ),
+        [&typed],
+        |row| row.get(0),
+    )?;
+    if people.len() > PEOPLE {
+        return Ok(None);
+    }
+    // OFFSET keeps PostgreSQL from reading all sales, because it expects many more people.
+    let found = match money {
+        Money::Owed => {
+            "SELECT s.id FROM UNNEST($1::BIGINT[]) p(id) CROSS JOIN LATERAL (
+                 SELECT id FROM sales WHERE customer_id = p.id AND business_date >= $2
+                     AND ($3::BIGINT IS NULL OR shop_id = $3) OFFSET 0) s
+             UNION
+             SELECT id FROM sales WHERE remark IS NOT NULL AND business_date >= $2
+                 AND ($3::BIGINT IS NULL OR shop_id = $3)
+                 AND STRPOS(LOWER(REPLACE(remark, ' ', '')), $4) > 0
+             UNION
+             SELECT sale_id FROM offline_sales
+             WHERE STRPOS(LOWER(REPLACE(number, ' ', '')), $4) > 0"
+        }
+        // It can be paid long after the sale, so the day of the sale says nothing.
+        Money::In => {
+            "SELECT r.id FROM UNNEST($1::BIGINT[]) p(id) CROSS JOIN LATERAL (
+                 SELECT id FROM receipts WHERE customer_id = p.id AND business_date >= $2
+                     AND ($3::BIGINT IS NULL OR shop_id = $3) OFFSET 0) r
+             UNION
+             SELECT r.id FROM UNNEST($1::BIGINT[]) p(id) CROSS JOIN LATERAL (
+                 SELECT v.id FROM sales s JOIN receipts v ON v.sale_id = s.id
+                 WHERE s.customer_id = p.id AND v.business_date >= $2
+                     AND ($3::BIGINT IS NULL OR v.shop_id = $3) OFFSET 0) r
+             WHERE $4::TEXT IS NOT NULL"
+        }
+    };
+    let found: Vec<i64> = db.query(
+        &format!("SELECT id FROM ({found}) found(id) LIMIT {VOUCHERS} + 1"),
+        params![people, from, filter.shop_id, typed],
+        |row| row.get(0),
+    )?;
+    Ok((found.len() <= VOUCHERS).then_some(found))
+}
+
+/// Whether what was typed could be part of a voucher's number, or of its amount.
+///
+/// A number is made of the shop's code, a letter for its kind and a counter with six digits or
+/// more. So a word with another letter is in none, and a phone number only once the counter
+/// gets that long.
+fn numbered(db: &Connection, money: Money, typed: &str) -> ApiResult<bool> {
+    const LONG: usize = 9;
+    if typed.bytes().all(|byte| byte.is_ascii_digit()) {
+        // An amount never starts with a zero.
+        let amount = money == Money::Owed && !typed.starts_with('0');
+        if amount || typed.len() < LONG {
+            return Ok(true);
+        }
+        let sql = "SELECT EXISTS (SELECT 1 FROM counters WHERE LENGTH(last::TEXT) >= $1)";
+        return Ok(db.query_one(sql, [typed.len() as i64], |row| row.get(0))?);
+    }
+    let codes: Option<String> =
+        db.query_one("SELECT LOWER(STRING_AGG(code, '')) FROM shops", (), |row| {
+            row.get(0)
+        })?;
+    let used = |letter| {
+        "0123456789-rs".contains(letter) || codes.as_ref().is_some_and(|all| all.contains(letter))
+    };
+    Ok(typed.chars().all(used))
+}
+
 /// One kind of voucher and how to list it.
 pub struct Kind {
     table: &'static str,
@@ -458,8 +557,13 @@ pub async fn list(
             let select = kind.select;
             let asked = filter.condition(kind.searched, kind.total, kind.owed, kind.with)?;
             let most = filter.most();
+            let among = match kind.table {
+                "receipts" => among(db, Money::In, &filter, &from)?,
+                _ => None,
+            };
+            let only = among.as_ref().map_or("", |_| "AND v.id = ANY($9)");
             let sql = format!(
-                "{select} WHERE v.shop_id = $1 AND v.business_date >= $2 AND {once}
+                "{select} WHERE v.shop_id = $1 AND v.business_date >= $2 AND {once} {only}
                    AND (v.business_date, v.id) < ($3, $4) AND ($7::BIGINT IS NULL OR v.user_id = $7) AND {asked}
                  ORDER BY v.business_date DESC, v.id DESC LIMIT {most}"
             );
@@ -471,7 +575,11 @@ pub async fn list(
                     from = from.max(clock::text(clock::today()));
                     own = None;
                 }
-                let mut rows = db.query(&sql, params![shop, from, mixed.day, mixed.new, filter.typed(), filter.party(), own, to], object)?;
+                let (typed, party) = (filter.typed(), filter.party());
+                let mut rows = match &among {
+                    Some(ids) => db.query(&sql, params![shop, from, mixed.day, mixed.new, typed, party, own, to, ids], object)?,
+                    None => db.query(&sql, params![shop, from, mixed.day, mixed.new, typed, party, own, to], object)?,
+                };
                 if let Some(older) = older {
                     rows.extend(older.list(db, shop, &from, &mixed, &filter)?);
                 }

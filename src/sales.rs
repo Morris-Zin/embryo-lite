@@ -1220,15 +1220,21 @@ pub async fn list(
             )?;
             let most = filter.most();
             let once = Before::not_shown(older);
+            let among = history::among(db, history::Money::Owed, &filter, &from)?;
+            let only = among.as_ref().map_or("", |_| "AND s.id = ANY($9)");
             let sql = format!(
-                "{} WHERE s.shop_id = $1 AND s.business_date >= $2 AND {once}
+                "{} WHERE s.shop_id = $1 AND s.business_date >= $2 AND {once} {only}
                    AND (s.business_date, s.id) < ($3, $4) AND ($7::BIGINT IS NULL OR s.user_id = $7) AND {asked}
                  ORDER BY s.business_date DESC, s.id DESC LIMIT {most}",
                 Sale::SELECT
             );
             let read = |shop, from: &str| -> ApiResult<Vec<Sale>> {
                 let own = only_own(&session);
-                Ok(db.ask(&sql, params![shop, from, mixed.day, mixed.new, filter.typed(), filter.party(), own, to], Sale::from_row)?.all()?)
+                let (typed, party) = (filter.typed(), filter.party());
+                Ok(match &among {
+                    Some(ids) => db.query(&sql, params![shop, from, mixed.day, mixed.new, typed, party, own, to, ids], Sale::from_row)?,
+                    None => db.query(&sql, params![shop, from, mixed.day, mixed.new, typed, party, own, to], Sale::from_row)?,
+                })
             };
             // Already ordered and limited by the database. Only a mix of shops or
             // old and new vouchers needs to be sorted together.

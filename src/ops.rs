@@ -750,6 +750,29 @@ const CHECKS: &[(&str, &str)] = &[
              GROUP BY shop_id, product_id HAVING SUM(q) <> 0 OR SUM(v) <> 0)",
     ),
     (
+        "added up stock movements do not match the single ones",
+        "WITH again AS (
+             SELECT b.product_id, b.last_move, MIN(m.id) OVER block AS first_move,
+                    MIN(m.business_date) OVER block AS from_date,
+                    MAX(m.business_date) OVER block AS to_date, m.shop_id, m.kind, m.qty,
+                    l.amount_cents
+             FROM (SELECT DISTINCT product_id, first_move, last_move FROM move_blocks) b
+             JOIN stock_moves m ON m.product_id = b.product_id
+                 AND m.id BETWEEN b.first_move AND b.last_move
+             LEFT JOIN sale_lines l ON m.kind = 'sale' AND l.id = m.line_id
+             WINDOW block AS (PARTITION BY b.product_id, b.last_move)),
+         summed AS (
+             SELECT product_id, last_move, first_move, from_date, to_date, shop_id, kind,
+                    COUNT(*) FILTER (WHERE qty <> 0) AS moves,
+                    COALESCE(SUM(qty) FILTER (WHERE qty > 0), 0) AS in_qty,
+                    COALESCE(-SUM(qty) FILTER (WHERE qty < 0), 0) AS out_qty,
+                    COALESCE(SUM(amount_cents), 0) AS sold_cents
+             FROM again GROUP BY product_id, last_move, first_move, from_date, to_date, shop_id, kind)
+         SELECT COUNT(*) FROM (
+             (SELECT * FROM summed EXCEPT SELECT * FROM move_blocks)
+             UNION ALL (SELECT * FROM move_blocks EXCEPT SELECT * FROM summed))",
+    ),
+    (
         "sales made offline do not match who sold them, where and when",
         "SELECT COUNT(*) FROM offline_sales o JOIN sales s ON s.id = o.sale_id
              JOIN offline_passes p ON p.id = o.pass_id

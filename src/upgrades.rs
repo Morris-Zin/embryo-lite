@@ -67,6 +67,7 @@ const STEPS: &[&str] = &[
      ALTER TABLE sale_return_lines ADD COLUMN last_conversion_id BIGINT NOT NULL DEFAULT 0",
     include_str!("upgrades/badges.sql"),
     include_str!("upgrades/ahead.sql"),
+    include_str!("upgrades/long_times.sql"),
 ];
 
 const _: () = assert!(
