@@ -68,6 +68,10 @@ const STEPS: &[&str] = &[
     include_str!("upgrades/badges.sql"),
     include_str!("upgrades/ahead.sql"),
     include_str!("upgrades/long_times.sql"),
+    "ALTER TABLE sale_returns ADD COLUMN ahead_cents BIGINT NOT NULL DEFAULT 0;
+     ALTER TABLE sale_returns ADD CHECK (ahead_cents >= 0
+                                         AND (ahead_cents = 0 OR customer_id IS NOT NULL));
+     CREATE INDEX sale_returns_ahead ON sale_returns(customer_id) WHERE ahead_cents > 0",
 ];
 
 const _: () = assert!(

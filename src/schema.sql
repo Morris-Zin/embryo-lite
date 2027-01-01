@@ -516,8 +516,12 @@ CREATE TABLE sale_returns (
     total_cents BIGINT NOT NULL,
     cost_cents BIGINT NOT NULL,
     refund_cents BIGINT NOT NULL,
-    refund_method_id BIGINT NOT NULL REFERENCES payment_methods(id)
+    refund_method_id BIGINT NOT NULL REFERENCES payment_methods(id),
+    -- What the customer left with the shop instead of taking it back in money.
+    ahead_cents BIGINT NOT NULL DEFAULT 0,
+    CHECK (ahead_cents >= 0 AND (ahead_cents = 0 OR customer_id IS NOT NULL))
 );
+CREATE INDEX sale_returns_ahead ON sale_returns(customer_id) WHERE ahead_cents > 0;
 CREATE INDEX sale_returns_sale ON sale_returns(sale_id);
 CREATE INDEX sale_returns_shop_date ON sale_returns(shop_id, business_date, id);
 

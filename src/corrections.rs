@@ -586,6 +586,7 @@ pub async fn approve(
                 method: asked.refund_method.filter(|_| input.seen_refund_cents != 0),
                 seen: Some(input.seen_refund_cents),
                 only_this_sale: true,
+                keep_rest: false,
                 allowed: Some(moment.clone()),
             };
             let (answer, part) =
