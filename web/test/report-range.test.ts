@@ -21,6 +21,6 @@ describe('report date selection', () => {
       [today, '2028-03-01'],
       ['2028-03-01', '2028-03-02'],
       ['10000-01-01', '10000-01-01'],
-    ]) expect(reportRange({ from, to }, today)).toBeNull()
+    ] as const) expect(reportRange({ from, to }, today)).toBeNull()
   })
 })
