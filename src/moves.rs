@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use crate::App;
 use crate::auth::Session;
 use crate::clock;
-use crate::db::params;
+use crate::db::{Db, lock, params};
 use crate::error::{ApiError, ApiResult};
 use crate::history::object;
 use crate::links::Holder;
@@ -102,25 +102,51 @@ pub async fn list(
         .await
 }
 
-/// The goods that moved since the first day, of one shop or of all. Counts back from what is
-/// held now, so older movements are never read.
-const SINCE: &str = "
-    SELECT * FROM stock_moves
-    WHERE product_id = $1 AND ($2::BIGINT IS NULL OR shop_id = $2) AND business_date >= $3
-      AND qty <> 0";
+/// Movements are added up in blocks, see `move_blocks` in `schema.sql`. These many more than that
+/// are worth a new block.
+const LOOSE: i64 = 1000;
 
-// Count the movements once. Look up only the matching sale lines by primary
-// key so even a popular product does not cause a scan of all sales.
+/// The movements of the product from `$3` on, of one shop or of all, in the blocks that `ranges`
+/// names.
+const SINGLE: &str = "
+    ranges r CROSS JOIN LATERAL (
+        SELECT * FROM stock_moves
+        WHERE product_id = $1 AND id BETWEEN r.first_move AND r.last_move
+          AND business_date >= $3 AND ($2::BIGINT IS NULL OR shop_id = $2) AND qty <> 0
+        OFFSET 0) m";
+
+/// Those that are in no block yet.
+const LATEST: &str = "
+    SELECT COALESCE(MAX(last_move), 0) + 1, 9223372036854775807 FROM move_blocks
+    WHERE product_id = $1";
+
+/// Counts back from what is held now, so nothing from before the first day is read. Whole blocks
+/// count as they are. Single movements are read only where a block goes on before the first day
+/// or after the last one.
 static SUMS: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "WITH kinds AS (
-             SELECT kind, SUM(qty) AS change,
-                    SUM(qty) FILTER (WHERE business_date > $4) AS later,
-                    COALESCE(SUM(qty) FILTER (WHERE business_date <= $4 AND qty > 0), 0) AS came,
-                    COALESCE(-SUM(qty) FILTER (WHERE business_date <= $4 AND qty < 0), 0) AS went,
-                    SUM((SELECT amount_cents FROM sale_lines WHERE id = m.line_id))
-                        FILTER (WHERE kind = 'sale' AND business_date <= $4) AS sold
-             FROM ({SINCE}) m GROUP BY kind),
+        "WITH blocks AS (
+             SELECT *, from_date >= $3 AND (to_date <= $4 OR from_date > $4) AS whole
+             FROM move_blocks WHERE product_id = $1 AND to_date >= $3),
+         ranges AS (
+             SELECT DISTINCT first_move, last_move FROM blocks WHERE NOT whole
+             UNION ALL {LATEST}),
+         parts AS (
+             SELECT kind, GREATEST(qty, 0) AS came, GREATEST(-qty, 0) AS went,
+                    business_date > $4 AS later,
+                    CASE WHEN kind = 'sale' AND business_date <= $4
+                         THEN (SELECT amount_cents FROM sale_lines WHERE id = m.line_id) END AS sold
+             FROM {SINGLE}
+             UNION ALL
+             SELECT kind, in_qty, out_qty, from_date > $4, sold_cents
+             FROM blocks WHERE whole AND ($2::BIGINT IS NULL OR shop_id = $2)),
+         kinds AS (
+             SELECT kind, SUM(came - went) AS change,
+                    SUM(came - went) FILTER (WHERE later) AS later,
+                    COALESCE(SUM(came) FILTER (WHERE NOT later), 0) AS came,
+                    COALESCE(SUM(went) FILTER (WHERE NOT later), 0) AS went,
+                    SUM(sold) FILTER (WHERE NOT later) AS sold
+             FROM parts GROUP BY kind),
          held AS (SELECT COALESCE(SUM(qty), 0) AS qty FROM stock
                   WHERE product_id = $1 AND ($2::BIGINT IS NULL OR shop_id = $2))
          SELECT (h.qty - COALESCE(SUM(change), 0))::BIGINT AS opening_qty,
@@ -133,27 +159,50 @@ static SUMS: LazyLock<String> = LazyLock::new(|| {
 });
 
 /// `$6` lines before the line `$5`, by day and time: a sale made while the server was away
-/// arrives late, but belongs where the goods were sold. `$7` is the closing quantity.
-/// Count backwards in display order. For the first page only the newest rows
-/// affect the balances. Later pages also need the rows ahead of the cursor.
+/// arrives late, but belongs where the goods were sold. `$7` is the closing quantity, from which
+/// the balances count back.
+///
+/// `bottom` is a day with so many lines after it that the page cannot reach further back, going
+/// by the blocks that end before the page begins. Only blocks from that day on are read, and of
+/// those between the page and the last day, all that are whole are counted without reading.
 ///
 /// `goods` is what the voucher says about them, in the codes and units that were typed.
 static LEDGER: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "WITH newest AS (
-             SELECT * FROM ({SINCE}) since WHERE business_date <= $4
-             ORDER BY business_date DESC, created_at DESC, id DESC
-             LIMIT CASE WHEN $5::BIGINT IS NULL THEN $6::BIGINT END),
+        "WITH start AS (SELECT business_date, created_at, id FROM stock_moves WHERE id = $5),
+         blocks AS (
+             SELECT b.*, COALESCE(b.from_date > s.business_date AND b.to_date <= $4, false) AS ahead,
+                    b.from_date >= $3 AND b.to_date <= $4
+                        AND ($5::BIGINT IS NULL OR b.to_date < s.business_date) AS below
+             FROM (SELECT first_move, last_move, from_date, to_date,
+                          COALESCE(SUM(moves) FILTER (WHERE $2::BIGINT IS NULL OR shop_id = $2), 0)
+                              AS moves,
+                          COALESCE(SUM(in_qty - out_qty)
+                              FILTER (WHERE $2::BIGINT IS NULL OR shop_id = $2), 0) AS change
+                   FROM move_blocks WHERE product_id = $1 AND to_date >= $3 AND from_date <= $4
+                   GROUP BY first_move, last_move, from_date, to_date) b
+             LEFT JOIN start s ON true),
+         bottom AS (
+             SELECT COALESCE(MAX(from_date), $3) AS day
+             FROM (SELECT from_date, SUM(moves) OVER (ORDER BY from_date DESC, last_move DESC) AS lines
+                   FROM blocks WHERE below) b
+             WHERE lines >= $6::BIGINT),
+         ranges AS (
+             SELECT first_move, last_move FROM blocks
+             WHERE NOT ahead AND to_date >= (SELECT day FROM bottom)
+             UNION ALL {LATEST}),
          counted AS (
-             SELECT *, ($7::BIGINT - COALESCE(SUM(qty) OVER (
-                 ORDER BY business_date DESC, created_at DESC, id DESC
-                 ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0))::BIGINT AS balance
-             FROM newest),
+             SELECT m.*, ($7::BIGINT
+                 - (SELECT COALESCE(SUM(change), 0) FROM blocks WHERE ahead)
+                 - COALESCE(SUM(qty) OVER (
+                       ORDER BY business_date DESC, created_at DESC, id DESC
+                       ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0))::BIGINT AS balance
+             FROM {SINGLE} WHERE business_date <= $4),
          page AS (
              SELECT * FROM counted
              WHERE $5::BIGINT IS NULL OR (business_date, created_at, id) <
-                 (SELECT business_date, created_at, id FROM stock_moves WHERE id = $5)
-             ORDER BY business_date DESC, created_at DESC, id DESC LIMIT $6)
+                 (SELECT business_date, created_at, id FROM start)
+             ORDER BY business_date DESC, created_at DESC, id DESC LIMIT $6::BIGINT)
          SELECT m.id, m.business_date AS date, m.created_at, m.shop_id, h.name AS shop, m.kind,
                 m.ref_id, {NUMBER} AS number, u.username, m.qty, m.balance,
                 m.value_cents AS cost_cents, o.name AS other_shop,
@@ -284,7 +333,8 @@ pub async fn ledger(
     if from > to {
         return Err(ApiError::invalid("invalid_date"));
     }
-    app.db
+    let (answer, behind) = app
+        .db
         .read(move |db| {
             let holder = Holder::found(db, product)?.id;
             let (code, name, unit): (String, String, String) = db.query_one(
@@ -299,6 +349,14 @@ pub async fn ledger(
                 &LEDGER,
                 params![holder, shop, from, to, days.before_id, page, closing],
                 object,
+            )?;
+            let loose: i64 = db.query_one(
+                &format!(
+                    "SELECT COUNT(*) FROM (SELECT 1 FROM stock_moves m JOIN ({LATEST}) l(first, last)
+                         ON m.id >= l.first WHERE m.product_id = $1 LIMIT {LOOSE}) m"
+                ),
+                [holder],
+                |row| row.get(0),
             )?;
             answer["more"] = json!(moves.len() > LEDGER_PAGE);
             moves.truncate(LEDGER_PAGE);
@@ -320,7 +378,26 @@ pub async fn ledger(
             ] {
                 answer[name] = value;
             }
-            Ok(Json(answer))
+            Ok((answer, (loose == LOOSE).then_some(holder)))
         })
-        .await
+        .await?;
+    if let Some(product) = behind {
+        // Nobody waits for this, and if it fails, the next one who asks starts it again.
+        tokio::spawn(async move { add_up(&app.db, product).await });
+    }
+    Ok(Json(answer))
+}
+
+/// Makes blocks of the movements that are in none, a few at a time, because the product cannot
+/// be sold meanwhile.
+async fn add_up(db: &Db, product: i64) -> ApiResult<()> {
+    while db
+        .write(move |db| {
+            lock::keep_links(db)?;
+            lock::stock(db, [product])?;
+            Ok(db.query_one("SELECT add_up_moves($1, 4)", [product], |row| row.get(0))?)
+        })
+        .await?
+    {}
+    Ok(())
 }

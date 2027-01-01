@@ -4,17 +4,20 @@
 //! Nothing here is added up in advance. What a drawer should hold always comes from the
 //! vouchers themselves, so a voucher that is undone later opens its day again by itself.
 
+use std::collections::HashMap;
+
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use time::Duration;
 
 use crate::App;
 use crate::activity::{Did, Name};
 use crate::auth::Session;
 use crate::clock;
-use crate::db::{Connection, lock, params};
+use crate::db::{self, Connection, Row, lock, params};
 use crate::error::{ApiError, ApiResult};
 use crate::history::{self, Filter, Mixed, object};
 use crate::money;
@@ -383,7 +386,28 @@ struct Count {
     accepted: Option<i64>,
 }
 
+const COUNTS: &str = "
+    SELECT id, counted_cents, expected_cents, opening_cents, allowed_cents, accepted_cents, shop_id,
+           business_date
+    FROM cash_counts";
+
+fn opening_now(db: &Connection, shop: i64) -> ApiResult<Option<i64>> {
+    let sql = "SELECT opening_cash_cents FROM shops WHERE id = $1";
+    Ok(db.query_opt(sql, [shop], |row| row.get(0))?)
+}
+
 impl Count {
+    fn read(row: &Row) -> db::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            counted: row.get(1)?,
+            expected: row.get(2)?,
+            opening: row.get(3)?,
+            allowed: row.get(4)?,
+            accepted: row.get(5)?,
+        })
+    }
+
     fn difference(&self) -> i64 {
         self.counted - self.expected
     }
@@ -411,35 +435,29 @@ struct Day {
 impl Day {
     fn load(db: &Connection, shop: i64, date: &str) -> ApiResult<Self> {
         let counts = db.query(
-            "SELECT id, counted_cents, expected_cents, opening_cents, allowed_cents, accepted_cents
-             FROM cash_counts WHERE shop_id = $1 AND business_date = $2 ORDER BY id",
+            &format!("{COUNTS} WHERE shop_id = $1 AND business_date = $2 ORDER BY id"),
             params![shop, date],
-            |row| {
-                Ok(Count {
-                    id: row.get(0)?,
-                    counted: row.get(1)?,
-                    expected: row.get(2)?,
-                    opening: row.get(3)?,
-                    allowed: row.get(4)?,
-                    accepted: row.get(5)?,
-                })
-            },
+            Count::read,
         )?;
+        Self::with(
+            counts,
+            opening_now(db, shop)?,
+            gained(db, shop, date)?,
+            date,
+        )
+    }
+
+    /// From what the shop opens with now, and what the drawer gained that day.
+    fn with(counts: Vec<Count>, now: Option<i64>, gained: i64, date: &str) -> ApiResult<Self> {
         // A new setting is for today. Days that were counted before keep what they had.
         let past = date < clock::text(clock::today()).as_str();
         let opening = match counts.last() {
             Some(last) if past => last.opening,
-            _ => db
-                .query_opt(
-                    "SELECT opening_cash_cents FROM shops WHERE id = $1",
-                    [shop],
-                    |row| row.get(0),
-                )?
-                .ok_or_else(ApiError::not_found)?,
+            _ => now.ok_or_else(ApiError::not_found)?,
         };
         Ok(Self {
             opening,
-            expected: opening + gained(db, shop, date)?,
+            expected: opening + gained,
             counts,
         })
     }
@@ -730,6 +748,71 @@ fn by_method(db: &Connection, shop: i64, date: &str) -> ApiResult<Vec<Value>> {
     )?)
 }
 
+struct Place {
+    shop: i64,
+    name: String,
+    /// What the drawer opens with now.
+    opening: i64,
+    date: String,
+    gained: i64,
+}
+
+/// The newest 200 days on which something happened, each shop's counted for itself. Looks at the
+/// last weeks first, and further back only until it has them, because a year has far more
+/// vouchers than are needed.
+fn newest_days(db: &Connection, shop: Option<i64>, from: &str, to: &str) -> ApiResult<Vec<Place>> {
+    const MOST: usize = 200;
+    let date = |text| clock::parse(text).ok_or_else(|| ApiError::invalid("invalid_date"));
+    let (from, mut to) = (date(from)?, date(to)?);
+    let mut found = Vec::new();
+    let shops: i64 = match shop {
+        Some(_) => 1,
+        None => db.query_one("SELECT COUNT(*) FROM shops", (), |row| row.get(0))?,
+    };
+    // Enough if the shops open on most days.
+    let mut weeks = MOST as i64 / 6 / shops.max(1) + 1;
+    while from <= to && found.len() < MOST {
+        let start = (to.checked_sub(Duration::weeks(weeks))).map_or(from, |day| day.max(from));
+        found.extend(db.query(
+            &format!(
+                "SELECT s.id, s.name, s.opening_cash_cents, d.business_date, SUM(d.gained)::BIGINT
+                 FROM shops s JOIN (
+                     SELECT shop_id, business_date, 0 AS gained FROM day_totals
+                     WHERE business_date BETWEEN $2 AND $3 AND (vouchers > 0 OR returns_cents > 0)
+                     UNION ALL
+                     SELECT m.shop_id, m.business_date,
+                            COALESCE(SUM(m.amount_cents) FILTER (WHERE p.cash), 0)
+                     FROM money_moves m JOIN payment_methods p ON p.id = m.method_id
+                     WHERE m.business_date BETWEEN $2 AND $3
+                         AND ($1::BIGINT IS NULL OR m.shop_id = $1)
+                     GROUP BY m.shop_id, m.business_date
+                     UNION ALL
+                     SELECT shop_id, business_date, 0 FROM cash_counts
+                     WHERE business_date BETWEEN $2 AND $3) d ON d.shop_id = s.id
+                 WHERE $1::BIGINT IS NULL OR s.id = $1
+                 GROUP BY s.id, d.business_date ORDER BY d.business_date DESC, s.id LIMIT {}",
+                MOST - found.len()
+            ),
+            params![shop, clock::text(start), clock::text(to)],
+            |row| {
+                Ok(Place {
+                    shop: row.get(0)?,
+                    name: row.get(1)?,
+                    opening: row.get(2)?,
+                    date: row.get(3)?,
+                    gained: row.get(4)?,
+                })
+            },
+        )?);
+        let Some(day) = start.previous_day() else {
+            break;
+        };
+        to = day;
+        weeks *= 4;
+    }
+    Ok(found)
+}
+
 /// For the owner: every day of every shop on which something was sold, money moved or
 /// somebody counted, and whether it is closed.
 pub async fn days(
@@ -743,22 +826,28 @@ pub async fn days(
             let today = clock::text(clock::today());
             let from = checked_date(filter.from.as_deref(), today.clone())?;
             let to = checked_date(filter.to.as_deref(), today)?;
-            let places: Vec<(i64, String, String)> = db.query(
-                "SELECT s.id, s.name, d.business_date FROM shops s
-                 JOIN (SELECT shop_id, business_date FROM day_totals
-                             WHERE business_date BETWEEN $2 AND $3 AND (vouchers > 0 OR returns_cents > 0)
-                       UNION SELECT shop_id, business_date FROM money_moves
-                             WHERE business_date BETWEEN $2 AND $3
-                       UNION SELECT shop_id, business_date FROM cash_counts
-                             WHERE business_date BETWEEN $2 AND $3) d ON d.shop_id = s.id
-                 WHERE $1::BIGINT IS NULL OR s.id = $1
-                 ORDER BY d.business_date DESC, s.id LIMIT 200",
-                params![filter.shop_id, from, to],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )?;
+            let places = newest_days(db, filter.shop_id, &from, &to)?;
+            let Some(oldest) = places.last().map(|place| &place.date) else {
+                return Ok(Json(json!([])));
+            };
+            let mut counts: HashMap<(i64, String), Vec<Count>> = HashMap::new();
+            for (day, count) in db.query(
+                &format!(
+                    "{COUNTS} WHERE business_date BETWEEN $2 AND $3
+                         AND ($1::BIGINT IS NULL OR shop_id = $1) ORDER BY id"
+                ),
+                params![filter.shop_id, oldest, to],
+                |row| Ok(((row.get(6)?, row.get(7)?), Count::read(row)?)),
+            )? {
+                counts.entry(day).or_default().push(count);
+            }
             let mut rows = Vec::with_capacity(places.len());
-            for (shop, name, date) in places {
-                let day = Day::load(db, shop, &date)?;
+            for place in places {
+                let Place { shop, name, .. } = place;
+                let key = (shop, place.date);
+                let counts = counts.remove(&key).unwrap_or_default();
+                let date = key.1;
+                let day = Day::with(counts, Some(place.opening), place.gained, &date)?;
                 let last = day.counts.last();
                 rows.push(json!({
                     "shop_id": shop,

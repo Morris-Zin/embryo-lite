@@ -232,3 +232,23 @@ The allocation columns count bytes requested from the system allocator, includin
 | Post 100 lines and show | 48 | 54.6 → 57.7 | 34.33 → 31.15 | 27.50 → 24.69 |
 
 Scans, customer name searches and posting five lines changed direction between tests. Product name searches took slightly longer at the median in both tests. Peak server memory for these shorter batches went from 44.5 to 45.4 MiB. The clearest savings were for the 1,000-sale list and full catalogue downloads, which used less CPU and finished sooner in every pair.
+
+## Questions about years on 1 January
+
+2.2 million made-up sales in three years, 11.3 million stock movements, 20,000 products and 5,000 customers. The program before and after took turns on the same database, on two processor cores that they shared with it. Medians of six answers each, in milliseconds. Every answer was the same.
+
+| Question | Before | After |
+|---|---:|---:|
+| Stock ledger of the best seller (400,000 movements), three years | 4,800 | 27 |
+| The same, one year | 1,153 | 38 |
+| The same, one month | 174 | 18 |
+| The same, one shop, three years | 2,671 | 25 |
+| Stock ledger of an ordinary product, three years | 36 | 17 |
+| Payments of a customer, by name or phone, three years | 1,142 to 1,215 | 5 |
+| Sales of a customer, by name or phone, three years | 457 to 463 | 6 to 7 |
+| Cash days of a year, six shops | 527 | 96 |
+| Payments by a part of their number, one year | 423 | 431 |
+
+Selling did not change: 16 tills saved 425 sales of ten lines a second before and 414 after, and one till took 5.3 ms before and 5.2 after (means of six turns each).
+
+Old movements are added up in blocks of 500 (`move_blocks`), 19 MB for these three years. The upgrade makes them, in just under two minutes here. Later, whoever opens a ledger with 1,000 movements that are in no block has them added up right afterwards, up to 2,000 at a time, and the product cannot be sold for about 25 ms meanwhile. Searches for a word that cannot be a part of a voucher number start at the customers and the remarks. `embryo-lite check` adds the blocks up again, and took 131 instead of 84 seconds.
