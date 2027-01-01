@@ -1804,6 +1804,15 @@ pub struct Copy {
 }
 
 impl Copy {
+    /// The server stops and another one begins, with the same gate before the database.
+    pub fn restart(&mut self) {
+        self.app = None;
+        self.state = None;
+        let state = App::open(&self.gate.address(&self.address)).unwrap();
+        self.app = Some(router(state.clone()));
+        self.state = Some(state);
+    }
+
     /// The same `key` means the same voucher sent again.
     pub fn send(&self, key: &str, ask: &Ask) -> impl Future<Output = Answer> + Send + use<> {
         let app = self.app.clone().unwrap();

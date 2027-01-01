@@ -261,8 +261,10 @@ async fn a_typed_price_is_saved_only_over_the_one_that_was_seen() {
         { "product_id": BOOK, "level": 1, "seen_cents": 1, "price_cents": 6_000 }] });
     shop.refused(TYPED, two, 409, "price_changed").await;
     assert_eq!(shop.price(TAPE, 1).await, 5_000);
-    let odd = typed(PEN, 6, Value::Null, json!(1));
-    shop.refused(TYPED, odd, 422, "invalid_price_level").await;
+    for level in [6, 0, -1, i64::MIN] {
+        let odd = typed(PEN, level, Value::Null, json!(1));
+        shop.refused(TYPED, odd, 422, "invalid_price_level").await;
+    }
 }
 
 #[tokio::test]

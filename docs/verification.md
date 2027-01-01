@@ -48,6 +48,8 @@ Two people who both type in the same expense look like two expenses. No program 
 | What breaks | What was checked | How sure |
 |---|---|---|
 | The connection to the database, before and after every message of the same kinds of change. Not cut: messages that only prepare a statement, and the connection that checks who is signed in | Sent again, the change is there once: not lost, not twice, not half | Tried in full for one example of each kind (`tests/faults.rs`) |
+| The same cuts in the middle of whole stories: buy on credit, pay a part, bring goods back, close the day. Also a lost answer, a restart, and somebody else's work in between | The books equal those of the same story on a day without trouble | Every message of 15 stories tried, and mixed stories by chance (`tests/journeys.rs`) |
+| Absurd input: one or more things in a right request become something that nobody should send | No fault of the server, no trace of what was refused, nothing twice, everything adds up, every list still opens | Tested by chance for every change in `changes()` (`tests/hostile.rs`) |
 | The server is killed in a rush of sales | Every confirmed sale is there once | Tested (`tests/crash.rs`) |
 | PostgreSQL is killed in a rush of sales, five times, and keeps in memory what it can | Every sale that was confirmed, or seen in a list, is there right after the restart, and once | Tested (`tests/crash.rs`) |
 | About 80 people in six shops do every kind of everyday work at once, some of them wrongly, while answers get lost and the server is killed | Stock, drawers, debts, reports and the value of all goods are what a second set of books says, which hears only what was accepted | Tested (`tests/busy`). Its first lines say how to make the day longer and heavier |
@@ -92,6 +94,8 @@ Times at which something was entered or read are not compared. Two answers are l
 | Connection cuts, killed PostgreSQL | All | The same |
 | Overlaps | A fortieth, another one each time | All |
 | Shelf | Orders of three steps | Four steps |
+| Whole stories with trouble | 12 mixed ones | 100, and every cut in each of the 15 |
+| Absurd input | 1,500 requests | As many as you like: 250 a second on 4 cores |
 | Later days | 8 runs of 90 steps | 100 runs |
 | The whole books | 8 runs of 150 steps | 100 runs |
 | Proofs | None | All |
@@ -100,6 +104,8 @@ Times at which something was entered or read are not compared. Two answers are l
 cargo test --test faults --test overlap -- --ignored   # about an hour on 4 cores
 OVERLAP_PART=2/40 cargo test --test overlap -- --ignored
 cargo test --test crash -- --ignored                   # needs docker
+JOURNEYS_RUNS=100 cargo test --test journeys -- --include-ignored   # every cut: 7 minutes
+HOSTILE_ASKS=100000 cargo test --test hostile
 DAYS_SEEDS=100 cargo test --test days
 SHELF_STEPS=4 cargo test --test shelf
 ACCOUNTING_SEEDS=100 cargo test --test accounting
