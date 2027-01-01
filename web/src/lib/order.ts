@@ -75,6 +75,11 @@ function unitOf(value: string | null): string {
   return unit === 'boxes' ? 'box' : unit.replace(/s$/, '')
 }
 const same = (one: string, other: string) => one === other || CONTAINERS.some((names) => names.test(one) && names.test(other))
+/** The typed and structured order editors must agree when two labels denote the selling unit. */
+export function sameOrderUnit(one: string, other: string): boolean {
+  return same(unitOf(one), unitOf(other))
+}
+
 const holdsMany = (unit: string) => PACK.test(unit) || CONTAINERS.some((names) => names.test(unit))
 
 const split = (value: string) => code(value).toLowerCase().split(/[\s()/,၊.-]+/).filter(Boolean)
