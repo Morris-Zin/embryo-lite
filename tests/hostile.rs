@@ -9,14 +9,14 @@
 //! |---|---|
 //! | `HOSTILE_ASKS` | How many requests, 1,500 |
 //! | `HOSTILE_SEED` | Another run. A failure names the seed that repeats it |
-//! | `HOSTILE_PLANT` | `trace` or `sum`: a made-up fault that this test has to notice |
+//! | `HOSTILE_PLANT` | `trace`, `sum`, `twice` or `forget`: a made-up fault that this test has to notice |
 
 mod common;
 #[path = "busy/dice.rs"]
 #[allow(dead_code)]
 mod dice;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -254,11 +254,43 @@ fn looks() -> Vec<String> {
     found
 }
 
+/// Every path that the API guide marks with **key**: a second sending must be harmless there.
+fn promised() -> BTreeSet<String> {
+    let guide = include_str!("../docs/api.md");
+    let mut marked = BTreeSet::new();
+    let mut before = String::new();
+    for text in guide.split("` **key**") {
+        let written = text.rsplit('`').next().unwrap();
+        if let Some(path) = written.strip_prefix("POST ") {
+            before = path.to_owned();
+        } else if let (true, Some((up, _))) = (written.starts_with('/'), before.rsplit_once('/')) {
+            // `/orders/{id}/start` and then only `/finish`.
+            before = format!("{up}{written}");
+        } else {
+            continue;
+        }
+        marked.insert(before.clone());
+    }
+    assert!(marked.len() > 50, "the guide marks only {marked:?}");
+    marked
+}
+
+/// `/sales/12/receipts?x=1` as the guide writes it: `/sales/{id}/receipts`.
+fn route(path: &str) -> String {
+    let path = path.split('?').next().unwrap();
+    let parts = path.split('/').map(|part| match part.parse::<i64>() {
+        Ok(_) => "{id}",
+        Err(_) => part,
+    });
+    parts.collect::<Vec<_>>().join("/")
+}
+
 struct Seat<'a> {
     world: &'a World,
     asks: &'a [Ask],
     fields: &'a [(String, Value)],
     looks: &'a [String],
+    promised: &'a BTreeSet<String>,
     runtime: tokio::runtime::Runtime,
 }
 
@@ -387,6 +419,13 @@ impl Seat<'_> {
                     .unwrap()
                     .is_some();
                 count.keyed += u64::from(keyed);
+                let forgets = plant == "forget" && ask.path == "/expenses";
+                if ask.method == "POST"
+                    && self.promised.contains(&route(&ask.path))
+                    && (!keyed || forgets)
+                {
+                    return fault("accepted, but its key was not kept");
+                }
                 book.batch_execute("TRUNCATE lab.touched").unwrap();
                 let once_more = match plant == "twice" && ask.path.ends_with("/receipts") {
                     true => format!("{key}-other"),
@@ -454,7 +493,7 @@ async fn whatever_is_sent_nothing_breaks() {
     world.db.run(LISTEN);
     let asks = world.changes();
     world.close();
-    let (fields, looks) = (all_fields(&asks), looks());
+    let (fields, looks, promised) = (all_fields(&asks), looks(), promised());
     assert!(looks.len() > 200, "only {} lists", looks.len());
     let wanted = set("HOSTILE_ASKS", 1_500);
     let first = set("HOSTILE_SEED", 1);
@@ -469,6 +508,7 @@ async fn whatever_is_sent_nothing_breaks() {
                     asks: &asks,
                     fields: &fields,
                     looks: &looks,
+                    promised: &promised,
                     runtime: tokio::runtime::Builder::new_multi_thread()
                         .worker_threads(1)
                         .enable_all()
