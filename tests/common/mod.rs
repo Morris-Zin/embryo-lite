@@ -56,6 +56,22 @@ impl Database {
     pub fn query<T: Send>(&self, sql: &str, read: impl Fn(&postgres::Row) -> T + Send) -> Vec<T> {
         self.with(|client| client.query(sql, &[]).unwrap().iter().map(read).collect())
     }
+
+    /// Everything that happened so far was a day earlier.
+    pub fn a_night_passes(&self) {
+        let columns = self.query(
+            "SELECT table_name::TEXT, column_name::TEXT FROM information_schema.columns
+             JOIN information_schema.tables USING (table_schema, table_name)
+             WHERE table_schema = 'public' AND table_type = 'BASE TABLE' AND data_type = 'date'",
+            |row| (row.get::<_, String>(0), row.get::<_, String>(1)),
+        );
+        for (table, column) in columns {
+            // Far away first, so that no day lands on the one before it.
+            for days in ["- 100001", "+ 100000"] {
+                self.run(&format!("UPDATE {table} SET {column} = {column} {days}"));
+            }
+        }
+    }
 }
 
 impl Drop for Database {

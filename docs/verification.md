@@ -2,7 +2,7 @@
 
 Three words are used strictly here. **Proved** means for every value within the limits given. **Tried in full** means every case of a stated size. **Tested** means the cases that were run, and no more.
 
-All of it uses made-up shops. None of it says that a rule is the right one for a shop. It says that the program follows the rules in [the API guide](api.md). The sizes below are those of the long runs made on 24 December 2026. What GitHub repeats is smaller, and [listed at the end](#running-it).
+All of it uses made-up shops. None of it says that a rule is the right one for a shop. It says that the program follows the rules in [the API guide](api.md). [The rules of accounting](accounting.md) has those for money and goods in plain words. The sizes below are those of the long runs made on 24 December 2026. What GitHub repeats is smaller, and [listed at the end](#running-it).
 
 ## Money and cost
 
@@ -12,6 +12,8 @@ All of it uses made-up shops. None of it says that a rule is the right one for a
 | That division never overflows, up to the largest stock value the program accepts and for any quantity | Proved | `src/proofs.rs` |
 | Quantity times price, and packs times pieces, are exact or refused. Packs of up to 10,000 pieces | Proved | `src/proofs.rs` |
 | The oldest goods leave first, goods sold below zero get their real cost later, and every cent is accounted for | Tried in full: 3.4 million histories of up to five steps, with up to 4 units and 4 cents a step, against a second and simpler version of the rule | `src/layers_every_case.rs` |
+| When goods leave or come in, no cent of their cost is lost, also below zero | Proved on the program's own code. Goods that leave: of two ages, with simpler steps in place of `add` and of those that divide. Goods below zero: of one age, and there `take` is replaced by a simpler step too, and the cost that is assumed can be any | `src/layers_proofs.rs` |
+| What a shop has and is owed, less what it owes, is what it began with and what it earned | Proved for the rule of each kind of voucher. Tested in the program: 100 runs of 150 random steps in three shops | `proofs/books.smt2`, `tests/accounting.rs`, and `embryo-lite check` |
 | The rest of splitting transport and discounts over lines: it adds up, and every line is less than one cent off | Tried in full for four lines with weights up to 6 and amounts up to 12 cents | `src/layers_every_case.rs` |
 | A correction, return or undone purchase on a later day costs the same as on the day itself, and never changes the sales, returns or costs of a day that is over | Tested: 5,938 vouchers in random order, with nights in between | `tests/days.rs` |
 | One difference found on the shelf is never corrected twice | Tried in full: every order of four steps, out of six kinds of step, one after the other | `tests/shelf.rs` |
@@ -91,6 +93,7 @@ Times at which something was entered or read are not compared. Two answers are l
 | Overlaps | A fortieth, another one each time | All |
 | Shelf | Orders of three steps | Four steps |
 | Later days | 8 runs of 90 steps | 100 runs |
+| The whole books | 8 runs of 150 steps | 100 runs |
 | Proofs | None | All |
 
 ```bash
@@ -99,8 +102,10 @@ OVERLAP_PART=2/40 cargo test --test overlap -- --ignored
 cargo test --test crash -- --ignored                   # needs docker
 DAYS_SEEDS=100 cargo test --test days
 SHELF_STEPS=4 cargo test --test shelf
+ACCOUNTING_SEEDS=100 cargo test --test accounting
 z3 proofs/share.smt2                                   # "unsat" six times
-cargo kani                                             # Kani 0.69
+z3 proofs/books.smt2                                   # "unsat" 17 times
+cargo kani -Z stubbing                                 # Kani 0.69
 ```
 
-Run the proofs again after changing `money.rs` or `links.rs`.
+Run the proofs again after changing `money.rs`, `layers.rs` or `links.rs`.
