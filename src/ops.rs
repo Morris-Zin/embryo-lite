@@ -734,6 +734,39 @@ pub fn check(address: &str) -> Result<Vec<String>, String> {
 
 const CHECKS: &[(&str, &str)] = &[
     (
+        // What a shop has and is owed, less what it owes, is what it began with, what other shops
+        // and the owner put in, and what it earned. Each line is an account, with what the shop
+        // has above zero and where it came from below. Cash that the owner moved is on both
+        // sides, so it is left out. Every new table of money or goods belongs here.
+        "the books of a shop do not balance",
+        "SELECT COUNT(*) FROM (SELECT shop_id FROM (
+             SELECT shop_id, value_cents AS v FROM stock
+             UNION ALL SELECT shop_id, amount_cents FROM money_moves WHERE kind <> 'moved'
+             UNION ALL SELECT shop_id, total_cents - paid_cents - credited_cents FROM sales
+             UNION ALL SELECT shop_id, paid_cents + credited_cents - goods_cents FROM purchases
+                       WHERE NOT voided
+             UNION ALL SELECT shop_id, total_cents - received_cents - credited_cents
+                       FROM purchase_returns WHERE NOT voided
+             UNION ALL SELECT shop_id, -value_cents FROM stock_moves
+                       WHERE kind IN ('opening', 'transfer', 'transfer_correction')
+             UNION ALL SELECT shop_id, -total_cents FROM sales WHERE old_debt
+             UNION ALL SELECT shop_id, goods_cents FROM purchases WHERE old_debt
+             UNION ALL SELECT shop_id, -amount_cents FROM customer_ahead
+             UNION ALL SELECT shop_id, amount_cents FROM old_ahead
+             UNION ALL SELECT UNNEST(ARRAY[p.shop_id, s.shop_id]),
+                              UNNEST(ARRAY[-p.amount_cents, p.amount_cents])
+                       FROM (SELECT r.shop_id, p.sale_id, p.amount_cents
+                             FROM receipts r JOIN receipt_parts p ON p.receipt_id = r.id
+                             WHERE NOT r.voided
+                             UNION ALL SELECT v.shop_id, c.sale_id, c.amount_cents
+                             FROM sale_returns v JOIN sale_credits c ON c.return_id = v.id) p
+                       JOIN sales s ON s.id = p.sale_id WHERE s.shop_id <> p.shop_id
+             UNION ALL SELECT shop_id, returns_cents - sales_cents + sold_cost_cents
+                              - returned_cost_cents + expenses_cents - counts_cents
+                              - corrections_cents - supplier_returns_cents FROM day_totals)
+         GROUP BY shop_id HAVING SUM(v) <> 0)",
+    ),
+    (
         "the cost of transferred goods is not all accounted for",
         "SELECT COUNT(*) FROM (SELECT product_id FROM (
                  SELECT product_id, value_cents AS v FROM stock_moves

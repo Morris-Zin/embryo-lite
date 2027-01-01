@@ -81,23 +81,6 @@ impl Shops {
         Self { db, app, tokens }
     }
 
-    /// Everything that happened so far was a day earlier.
-    fn a_night_passes(&self) {
-        let columns = self.db.query(
-            "SELECT table_name::TEXT, column_name::TEXT FROM information_schema.columns
-             JOIN information_schema.tables USING (table_schema, table_name)
-             WHERE table_schema = 'public' AND table_type = 'BASE TABLE' AND data_type = 'date'",
-            |row| (row.get::<_, String>(0), row.get::<_, String>(1)),
-        );
-        for (table, column) in columns {
-            // Far away first, so that no day lands on the one before it.
-            for days in ["- 100001", "+ 100000"] {
-                self.db
-                    .run(&format!("UPDATE {table} SET {column} = {column} {days}"));
-            }
-        }
-    }
-
     fn text(&self, sql: &str) -> String {
         let mut text = String::new();
         let sql = format!("SELECT x::TEXT FROM ({sql}) x ORDER BY 1");
@@ -327,7 +310,7 @@ async fn compare(seed: u64) -> Vec<&'static str> {
     let mut worked = Vec::new();
     for step in 0..STEPS {
         if dice.below(4) == 0 {
-            nights.a_night_passes();
+            nights.db.a_night_passes();
         }
         let before = nights.settled();
         let mut ask = next(&mut dice, &calm);

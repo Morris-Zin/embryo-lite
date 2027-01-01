@@ -976,7 +976,7 @@ async fn purchases_add_up_and_are_a_cost() {
     assert_eq!(suppliers["rows"][1]["supplier"], "Passer-by");
     for way in [
         by("month").await,
-        by("day&from=2026-01-01").await,
+        by("day&from=2026-01-01&to=2026-12-31").await,
         suppliers,
     ] {
         assert_eq!(way["totals"], all);

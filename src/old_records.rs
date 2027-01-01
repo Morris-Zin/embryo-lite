@@ -47,6 +47,13 @@ const KINDS: &[(&str, Seen)] = &[
     // single shop.
     ("ledger_withdrawal", Seen::ByOwner),
     ("money_move", Seen::ByOwner),
+    // What customers paid, on what they owed or ahead, and what they owed on vouchers without
+    // goods.
+    ("ledger_payment", Seen::ByAll),
+    ("ledger_debt", Seen::ByAll),
+    // Such as the transport of a purchase. It is in the cost of its goods already, so it is no
+    // `ledger_expense`, which reports take off the profit.
+    ("ledger_purchase_cost", Seen::With(Right::SeeCosts)),
     ("transfer", Seen::ByAll),
     // Of the program whose people and open work come in with `carried`.
     ("payment", Seen::ByAll),

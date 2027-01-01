@@ -230,6 +230,22 @@ async fn each_kind_is_seen_only_with_its_rights() {
 }
 
 #[tokio::test]
+async fn what_a_purchase_cost_beside_its_goods_needs_the_right_to_see_costs() {
+    let t = Shops::open().await;
+    let day = t.day(1);
+    let rows = ["ledger_purchase_cost", "ledger_payment", "ledger_debt"]
+        .map(|kind| format!("{kind},1,A,{day},,900,{kind},,,,"));
+    t.import(&rows.join("\n")).await.unwrap();
+    let plain = t.staff("plain", &["can_see_all_vouchers"]).await;
+    let costs = ["can_see_all_vouchers", "can_see_costs"];
+    let buyer = t.staff("buyer", &costs).await;
+    let mut seen = t.titles(&plain, "/old-records").await;
+    seen.sort();
+    assert_eq!(seen, ["ledger_debt", "ledger_payment"]);
+    assert_eq!(t.titles(&buyer, "/old-records").await.len(), 3);
+}
+
+#[tokio::test]
 async fn a_long_list_is_read_in_parts() {
     let t = Shops::open().await;
     let rows: Vec<String> = (0..250)
@@ -328,6 +344,9 @@ async fn nothing_else_counts_records() {
         "ledger_expense",
         "ledger_withdrawal",
         "money_move",
+        "ledger_payment",
+        "ledger_debt",
+        "ledger_purchase_cost",
         "transfer",
     ]
     .map(|kind| format!("{kind},1,A,{day},,900,Tea,,,,"));
@@ -359,6 +378,9 @@ async fn the_profit_report_counts_the_old_program_only_when_asked() {
         format!("ledger_expense,2,A,{day},,70,Taken back,,,,true"),
         format!("ledger_expense,3,A,{},,90,Another day,,,,", t.day(9)),
         format!("ledger_withdrawal,1,A,{day},,900,Drawn,,,,"),
+        format!("ledger_purchase_cost,1,A,{day},,800,In the cost already,,,,"),
+        format!("ledger_payment,1,A,{day},,600,Paid a debt,,,,"),
+        format!("ledger_debt,1,A,{day},,600,Owed,,,,"),
     ];
     t.import(&spent.join("\n")).await.unwrap();
     let setup = Setup::new(&t.app, &t.db);
