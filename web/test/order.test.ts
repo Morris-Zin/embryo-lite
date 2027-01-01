@@ -10,6 +10,15 @@ describe('how many', () => {
     for (const unit of ['ဒါဇင်', 'ထုပ်', 'Box', 'ဘူး', 'packs']) expect(pieces(read({ unit }), pen)).toEqual({ qty: 72, doubt: null })
     expect(pieces(read({ unit: 'ဒါဇင်' }), book)).toEqual({ qty: null, doubt: 'pack' })
   })
+  it('reads plural boxes without confusing pieces with boxes or cartons', () => {
+    const [line] = typedOrder('Pen A 2 BOXES').lines
+    expect(line).toMatchObject({ text: 'Pen A', qty: 2, unit: 'BOXES' })
+    expect(pieces(line!, pen)).toEqual({ qty: 72, doubt: null })
+    expect(pieces(line!, { ...pen, purchase_unit: 'carton' })).toEqual({ qty: null, doubt: 'pack' })
+    const boxed = { ...pen, sale_unit: 'boxes', purchase_unit: 'carton' }
+    expect(pieces(read({ unit: 'pcs' }), boxed)).toEqual({ qty: null, doubt: 'pack' })
+    expect(pieces(line!, boxed)).toEqual({ qty: 2, doubt: null })
+  })
   it('takes single ones as they are', () => {
     for (const unit of [null, 'ချောင်း', 'စုံ', 'စီ', 'pcs']) expect(pieces(read({ unit }), pen)).toEqual({ qty: 2, doubt: null })
     expect(pieces(read({ unit: 'စီ' }), { ...pen, sale_unit: 'ထုပ်' })).toEqual({ qty: 2, doubt: null })
