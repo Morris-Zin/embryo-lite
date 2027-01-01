@@ -1,6 +1,6 @@
 //! What each shop holds, and the movements that change it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use serde_json::json;
@@ -69,6 +69,19 @@ impl<'a> Stock<'a> {
         let products: Vec<i64> = products.into_iter().collect();
         lock::stock(db, products.iter().copied())?;
         Self::read(db, user, date, shops, products)
+    }
+
+    /// A sale which cannot later lock more stock in this transaction.
+    pub(crate) fn checkout(
+        db: &'a Connection,
+        user: i64,
+        date: &'a str,
+        shop: i64,
+        holders: BTreeSet<i64>,
+    ) -> ApiResult<Self> {
+        let products: Vec<_> = holders.into_iter().collect();
+        lock::checkout(db, shop, &products)?;
+        Self::read(db, user, date, &[shop], products)
     }
 
     /// Takes no lock for each product, because PostgreSQL only has room for some thousand. The
@@ -242,20 +255,13 @@ impl<'a> Stock<'a> {
 
     /// Takes the oldest goods out. Refuses to go below zero.
     pub fn take(&mut self, source: Source, product: i64, qty: i64) -> ApiResult<Layers> {
-        let on_hand = self.on_hand(source.shop, product);
-        if on_hand < qty {
-            return Err(ApiError::conflict("not_enough_stock")
-                .with(json!({ "product_id": product, "on_hand": on_hand })));
-        }
+        self.check_available(source.shop, product, qty)?;
         self.take_below_zero(source, product, qty)
     }
 
     /// The same for goods that are on the shelf although the computer does not know them.
     pub fn take_below_zero(&mut self, source: Source, product: i64, qty: i64) -> ApiResult<Layers> {
-        let known = self.known(product)?.latest;
-        let shelf = self.shelf(source.shop, product)?;
-        let taken = shelf.held.take(qty, || known)?;
-        shelf.changed = true;
+        let taken = self.take_from_shelf(source.shop, product, qty)?;
         self.record(source, product, -qty, -taken.value());
         Ok(taken)
     }
@@ -271,6 +277,43 @@ impl<'a> Stock<'a> {
             step.guessed = true;
         }
         self.learn(product, cost, true)
+    }
+
+    fn take_from_shelf(&mut self, shop: i64, product: i64, qty: i64) -> ApiResult<Layers> {
+        let known = self.known(product)?.latest;
+        let shelf = self.shelf(shop, product)?;
+        let taken = shelf.held.take(qty, || known)?;
+        shelf.changed = true;
+        Ok(taken)
+    }
+
+    fn check_available(&self, shop: i64, product: i64, qty: i64) -> ApiResult<()> {
+        let on_hand = self.on_hand(shop, product);
+        if on_hand < qty {
+            return Err(ApiError::conflict("not_enough_stock")
+                .with(json!({ "product_id": product, "on_hand": on_hand })));
+        }
+        Ok(())
+    }
+
+    /// The sale inserts movements directly from its lines. Return their cost
+    /// and whether this line took the shelf below zero for the first time.
+    pub(crate) fn sell(
+        &mut self,
+        shop: i64,
+        product: i64,
+        qty: i64,
+        below_zero: bool,
+    ) -> ApiResult<(i64, bool)> {
+        let crossed = if below_zero {
+            let on_hand = self.on_hand(shop, product);
+            on_hand >= 0 && on_hand < qty
+        } else {
+            // Several lines may draw from the same piece code.
+            self.check_available(shop, product, qty)?;
+            false
+        };
+        Ok((self.take_from_shelf(shop, product, qty)?.value(), crossed))
     }
 
     /// Only the movement. `replace` has to follow.
@@ -320,20 +363,14 @@ impl<'a> Stock<'a> {
         self.save_moves()
     }
 
-    /// The shelves of this sale have already been written in this transaction. Each
-    /// line took goods exactly once, in order, before its number was known.
-    pub(crate) fn finish_sale(mut self, sale: i64, lines: &[i64]) -> ApiResult<()> {
-        if self.moves.len() != lines.len() {
-            return Err(ApiError::internal("sale movements do not match its lines"));
-        }
-        for (step, &line) in self.moves.iter_mut().zip(lines) {
-            step.source.ref_id = Some(sale);
-            step.source.line = Some(line);
-        }
-        self.save_moves()
+    /// Save before taking the shop counter. The movement time is the one
+    /// recorded after locking stock, or the supplied offline time.
+    pub(crate) fn finish_sale(mut self) -> ApiResult<i64> {
+        self.save_shelves()?;
+        Ok(self.at)
     }
 
-    pub(crate) fn save_shelves(&mut self) -> ApiResult<()> {
+    fn save_shelves(&mut self) -> ApiResult<()> {
         let (mut shops, mut products) = (Vec::new(), Vec::new());
         let (mut quantities, mut values, mut layers) = (Vec::new(), Vec::new(), Vec::new());
         for (&(product, shop), shelf) in &mut self.shelves {
