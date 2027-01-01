@@ -364,8 +364,10 @@ impl Seat<'_> {
             count.accepted += 1;
             writeln!(story, "{line}").unwrap();
             if plant == "sum" && accepted == 20 {
-                book.batch_execute("UPDATE stock SET value_cents = value_cents + 1 WHERE value_cents > 0")
-                    .unwrap();
+                book.batch_execute(
+                    "UPDATE stock SET value_cents = value_cents + 1 WHERE value_cents > 0",
+                )
+                .unwrap();
             }
             if dice.chance(20) {
                 // Sent again with the same key: the same answer, or a refusal, and no new voucher.
