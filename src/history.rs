@@ -235,14 +235,19 @@ pub fn among(
 /// gets that long.
 fn numbered(db: &Connection, money: Money, typed: &str) -> ApiResult<bool> {
     const LONG: usize = 9;
+    // The numbers of several sales that were paid at once are joined with it.
+    if money == Money::In && typed.contains('/') {
+        return Ok(true);
+    }
     if typed.bytes().all(|byte| byte.is_ascii_digit()) {
         // An amount never starts with a zero.
         let amount = money == Money::Owed && !typed.starts_with('0');
         if amount || typed.len() < LONG {
             return Ok(true);
         }
-        let sql = "SELECT EXISTS (SELECT 1 FROM counters WHERE LENGTH(last::TEXT) >= $1)";
-        return Ok(db.query_one(sql, [typed.len() as i64], |row| row.get(0))?);
+        let sql = "SELECT EXISTS (SELECT 1 FROM counters WHERE LENGTH(last::TEXT) >= LENGTH($1))
+                       OR EXISTS (SELECT 1 FROM shops WHERE STRPOS(code, $1) > 0)";
+        return Ok(db.query_one(sql, [typed], |row| row.get(0))?);
     }
     let codes: Option<String> =
         db.query_one("SELECT LOWER(STRING_AGG(code, '')) FROM shops", (), |row| {

@@ -377,6 +377,16 @@ async fn words_are_found_years_later() {
     assert_eq!(found("/receipts?q=inv/42").await, settled);
     assert_eq!(found("/receipts?q=0977777777").await, settled[..1]);
 
+    // It paid for two, whose numbers are shown together.
+    assert_eq!(found("/receipts?q=/old").await, settled[..1]);
+
+    // A shop's code can look like a phone number.
+    shops.db.run(&format!(
+        "UPDATE shops SET code = '012345678' WHERE id = 2;
+         UPDATE sales SET number = '012345678-S-000001' WHERE id = {two}"
+    ));
+    assert_eq!(found("/sales?q=012345678").await, [two]);
+
     // A counter can get as long as a phone number.
     shops.db.run(&format!(
         "UPDATE counters SET last = 2091234567 WHERE kind = 'S' AND shop_id = 1;
