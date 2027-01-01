@@ -98,8 +98,9 @@ fn load(db: &Connection, ids: &[i64]) -> ApiResult<List> {
 
 /// Where the price with this number is.
 fn place(level: i64) -> ApiResult<usize> {
-    usize::try_from(level - 1)
-        .ok()
+    level
+        .checked_sub(1)
+        .and_then(|place| usize::try_from(place).ok())
         .filter(|place| *place < LEVELS)
         .ok_or_else(|| ApiError::invalid("invalid_price_level"))
 }
