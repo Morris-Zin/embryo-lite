@@ -440,6 +440,7 @@ def stories(k, start=0):
 WHY = {
     "sent": "ERPNext turns what arrives in a shop into one lot at the average cost. Here each lot keeps its own.",
     "sent back": "ERPNext takes back the very goods of that purchase. Here the oldest goods leave. See docs/accounting.md.",
+    "back": "ERPNext takes goods that were sold too early back at its guess. Here they come back at what they turned out to cost.",
     "early": "Both guess what goods cost that are sold before they are entered, and not always the same. Once they are entered, both have the same.",
     "undone": "ERPNext changes the profit of the day of the sale. Here the difference counts today.",
 }
@@ -505,7 +506,7 @@ def one(number, name, steps, published):
     if name in OURS:
         k["ours"], k["why"] = OURS[name]
     elif seen and name.startswith("random"):
-        k["not_compared"] = ["costs"] if {"sent", "sent back"} & {*seen} else ["days"]
+        k["not_compared"] = ["costs"] if {"sent", "sent back", "back"} & {*seen} else ["days"]
         k["why"] = " ".join(WHY[w] for w in seen)
     return k
 

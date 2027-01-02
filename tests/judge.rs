@@ -20,8 +20,8 @@ use serde_json::{Map, Value, json};
 /// debts are always the same to the cent, and the stories thought of by hand come out even.
 const ROUNDING: i64 = 100;
 
-/// So that an empty or cut file is not taken for agreement.
-const STORIES: usize = 90;
+/// So that an empty or cut file is not taken for agreement. Change it with `cases.json`.
+const STORIES: usize = 93;
 
 struct Shops {
     db: Database,
@@ -86,7 +86,6 @@ struct Case {
     made: BTreeMap<String, (&'static str, Value)>,
     customer: i64,
     supplier: i64,
-    owner_money: BTreeMap<String, i64>,
     nights: i64,
 }
 
@@ -127,7 +126,6 @@ impl Case {
             made: BTreeMap::new(),
             customer: party[0],
             supplier: party[1],
-            owner_money: BTreeMap::new(),
             nights: 0,
         })
     }
@@ -275,7 +273,6 @@ impl Case {
                 ("expenses", all.done(token, post, "/expenses", body).await?)
             }
             "owner_in" => {
-                *self.owner_money.entry(letter.to_owned()).or_default() += amount;
                 let body = json!({ "direction": "in", "amount_cents": amount });
                 (
                     "cash-moves",
@@ -333,6 +330,17 @@ impl Case {
         let report = read("/reports/profit?from=2000-01-01").await?;
         let (owed, ahead) = (read("/reports/debts").await?, read("/reports/ahead").await?);
         let owing = read("/reports/supplier-debts").await?;
+        let moves = read("/cash-moves?from=2000-01-01&limit=1000").await?;
+        // What the owner put into the drawer, less what the owner took out.
+        let moved = |shop: i64| -> i64 {
+            let rows = moves.as_array().unwrap().iter();
+            rows.filter(|row| row["voided"] == false)
+                .map(|row| {
+                    let there = |field: &str| i64::from(row[field] == shop);
+                    (there("to_shop_id") - there("from_shop_id")) * number(row, "amount_cents")
+                })
+                .sum()
+        };
         let (mut goods, mut money, mut customers, mut suppliers, mut profit) =
             (Map::new(), Map::new(), Map::new(), Map::new(), Map::new());
         for (letter, (shop, _)) in &self.shops {
@@ -354,7 +362,7 @@ impl Case {
                 + sum("received_from_suppliers_cents")
                 - sum("freight_paid_cents")
                 - sum("expenses_cents")
-                + self.owner_money.get(letter).copied().unwrap_or(0);
+                + moved(shop);
             money.insert(letter.clone(), json!(drawer));
             let owes = of(&owed, shop, "due_cents") - of(&ahead, shop, "ahead_cents");
             customers.insert(letter.clone(), json!(owes));
@@ -414,11 +422,15 @@ fn differences(case: &Value, ours: &Value) -> Vec<String> {
     for more in ["ours", "published"] {
         right.extend(case[more].as_object().cloned().into_iter().flatten());
     }
+    for what in ["goods", "money", "customers", "suppliers", "profit"] {
+        assert!(right.contains_key(what), "{what} is missing in {case}");
+    }
     let left_out = |what: &str| {
         let list = case["not_compared"].as_array();
         list.is_some_and(|list| list.iter().any(|one| one == what))
     };
     let random = text(case, "name").starts_with("random");
+    assert!(random || case["not_compared"].is_null(), "{case}");
     let rounding = if random { ROUNDING } else { 0 };
     let mut out = Vec::new();
     for what in ["money", "customers", "suppliers"] {
@@ -453,7 +465,7 @@ async fn books_of(all: &mut Shops, number: usize, case: &Value) -> Result<Value,
 /// Every so many-th story, so that the parts run side by side.
 async fn agrees(part: usize, parts: usize) {
     let cases: Vec<Value> = serde_json::from_str(include_str!("judge/cases.json")).unwrap();
-    assert!(cases.len() >= STORIES, "stories are missing");
+    assert_eq!(cases.len(), STORIES, "stories are missing");
     let only = std::env::var("JUDGE_CASE").unwrap_or_default();
     let asked = |case: &Value| text(case, "name").contains(&only);
     assert!(cases.iter().any(asked), "no story is called {only}");

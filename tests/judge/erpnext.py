@@ -96,6 +96,7 @@ class Run:
         s.day = 0
         s.at = {}
         s.other = set()
+        s.back = []
         s.cust = make("Customer", customer_name=f"C {name}")["name"]
         s.supp = make("Supplier", supplier_name=f"V {name}")["name"]
 
@@ -271,6 +272,7 @@ class Run:
                 )
             r = s.sub("Sales Invoice", **f)
             r["also"] = []
+            s.back.append((o["name"], row["item_code"], r["name"]))
             # The customer gets in money what they do not owe.
             gl = [
                 g
@@ -413,11 +415,11 @@ class Run:
         return s.je(s.dr("Creditors", c, party_type="Supplier", party=s.supp, **x), s.cr("Cash", c))
 
     def answer(s):
-        reps = get(
-            "Repost Item Valuation", [["docstatus", "=", 1], ["status", "in", ["Queued", "In Progress"]]]
-        )
-        if reps:
+        waiting = [["docstatus", "=", 1], ["status", "in", ["Queued", "In Progress"]]]
+        if get("Repost Item Valuation", waiting):
             run_reposts()
+        if get("Repost Item Valuation", waiting):
+            raise SystemExit("ERPNext has not worked out all costs yet")
         names = [n for _, n in s.v]
         gl = get(
             "GL Entry",
@@ -447,6 +449,16 @@ class Run:
             below = [["item_code", "=", n], ["qty_after_transaction", "<", 0]]
             if get("Stock Ledger Entry", below, n=1):
                 s.other.add("early")
+        for sale, item, back in s.back:
+            cost = []
+            for voucher in (sale, back):
+                of = [["voucher_no", "=", voucher], ["item_code", "=", item], ["is_cancelled", "=", 0]]
+                rows = get("Stock Ledger Entry", of, ["actual_qty", "stock_value_difference"])
+                cost.append(
+                    sum(x["stock_value_difference"] for x in rows) / sum(x["actual_qty"] for x in rows)
+                )
+            if abs(cost[0] - cost[1]) > 0.1:
+                s.other.add("back")
         return dict(
             goods=dict(sorted(goods.items())),
             **{what: {k: v for k, v in sorted(sums[what].items()) if v} for what in sums},
@@ -473,6 +485,7 @@ def run_reposts():
             "erpnext.stock.doctype.repost_item_valuation.repost_item_valuation.repost_entries",
         ],
         capture_output=True,
+        check=True,
     )
 
 

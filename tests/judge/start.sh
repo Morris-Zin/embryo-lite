@@ -9,7 +9,7 @@ docker run -d --name judge-db --network judge --tmpfs /var/lib/mysql:size=3g \
   --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci --skip-character-set-client-handshake
 docker run -d --name judge-redis --network judge redis:7-alpine
 docker run -d --name judge --network judge -p 127.0.0.1:8090:8000 "$image" sleep infinity
-docker exec judge-db sh -c 'until mariadb-admin ping -uroot -plocal --silent; do sleep 1; done'
+docker exec judge-db sh -c 'until mariadb-admin ping -h127.0.0.1 -uroot -plocal --silent; do sleep 1; done'
 docker exec judge bash -euc '
   bench set-config -g db_host judge-db
   bench set-config -g redis_cache redis://judge-redis:6379/0
