@@ -427,8 +427,8 @@ fn tools(agent: &Agent) -> Vec<Value> {
     if agent.sees_money {
         tools.push(tool(
             "report",
-            "`today` is one shop's day. `profit` is for each shop between two dates. `customer_debts` \
-             and `supplier_debts` are what is owed now.",
+            "`today` is the day of today in one shop. `profit` is for each shop between two dates, and the \
+             only one that takes `from` and `to`. `customer_debts` and `supplier_debts` are what is owed now.",
             true,
             &["kind"],
             json!({
@@ -586,6 +586,11 @@ async fn call(app: &App, desk: &Desk, tool: &str, input: Value) -> ApiResult<Val
                 "supplier_debts" => "/reports/supplier-debts",
                 _ => return Err(ApiError::invalid("invalid_request")),
             };
+            // They always tell of now. The figures of today must not pass for those of another day.
+            if kind != "profit" && !(from.is_null() && to.is_null()) {
+                return Err(ApiError::invalid("invalid_request")
+                    .with("Only `profit` takes `from` and `to`.".into()));
+            }
             let query = [("from", &from), ("to", &to), ("shop_id", &shop)];
             desk.get(path, &query).await?
         }

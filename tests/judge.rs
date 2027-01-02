@@ -21,7 +21,7 @@ use serde_json::{Map, Value, json};
 const ROUNDING: i64 = 100;
 
 /// So that an empty or cut file is not taken for agreement. Change it with `cases.json`.
-const STORIES: usize = 97;
+const STORIES: usize = 136;
 
 struct Shops {
     db: Database,
@@ -196,7 +196,7 @@ impl Case {
         let of = self.made.get(text(step, "of")).cloned();
         let of_id = of.as_ref().map_or(0, |(_, made)| id(made));
         let post = "POST";
-        let (kind, made) = match text(step, "do") {
+        let (kind, mut made) = match text(step, "do") {
             "night" => {
                 all.db.a_night_passes();
                 self.nights += 1;
@@ -240,9 +240,74 @@ impl Case {
                     .done(token, "GET", &format!("/sales/{of_id}"), Value::Null)
                     .await?;
                 let line = usize::try_from(number(step, "line")).unwrap();
-                let body = json!({ "sale_id": of_id, "lines": [{
-                    "sale_line_id": sale["lines"][line]["id"], "qty": number(step, "qty") }] });
+                let body = json!({ "sale_id": of_id, "keep_rest": step["keep"] == true, "lines": [{
+                    "sale_line_id": sale["lines"][line]["id"], "qty": number(step, "qty"),
+                    "broken": step["broken"] == true }] });
                 ("returns", all.done(token, post, "/returns", body).await?)
+            }
+            "take_back_loose" => {
+                let product = self.product(all, text(step, "item")).await?;
+                let body = json!({ "customer_id": self.customer, "keep_rest": step["keep"] == true,
+                    "lines": [{ "product_id": product, "qty": number(step, "qty"),
+                                "unit_price_cents": number(step, "price"),
+                                "broken": step["broken"] == true }] });
+                ("returns", all.done(token, post, "/returns", body).await?)
+            }
+            "found_good" => {
+                let broken = all.db.query(
+                    &format!("SELECT id FROM sale_return_lines WHERE return_id = {of_id}"),
+                    |row| row.get::<_, i64>(0),
+                )[0];
+                let path = format!("/broken/{broken}/check");
+                let body = json!({ "qty": number(step, "qty"), "outcome": "good" });
+                ("", all.done(token, post, &path, body).await?)
+            }
+            "correct" => {
+                let sale = all
+                    .done(token, "GET", &format!("/sales/{of_id}"), Value::Null)
+                    .await?;
+                let less = &step["less"];
+                let line = usize::try_from(number(less, "line")).unwrap();
+                let mut body = json!({ "sale_id": of_id, "reason": "typed_wrong", "less": [{
+                    "sale_line_id": sale["lines"][line]["id"], "qty": number(less, "qty") }] });
+                if step["more"].is_object() {
+                    let (lines, total) = self.lines(all, &step["more"]).await?;
+                    let paid = number(&step["more"], "paid");
+                    body["more"] = json!({ "customer_id": self.customer, "lines": lines,
+                        "discount_cents": number(&step["more"], "off"), "paid_cents": paid,
+                        "due_cents": total - paid });
+                }
+                let asked = all.done(token, post, "/corrections", body).await?;
+                let path = format!("/corrections/{}", id(&asked));
+                let seen = all.done(token, "GET", &path, Value::Null).await?;
+                let seen = json!({ "seen_refund_cents": seen["now"]["refund_cents"] });
+                let path = format!("{path}/approve");
+                ("", all.done(token, post, &path, seen).await?)
+            }
+            "replace" => {
+                let (lines, _) = self.lines(all, step).await?;
+                let body = json!({ "supplier_id": self.supplier, "lines": lines,
+                    "discount_cents": number(step, "off"), "freight_cents": number(step, "freight"),
+                    "paid_cents": number(step, "paid"), "replaces_id": of_id,
+                    "reason": "typed wrong" });
+                (
+                    "purchases",
+                    all.done(token, post, "/purchases", body).await?,
+                )
+            }
+            "pay_back" => {
+                let path = format!("/customers/{}/paybacks", self.customer);
+                let ahead = all
+                    .done(
+                        token,
+                        "GET",
+                        &format!("/customers/{}/due", self.customer),
+                        Value::Null,
+                    )
+                    .await?;
+                let body =
+                    json!({ "amount_cents": amount, "seen_ahead_cents": ahead["ahead_cents"] });
+                ("", all.done(token, post, &path, body).await?)
             }
             "send" => {
                 let product = self.product(all, text(step, "item")).await?;
@@ -281,8 +346,29 @@ impl Case {
                 )
             }
             "collect" => {
-                let path = format!("/sales/{of_id}/receipts");
-                let body = json!({ "amount_cents": amount });
+                // Money for no sale clears the oldest ones, and the rest stays for what comes next.
+                let (path, body) = match of_id {
+                    0 => {
+                        // `seen::look` adds up what is owed in all shops.
+                        let owed = all.db.query(
+                            &format!(
+                                "SELECT COALESCE(SUM(total_cents - paid_cents - credited_cents), 0)::BIGINT
+                                 FROM sales WHERE customer_id = {} AND shop_id = {shop}",
+                                self.customer
+                            ),
+                            |row| row.get::<_, i64>(0),
+                        )[0];
+                        (
+                            format!("/customers/{}/receipts", self.customer),
+                            json!({ "amount_cents": amount, "keep_rest": true,
+                                    "seen_due_cents": owed }),
+                        )
+                    }
+                    _ => (
+                        format!("/sales/{of_id}/receipts"),
+                        json!({ "amount_cents": amount }),
+                    ),
+                };
                 ("receipts", all.done(token, post, &path, body).await?)
             }
             "pay" => {
@@ -300,6 +386,11 @@ impl Case {
             }
             other => return Err(format!("unknown event {other}")),
         };
+        if made["id"].is_null() && !kind.is_empty() {
+            // The answer to a payment has only its number.
+            let newest = format!("SELECT max(id) FROM {}", kind.replace('-', "_"));
+            made["id"] = json!(all.db.query(&newest, |row| row.get::<_, i64>(0))[0]);
+        }
         if let Some(name) = step["as"].as_str() {
             self.made.insert(name.to_owned(), (kind, made));
         }

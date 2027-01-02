@@ -294,6 +294,153 @@ CASES = [
             sell(L("P", 2, 20000)),
         ],
     ),
+    (
+        "goods that come back broken",
+        [
+            buy(L("P", 5, 10000)),
+            buy(L("P", 5, 12000)),
+            sell(L("P", 6, 20000), paid=120000, **{"as": "s"}),
+            N,
+            dict(do="take_back", of="s", qty=2, broken=True),
+        ],
+    ),
+    (
+        "broken goods that turn out fine the next day",
+        [
+            buy(L("P", 5, 10000)),
+            sell(L("P", 4, 20000), paid=50000, **{"as": "s"}),
+            N,
+            dict(do="take_back", of="s", qty=3, broken=True, **{"as": "b"}),
+            N,
+            dict(do="found_good", of="b", item="P", qty=2),
+            sell(L("P", 3, 20000), paid=60000),
+        ],
+    ),
+    (
+        "broken goods that turn out fine in another shop",
+        [
+            buy(L("P", 5, 10000)),
+            sell(L("P", 4, 20000), paid=80000, **{"as": "s"}),
+            dict(do="take_back", of="s", qty=1, broken=True, **{"as": "b"}),
+            dict(do="found_good", of="b", item="P", qty=1, shop="B"),
+        ],
+    ),
+    (
+        "brought back without the voucher",
+        [
+            buy(L("P", 5, 10000)),
+            sell(L("P", 4, 20000), paid=80000),
+            N,
+            dict(do="take_back_loose", item="P", qty=2, price=18000),
+            sell(L("P", 3, 20000), paid=60000),
+        ],
+    ),
+    (
+        "brought back broken and without the voucher",
+        [
+            buy(L("P", 5, 10000)),
+            sell(L("P", 4, 20000)),
+            N,
+            dict(do="take_back_loose", item="P", qty=2, price=18000, broken=True),
+        ],
+    ),
+    (
+        "a wrong number on a sale is corrected",
+        [
+            buy(L("P", 9, 10000)),
+            sell(L("P", 5, 20000), paid=100000, **{"as": "s"}),
+            N,
+            dict(do="correct", of="s", less=dict(line=0, qty=2)),
+        ],
+    ),
+    (
+        "other goods were sold than the sale says",
+        [
+            buy(L("P", 5, 10000), L("Q", 5, 7000)),
+            sell(L("P", 3, 20000), paid=20000, **{"as": "s"}),
+            N,
+            dict(do="correct", of="s", less=dict(line=0, qty=3), more=dict(lines=[L("Q", 3, 15000)], paid=30000)),
+        ],
+    ),
+    (
+        "a wrong price is corrected after older debts",
+        [
+            buy(L("P", 9, 10000)),
+            sell(L("P", 2, 20000)),
+            N,
+            sell(L("P", 3, 20000), paid=60000, **{"as": "s"}),
+            dict(do="correct", of="s", less=dict(line=0, qty=3), more=dict(lines=[L("P", 3, 19000)], paid=57000)),
+        ],
+    ),
+    (
+        "paid ahead, and bought later for more",
+        [
+            buy(L("P", 9, 10000)),
+            dict(do="collect", amount=50000),
+            N,
+            sell(L("P", 4, 20000)),
+            N,
+            dict(do="collect", amount=60000),
+            dict(do="pay_back", amount=10000),
+        ],
+    ),
+    (
+        "the money of a return stays for the next purchase",
+        [
+            buy(L("P", 9, 10000)),
+            sell(L("P", 4, 20000), paid=80000, **{"as": "s"}),
+            N,
+            dict(do="take_back", of="s", qty=2, keep=True),
+            N,
+            sell(L("P", 1, 20000)),
+        ],
+    ),
+    (
+        "goods come back from somebody who paid ahead",
+        [
+            buy(L("P", 9, 10000)),
+            sell(L("P", 4, 20000), paid=80000, **{"as": "s"}),
+            dict(do="collect", amount=30000),
+            dict(do="take_back", of="s", qty=1),
+        ],
+    ),
+    (
+        "a payment ahead was typed wrong, after it was used",
+        [
+            buy(L("P", 9, 10000)),
+            dict(do="collect", amount=50000, **{"as": "c"}),
+            sell(L("P", 2, 20000)),
+            dict(do="undo", of="c"),
+        ],
+    ),
+    (
+        "payments that are undone",
+        [
+            buy(L("P", 9, 10000), **{"as": "b"}),
+            dict(do="pay", of="b", amount=40000, **{"as": "p"}),
+            sell(L("P", 2, 20000), **{"as": "s"}),
+            dict(do="collect", of="s", amount=30000, **{"as": "c"}),
+            dict(do="undo", of="p"),
+            dict(do="undo", of="c"),
+        ],
+    ),
+    (
+        "a purchase typed wrong is replaced before anything is sold",
+        [
+            buy(L("P", 9, 10000), paid=90000, **{"as": "b"}),
+            dict(do="replace", of="b", lines=[L("P", 8, 11000)], paid=88000, freight=8000),
+            sell(L("P", 2, 20000)),
+        ],
+    ),
+    (
+        "a purchase typed wrong is replaced after goods were sold",
+        [
+            buy(L("P", 5, 10000), paid=50000, **{"as": "b"}),
+            sell(L("P", 2, 20000)),
+            dict(do="replace", of="b", lines=[L("P", 5, 11000)], paid=55000),
+            sell(L("P", 2, 20000)),
+        ],
+    ),
 ]
 # Worked answers that the makers of the standard publish: IFRS Foundation, Educational Module 13
 # Inventories, IFRS for SMEs Accounting Standard, 2026. Amounts are as printed, times 100.
@@ -459,6 +606,95 @@ def rnd(seed, below=False, shops="A", move=False, back=False, undo=False):
     return out
 
 
+def money(seed):
+    """What customers bring back, pay ahead and get back, and what was typed wrong."""
+    r = random.Random(seed)
+    out, sales, held, owes = [], [], {(s, i): 0 for s in "AB" for i in "PQ"}, dict(A=0, B=0)
+    for s, i in held:
+        for _ in range(2):
+            q = r.randint(8, 20)
+            held[s, i] += q
+            out.append(buy(L(i, q, 100 * r.randint(50, 150)), shop=s))
+    for n in range(22):
+        s, i, w = r.choice("AB"), r.choice("PQ"), r.random()
+        if w < 0.12:
+            out.append(N)
+        elif w < 0.45:
+            q, price = r.randint(1, 5), 100 * r.randint(120, 300)
+            if held[s, i] < q:
+                continue
+            paid = r.choice([0, q * price, q * price // 200 * 100])
+            out.append(sell(L(i, q, price), shop=s, paid=paid, **{"as": f"v{n}"}))
+            held[s, i] -= q
+            owes[s] += q * price - paid
+            sales.append([f"v{n}", s, i, q, price])
+        elif w < 0.72 and sales:
+            x = r.choice(sales)
+            if x[3] < 1:
+                continue
+            q, s = r.randint(1, x[3]), x[1]
+            x[3] -= q
+            k = {}
+            if r.random() < 0.4:
+                k["broken"] = True
+            else:
+                held[s, x[2]] += q
+            if r.random() < 0.4:
+                k["keep"] = True
+                owes[s] -= q * x[4]
+            elif owes[s] > 0:
+                owes[s] = max(0, owes[s] - q * x[4])
+            out.append(dict(do="take_back", shop=s, of=x[0], qty=q, **k, **{"as": f"r{n}"}))
+            if "broken" in k and r.random() < 0.5:
+                if r.random() < 0.5:
+                    out.append(N)
+                to, q = r.choice("AB"), r.randint(1, q)
+                held[to, x[2]] += q
+                out.append(dict(do="found_good", shop=to, of=f"r{n}", item=x[2], qty=q))
+        elif w < 0.9:
+            much = 100 * r.randint(50, 900)
+            owes[s] -= much
+            out.append(dict(do="collect", shop=s, amount=much))
+        elif owes[s] < 0:
+            much = 100 * r.randint(1, -owes[s] // 100)
+            owes[s] += much
+            out.append(dict(do="pay_back", shop=s, amount=much))
+    return out
+
+
+def corrected(seed):
+    """Sales that were typed wrong, each corrected once, with other vouchers between."""
+    r = random.Random(seed)
+    out, sales, held = [], [], dict(P=0, Q=0)
+    for n in range(20):
+        i, w = r.choice("PQ"), r.random()
+        if w < 0.15:
+            out.append(N)
+        elif w < 0.4 or n < 3:
+            q = r.randint(3, 9)
+            held[i] += q
+            out.append(buy(L(i, q, 100 * r.randint(50, 150))))
+        elif w < 0.75:
+            q, price = r.randint(1, 5), 100 * r.randint(120, 300)
+            if held[i] < q:
+                continue
+            held[i] -= q
+            paid = r.choice([0, q * price, q * price // 200 * 100])
+            out.append(sell(L(i, q, price), paid=paid, **{"as": f"v{n}"}))
+            sales.append((f"v{n}", i, q))
+        elif sales:
+            name, was, q = sales.pop(r.randrange(len(sales)))
+            q = r.randint(1, q)
+            held[was] += q
+            k = {}
+            m, price = r.randint(1, 4), 100 * r.randint(120, 300)
+            if r.random() < 0.6 and held[i] >= m:
+                held[i] -= m
+                k["more"] = dict(lines=[L(i, m, price)], paid=r.choice([0, m * price]))
+            out.append(dict(do="correct", of=name, less=dict(line=0, qty=q), **k))
+    return out
+
+
 KINDS = [
     ("enough goods", dict()),
     ("sold too early", dict(below=True)),
@@ -472,6 +708,10 @@ def stories(k, start=0):
     return [
         (f"random {kind} {s}", rnd(1000 * j + s + start, **o))
         for j, (kind, o) in enumerate(KINDS)
+        for s in range(k)
+    ] + [
+        (f"random {kind} {s}", make(1000 * (len(KINDS) + j) + s + start))
+        for j, (kind, make) in enumerate([("money and broken goods", money), ("corrected sales", corrected)])
         for s in range(k)
     ]
 

@@ -1018,6 +1018,21 @@ impl Sale {
         }
     }
 
+    /// How much of `rest` goes back in money when this sale is mended. Money ahead or the goods of
+    /// other sales may have paid for it. That was never money for this sale, so it stays for what
+    /// the customer buys next.
+    fn refund_of(&self, db: &Connection, rest: i64) -> ApiResult<i64> {
+        if self.customer_id.is_none() {
+            return Ok(rest);
+        }
+        let handed: i64 = db.query_one(
+            "SELECT COALESCE(SUM(refund_cents), 0)::BIGINT FROM sale_returns WHERE sale_id = $1",
+            [self.id],
+            |row| row.get(0),
+        )?;
+        Ok(rest.min((self.paid - handed).max(0)))
+    }
+
     /// Whether someone else made it, and the caller may not see such vouchers.
     fn is_closed_to(&self, session: &Session) -> bool {
         only_own(session).is_some_and(|user| user != self.user_id)
@@ -1136,6 +1151,7 @@ pub struct Mended {
     pub shop: i64,
     pub date: String,
     pub salesperson: Option<i64>,
+    pub customer: Option<i64>,
 }
 
 /// A sale that the caller may see and that has goods.
@@ -1146,7 +1162,8 @@ pub fn to_mend(db: &Connection, session: &Session, id: i64) -> ApiResult<Mended>
 
 pub fn mended(db: &Connection, id: i64) -> ApiResult<Mended> {
     Ok(db.query_one(
-        "SELECT number, shop_id, business_date, salesperson_id FROM sales WHERE id = $1",
+        "SELECT number, shop_id, business_date, salesperson_id, customer_id FROM sales
+         WHERE id = $1",
         [id],
         |row| {
             Ok(Mended {
@@ -1154,19 +1171,28 @@ pub fn mended(db: &Connection, id: i64) -> ApiResult<Mended> {
                 shop: row.get(1)?,
                 date: row.get(2)?,
                 salesperson: row.get(3)?,
+                customer: row.get(4)?,
             })
         },
     )?)
 }
 
-/// What these goods would be worth now if they mend this sale, and how much of it would go back
-/// in money, as `post_linked_return` works it out.
-/// `None` when some of them came back since somebody looked.
+/// What goods would be worth now that come back to mend their sale.
+#[derive(Default)]
+pub struct Mending {
+    pub total: i64,
+    /// How much of it would go back in money, and how much would stay as money ahead.
+    pub refund: i64,
+    pub kept: i64,
+}
+
+/// What `post_linked_return` would work out for these lines. `None` when some of them came back
+/// since somebody looked.
 pub fn would_refund(
     db: &Connection,
     sale_id: i64,
     lines: &[LinkedLine],
-) -> ApiResult<Option<(i64, i64)>> {
+) -> ApiResult<Option<Mending>> {
     let sql = format!("{} WHERE s.id = $1", Sale::SELECT);
     let sale = db.query_one(&sql, [sale_id], Sale::from_row)?;
     let mut total = 0;
@@ -1184,8 +1210,13 @@ pub fn would_refund(
         }
         total += worth(amount, returned + line.qty, sold, given);
     }
-    let refund = Credit::split(vec![sale.debt()], total).refund;
-    Ok(Some((total, refund)))
+    let rest = Credit::split(vec![sale.debt()], total).refund;
+    let refund = sale.refund_of(db, rest)?;
+    Ok(Some(Mending {
+        total,
+        refund,
+        kept: rest - refund,
+    }))
 }
 
 /// Refuses a sale that the caller may not see, or that has no goods that could be sent.
@@ -2014,6 +2045,7 @@ fn save_return(
     refund: Refund,
 ) -> ApiResult<(Value, Did)> {
     let shop = session.shop()?;
+    let approved = refund.allowed.is_some();
     let Moment { date, at } = refund.allowed.unwrap_or_else(Moment::now);
     let holders: BTreeSet<i64> = lines.iter().map(|line| line.holder.id).collect();
     // Validate every pack before looking up any confidential valuation.
@@ -2032,18 +2064,35 @@ fn save_return(
         (None, None) => Vec::new(),
     };
     let credit = Credit::split(debts, total);
-    credit.expect(session, lookups, refund.seen, || match (only, customer) {
-        (Some(sale), _) => Ok(sale.is_closed_to(session)),
-        (None, Some(customer)) => debts::has_others(db, session, customer, shop),
-        (None, None) => Ok(false),
-    })?;
-    // Nothing is owed here any more if something is left, so it is there for the next sale.
-    let (money, kept) = match (refund.keep_rest, customer) {
-        (true, None) => return Err(ApiError::invalid("credit_needs_customer")),
-        (true, Some(_)) => (0, credit.refund),
-        (false, _) => (credit.refund, 0),
+    let rest = credit.refund;
+    let money = match (only, customer) {
+        (Some(sale), _) => sale.refund_of(db, rest)?,
+        (None, None) if refund.keep_rest => {
+            return Err(ApiError::invalid("credit_needs_customer"));
+        }
+        (None, _) if refund.keep_rest => 0,
+        (None, _) => rest,
     };
-    credit.lock_days(db, (shop, &date))?;
+    let kept = rest - money;
+    // Whoever approves a correction was told the money. At the counter they only know what is left.
+    let now = if approved { money } else { rest };
+    credit.expect(session, lookups, (refund.seen, now), || {
+        match (only, customer) {
+            (Some(sale), _) => Ok(sale.is_closed_to(session)),
+            (None, Some(customer)) => debts::has_others(db, session, customer, shop),
+            (None, None) => Ok(false),
+        }
+    })?;
+    // Mending leaves the customer's other debts, but nobody has money ahead and owes something.
+    let others = match (only, customer) {
+        (Some(sale), Some(customer)) if kept > 0 => {
+            let mut others = debts::in_shop(db, customer, shop)?;
+            others.retain(|debt| debt.sale != sale.id);
+            debts::clear(others, kept)
+        }
+        _ => Vec::new(),
+    };
+    credit.lock_days(db, &others, (shop, &date))?;
     let id = db.insert(
         &RETURN,
         params![
@@ -2063,6 +2112,10 @@ fn save_return(
     credit.save(db, id)?;
     if let Some(customer) = customer.filter(|_| kept > 0) {
         ahead::add(db, customer, shop, kept)?;
+        // The new sale of a correction comes first, and then the correction does this.
+        if only.is_some() && !approved {
+            ahead::settle(db, customer)?;
+        }
     }
     // Broken goods have no stock movement that tells which links their pieces went through.
     let last_conversion: i64 = db.query_one(

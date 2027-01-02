@@ -38,6 +38,6 @@ JUDGE_CASE="sent to another shop" cargo test --locked --test judge
 docker rm -fv judge judge-db judge-redis && docker network rm judge
 ```
 
-It writes nothing if ERPNext cannot finish a story thought of by hand, or differs from a published answer. A random story that it cannot finish is printed and left out. Today that is one of 60. After some 400 stories ERPNext takes no more, because nobody works off its background jobs here. Then start it afresh.
+It writes nothing if ERPNext cannot finish a story thought of by hand, or differs from a published answer. A random story that it cannot finish is printed and left out. Today that is one of 84. After some 400 stories ERPNext takes no more, because nobody works off its background jobs here. Then start it afresh.
 
-Not in it yet: goods that come back broken, returns without a voucher, corrections of a sale, money paid ahead, a purchase that is replaced, and payments that are undone. Expenses, money from the owner and later payments are in one or two stories each.
+A correction, a replaced purchase and broken goods have no voucher of their own in ERPNext. There they are entered as what an accountant would do by hand: undo and enter anew, or move the goods to a store for broken ones. Expenses and money from the owner are in one or two stories each.

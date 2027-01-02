@@ -248,6 +248,12 @@ impl Shops {
         (order, sale, self.lines(sale).await[0])
     }
 
+    async fn owner_in_a(&self) -> String {
+        Setup::new(&self.app, &self.db)
+            .login("owner", Some(1))
+            .await
+    }
+
     fn close(self) {
         let wrong = ops::check(&self.db.address).unwrap();
         assert!(wrong.is_empty(), "{wrong:?}");
@@ -286,7 +292,8 @@ async fn nothing_changes_until_somebody_allows_it() {
     );
     assert_eq!(
         shown["now"],
-        json!({ "returned_cents": 1_000_000, "refund_cents": 0, "problem": null, "right": null,
+        json!({ "returned_cents": 1_000_000, "refund_cents": 0, "ahead_cents": 0,
+                "problem": null, "right": null,
                 "product_id": null, "method_id": null })
     );
 
@@ -1739,5 +1746,122 @@ async fn a_correction_does_not_tell_a_hidden_salesperson() {
     let wish = id(&shops.ok(&shops.owner, "POST", "/corrections", wish).await);
     let shown = shops.get(&dan, &format!("/corrections/{wish}")).await;
     assert_eq!(shown["more"], Value::Null);
+    shops.close();
+}
+
+/// Money that a customer paid ahead, and goods of theirs that came back, can have paid for a sale
+/// that was typed wrong. No money came in for it, so none goes out when it is mended.
+#[tokio::test]
+async fn what_was_paid_ahead_stays_when_a_sale_is_mended() {
+    for (new_buyer, by_hand) in [(1, false), (2, false), (1, true), (2, true)] {
+        let shops = Shops::open().await;
+        let owner = shops.owner_in_a().await;
+        let money = json!({ "amount_cents": 200_000, "keep_rest": true });
+        let pay = "/customers/1/receipts";
+        shops.ok(&owner, "POST", pay, money).await;
+        // 1,000,000, of which 200,000 was paid ahead, and another one of 300,000.
+        let buy = |buyer: i64, qty: i64, due: i64, less: i64| {
+            json!({ "customer_id": buyer, "paid_cents": 0, "due_cents": due,
+                    "lines": [{ "product_id": PEN, "qty": qty, "discount_cents": less }] })
+        };
+        let wrong = shops
+            .ok(&owner, "POST", "/sales", buy(1, 10, 1_000_000, 0))
+            .await;
+        assert_eq!(wrong["from_ahead_cents"], 200_000);
+        shops
+            .ok(&owner, "POST", "/sales", buy(1, 3, 300_000, 0))
+            .await;
+        let drawer = shops.get(&owner, "/cash-day?shop_id=1").await["expected_cents"].clone();
+
+        let line = shops.get(&owner, &format!("/sales/{}", wrong["id"])).await["lines"][0]["id"]
+            .as_i64()
+            .unwrap();
+        let sale = wrong["id"].as_i64().unwrap();
+        let mut wish = less(sale, line, 10, "typed_wrong");
+        // It was 900,000.
+        let right = buy(new_buyer, 10, 900_000, 100_000);
+        if by_hand {
+            let back = json!({ "sale_id": sale, "only_this_sale": true, "lines": wish["less"],
+                               "seen_refund_cents": 200_000 });
+            let back = shops.ok(&owner, "POST", "/returns", back).await;
+            assert_eq!(
+                (&back["refund_cents"], &back["ahead_cents"]),
+                (&json!(0), &json!(200_000))
+            );
+            shops.ok(&owner, "POST", "/sales", right).await;
+        } else {
+            wish["more"] = right;
+            let wish = shops.ok(&owner, "POST", "/corrections", wish).await["id"].clone();
+            let path = format!("/corrections/{wish}");
+            let now = shops.get(&owner, &path).await["now"].clone();
+            assert_eq!(
+                (&now["refund_cents"], &now["ahead_cents"]),
+                (&json!(0), &json!(200_000))
+            );
+            let done = json!({ "seen_refund_cents": 0 });
+            let done = shops
+                .ok(&owner, "POST", &format!("{path}/approve"), done)
+                .await;
+            assert_eq!(
+                (&done["refund_cents"], &done["ahead_cents"]),
+                (&json!(0), &json!(200_000))
+            );
+            assert_eq!(shops.get(&owner, &path).await["ahead_cents"], 200_000);
+        }
+        // The money is used up in any case, because the customer owes more than that.
+        let owed = match new_buyer {
+            1 => [1_000_000, 0],
+            _ => [100_000, 900_000],
+        };
+        for (customer, due) in [1, 2].into_iter().zip(owed) {
+            assert_eq!(
+                shops
+                    .get(&owner, &format!("/customers/{customer}/due"))
+                    .await,
+                json!({ "due_cents": due, "ahead_cents": 0 }),
+                "customer {customer}, new sale for {new_buyer}, by hand: {by_hand}"
+            );
+        }
+        let after = shops.get(&owner, "/cash-day?shop_id=1").await["expected_cents"].clone();
+        assert_eq!(after, drawer);
+        shops.close();
+    }
+}
+
+/// The money that came in for it goes back first, and never more than that.
+#[tokio::test]
+async fn a_mended_sale_hands_back_what_was_paid_for_it_and_keeps_the_rest() {
+    let shops = Shops::open().await;
+    let owner = shops.owner_in_a().await;
+    let goods = |qty: i64| json!({ "customer_id": 1, "lines": [{ "product_id": PEN, "qty": qty, "unit_price_cents": 100_000 }] });
+    let sale = json!({ "customer_id": 1, "paid_cents": 500_000, "due_cents": 500_000,
+                       "lines": [{ "product_id": PEN, "qty": 10 }] });
+    let sale = shops.ok(&owner, "POST", "/sales", sale).await["id"].clone();
+    // Other goods that came back take 300,000 off it.
+    shops.ok(&owner, "POST", "/returns", goods(3)).await;
+    let line = shops.get(&owner, &format!("/sales/{sale}")).await["lines"][0]["id"].clone();
+    let back = |before: i64, qty: i64, left: i64| {
+        json!({ "sale_id": sale, "only_this_sale": true, "seen_refund_cents": left,
+                "lines": [{ "sale_line_id": line, "qty": qty, "seen_returned_qty": before }] })
+    };
+    // 200,000 is still owed for it.
+    for (before, qty, left, money, ahead) in [
+        (0, 3, 100_000, 100_000, 0),
+        (3, 5, 500_000, 400_000, 100_000),
+        (8, 2, 200_000, 0, 200_000),
+    ] {
+        let back = shops
+            .ok(&owner, "POST", "/returns", back(before, qty, left))
+            .await;
+        assert_eq!(
+            (&back["refund_cents"], &back["ahead_cents"]),
+            (&json!(money), &json!(ahead)),
+            "{back}"
+        );
+    }
+    assert_eq!(
+        shops.get(&owner, "/customers/1/due").await,
+        json!({ "due_cents": 0, "ahead_cents": 300_000 })
+    );
     shops.close();
 }

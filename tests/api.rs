@@ -11370,3 +11370,57 @@ async fn undoing_a_purchase_waits_for_sales_of_other_shops_that_are_not_saved_ye
     assert_eq!(t.stock(pen, t.wholesale).await, 4);
     assert_adds_up(&t);
 }
+
+/// Money ahead pays an old debt by itself. When that was never owed, the money is there again.
+#[tokio::test]
+async fn a_wrong_old_debt_does_not_keep_what_was_paid_ahead() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 1_000 })).await;
+    t.opening(t.retail, pen, 90, 60).await;
+    let staff = t.staff("a", &[t.retail], false).await;
+    let customer = t.party("customers", "09111111").await;
+    let pay = format!("/customers/{customer}/receipts");
+    let money = json!({ "amount_cents": 3_000, "keep_rest": true });
+    t.ok("POST", &pay, &staff, money).await;
+    let debt = json!({ "shop_id": t.retail, "debts": [{ "customer_id": customer, "number": "V1",
+                       "date": "2024-05-01", "due_cents": 3_500 }] });
+    t.ok("POST", "/old-debts", &t.owner, debt).await;
+    on_credit(&t, &staff, customer, pen, 1, 0).await;
+    assert_eq!(dues(&t), [500, 1_000]);
+    let correct = |total: i64, due: i64, seen: i64| json!({ "total_cents": total, "seen_due_cents": due, "seen_total_cents": seen });
+    let path = "/old-debts/1/correct";
+    // It was 800. The other 2,200 pay the sale.
+    let less = t.ok("POST", path, &t.owner, correct(800, 500, 3_500)).await;
+    assert_eq!(less["due_cents"], 0);
+    assert_eq!(dues(&t), [0, 0]);
+    assert_eq!(ahead(&t, &staff, customer).await, 1_200);
+    assert_adds_up(&t);
+    // It was never there.
+    t.ok("POST", path, &t.owner, correct(0, 0, 800)).await;
+    assert_eq!(ahead(&t, &staff, customer).await, 2_000);
+    assert_adds_up(&t);
+
+    // Money that came in for it stays. That payment has to be voided first.
+    t.ok("POST", path, &t.owner, correct(2_600, 0, 0)).await;
+    assert_eq!(dues(&t), [600, 0]);
+    t.ok("POST", &pay, &staff, json!({ "amount_cents": 600 }))
+        .await;
+    let refused = t.refused(
+        "POST",
+        path,
+        &t.owner,
+        correct(599, 0, 2_600),
+        "less_than_paid",
+    );
+    assert_eq!(refused.await["paid_cents"], 600);
+    assert_eq!(ahead(&t, &staff, customer).await, 0);
+    let mut both = correct(700, 0, 2_600);
+    both["due_cents"] = json!(0);
+    for wrong in [both, json!({ "seen_due_cents": 0 })] {
+        t.refused("POST", path, &t.owner, wrong, "invalid_request")
+            .await;
+    }
+    t.ok("POST", path, &t.owner, correct(600, 0, 2_600)).await;
+    assert_eq!(ahead(&t, &staff, customer).await, 2_000);
+    assert_adds_up(&t);
+}
