@@ -318,7 +318,7 @@ impl Line {
             return Ok(());
         }
         let goods = self.goods.take(qty);
-        stock.put_layers(to, product, &goods, false)
+        stock.put_moved(to, product, product, &goods, false)
     }
 
     /// Takes more goods out of the sender's stock and puts them on the way.
@@ -722,7 +722,10 @@ fn post_settlement(
             line.send(stock, moving(transfer.from), product, qty)?;
         }
         Outcome::Found => {
-            let cost = stock.newest_cost(product, qty)?;
+            let cost = match stock.has_known_cost(product) {
+                true => stock.newest_cost(product, qty)?,
+                false => 0,
+            };
             stock.put(counted(transfer.to), product, qty, cost)?;
             line.received += qty;
         }

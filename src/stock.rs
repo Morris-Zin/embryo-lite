@@ -285,6 +285,23 @@ impl<'a> Stock<'a> {
         Ok(())
     }
 
+    /// Goods that were here already, or in another shop, and only changed places. If nobody knows
+    /// a cost of the product they came `from`, what they are worth is an estimate. They teach
+    /// nothing then.
+    pub fn put_moved(
+        &mut self,
+        source: Source,
+        from: i64,
+        product: i64,
+        goods: &Layers,
+        entered: bool,
+    ) -> ApiResult<()> {
+        if goods.value() > 0 && self.known(from)?.says_nothing() {
+            return self.put_estimated(source, product, (0, 0), goods, false);
+        }
+        self.put_layers(source, product, goods, entered)
+    }
+
     /// Remembers what goods that came in cost. Without an entered cost they only count while
     /// nothing better is known.
     fn learn(&mut self, product: i64, cost: Cost, entered: bool) -> ApiResult<()> {

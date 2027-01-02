@@ -603,9 +603,14 @@ fn estimates(
             if !pieces.contains_key(&line.holder.id) {
                 return Ok(None);
             }
-            let estimate = match found.get(&line.holder.id) {
-                Some(piece) => Estimate {
-                    cents: piece.saturating_mul(line.holder.pieces(line.qty)?),
+            let pieces = line.holder.pieces(line.qty)?;
+            let usual = (found.get(&line.holder.id))
+                .and_then(|piece| piece.checked_mul(pieces))
+                // More than any voucher can be. It must not stop the sale.
+                .filter(|cents| *cents <= money::MAX_CENTS);
+            let estimate = match usual {
+                Some(cents) => Estimate {
+                    cents,
                     unknown: false,
                 },
                 // So the sale earns nothing until somebody enters the goods.

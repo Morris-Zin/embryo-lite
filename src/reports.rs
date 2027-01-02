@@ -190,7 +190,9 @@ struct Uncertain {
 }
 
 impl Uncertain {
-    /// Of each shop that has some. Once a shop has the goods, they are no longer below zero.
+    /// Of each shop that has some. What comes in covers the oldest first, so the goods that are
+    /// missing today are the last that went out and did not come back. At least one piece of each
+    /// of those movements is missing, so no more of them are read than pieces are missing.
     fn by_shop(
         db: &Connection,
         shop: Option<i64>,
@@ -198,18 +200,36 @@ impl Uncertain {
         to: &str,
     ) -> ApiResult<HashMap<i64, Self>> {
         let rows = db.query(
-            "SELECT shop_id, SUM(LEAST(cost - unknown, missing - LEAST(unknown, missing)))::BIGINT,
-                    SUM(LEAST(unknown, missing))::BIGINT
-             FROM (SELECT m.shop_id, -t.value_cents AS missing, SUM(-m.value_cents) AS cost,
-                          COALESCE(SUM(-m.value_cents) FILTER (WHERE m.cost_unknown), 0) AS unknown
-                   FROM stock_moves m JOIN products p ON p.id = m.product_id
-                   JOIN stock t ON t.product_id = COALESCE(p.base_product_id, p.id)
-                               AND t.shop_id = m.shop_id AND t.qty < 0
-                   WHERE m.estimated_cents IS NOT NULL AND m.kind = 'sale'
-                     AND ($1::BIGINT IS NULL OR m.shop_id = $1)
-                     AND m.business_date BETWEEN $2 AND $3
-                   GROUP BY m.shop_id, t.product_id, t.value_cents) of_goods
-             GROUP BY shop_id",
+            "WITH short AS (
+                 SELECT DISTINCT m.shop_id, m.product_id, -t.qty AS missing
+                 FROM stock_moves m JOIN stock t
+                     ON t.product_id = m.product_id AND t.shop_id = m.shop_id AND t.qty < 0
+                 WHERE m.estimated_cents IS NOT NULL AND m.qty < 0
+                   AND ($1::BIGINT IS NULL OR m.shop_id = $1)
+                   AND m.business_date BETWEEN $2 AND $3
+             )
+             SELECT s.shop_id,
+                    COALESCE(SUM(o.cents) FILTER (WHERE NOT o.cost_unknown), 0)::BIGINT,
+                    COALESCE(SUM(o.cents) FILTER (WHERE o.cost_unknown), 0)::BIGINT
+             FROM short s CROSS JOIN LATERAL (
+                 SELECT w.cost_unknown, DIV(w.estimated_cents::NUMERIC
+                            * LEAST(w.left_out, s.missing - w.newer), w.pieces) AS cents
+                 FROM (SELECT l.*, SUM(l.left_out) OVER (ORDER BY l.id DESC) - l.left_out AS newer
+                       FROM (SELECT m.id, m.business_date, m.estimated_cents, m.cost_unknown,
+                                    -m.qty AS pieces, -m.qty - back.pieces AS left_out
+                             FROM stock_moves m
+                             LEFT JOIN sale_lines l ON m.kind = 'sale' AND l.id = m.line_id
+                             -- Broken ones are not on the shelf again.
+                             CROSS JOIN LATERAL (SELECT CASE WHEN l.returned_qty > 0 THEN
+                                 l.units * (SELECT COALESCE(SUM(r.qty), 0) FROM sale_return_lines r
+                                            WHERE r.sale_line_id = l.id AND NOT r.broken)
+                                 ELSE 0 END AS pieces) back
+                             WHERE m.product_id = s.product_id AND m.shop_id = s.shop_id
+                               AND m.qty < 0 AND m.kind <> 'void' AND -m.qty > back.pieces
+                             ORDER BY m.id DESC LIMIT s.missing) l) w
+                 WHERE w.newer < s.missing AND w.estimated_cents IS NOT NULL
+                   AND w.business_date BETWEEN $2 AND $3) o
+             GROUP BY s.shop_id",
             params![shop, from, to],
             |row| {
                 let (estimated, unknown) = (row.get(1)?, row.get(2)?);

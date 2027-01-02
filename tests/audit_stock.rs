@@ -237,14 +237,17 @@ async fn split_delivery_replaces_the_latest_estimate_only_as_goods_arrive() {
 async fn goods_without_a_known_cost_are_charged_once_on_replenishment() {
     let t = Shops::open().await;
     t.sell(B, 5).await;
-    t.profit(B, 5 * PRICE, 0, 0, 0).await;
+    // Nothing is like them, so they earn nothing until somebody enters them.
+    t.profit(B, 5 * PRICE, 5 * PRICE, 0, 0).await;
     t.buy(B, 2, 310).await;
     t.stock(B, -3, 0).await;
-    t.profit(B, 5 * PRICE, 0, -2 * 310, 0).await;
+    t.profit(B, 5 * PRICE, 5 * PRICE, 2 * (PRICE - 310), 0)
+        .await;
     t.buy(B, 6, 420).await;
     t.sell(B, 3).await;
     t.stock(B, 0, 0).await;
-    t.profit(B, 8 * PRICE, 3 * 420, -(2 * 310 + 3 * 420), 0)
+    let corrected = 5 * PRICE - (2 * 310 + 3 * 420);
+    t.profit(B, 8 * PRICE, 5 * PRICE + 3 * 420, corrected, 0)
         .await;
 }
 

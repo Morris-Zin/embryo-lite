@@ -368,8 +368,9 @@ If such goods come back on their voucher, or a correction takes them off it, the
 From `api` 51 on, goods that are sold below zero before anybody entered a cost of them have an estimated one. Before, they counted as free, and the whole price as profit. Sales that are in the books stay as they are.
 
 - **The estimate** is the product's own price at level 1, times the part of that price which goods of the same `group` usually cost. Usually means the middle one of all in the group that have such a price and a cost somebody entered, and there must be five of them. What the customer paid makes no difference, so free goods cost as much as others.
-- **Without five such goods**, without a group or without a price at level 1, nobody can tell. The goods are then taken to cost what they were sold for, so they earn nothing for now. Free goods cost nothing then.
+- **Without five such goods**, without a group or without a price at level 1, nobody can tell. The same is so where the middle one costs more than its own price, because such prices are not real ones. The goods are then taken to cost what they were sold for, so they earn nothing for now. Free goods cost nothing then.
 - Each sale keeps its own estimate. When the goods are entered, the difference is booked that day as `cost_corrections_cents`, also in a later month. The day of the sale stays as it is. If that purchase is undone, the same estimates are back.
+- What comes in is for the oldest sales first, and so is what the report still calls estimated. Packs that became pieces while they were missing count on the day their codes were linked.
 - It is never shown as the cost of the product, and other goods do not get it: a count that adds some still gives `cost_unknown`.
 
 It is close enough for the profit of a day or a month, and not for one voucher. So show it as estimated. See `estimated_cost_cents` and `unknown_cost_cents` in the [profit report](#expenses-and-reports).
@@ -992,7 +993,7 @@ The profit report has one row per shop in `shops`:
 |---|---|
 | `net_sales_cents` | Sales minus returns |
 | `cost_of_goods_cents` | What those goods cost, with transport |
-| `estimated_cost_cents` | The part of that cost which is only [estimated](#goods-that-never-had-a-cost), because the goods are still not entered. 0 once the shop has them |
+| `estimated_cost_cents` | The part of that cost which is only [estimated](#goods-that-never-had-a-cost), because those goods are still not entered. 0 once the shop has them |
 | `unknown_cost_cents` | The same for goods without an estimate. They are taken to cost what they were sold for, so no profit of them is in this report yet |
 | `gross_profit_cents` | `net_sales_cents` minus `cost_of_goods_cents` |
 | `expenses_cents` | |

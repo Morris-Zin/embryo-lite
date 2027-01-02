@@ -201,7 +201,8 @@ impl History {
         let latest = (self.last_in).filter(|(_, value)| self.last_in_known || *value > 0);
         let estimate = step.estimated.map(|cents| (step.qty.abs(), cents));
         let likely = latest.or(estimate).or(self.last_in);
-        if self.last_in_known || step.id > self.last_void {
+        // Nobody had entered a cost when it was estimated, so no void makes one of then known.
+        if self.last_in_known || step.id > self.last_void || estimate.is_some() {
             return likely;
         }
         let booked = || (step.qty.abs(), step.value.abs());

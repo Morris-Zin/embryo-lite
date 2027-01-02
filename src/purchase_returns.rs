@@ -713,7 +713,7 @@ impl Undo {
                 line: Some(line),
                 adjustment: None,
             };
-            stock.put_layers(source, product, &Layers::one(pieces, cost), false)?;
+            stock.put_moved(source, product, product, &Layers::one(pieces, cost), false)?;
         }
         stock.save()?;
         db.execute(
