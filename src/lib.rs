@@ -121,6 +121,8 @@ pub struct App {
     courier: Option<Arc<str>>,
     /// One long order is matched at a time, so that a scan never waits for them.
     order_turn: Arc<Semaphore>,
+    /// Old stock movements are added up for one product at a time. See `moves`.
+    adding_up: Arc<Semaphore>,
     photos_arriving: Arc<Semaphore>,
     photos_from: photos::Senders,
     photo_turn: Arc<Semaphore>,
@@ -198,6 +200,7 @@ impl App {
             address: None,
             courier: None,
             order_turn: Arc::new(Semaphore::new(1)),
+            adding_up: Arc::new(Semaphore::new(1)),
             photos_arriving: Arc::new(Semaphore::new(photos::ARRIVING)),
             photos_from: photos::Senders::default(),
             photo_turn: Arc::new(Semaphore::new(1)),

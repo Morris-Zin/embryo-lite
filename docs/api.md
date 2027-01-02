@@ -631,7 +631,7 @@ From `api` 50 on, `GET /stock-ledger?ids=1,2` gives the quantities of up to 100 
 - `products` are in the order of `ids`. Ids that do not exist are left out, and one that comes twice is there once. More than 100, or anything but numbers, is `invalid_ids`.
 - Each has the `id` that was asked for, and `product_id` and `unit`, what its stock is counted in. A packing code has the numbers of its piece code.
 - `opening_qty`, `closing_qty` and `totals` are those of the ledger.
-- `in_qty` is what came and `out_qty` what went. The opening balance and what came, without what went, make the closing balance. A purchase or a return to the supplier that was undone in the same days is in neither, although `totals` shows it both ways. Of all shops together, a transfer is in both, and so is what a corrected transfer took back.
+- `in_qty` is what came and `out_qty` what went. The opening balance and what came, without what went, make the closing balance. A purchase or a return to the supplier that was undone in the same days is in neither, although `totals` shows it both ways. An older one that was undone in these days left, or came back, in them. Of all shops together, a transfer is in both, and so is what a corrected transfer took back.
 
 ### Many prices at once
 

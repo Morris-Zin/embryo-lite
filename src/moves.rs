@@ -426,43 +426,35 @@ pub async fn ledger(
             ] {
                 answer[name] = value;
             }
-            Ok((answer, (loose == LOOSE).then_some(holder)))
+            Ok((answer, if loose == LOOSE { vec![holder] } else { vec![] }))
         })
         .await?;
-    if let Some(product) = behind {
-        // Nobody waits for this, and if it fails, the next one who asks starts it again.
-        tokio::spawn(async move { add_up(&app.db, product).await });
-    }
+    add_up(&app, behind);
     Ok(Json(answer))
 }
 
-/// What came and what went. Goods of a purchase that was undone never came, and those of a return
-/// to the supplier that was undone never went, as far as both happened in these days.
-fn came_and_went(totals: &Value) -> (i64, i64) {
-    let change = |kind: &str| {
-        let qty = |way: &str| totals[kind][way].as_i64().unwrap_or(0);
-        (qty("in_qty"), qty("out_qty"))
-    };
-    let (bought, undone) = (change("purchase"), change("void"));
-    let bought = bought.0 + undone.0 - bought.1 - undone.1;
-    let (kept, sent) = change("purchase_return");
-    let mut sums = (0, 0);
-    for net in [bought, kept - sent] {
-        sums.0 += net.max(0);
-        sums.1 += (-net).max(0);
-    }
-    for kind in totals
-        .as_object()
-        .into_iter()
-        .flat_map(|kinds| kinds.keys())
-    {
-        if !matches!(&**kind, "purchase" | "void" | "purchase_return") {
-            let (came, went) = change(kind);
-            sums.0 += came;
-            sums.1 += went;
-        }
-    }
-    sums
+/// How much of each of the products `$1` came with a purchase and left again because that was
+/// undone, or went back to the supplier and came again because that was undone, both in these
+/// days. Only the vouchers tell, because an older one can be undone in them too.
+const UNDONE: &str = "
+    SELECT u.product_id, SUM(ABS(u.qty))::BIGINT
+    FROM (SELECT *, 'purchase' AS undid FROM stock_moves
+          WHERE kind = 'void' AND product_id = ANY($1)
+          UNION ALL
+          SELECT m.*, 'purchase_return' FROM voids v
+          JOIN stock_moves m ON m.kind = v.kind AND m.ref_id = v.ref_id
+          WHERE v.kind = 'purchase_return' AND m.product_id = ANY($1) AND m.qty > 0) u
+    WHERE u.business_date BETWEEN $3 AND $4 AND ($2::BIGINT IS NULL OR u.shop_id = $2)
+      AND EXISTS (SELECT 1 FROM stock_moves m
+                  WHERE m.kind = u.undid AND m.ref_id = u.ref_id AND m.product_id = u.product_id
+                    AND m.shop_id = u.shop_id AND m.business_date BETWEEN $3 AND $4
+                    AND SIGN(m.qty) = -SIGN(u.qty))
+    GROUP BY u.product_id";
+
+/// Everything that came, or that went.
+fn all_kinds(totals: &Value, way: &str) -> i64 {
+    let kinds = totals.as_object().into_iter().flatten();
+    kinds.filter_map(|(_, kind)| kind[way].as_i64()).sum()
 }
 
 #[derive(Deserialize)]
@@ -494,13 +486,26 @@ pub async fn ledgers(
             let mut holders: Vec<i64> = codes.values().map(|code| code.holder.id).collect();
             holders.sort_unstable();
             holders.dedup();
+            let found: Vec<Value> = db.query(&MANY, params![holders, shop, from, to], object)?;
+            let undoes = |head: &Value| {
+                let totals = &head["totals"];
+                !totals["void"].is_null() || totals["purchase_return"]["in_qty"].as_i64() > Some(0)
+            };
+            let undone: Vec<(i64, i64)> = match found.iter().any(undoes) {
+                true => db.query(UNDONE, params![holders, shop, from, to], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?,
+                false => vec![],
+            };
+            let undone: HashMap<i64, i64> = undone.into_iter().collect();
             let mut behind = Vec::new();
             let mut heads = HashMap::new();
-            for mut head in db.query(&MANY, params![holders, shop, from, to], object)? {
+            for mut head in found {
                 let holder = head["product_id"].as_i64().unwrap_or_default();
-                let (came, went) = came_and_went(&head["totals"]);
-                head["in_qty"] = json!(came);
-                head["out_qty"] = json!(went);
+                let undone = undone.get(&holder).copied().unwrap_or(0);
+                for way in ["in_qty", "out_qty"] {
+                    head[way] = json!(all_kinds(&head["totals"], way) - undone);
+                }
                 let fields = head.as_object_mut();
                 if fields.and_then(|fields| fields.remove("behind")) == Some(json!(true)) {
                     behind.push(holder);
@@ -518,20 +523,33 @@ pub async fn ledgers(
             Ok((answer, behind))
         })
         .await?;
-    if !behind.is_empty() {
-        tokio::spawn(async move {
-            for product in behind {
-                add_up(&app.db, product).await?;
-            }
-            Ok::<_, ApiError>(())
-        });
-    }
+    add_up(&app, behind);
     Ok(Json(answer))
+}
+
+/// Lets the movements of these products that are in no block be added up. Nobody waits for it. If
+/// it fails, or others are being added up already, the next one who asks starts it again: each
+/// that waits for a product keeps a connection that a till may need.
+fn add_up(app: &App, products: Vec<i64>) {
+    if products.is_empty() {
+        return;
+    }
+    let Ok(turn) = app.adding_up.clone().try_acquire_owned() else {
+        return;
+    };
+    let db = app.db.clone();
+    tokio::spawn(async move {
+        let _turn = turn;
+        for product in products {
+            make_blocks(&db, product).await?;
+        }
+        Ok::<_, ApiError>(())
+    });
 }
 
 /// Makes blocks of the movements that are in none, a few at a time, because the product cannot
 /// be sold meanwhile.
-async fn add_up(db: &Db, product: i64) -> ApiResult<()> {
+async fn make_blocks(db: &Db, product: i64) -> ApiResult<()> {
     while db
         .write(move |db| {
             lock::keep_links(db)?;

@@ -10470,7 +10470,29 @@ async fn many_products_show_what_came_and_went() {
         .await;
     let shop = format!("&shop_id={}", t.retail);
     let now = many(&t.owner, format!("ids={pen}&from={today}{shop}")).await;
-    assert_eq!(rows(&now), [[pen, pen, 55, 25, 19, 61]]);
+    assert_eq!(rows(&now), [[pen, pen, 55, 30, 24, 61]]);
+
+    // The same with goods that went back to the supplier: 3 and 4 today, of which the 4 came
+    // again, and 2 yesterday that came again today.
+    let send = async |qty: i64| {
+        let body = json!({ "supplier_id": supplier,
+            "lines": [{ "product_id": cup, "qty": qty, "unit_price_cents": 40 }] });
+        t.ok("POST", "/purchase-returns", &here, body).await["id"].clone()
+    };
+    t.opening(t.retail, cup, 20, 40).await;
+    let old = send(2).await;
+    t.sql(
+        "UPDATE stock_moves SET business_date = business_date - 1
+           WHERE id >= (SELECT MAX(id) - 1 FROM stock_moves)",
+    );
+    send(3).await;
+    for sent in [send(4).await, old] {
+        let undo = format!("/purchase-returns/{sent}/void");
+        t.ok("POST", &undo, &t.owner, json!({ "reason": "Wrong" }))
+            .await;
+    }
+    let now = many(&t.owner, format!("ids={cup}&from={today}{shop}")).await;
+    assert_eq!(rows(&now), [[cup, cup, 18, 2, 3, 17]]);
 
     // Staff who may see it get their own shop.
     let path = format!("/stock-ledger?ids={pen}");
