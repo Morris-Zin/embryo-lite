@@ -4,6 +4,7 @@ use axum::Json;
 use axum::extract::{Query, State};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use time::Duration;
 
 use crate::App;
 use crate::auth::Session;
@@ -44,19 +45,19 @@ const OPEN: &str = "
         ) d GROUP BY shop_id
     )";
 
-/// Everything is counted in the code that holds the stock. A shop that tries this system enters
+/// Everything is counted in the code that holds the stock today, whatever held it when it was sold,
+/// because that stock is what the next sale takes. A shop that tries this system enters
 /// each sale in the program from before too, so of one day and one code only the larger of the
 /// two counts.
 const SOLD: &str = "
     lines AS (
-        SELECT v.shop_id, v.business_date AS day, COALESCE(l.stock_product_id, l.product_id) AS product_id,
-               (l.qty - l.returned_qty) * l.units AS sold, 0::BIGINT AS back,
+        SELECT v.shop_id, v.business_date AS day, l.product_id,
+               l.qty - l.returned_qty AS sold, 0::BIGINT AS back,
                0::BIGINT AS old_sold, 0::BIGINT AS old_back
         FROM sales v JOIN sale_lines l ON l.sale_id = v.id
         WHERE ($1::BIGINT IS NULL OR v.shop_id = $1) AND v.business_date BETWEEN $2 AND $3
         UNION ALL
-        SELECT v.shop_id, v.business_date, COALESCE(l.stock_product_id, l.product_id),
-               0, l.qty * l.units, 0, 0
+        SELECT v.shop_id, v.business_date, l.product_id, 0, l.qty, 0, 0
         FROM sale_returns v JOIN sale_return_lines l ON l.return_id = v.id
         WHERE ($1::BIGINT IS NULL OR v.shop_id = $1) AND v.business_date BETWEEN $2 AND $3
           AND l.sale_line_id IS NULL
@@ -96,8 +97,9 @@ pub async fn list(
     let others = session.may(Right::SeeOtherShopsStock);
     app.db
         .report(move |db| {
-            let to = clock::window_start(2);
-            let from = clock::window_start(DAYS + 1);
+            let today = clock::today();
+            let to = clock::text(today - Duration::days(1));
+            let from = clock::text(today - Duration::days(DAYS));
             let now = clock::now();
             let mut shops: Vec<Value> = db.query(
                 &format!(
@@ -123,9 +125,10 @@ pub async fn list(
                                 FROM stock e WHERE e.product_id = s.holder AND e.shop_id <> s.shop_id AND e.qty > 0
                             ) END AS elsewhere
                      FROM sold s JOIN open o ON o.shop_id = s.shop_id AND o.days >= $4
-                     JOIN products p ON p.id = s.holder AND p.active
+                     JOIN products p ON p.id = s.holder
                      LEFT JOIN stock k ON k.product_id = s.holder AND k.shop_id = s.shop_id
-                     WHERE GREATEST(COALESCE(k.qty, 0), 0) * o.days < ($6 + 1) * s.qty
+                     WHERE EXISTS (SELECT 1 FROM products c WHERE c.active AND (c.id = p.id OR c.base_product_id = p.id))
+                       AND GREATEST(COALESCE(k.qty, 0), 0) * o.days < ($6 + 1) * s.qty
                      ORDER BY days_left, s.qty DESC, p.id"
                 ),
                 params![only, from, to, LEAST_DAYS, LEAST_SOLD_DAYS, within, others],

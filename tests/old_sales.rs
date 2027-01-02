@@ -1327,3 +1327,50 @@ async fn what_runs_out_leaves_out_one_large_order_and_what_nobody_sells_any_more
     assert_eq!(report["shops"][0]["products"][0].get("elsewhere"), None);
     assert_ne!(t.ask(&staff, "/reports/running-out?shop_id=2").await.0, 200);
 }
+
+#[tokio::test]
+async fn what_runs_out_follows_the_link_of_today_and_a_box_outlives_its_piece() {
+    let t = Shops::open().await;
+    let setup = Setup::new(&t.app, &t.db);
+    let inside = setup.login("owner", Some(1)).await;
+    for code in ["BOX", "INK"] {
+        let product =
+            json!({ "code": code, "name": code, "sale_unit": "pcs", "prices": { "1": 900_000 } });
+        setup.ok(&t.owner, "POST", "/products", product).await;
+    }
+    let link = |piece: i64| json!({ "base_product_id": piece, "units": 10 });
+    setup.ok(&t.owner, "PUT", "/products/2/link", link(1)).await;
+    let opening = json!({ "shop_id": 1, "product_id": 1, "reason": "opening", "qty_change": 100,
+                          "unit_cost_cents": 40_000 });
+    setup
+        .ok(&t.owner, "POST", "/stock-adjustments", opening)
+        .await;
+    for _ in 0..8 {
+        let sale = json!({ "lines": [{ "product_id": 2, "qty": 1 }], "paid_cents": 900_000 });
+        setup.ok(&inside, "POST", "/sales", sale).await;
+        t.db.a_night_passes();
+    }
+    t.import("A", &pens(&t, "V", &[1; 8]).replace("PEN,Pen", "BOX,Box"))
+        .await
+        .unwrap();
+    let seen = async || {
+        let report = running_out(&t, &t.owner, "shop_id=1").await;
+        let products = report["shops"][0]["products"].as_array().unwrap().clone();
+        let short = |one: &Value| json!([one["code"], one["stock_qty"], one["sold_qty"]]);
+        products.iter().map(short).collect::<Vec<_>>()
+    };
+    assert_eq!(seen().await, [json!(["PEN", 20, 80])]);
+    // Nobody sells single pens any more, but the boxes still go.
+    t.db.run("UPDATE products SET active = false WHERE code = 'PEN'");
+    assert_eq!(seen().await, [json!(["PEN", 20, 80])]);
+    t.db.run("UPDATE products SET active = false WHERE code = 'BOX'");
+    assert!(seen().await.is_empty());
+    t.db.run("UPDATE products SET active = true");
+    // Boxes do not take pens any more, so the pens last.
+    setup
+        .ok(&t.owner, "PUT", "/products/2/link", Value::Null)
+        .await;
+    assert_eq!(seen().await, [json!(["BOX", 0, 8])]);
+    setup.ok(&t.owner, "PUT", "/products/2/link", link(3)).await;
+    assert_eq!(seen().await, [json!(["INK", 0, 80])]);
+}

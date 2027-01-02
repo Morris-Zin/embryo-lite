@@ -982,9 +982,11 @@ to the expense on approval.
 - `at` is when the stock was read. `last_sale_at` is when the shop last sold in this system, or `null`. The stock of a shop that does not sell here is only as new as what was loaded, so do not show it as today's.
 - `days` is on how many of the 28 days the shop sold anything. `days_left` counts such days. With fewer than 7 of them `products` is empty, because nobody can say yet.
 - A product is only listed if it sold on at least 3 of these days, so that one large order does not count as what usually goes.
-- `stock_qty` and `sold_qty` are in the unit of the code that holds the stock. Packing codes are counted in it and have no row of their own. What came back is taken off.
-- The [sales from before](#sales-from-before) count too. If one code was sold in both programs on the same day, only the larger quantity counts, because a shop that tries this system enters each sale in both.
+- `stock_qty` and `sold_qty` are in the unit of the code that holds the stock. Packing codes are counted in it, by the link of today, and have no row of their own. A product is left out once it and all its packing codes are switched off. What came back is taken off.
+- The [sales from before](#sales-from-before) count too. If a code, with its packing codes, was sold in both programs on the same day, only the larger quantity counts, because a shop that tries this system enters each sale in both.
 - `elsewhere` is where other shops have it, the most first. It is left out without `can_see_other_shops_stock`.
+- Goods that another shop has sent and that have not arrived are not counted.
+- Staff get the quantities of all 28 days, also if their `history_days` are fewer, but no voucher, customer or amount.
 - A shop has at most 200 `products`, and `count` says how many there are.
 
 ### Old and new sales together
