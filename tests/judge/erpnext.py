@@ -450,14 +450,11 @@ class Run:
             if get("Stock Ledger Entry", below, n=1):
                 s.other.add("early")
         for sale, item, back in s.back:
-            cost = []
-            for voucher in (sale, back):
-                of = [["voucher_no", "=", voucher], ["item_code", "=", item], ["is_cancelled", "=", 0]]
-                rows = get("Stock Ledger Entry", of, ["actual_qty", "stock_value_difference"])
-                cost.append(
-                    sum(x["stock_value_difference"] for x in rows) / sum(x["actual_qty"] for x in rows)
-                )
-            if abs(cost[0] - cost[1]) > 0.1:
+            # Sold below zero, and after they came back some lay on the shelf.
+            of = [["item_code", "=", item], ["is_cancelled", "=", 0]]
+            early = of + [["voucher_no", "=", sale], ["qty_after_transaction", "<", 0]]
+            there = of + [["voucher_no", "=", back], ["qty_after_transaction", ">", 0]]
+            if get("Stock Ledger Entry", early, n=1) and get("Stock Ledger Entry", there, n=1):
                 s.other.add("back")
         return dict(
             goods=dict(sorted(goods.items())),
