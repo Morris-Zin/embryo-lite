@@ -902,8 +902,8 @@ impl Shelf {
 
     /// Takes out `n` pieces that go back to the supplier. `lot` is what came in with the purchase
     /// that the return names: all its goods of this product together, in the pieces of today.
-    /// Goods that cost the same leave first, and then the oldest others. Without it, the oldest
-    /// leave. Also returns which of `SENT_BACK` this met.
+    /// Goods that cost the same leave first, neighbours of the same cost become one layer, and then
+    /// the oldest others leave. Without it, the oldest leave. Also returns which of `SENT_BACK` this met.
     fn send_back(
         &mut self,
         n: i64,
@@ -917,15 +917,18 @@ impl Shelf {
         let oldest_stays = self.layers.first().is_some_and(|&l| !is_alike(l, cents));
         let alike = take_alike(&mut self.layers, n, cents);
         let (found, worth) = sum(&alike);
-        let others = sum(&self.take(n - found, known)).1;
+        // What lay on both sides of them can be one layer now. Nothing is joined after the others
+        // have left.
         let left = std::mem::take(&mut self.layers);
         join(&mut self.layers, &left);
+        let joined = self.layers.len() < left.len();
+        let others = sum(&self.take(n - found, known)).1;
         let met = [
             found > 0 && oldest_stays,
             found > 0 && found < n,
             found == 0,
             alike.iter().any(|&(qty, cost)| cost == qty * (cents + 1)),
-            self.layers.len() < left.len(),
+            joined,
         ];
         (worth + others, met)
     }
@@ -12064,6 +12067,11 @@ fn costed_steps() -> Vec<Step<3>> {
         ..mixed.items[0]
     };
     mixed.items.push(free);
+    // Two for 201.
+    let Op::Purchase(mut uneven) = bought(2, 2, 101) else {
+        unreachable!()
+    };
+    uneven.items[0].discount = Some(1);
     let two = |op, held| (1, op, None, [none, held, none]);
     // From here on shop 1 lacks three of product 2.
     let four = |op, held| (1, op, None, [held, (-3, -390), none]);
@@ -12127,6 +12135,16 @@ fn costed_steps() -> Vec<Step<3>> {
         // A void that has nothing to do with them plays all of it again, to the same end.
         other(bought(2, 1, 999), (1, 999)),
         other(void(15), (0, 0)),
+        // The one at 500 is sold, so the oldest of two for 201 goes back for it, at 100. The one
+        // that is left costs 101, as the next one does, but they stay two layers.
+        other(bought(2, 1, 500), (1, 500)),
+        other(Op::Purchase(uneven), (3, 701)),
+        other(sold(1), (2, 201)),
+        other(bought(2, 1, 101), (3, 302)),
+        other(back(16, 1), (2, 202)),
+        // Also when it is played again.
+        other(bought(2, 1, 999), (3, 1_201)),
+        other(void(19), (2, 202)),
     ]
 }
 
@@ -12214,13 +12232,17 @@ fn goods_go_back_at_what_they_cost_in_their_purchase() {
             (90, 90),
             (70, 70),
             (60, 60),
-            (130, 130)
+            (130, 130),
+            (100, 100)
         ]
     );
     for name in SENT_BACK.iter().flatten() {
         assert!(model.noted.contains(name), "{name}");
     }
     assert_eq!(model.stock[1][2].owed, (3, 390));
+    let apart = [(1, 101), (1, 101)];
+    assert_eq!(layers[layers.len() - 3][1], apart);
+    assert_eq!(layers[layers.len() - 1][1], apart);
 }
 
 /// What those steps reach.
