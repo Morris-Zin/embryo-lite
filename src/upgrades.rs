@@ -72,7 +72,8 @@ const STEPS: &[&str] = &[
      ALTER TABLE sale_returns ADD CHECK (ahead_cents >= 0
                                          AND (ahead_cents = 0 OR customer_id IS NOT NULL));
      CREATE INDEX sale_returns_ahead ON sale_returns(customer_id) WHERE ahead_cents > 0",
-    "CREATE INDEX sale_lines_product ON sale_lines(product_id, sale_id, id)",
+    "CREATE INDEX sale_lines_packs ON sale_lines(product_id, sale_id, id)
+     WHERE stock_product_id IS NOT NULL",
 ];
 
 const _: () = assert!(

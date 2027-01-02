@@ -497,7 +497,8 @@ CREATE TABLE sale_lines (
     CHECK (returned_qty BETWEEN 0 AND qty)
 );
 CREATE INDEX sale_lines_sale ON sale_lines(sale_id);
-CREATE INDEX sale_lines_product ON sale_lines(product_id, sale_id, id);
+CREATE INDEX sale_lines_packs ON sale_lines(product_id, sale_id, id)
+    WHERE stock_product_id IS NOT NULL;
 
 -- What goods really cost, where a purchase that was voided later had changed it.
 CREATE TABLE right_costs (

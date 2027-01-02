@@ -20,7 +20,7 @@ All of it uses made-up shops. None of it says that a rule is the right one for a
 
 ## Recent sale prices
 
-Run `z3 proofs/recent_sales.smt2`. Each of the four pairs should print `unsat` for a proof and `sat` for a counterexample.
+Run `z3 proofs/recent_sales.smt2`. Each of the five pairs should print `unsat` for a proof and `sat` for a counterexample.
 
 For one sold code in one shop, sorting by sale id (`sales.id`) and then line id gives the same order as sorting by stock movement id. [The model](../proofs/recent_sales.smt2) proves this for any pair of lines under these assumptions.
 
@@ -28,7 +28,9 @@ For one sold code in one shop, sorting by sale id (`sales.id`) and then line id 
 - Sales in a shop wait for the same counter before allocating a sale id. They hold it through commit.
 - Within a voucher, `SAVE_SALE` inserts lines in input order and movements in line id order.
 
-Two shops can finish in the opposite order. The model gives an example and proves that the first N movements across shops must come from the first N in each shop. The query therefore merges those candidates by movement id. The API test puts the last movement of one sale after another shop's movements to exercise this case.
+Two shops can finish in the opposite order. The model gives an example and proves that a line in the first N must be in the first N of its own group. The query takes the first N direct sales and the first N pack lines per shop, then merges them by movement id. The API test puts the last movement of one sale after another shop's movements to exercise this case.
+
+The last pair checks that the two groups cover each sold line exactly once, assuming one movement per line with the stock code that `SAVE_SALE` records. The direct lookup needs to exclude movements for packs. Otherwise selling a box could also show up as a sale of one piece. The API test checks the pack index entry count after both kinds of sale.
 
 The model also checks the minimum used to stop reading older sales. It assumes that the query visits each visible day and returns its lowest sale id. An offline sale can make the oldest day the wrong place to stop. A pack sold under one piece code and then unlinked can make a search by today's stock miss a line.
 

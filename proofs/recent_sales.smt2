@@ -45,11 +45,12 @@
 (pop)
 
 ; In a strict total order on visible lines, the global zero-based rank
-; counts all later movements in this shop plus those in the other shops.
+; counts later movements in its partition plus those in other partitions.
+; A partition is all direct lines, or the pack lines from one shop.
 (declare-const localRank Int)
 (declare-const others Int)
 (declare-const n Int)
-(echo "a global top N line outside its shop's first N")
+(echo "a global top N line outside its partition's first N")
 (push)
 (assert (and (> n 0) (>= others 0) (>= localRank n)))
 (assert (< (+ localRank others) n))
@@ -130,4 +131,28 @@
 (assert (>= rankByEntry 300))
 (check-sat)
 (get-value (late sameDay))
+(pop)
+
+; SAVE_SALE writes one movement per line, using the stored stock code
+; when present. Count matches for any one otherwise visible line.
+(declare-const requested Int)
+(declare-const sold Int)
+(declare-const stock Int)
+(declare-const packed Bool)
+(define-fun moved () Int (ite packed stock sold))
+(define-fun direct () Bool (and (= moved requested) (not packed)))
+(define-fun pack () Bool (and (= sold requested) packed))
+(echo "a missing, duplicated or unrelated line in the two branches")
+(push)
+(assert (distinct (+ (ite direct 1 0) (ite pack 1 0))
+                  (ite (= sold requested) 1 0)))
+(check-sat)
+(pop)
+(echo "a movement for a piece can be a sale of a different code")
+(push)
+(assert (= moved requested))
+(assert (and (> requested 0) (> sold 0)))
+(assert (distinct sold requested))
+(check-sat)
+(get-value (requested sold packed))
 (pop)

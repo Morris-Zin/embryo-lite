@@ -10036,8 +10036,10 @@ async fn recent_prices_follow_the_sold_code_through_every_pair_of_links() {
         json!({"base_product_id": b, "units": 2}),
     ];
     let mut posted = Vec::new();
-    for before in &states {
-        for after in &states {
+    let mut linked_lines = 0_i64;
+    // Sell the code on its own both before and after selling it as a pack.
+    for after in &states {
+        for before in &states {
             t.ok("PUT", &link, &owner, before.clone()).await;
             for (seller, buyer) in [
                 (&staff, Some(customer)),
@@ -10050,6 +10052,7 @@ async fn recent_prices_follow_the_sold_code_through_every_pair_of_links() {
                 let sale = t.ok("POST", "/sales", seller, body).await;
                 for qty in [1, 2] {
                     posted.push((seller, buyer, sale["id"].clone(), qty));
+                    linked_lines += i64::from(!before.is_null());
                 }
             }
             t.ok("PUT", &link, &owner, after.clone()).await;
@@ -10083,11 +10086,20 @@ async fn recent_prices_follow_the_sold_code_through_every_pair_of_links() {
         }
     }
 
+    // ANALYZE reads this small table in full. Only lines that drew on
+    // another code at the time of the sale should have an index entry.
+    t.db.run("ANALYZE sale_lines");
+    let entries = t.db.query(
+        "SELECT reltuples::BIGINT FROM pg_class WHERE oid = 'sale_lines_packs'::regclass",
+        |row| row.get::<_, i64>(0),
+    );
+    assert_eq!(entries, [linked_lines]);
+
     // The second shop can finish its sale between the first shop's lines.
     // Model that schedule by giving the final retail movement the next id.
     t.db.run(&format!(
         "UPDATE stock_moves SET id = (SELECT MAX(id) + 1 FROM stock_moves)
-         WHERE id = (SELECT MAX(id) FROM stock_moves WHERE shop_id = {})",
+         WHERE id = (SELECT MAX(id) FROM stock_moves WHERE shop_id = {} AND kind = 'sale')",
         t.retail
     ));
     let all = format!("{path}?all_shops=true");

@@ -1322,35 +1322,52 @@ pub async fn recent_of_product(
                 return Ok(Json(Value::Array(before)));
             };
             db.plan_each_time();
-            // A shop serializes its sales at the counter. SAVE_SALE writes
-            // movements in line id order. Different shops can sell in parallel.
-            let (shop, line) = match scope.shop {
-                Some(_) => ("$2", ""),
-                None => ("COALESCE($2, s.id)", ", l.id AS line_id"),
+            // A sale that used its own stock is already indexed by the sold code
+            // in stock_moves. Only a pack needs another index. Use the link on
+            // the voucher, as a pack can change or come apart.
+            let shop_name = scope.shop_name;
+            let fields = "v.id AS sale_id, v.number, v.business_date AS date, v.customer_id,
+                          v.shop_id, l.id AS line_id, l.qty, l.unit_price_cents, l.foc";
+            let visible = "v.business_date >= $3 AND ($4::BIGINT IS NULL OR v.customer_id = $4)
+                           AND ($5::BIGINT IS NULL OR v.user_id = $5) AND l.sale_id >= $6";
+            // SAVE_SALE takes the shop counter and writes movements in line
+            // order. A pack line outside its shop's first N cannot make the
+            // global first N. Between shops only movement order is reliable.
+            let (per_shop, shop) = match scope.shop {
+                Some(_) => ("", "$2"),
+                None => ("shops s CROSS JOIN LATERAL", "s.id"),
             };
-            let recent = format!(
-                "SELECT v.id AS sale_id, v.number, v.business_date AS date, c.name AS customer,
-                        l.qty, l.unit_price_cents, l.foc{line}
-                 FROM sale_lines l JOIN sales v ON v.id = l.sale_id
-                 LEFT JOIN customers c ON c.id = v.customer_id
-                 WHERE l.product_id = $1 AND v.shop_id = {shop}
-                   AND v.business_date >= $3 AND ($4::BIGINT IS NULL OR v.customer_id = $4)
-                   AND ($5::BIGINT IS NULL OR v.user_id = $5) AND l.sale_id >= $6
-                 ORDER BY l.sale_id DESC, l.id DESC LIMIT {most}"
+            // OFFSET 0 keeps the first movement lookup on stock_moves_ref.
+            let sql = format!(
+                "WITH direct AS (
+                    SELECT {fields}, m.id AS movement
+                    FROM stock_moves m JOIN sales v ON v.id = m.ref_id
+                    JOIN sale_lines l ON l.id = m.line_id
+                    WHERE m.kind = 'sale' AND m.product_id = $1 AND l.stock_product_id IS NULL
+                      AND ($2::BIGINT IS NULL OR m.shop_id = $2) AND {visible}
+                      AND m.id >= COALESCE((SELECT MIN(id) FROM (
+                          SELECT id FROM stock_moves WHERE kind = 'sale' AND ref_id = $6 OFFSET 0
+                      ) moved), 0)
+                    ORDER BY m.id DESC LIMIT {most}
+                 ), recent AS (
+                    SELECT * FROM direct
+                    UNION ALL
+                    SELECT p.*, m.id AS movement
+                    FROM {per_shop} (
+                        SELECT {fields}
+                        FROM sale_lines l JOIN sales v ON v.id = l.sale_id
+                        WHERE l.product_id = $1 AND l.stock_product_id IS NOT NULL
+                          AND v.shop_id = {shop} AND {visible}
+                        ORDER BY l.sale_id DESC, l.id DESC LIMIT {most}
+                    ) p JOIN stock_moves m ON m.kind = 'sale' AND m.ref_id = p.sale_id
+                                          AND m.line_id = p.line_id
+                 )
+                 SELECT v.sale_id, v.number, v.date,
+                        (SELECT name FROM customers WHERE id = v.customer_id) AS customer,
+                        v.qty, v.unit_price_cents, v.foc{shop_name}
+                 FROM recent v
+                 ORDER BY v.movement DESC LIMIT {most}"
             );
-            // A line outside its shop's first N cannot be in the global first N.
-            // Merge just these candidates in the original movement order.
-            let sql = match scope.shop {
-                Some(_) => recent,
-                None => format!(
-                    "SELECT r.sale_id, r.number, r.date, r.customer, r.qty, r.unit_price_cents,
-                            r.foc, s.name AS shop
-                     FROM shops s CROSS JOIN LATERAL ({recent}) r
-                     JOIN stock_moves m ON m.kind = 'sale' AND m.ref_id = r.sale_id
-                                       AND m.line_id = r.line_id
-                     ORDER BY m.id DESC LIMIT {most}"
-                ),
-            };
             let mut rows: Vec<Value> = db.query(
                 &sql,
                 params![
