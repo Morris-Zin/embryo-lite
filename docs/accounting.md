@@ -35,7 +35,7 @@ This finds money that is lost or made up. It does not find a voucher that is wro
 
 | Rule | Example | How sure |
 |---|---|---|
-| Goods cost what was paid for them after discounts, and their part of the transport. Free goods make the others cheaper | 10 for 5,000 and 300 for transport are 530 each | Tested (`tests/model.rs`, `tests/purchases.rs`) |
+| Goods cost what was paid for them after discounts, and their part of the transport, which is shared by pieces. Free goods make the others cheaper | 10 for 5,000 and 300 for transport are 530 each | Tested (`tests/model.rs`, `tests/purchases.rs`) |
 | In each shop the oldest goods are sold first. Each shop has its own line of goods | 5 at 100 and 5 at 120: selling 6 costs 620 | Tried in full for 3.4 million short histories (`src/layers_every_case.rs`), and tested against a second calculation (`tests/model.rs`) |
 | When goods leave, their cost leaves with them. Nothing is lost or added | The 4 left are worth 480 | Proved on the program's own code, for goods of two ages in any quantity and of any value (`src/layers_proofs.rs`) |
 | Goods sold before they were entered are taken to cost what the newest goods cost. Once they are entered, the difference is booked that day | Sold at 100, then entered at 110: 10 less profit | Proved for goods of one age: whatever cost they are taken to have, no cent is lost, and the difference is worked out right. Simpler steps stand for some of the program's own there. Which cost is taken is tried in full for the short histories. That it is booked, and on which day, is tested |
@@ -58,7 +58,7 @@ This finds money that is lost or made up. It does not find a voucher that is wro
 | Money that the owner puts in or takes out, or that goes to another shop, is neither profit nor a cost | | Tested |
 | Paying a supplier is no cost. The goods are, once they are sold | | Tested |
 | Debts and goods from before count as what the shop began with, and not as profit | | Tested |
-| Quantity times price is exact, or the voucher is refused. Where the program divides an amount, each part is less than a cent off, or less than one kyat where whole kyat are divided, and the parts add up to the amount | | The first is proved on the program's own code (`src/proofs.rs`), the second is as sure as the discount above |
+| Quantity times price is exact, or the voucher is refused. Where the program divides an amount, each part is less than a cent off, or less than one kyat where whole kyat are divided, and the parts add up to the amount | | The first is proved on the program's own code (`src/proofs.rs`), the second is proved for whole numbers of any size (`proofs/share.smt2`). In the program, sharing among lines is tried in full for small amounts, and what comes back in parts is tested |
 
 ## Profit
 
@@ -74,9 +74,14 @@ These are choices, and the books balance with each of them. Somebody who reads t
 - **A drawer that is short.** A wrong count is shown to the owner, but it is not in the profit. Enter what is missing as an expense, if it should be.
 - **A customer who will never pay.** The debt stays, and the sale stays a profit. To give it up, enter the payment and an expense of the same amount. Setting a debt from before to 0 is not a loss in the profit either.
 - **Expenses count on the day they are paid.** Rent for a year is all in one month.
-- **Goods nobody ever entered a cost for** count as free until goods of the same code come in anywhere. Until then the profit is too high. They get that cost when they are entered, or when any purchase of that code is undone. This is the one case in which undoing a purchase at once does not bring back exactly the same profit.
+- **Goods that go back to a supplier** leave oldest first, like goods that are sold. If those cost something else than what the supplier gives, a profit or loss appears that day although nothing was sold, and it evens out once the rest is sold. What was paid for their transport stays a loss, because the supplier does not give it back. Textbooks and the program in [`tests/judge`](../tests/judge/README.md) take out what that very purchase cost, so that nothing but the transport is lost. That is the better rule.
+- **Goods nobody ever entered a cost for** count as free until goods of the same code come in anywhere. Until then the profit is too high. This is wrong by the standards (IAS 2.34: the cost belongs to the day of the sale), and the program in `tests/judge` refuses such a sale. They get that cost when they are entered, or when any purchase of that code is undone. This is the one case in which undoing a purchase at once does not bring back exactly the same profit.
 - **One shop takes money for the sale of another.** Each shop's money and debts are right, but no report says what one shop then owes the other.
 - **What all goods are worth** is not in any report yet, so nobody can see both sides of the balance on a screen. `check` compares them.
+
+## What a professional program says
+
+All of the above could be wrong in the same way in the program and in its tests. So made-up events were also entered into ERPNext, and its books are compared with ours in `tests/judge.rs`, together with worked answers that the IFRS Foundation publishes. [`tests/judge/README.md`](../tests/judge/README.md) lists where the two differ and who follows the standard.
 
 ## What these checks do not tell
 
@@ -85,7 +90,7 @@ These are choices, and the books balance with each of them. Somebody who reads t
 
 ## When something new is added
 
-A new table that holds goods, money or a debt belongs in the first check in `src/ops.rs`. If it is forgotten, the books usually do not balance and the tests say so. They stay silent when a voucher changes two forgotten amounts by the same, or when no test has such a voucher. So add it to `figures()` in `tests/accounting.rs` too, with a voucher that uses it. A new kind of voucher belongs in `proofs/books.smt2` and in `next()` of `tests/accounting.rs`.
+A new table that holds goods, money or a debt belongs in the first check in `src/ops.rs`. If it is forgotten, the books usually do not balance and the tests say so. They stay silent when a voucher changes two forgotten amounts by the same, or when no test has such a voucher. So add it to `figures()` in `tests/accounting.rs` too, with a voucher that uses it. A new rule about money or goods, or a changed one, needs a story in `tests/judge`. A new kind of voucher belongs in `proofs/books.smt2` and in `next()` of `tests/accounting.rs`.
 
 ```bash
 cargo test --test accounting
