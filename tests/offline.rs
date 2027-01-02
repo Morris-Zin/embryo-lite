@@ -437,11 +437,16 @@ async fn a_sale_that_changed_after_the_first_attempt_is_written_down_too() {
         assert!(first.worked(), "{first:?}");
         let before = (t.number(cash), t.number(sales));
         let slip = pens(place, 1);
+        let path = format!("/products/{PEN}/recent-sales");
+        let history = t.get(CLERK, &path).await;
         for _ in 0..2 {
             let call = ("POST", "/offline-sales");
             let second = ask(&t.app, &pass.token, &key, call, slip.clone()).await;
             assert!(second.worked(), "{second:?}");
             assert_ne!(second.body["id"], first.body["id"]);
+            let rows = t.get(CLERK, &path).await;
+            assert_eq!(rows[0]["sale_id"], second.body["id"]);
+            assert_eq!(&rows.as_array().unwrap()[1..], history.as_array().unwrap());
         }
         assert_eq!(
             (t.number(cash), t.number(sales)),

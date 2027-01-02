@@ -18,6 +18,26 @@ All of it uses made-up shops. None of it says that a rule is the right one for a
 | A correction, return or undone purchase on a later day costs the same as on the day itself, and never changes the sales, returns or costs of a day that is over | Tested: 5,938 vouchers in random order, with nights in between | `tests/days.rs` |
 | One difference found on the shelf is never corrected twice | Tried in full: every order of four steps, out of six kinds of step, one after the other | `tests/shelf.rs` |
 
+## Recent sale prices
+
+Run `z3 proofs/recent_sales.smt2`. Each of the five pairs should print `unsat` for a proof and `sat` for a counterexample.
+
+For one sold code in one shop, sorting by sale id (`sales.id`) and then line id gives the same order as sorting by stock movement id. [The model](../proofs/recent_sales.smt2) proves this for any pair of lines under these assumptions.
+
+- Sequence values rise in allocation order. The schema uses the default sequence cache of one.
+- Sales in a shop wait for the same counter before allocating a sale id. They hold it through commit.
+- Within a voucher, `SAVE_SALE` inserts lines in input order and movements in line id order.
+
+Two shops can finish in the opposite order. The model gives an example and proves that a line in the first N must be in the first N of its own group. The query takes the first N direct sales and the first N pack lines per shop, then merges them by movement id. The API test puts the last movement of one sale after another shop's movements to exercise this case.
+
+The last pair checks that the two groups cover each sold line exactly once, assuming one movement per line with the stock code that `SAVE_SALE` records. The direct lookup needs to exclude movements for packs. Otherwise selling a box could also show up as a sale of one piece. The API test checks the pack index entry count after both kinds of sale.
+
+The model also checks the minimum used to stop reading older sales. It assumes that the query visits each visible day and returns its lowest sale id. An offline sale can make the oldest day the wrong place to stop. A pack sold under one piece code and then unlinked can make a search by today's stock miss a line.
+
+With `with_old=true`, merging live lines into the imported ones in date order can only push an imported line further down the list. The model checks that reading 30 imported lines is sufficient. It also shows why the [300-line window](api.md) matters. One sale today followed by 300 lines entered late for yesterday can leave today's sale out of the result. The window is part of the existing contract.
+
+`tests/together.rs` checks the order against actual movements after concurrent writes. `tests/api.rs` compares the route with the posted lines across 16 pairs of link states, two shops, customer filters and different rights. `tests/old_sales.rs` checks repeated imports spanning 1 to 33 days alongside live sales. These tests exercise the database and routes outside the model.
+
 ## Two people at the same moment
 
 `tests/overlap.rs` stops one change before each message it sends to the database. It lets a second one run in between, and lets the first one finish. The books, and what both people were told, must be the same as if one had come after the other. It takes every kind of change in `changes()` in `tests/common/lab.rs`, one example of each, and each of them with every other.
