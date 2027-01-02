@@ -1251,7 +1251,7 @@ async fn what_runs_out_counts_a_sale_that_is_in_both_programs_once() {
     assert_eq!(report["from"], t.day(28));
     let shop = &report["shops"][0];
     assert_eq!(shop["days"], 7);
-    assert!(shop["last_sale_at"].is_i64());
+    assert_eq!(shop["last_sale_date"], t.day(1));
     // 65 in 7 days, and 49 are left. Nobody counts the box as a product of its own.
     let pen = json!({ "product_id": 1, "code": "PEN", "name": "Pen", "unit": "pcs", "stock_qty": 49,
                       "sold_qty": 65, "days_left": 5, "elsewhere": [{ "shop_id": 2, "qty": 7 }] });
@@ -1263,7 +1263,7 @@ async fn what_runs_out_counts_a_sale_that_is_in_both_programs_once() {
         (&other["days"], &other["products"]),
         (&json!(0), &json!([]))
     );
-    assert_eq!(other["last_sale_at"], Value::Null);
+    assert_eq!(other["last_sale_date"], Value::Null);
 
     // It is in the list exactly as long as it lasts.
     let many = |report: &Value| report["shops"][0]["count"].as_i64();
@@ -1396,6 +1396,10 @@ async fn what_runs_out_takes_each_return_off_once() {
         let report = running_out(&t, &t.owner, "shop_id=1").await;
         report["shops"][0]["products"][0]["sold_qty"].clone()
     };
+    let large = sell(300).await;
+    for _ in 0..40 {
+        t.db.a_night_passes();
+    }
     let sale = sell(10).await;
     take_back(&sale, 2).await;
     t.db.a_night_passes();
@@ -1410,5 +1414,8 @@ async fn what_runs_out_takes_each_return_off_once() {
     take_back(&sale, 5).await;
     let new = sell(3).await;
     take_back(&new, 3).await;
+    assert_eq!(sold().await, 10 - 7 + 6);
+    // A large order of long ago was never counted, so it is not taken off when it comes back.
+    take_back(&large, 300).await;
     assert_eq!(sold().await, 10 - 7 + 6);
 }

@@ -62,7 +62,7 @@ const SOLD: &str = "
         FROM sale_returns v JOIN sale_return_lines l ON l.return_id = v.id
         LEFT JOIN sale_lines o ON o.id = l.sale_line_id LEFT JOIN sales s ON s.id = o.sale_id
         WHERE ($1::BIGINT IS NULL OR v.shop_id = $1) AND v.business_date >= $2
-          AND COALESCE(s.business_date, v.business_date) <= $3
+          AND COALESCE(s.business_date, v.business_date) BETWEEN $2 AND $3
         UNION ALL
         SELECT v.shop_id, v.business_date, l.product_id, 0, 0,
                CASE WHEN v.is_return THEN 0 ELSE l.qty END, CASE WHEN v.is_return THEN l.qty ELSE 0 END
@@ -102,13 +102,11 @@ pub async fn list(
             let today = clock::today();
             let to = clock::text(today - Duration::days(1));
             let from = clock::text(today - Duration::days(DAYS));
-            let now = clock::now();
             let mut shops: Vec<Value> = db.query(
                 &format!(
                     "WITH {OPEN}
                      SELECT h.id AS shop_id, h.name AS shop, COALESCE(o.days, 0) AS days,
-                            (SELECT created_at FROM sales WHERE shop_id = h.id AND NOT old_debt
-                             ORDER BY business_date DESC, id DESC LIMIT 1) AS last_sale_at
+                            (SELECT MAX(business_date) FROM sales WHERE shop_id = h.id AND NOT old_debt) AS last_sale_date
                      FROM shops h LEFT JOIN open o ON o.shop_id = h.id
                      WHERE $1::BIGINT IS NULL OR h.id = $1 ORDER BY h.id"
                 ),
@@ -154,7 +152,7 @@ pub async fn list(
                 shop["products"] = Value::Array(products);
             }
             Ok(Json(
-                json!({ "at": now, "from": from, "to": to, "within": within, "shops": shops }),
+                json!({ "from": from, "to": to, "within": within, "shops": shops }),
             ))
         })
         .await
