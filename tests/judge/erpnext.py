@@ -330,8 +330,6 @@ class Run:
             o = s.ref[e["of"]]
             d = call("GET", "/api/resource/Purchase%20Invoice/" + o["name"])["data"]
             row = d["items"][e.get("line", 0)]
-            if {round(x[1], 2) for x in s.first(row["item_code"], w, e["qty"])} != {round(row["rate"], 2)}:
-                s.other.add("sent back")
             f = s.when()
             f.update(
                 supplier=s.supp,

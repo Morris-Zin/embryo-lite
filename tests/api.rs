@@ -8904,9 +8904,13 @@ async fn goods_go_back_to_the_supplier() {
         ],
         [297, 97, 200, 0]
     );
-    // The oldest goods left: three of those that cost 80.
+    // Three of these very goods left, which cost 119 each with the transport. Those that cost 80
+    // are older and stay.
     assert_eq!(t.number("SELECT qty FROM stock"), 12);
-    assert_eq!(t.number("SELECT value_cents FROM stock"), 2 * 80 + 1_190);
+    assert_eq!(
+        t.number("SELECT value_cents FROM stock"),
+        5 * 80 + 1_190 - 357
+    );
     let shown = t
         .ok(
             "GET",
@@ -8921,10 +8925,10 @@ async fn goods_go_back_to_the_supplier() {
     assert_eq!(shown["returns"][0]["number"], "A-PR-000001");
     assert_adds_up(&t);
 
-    // 57 more than they cost. The money is in the drawer.
+    // Only the transport is lost, 20 each. The money is in the drawer.
     let report = t.ok("GET", "/reports/profit", &t.owner, Value::Null).await;
-    assert_eq!(report["shops"][0]["supplier_returns_cents"], 297 - 240);
-    assert_eq!(report["shops"][0]["net_profit_cents"], 57);
+    assert_eq!(report["shops"][0]["supplier_returns_cents"], 297 - 357);
+    assert_eq!(report["shops"][0]["net_profit_cents"], -60);
     assert_eq!(report["shops"][0]["received_from_suppliers_cents"], 97);
     let day = t
         .ok(
@@ -8995,7 +8999,7 @@ async fn goods_go_back_to_the_supplier() {
             Value::Null,
         )
         .await;
-    assert_eq!(shown["lines"][0]["cost_cents"], 240);
+    assert_eq!(shown["lines"][0]["cost_cents"], 357);
     assert_eq!(shown["lines"][0]["unit"], "purchase");
     assert_eq!(shown["refunds"][0]["amount_cents"], 97);
     assert_eq!(shown["credits"][0]["amount_cents"], 200);
@@ -9130,8 +9134,12 @@ async fn a_wrong_return_to_the_supplier_is_undone() {
     let back = json!({ "purchase_id": purchase["id"], "received_cents": 400,
         "lines": [{ "purchase_line_id": purchase["lines"][0]["id"], "qty": 4 }] });
     let back = t.ok("POST", "/purchase-returns", &staff, back).await;
-    // They left at the cost of the oldest goods, which was typed wrong.
-    assert_eq!(profits(&t).await[0], 400 - 4 * 900);
+    // They left at what they cost. The older goods, whose cost was typed wrong, stay.
+    assert_eq!(profits(&t).await[0], 0);
+    assert_eq!(
+        t.number("SELECT value_cents FROM stock"),
+        10 * 900 + 6 * 100
+    );
 
     let reason = json!({ "reason": "typo" });
     let void = format!("/purchases/{}/void", purchase["id"]);
@@ -9151,7 +9159,7 @@ async fn a_wrong_return_to_the_supplier_is_undone() {
     )
     .await;
 
-    // Without the wrong purchase they cost 100, also when they come back.
+    // Without the wrong purchase it is the same, also when they come back.
     t.ok(
         "POST",
         &format!("/purchases/{}/void", wrong["id"]),
@@ -9178,6 +9186,74 @@ async fn a_wrong_return_to_the_supplier_is_undone() {
     assert_eq!(undone[0]["kind"], "purchase_return");
     // Now the purchase can go as well.
     t.ok("POST", &void, &here, reason).await;
+    assert_adds_up(&t);
+}
+
+/// Some of the goods that go back were sold meanwhile, so others leave for them. What those cost
+/// was typed wrong.
+#[tokio::test]
+async fn others_that_went_back_instead_cost_less_once_a_wrong_purchase_is_undone() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 300 })).await;
+    let supplier = t.party("suppliers", "09222222").await;
+    let here = t.login("owner", "owner-password", Some(t.retail)).await;
+    let buy = |price: i64| {
+        json!({ "supplier_id": supplier,
+            "lines": [{ "product_id": pen, "qty": 10, "unit_price_cents": price }] })
+    };
+    let first = bought(&t, &here, buy(100)).await;
+    let wrong = t.ok("POST", "/purchases", &here, buy(900)).await;
+    t.ok("POST", "/purchases", &here, buy(110)).await;
+    let sale = json!({ "paid_cents": 2_400, "lines": [{ "product_id": pen, "qty": 8 }] });
+    t.ok("POST", "/sales", &here, sale).await;
+    let back = json!({ "purchase_id": first["id"],
+        "lines": [{ "purchase_line_id": first["lines"][0]["id"], "qty": 4 }] });
+    let back = t.ok("POST", "/purchase-returns", &here, back).await;
+    let gained = async || {
+        let report = t.ok("GET", "/reports/profit", &t.owner, Value::Null).await;
+        let shop = &report["shops"][0];
+        shop["supplier_returns_cents"].as_i64().unwrap()
+            + shop["cost_corrections_cents"].as_i64().unwrap()
+    };
+    let held = || t.number("SELECT value_cents FROM stock");
+    assert_eq!(gained().await, 400 - (2 * 100 + 2 * 900));
+    assert_eq!(held(), 8 * 900 + 10 * 110);
+    assert_adds_up(&t);
+
+    let reason = json!({ "reason": "typo" });
+    let void = format!("/purchases/{}/void", wrong["id"]);
+    t.ok("POST", &void, &here, reason.clone()).await;
+    assert_eq!(gained().await, 400 - (2 * 100 + 2 * 110));
+    assert_eq!(held(), 8 * 110);
+    assert_adds_up(&t);
+    let void = format!("/purchase-returns/{}/void", back["id"]);
+    t.ok("POST", &void, &here, reason).await;
+    assert_eq!(gained().await, 0);
+    assert_eq!(held(), 2 * 100 + 10 * 110);
+    assert_adds_up(&t);
+}
+
+#[tokio::test]
+async fn packs_that_became_pieces_go_back_at_what_they_cost() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 300 })).await;
+    let dozen = t.product("PEN12", json!({ "1": 3_000 })).await;
+    let supplier = t.party("suppliers", "09222222").await;
+    let here = t.login("owner", "owner-password", Some(t.retail)).await;
+    t.opening(t.retail, pen, 30, 80).await;
+    // 7 for 1,001 in all with the transport, so 143 each.
+    let purchase = json!({ "supplier_id": supplier, "freight_cents": 21, "lines": [
+        { "product_id": dozen, "qty": 7, "unit_price_cents": 140 }] });
+    let purchase = bought(&t, &here, purchase).await;
+    let link = json!({ "base_product_id": pen, "units": 12 });
+    t.ok("PUT", &format!("/products/{dozen}/link"), &here, link)
+        .await;
+    let back = json!({ "purchase_id": purchase["id"],
+        "lines": [{ "purchase_line_id": purchase["lines"][0]["id"], "qty": 2 }] });
+    t.ok("POST", "/purchase-returns", &here, back).await;
+    let left = format!("SELECT value_cents FROM stock WHERE product_id = {pen}");
+    assert_eq!(t.number(&left), 30 * 80 + 1_001 - 286);
+    assert_eq!(profits(&t).await[0], 2 * 140 - 286);
     assert_adds_up(&t);
 }
 

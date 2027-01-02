@@ -1,9 +1,10 @@
 //! Goods that go back to the supplier.
 //!
-//! The goods leave stock like any others, so the oldest go first. What the supplier gives for
-//! them is agreed on the voucher. The difference between the two is a gain or a loss of that
-//! day. The amount can come back as money. The rest is taken off what the shop owes this
-//! supplier, now or as soon as it owes something.
+//! With a purchase, the goods leave stock at what they cost when they came in it. If some of
+//! them are gone, or nobody knows the purchase, the oldest goods leave, as in a sale. What the
+//! supplier gives for them is agreed on the voucher. The difference between the two is a gain or
+//! a loss of that day. The amount can come back as money. The rest is taken off what the shop
+//! owes this supplier, now or as soon as it owes something.
 
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -22,7 +23,7 @@ use crate::clock;
 use crate::db::{Connection, lock, params};
 use crate::error::{ApiError, ApiResult};
 use crate::history::{self, Filter, PURCHASE_RETURNS};
-use crate::layers::Layers;
+use crate::layers::{Cost, Layers, scale};
 use crate::links::{self, Code, Holder};
 use crate::money;
 use crate::parties::optional;
@@ -85,6 +86,9 @@ struct Bought {
     /// What went back is taken to have given this much: what it did give, or for an agreed price
     /// what it would have given without it. Nobody gets the difference back with other pieces.
     counted: i64,
+    /// What all goods of this kind in the purchase cost together, with transport, and how many
+    /// pieces they were then.
+    came: Option<Cost>,
     /// The original receipt movement if its stock was converted to pieces later.
     before_link: Option<i64>,
 }
@@ -95,6 +99,8 @@ struct Line {
     holder: Holder,
     stock_qty: i64,
     amount: i64,
+    /// What they cost when they were bought.
+    cost: Option<i64>,
 }
 
 impl Bought {
@@ -139,6 +145,12 @@ impl Bought {
         Ok(amount)
     }
 
+    fn cost(&self, qty: i64) -> ApiResult<Option<i64>> {
+        self.came
+            .map(|came| scale(came, qty * self.units))
+            .transpose()
+    }
+
     fn went_back(&mut self, qty: i64, amount: i64, agreed: bool) {
         let share = |pieces| money::share_kyat(self.amount, pieces, self.qty);
         self.counted += match agreed {
@@ -169,13 +181,16 @@ fn bought(
         return Err(ApiError::conflict("already_voided"));
     }
     let lines = db.query(
-        "SELECT id, product_id, stock_product_id, units, stock_qty / purchase_qty, stock_qty,
+        "SELECT l.id, l.product_id, stock_product_id, units, stock_qty / purchase_qty, stock_qty,
                 amount_cents,
                 (SELECT MIN(m.id) FROM stock_moves m JOIN products p ON p.id = m.product_id
                  WHERE m.kind = 'purchase' AND m.ref_id = $1
                    AND m.product_id = COALESCE(l.stock_product_id, l.product_id)
-                   AND m.id <= p.linked_after_move)
-         FROM purchase_lines l WHERE purchase_id = $1",
+                   AND m.id <= p.linked_after_move),
+                c.qty, c.value_cents
+         FROM purchase_lines l LEFT JOIN stock_moves c ON c.kind = 'purchase' AND c.ref_id = $1
+              AND c.product_id = COALESCE(l.stock_product_id, l.product_id)
+         WHERE purchase_id = $1",
         [purchase],
         |row| {
             let line = Bought {
@@ -189,6 +204,7 @@ fn bought(
                 returned: 0,
                 counted: 0,
                 before_link: row.get(7)?,
+                came: (row.get::<Option<i64>>(8)?).zip(row.get(9)?),
             };
             Ok((row.get(0)?, line))
         },
@@ -268,6 +284,7 @@ fn lines(
                         holder: from.holder(db, &codes)?,
                         stock_qty,
                         amount: from.give_back(id, stock_qty, asked)?,
+                        cost: from.cost(stock_qty)?,
                     }
                 }
                 (None, None, Some(product)) => {
@@ -280,6 +297,7 @@ fn lines(
                         holder: code.holder,
                         stock_qty: stock_qty(code.units_per_purchase_unit)?,
                         amount: asked.ok_or_else(|| ApiError::invalid("unit_price_required"))?,
+                        cost: None,
                     }
                 }
                 // Lines of a purchase with a purchase, and products without one.
@@ -372,11 +390,14 @@ fn post(db: &Connection, session: &Session, input: &NewReturn) -> ApiResult<Valu
             adjustment: None,
         };
         let pieces = line.holder.pieces(line.stock_qty)?;
-        let taken = stock.take(source, line.holder.id, pieces)?;
+        let taken = match line.cost {
+            Some(cost) => stock.take_bought(source, line.holder.id, pieces, cost)?,
+            None => stock.take(source, line.holder.id, pieces)?,
+        };
         db.execute(
-            "UPDATE purchase_return_lines SET cost_cents = $2, right_cost_cents = $2
-             WHERE id = $1",
-            [line_id, taken.value()],
+            "UPDATE purchase_return_lines SET cost_cents = $2, right_cost_cents = $2,
+                    bought_cents = $3 WHERE id = $1",
+            params![line_id, taken.value(), line.cost],
         )?;
     }
     stock.save()?;

@@ -17,7 +17,6 @@ Every story thought of by hand is compared in full and to the cent, or `OURS` sa
 | Difference | Who follows the standard |
 |---|---|
 | Goods without any cost are sold. ERPNext refuses. We take them to cost the usual part of their list price, or what they were sold for if nothing is like them, and correct that when they are entered | Both: the cost belongs to the day of the sale (13.20), and a share of the price may stand for it where it comes close (13.16) |
-| Goods go back to the supplier. ERPNext takes out what that purchase cost. We take out the oldest goods, so a profit or loss appears although nothing was sold. It evens out once the rest is sold, apart from transport, which the supplier does not give back | ERPNext, and textbooks. Ours is doubtful |
 | Free pieces with a purchase. ERPNext keeps them as goods that cost nothing. With us they make the others cheaper | Ours: a discount lowers the cost of the purchase (13.6) |
 | Goods sent to another shop. ERPNext makes one lot of them at the average. We keep each lot | Ours is closer to oldest first (13.18) |
 | Transport for several products. ERPNext shares it by value, we by pieces, or as typed | Both. The standard leaves it open |
