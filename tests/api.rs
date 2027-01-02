@@ -10371,6 +10371,153 @@ async fn the_stock_ledger_goes_from_the_opening_to_the_closing_balance_and_says_
 }
 
 #[tokio::test]
+async fn many_products_show_what_came_and_went() {
+    let t = Shops::open().await;
+    let pen = t.product("PEN", json!({ "1": 100 })).await;
+    let dozen = t.product("DOZEN", json!({ "1": 1_100 })).await;
+    let cup = t.product("CUP", json!({ "1": 500 })).await;
+    let link = json!({ "base_product_id": pen, "units": 12 });
+    t.ok("PUT", &format!("/products/{dozen}/link"), &t.owner, link)
+        .await;
+    let supplier = t.party("suppliers", "1").await;
+    let here = t.staff("a", &[t.retail], false).await;
+    let there = t.staff("b", &[t.wholesale], false).await;
+    t.opening(t.retail, pen, 50, 40).await;
+    t.sql("UPDATE stock_moves SET business_date = business_date - 1");
+    let day = |ago: i64| {
+        let sql = format!(
+            "SELECT (business_date + 1 - {ago})::TEXT FROM stock_moves WHERE kind = 'opening'"
+        );
+        t.db.query::<String>(&sql, |row| row.get(0)).remove(0)
+    };
+    let (today, yesterday) = (day(0), day(1));
+
+    let buy = async |qty: i64| {
+        let body = json!({ "supplier_id": supplier,
+            "lines": [{ "product_id": pen, "qty": qty, "unit_price_cents": 40 }] });
+        t.ok("POST", "/purchases", &here, body).await["id"].clone()
+    };
+    buy(30).await;
+    let wrong = buy(34).await;
+    t.moved(&here, &there, t.wholesale, pen, 7).await;
+    let line = json!([{ "product_id": dozen, "qty": 1 }]);
+    let sale = json!({ "lines": line, "paid_cents": 1_100 });
+    t.ok("POST", "/sales", &here, sale).await;
+    let undo = format!("/purchases/{wrong}/void");
+    t.ok("POST", &undo, &t.owner, json!({ "reason": "Wrong" }))
+        .await;
+
+    let many = async |who: &str, query: String| {
+        let path = format!("/stock-ledger?{query}");
+        t.ok("GET", &path, who, Value::Null).await
+    };
+    let row = |line: &Value| {
+        [
+            "id",
+            "product_id",
+            "opening_qty",
+            "in_qty",
+            "out_qty",
+            "closing_qty",
+        ]
+        .map(|name| line[name].as_i64().unwrap())
+    };
+    let rows = |answer: &Value| -> Vec<_> {
+        answer["products"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(row)
+            .collect()
+    };
+    // The purchase that was undone neither came nor went. A packing code has the numbers of its
+    // piece, and what does not exist or comes again is left out.
+    let all = format!("ids={dozen},999,{cup},{pen},{cup}&from={today}");
+    let shop = many(&t.owner, format!("{all}&shop_id={}", t.retail)).await;
+    assert_eq!(
+        rows(&shop),
+        [
+            [dozen, pen, 50, 30, 19, 61],
+            [cup, cup, 0, 0, 0, 0],
+            [pen, pen, 50, 30, 19, 61]
+        ]
+    );
+    let line = &shop["products"][0];
+    assert_eq!(line["unit"], "pcs");
+    assert_eq!(
+        line["totals"]["void"],
+        json!({ "in_qty": 0, "out_qty": 34 })
+    );
+    assert!(line.get("behind").is_none());
+    assert_eq!((&shop["from"], &shop["to"]), (&json!(today), &json!(today)));
+    // All shops together: a transfer came and went.
+    let every = many(&t.owner, all).await;
+    assert_eq!(rows(&every)[2], [pen, pen, 50, 37, 19, 68]);
+    let first = format!("ids={pen}&from={yesterday}&to={yesterday}");
+    assert_eq!(
+        rows(&many(&t.owner, first).await),
+        [[pen, pen, 0, 50, 0, 50]]
+    );
+
+    // Undone on a later day, it left on that day.
+    let old = buy(5).await;
+    t.sql(
+        "UPDATE stock_moves SET business_date = business_date - 1
+           WHERE id = (SELECT MAX(id) FROM stock_moves)",
+    );
+    let undo = format!("/purchases/{old}/void");
+    t.ok("POST", &undo, &t.owner, json!({ "reason": "Wrong" }))
+        .await;
+    let shop = format!("&shop_id={}", t.retail);
+    let now = many(&t.owner, format!("ids={pen}&from={today}{shop}")).await;
+    assert_eq!(rows(&now), [[pen, pen, 55, 30, 24, 61]]);
+
+    // The same with goods that went back to the supplier: 3 and 4 today, of which the 4 came
+    // again, and 2 yesterday that came again today.
+    let send = async |qty: i64| {
+        let body = json!({ "supplier_id": supplier,
+            "lines": [{ "product_id": cup, "qty": qty, "unit_price_cents": 40 }] });
+        t.ok("POST", "/purchase-returns", &here, body).await["id"].clone()
+    };
+    t.opening(t.retail, cup, 20, 40).await;
+    let old = send(2).await;
+    t.sql(
+        "UPDATE stock_moves SET business_date = business_date - 1
+           WHERE id >= (SELECT MAX(id) - 1 FROM stock_moves)",
+    );
+    send(3).await;
+    for sent in [send(4).await, old] {
+        let undo = format!("/purchase-returns/{sent}/void");
+        t.ok("POST", &undo, &t.owner, json!({ "reason": "Wrong" }))
+            .await;
+    }
+    let now = many(&t.owner, format!("ids={cup}&from={today}{shop}")).await;
+    assert_eq!(rows(&now), [[cup, cup, 18, 2, 3, 17]]);
+
+    // Staff who may see it get their own shop.
+    let path = format!("/stock-ledger?ids={pen}");
+    t.refused("GET", &path, &there, Value::Null, "forbidden")
+        .await;
+    t.trust("b", t.wholesale, &["see_ledger"]).await;
+    let seen = many(&there, format!("ids={pen}&from={today}")).await;
+    assert_eq!(seen["shop_id"], t.wholesale);
+    assert_eq!(rows(&seen), [[pen, pen, 0, 7, 0, 7]]);
+    let far = format!("{path}{shop}");
+    t.refused("GET", &far, &there, Value::Null, "forbidden")
+        .await;
+
+    let hundred = vec![pen.to_string(); 101].join(",");
+    for ids in ["", "1,x", &hundred] {
+        let path = format!("/stock-ledger?ids={ids}");
+        t.refused("GET", &path, &t.owner, Value::Null, "invalid_ids")
+            .await;
+    }
+    let turned = format!("{path}&from={today}&to={yesterday}");
+    t.refused("GET", &turned, &t.owner, Value::Null, "invalid_date")
+        .await;
+}
+
+#[tokio::test]
 async fn the_owner_chooses_who_sees_the_stock_ledger_of_their_shop() {
     let t = Shops::open().await;
     let pen = t.product("PEN", json!({ "1": 100 })).await;

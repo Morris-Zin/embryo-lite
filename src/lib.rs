@@ -121,6 +121,8 @@ pub struct App {
     courier: Option<Arc<str>>,
     /// One long order is matched at a time, so that a scan never waits for them.
     order_turn: Arc<Semaphore>,
+    /// Old stock movements are added up for one product at a time. See `moves`.
+    adding_up: Arc<Semaphore>,
     photos_arriving: Arc<Semaphore>,
     photos_from: photos::Senders,
     photo_turn: Arc<Semaphore>,
@@ -198,6 +200,7 @@ impl App {
             address: None,
             courier: None,
             order_turn: Arc::new(Semaphore::new(1)),
+            adding_up: Arc::new(Semaphore::new(1)),
             photos_arriving: Arc::new(Semaphore::new(photos::ARRIVING)),
             photos_from: photos::Senders::default(),
             photo_turn: Arc::new(Semaphore::new(1)),
@@ -207,7 +210,7 @@ impl App {
 
 /// What an app can rely on. Goes up by one with every change of a request or an answer that a newer
 /// app needs. An app only updates itself once the server in use offers what it needs.
-pub const API: u32 = 49;
+pub const API: u32 = 50;
 /// Apps that were written for less than this are refused. While shops use the app, they must go on
 /// working, so raise this only when none of them runs such an app any more.
 pub const OLDEST: u32 = 3;
@@ -428,6 +431,7 @@ fn masters() -> Router<App> {
         .route("/products/{id}/link", put(links::update))
         .route("/products/{id}/moves", get(moves::list))
         .route("/products/{id}/ledger", get(moves::ledger))
+        .route("/stock-ledger", get(moves::ledgers))
         .route("/products/{id}/recent-sales", get(sales::recent_of_product))
         .route("/products/{id}/stock", get(products::stock_everywhere))
         .route("/stock-below-zero", get(products::below_zero))

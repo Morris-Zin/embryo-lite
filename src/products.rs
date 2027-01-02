@@ -522,7 +522,7 @@ pub async fn search(
                 Some(_) => return Err(ApiError::invalid("invalid_stock")),
             };
             let (products, exact) = match (&query.ids, exact) {
-                (Some(ids), _) => (in_order(db, &numbers(ids)?)?, None),
+                (Some(ids), _) => (in_order(db, &numbers(ids, MAX_LINES)?)?, None),
                 (None, None) if browses => (browse(db, &session, &query, None, SHOWN)?, None),
                 (None, exact) => {
                     let scanned = if let Some(exact) = exact {
@@ -704,9 +704,10 @@ pub async fn choices(State(app): State<App>, _: Session) -> ApiResult<Json<Value
         .await
 }
 
-fn numbers(ids: &str) -> ApiResult<Vec<i64>> {
+/// What `ids` names, each once, or a refusal if there are more than `most`.
+pub fn numbers(ids: &str, most: usize) -> ApiResult<Vec<i64>> {
     let refused = || ApiError::invalid("invalid_ids");
-    if ids.split(',').count() > MAX_LINES {
+    if ids.split(',').count() > most {
         return Err(refused());
     }
     let mut wanted = Vec::new();
