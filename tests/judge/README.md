@@ -12,7 +12,7 @@ Neither is right by itself. Look for the rule. Then
 - repair ours, or
 - write into `OURS` in `stories.py` what we do, worked out by hand from [the rules](../../docs/accounting.md) and never copied from our program, with the reason. It lands in `ours` and `why`.
 
-Every story thought of by hand is compared in full and to the cent, or `OURS` says what we do instead. Random stories are left out of a part where one of the known differences below happened in ERPNext. `not_compared` says which: `days` compares the profit of each shop without its days, `costs` leaves out the profit and what goods cost. Pieces, money and debts of every shop are compared to the cent in every story, and the rest within one kyat, because the two round differently.
+Every story thought of by hand is compared in full and to the cent, or `OURS` says what we do instead. Random stories are left out of a part where one of the known differences below happened in ERPNext. `not_compared` says which: `days` compares the profit of each shop without its days, `costs` leaves out the profit and what goods cost. Pieces, money and debts of every shop are compared to the cent in every story, and the rest of the random ones within one kyat, because the two round differently.
 
 | Difference | Who follows the standard |
 |---|---|
