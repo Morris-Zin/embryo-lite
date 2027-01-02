@@ -47,6 +47,9 @@ enum Kind {
     Entered,
     /// Opening stock below zero, with what the goods that are missing are taken to cost.
     BelowZero,
+    /// Opening stock without a cost, or its pieces, at an estimate that stays as it is. It is the
+    /// cost of the product until somebody enters one.
+    Estimated,
     /// Broken goods that were fine, and goods that somebody found and knew no cost for. They come
     /// in like a return.
     Found,
@@ -275,7 +278,8 @@ impl History {
             self.sent_back.insert(step.line()?, cost);
         }
         if step.kind == Kind::BelowZero {
-            self.learn((-step.qty, -step.value), step.value != 0);
+            let entered = step.value != 0 && step.estimated.is_none();
+            self.learn((-step.qty, -step.value), entered);
         }
         Ok(cost)
     }
@@ -337,7 +341,7 @@ impl History {
             shop.early.cover(&arrived);
         }
         shop.right.put_back(own, &arrived);
-        if step.estimated.is_none() {
+        if step.estimated.is_none() || step.kind == Kind::Estimated {
             let entered = step.kind == Kind::Entered && step.value > 0 && !step.free;
             self.learn((step.qty, arrived.value()), entered);
         }
@@ -438,6 +442,7 @@ fn play(db: &Connection, product: i64, undone: i64, history: &mut History) -> Ap
 fn move_row(row: &Row) -> db::Result<Move> {
     let found: bool = row.get(8)?;
     let qty: i64 = row.get(4)?;
+    let estimated: Option<i64> = row.get(18)?;
     Ok(Move {
         id: row.get(0)?,
         shop: row.get(1)?,
@@ -451,6 +456,7 @@ fn move_row(row: &Row) -> db::Result<Move> {
             "transfer_correction" => Kind::Correction(true),
             // Others below zero are packs that became pieces, and corrections by hand.
             "opening" if found && qty < 0 => Kind::BelowZero,
+            "opening" if found && estimated.is_some() => Kind::Estimated,
             _ if found => Kind::Found,
             _ => Kind::Entered,
         },
@@ -460,7 +466,7 @@ fn move_row(row: &Row) -> db::Result<Move> {
         value: row.get(5)?,
         free: row.get(6)?,
         undone: row.get(7)?,
-        estimated: row.get(18)?,
+        estimated,
         bought: row.get(19)?,
     })
 }

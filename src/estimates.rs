@@ -14,8 +14,8 @@ use crate::error::ApiResult;
 const AT_LEAST: i64 = 5;
 
 /// For one piece of each product, at most its list price. Where the usual goods cost more than
-/// their own, the prices are not real ones, and say nothing. Those without a list price, or with too few goods in their
-/// group that have a price and a cost somebody entered, are left out.
+/// their own, the prices are not real ones, and say nothing. Those without a list price, or with
+/// too few goods in their group that have a price and a cost somebody entered, are left out.
 pub fn for_a_piece(db: &Connection, products: &[i64]) -> ApiResult<HashMap<i64, i64>> {
     let found = db.query(
         "WITH wanted AS (

@@ -396,15 +396,16 @@ CREATE TABLE stock_moves (
     value_cents BIGINT NOT NULL,
     user_id BIGINT NOT NULL REFERENCES users(id),
     -- Corrected stock for which nobody said a cost, so it has that of the newest known goods.
-    -- For opening stock below zero: what the goods that are missing are taken to cost.
+    -- For opening stock below zero: what the goods that are missing are taken to cost. With
+    -- `estimated_cents` also for opening stock without a cost, and for its pieces.
     guessed BOOLEAN NOT NULL DEFAULT false,
     -- When it happened. For a sale made while the server was away, when the goods were sold.
     created_at BIGINT NOT NULL,
     -- What the owner wrote down, when the stock was corrected by hand.
     adjustment_id BIGINT REFERENCES stock_adjustments(id),
     -- Only for goods that went below zero before anybody entered a cost of them, and for those
-    -- that came back from there: what all of them are taken to cost. It says nothing about what
-    -- other goods cost.
+    -- that came back from there, and for opening stock without a cost: what all of them are taken
+    -- to cost. It says nothing about what other goods cost.
     estimated_cents BIGINT,
     -- There was nothing to estimate it from, so they are taken to cost what they were sold for.
     cost_unknown BOOLEAN NOT NULL DEFAULT false

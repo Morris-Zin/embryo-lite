@@ -285,6 +285,45 @@ impl<'a> Stock<'a> {
         Ok(())
     }
 
+    /// Goods that were here before this system, and nobody knows the cost of. The estimate is
+    /// their cost until somebody enters one, and other goods do not get it.
+    pub fn put_opening(
+        &mut self,
+        source: Source,
+        product: i64,
+        goods: &Layers,
+        unknown: bool,
+    ) -> ApiResult<()> {
+        let first = self.moves.len();
+        self.put_estimated(source, product, (0, 0), goods, unknown)?;
+        self.moves[first].guessed = true;
+        self.learn(product, (goods.qty(), goods.value()), false)
+    }
+
+    /// Goods that became others because their codes were linked. Their cost is as certain as that
+    /// of what they come `from`.
+    pub fn put_converted(
+        &mut self,
+        source: Source,
+        from: i64,
+        product: i64,
+        goods: &Layers,
+    ) -> ApiResult<()> {
+        let uncertain = goods.value() > 0 && !self.known(from)?.certain;
+        if uncertain && self.began_with_estimate(from)? {
+            return self.put_opening(source, product, goods, false);
+        }
+        self.put_moved(source, from, product, goods, true)
+    }
+
+    fn began_with_estimate(&self, product: i64) -> ApiResult<bool> {
+        Ok(self.db.exists(
+            "SELECT 1 FROM stock_moves WHERE product_id = $1 AND kind = 'opening' AND guessed
+                                         AND estimated_cents IS NOT NULL",
+            [product],
+        )?)
+    }
+
     /// Goods that were here already, or in another shop, and only changed places. If nobody knows
     /// a cost of the product they came `from`, what they are worth is an estimate. They teach
     /// nothing then.
@@ -361,7 +400,7 @@ impl<'a> Stock<'a> {
         let (taken, used) = self.take_from_shelf(source.shop, base, pieces, before)?;
         self.record(source, base, -pieces, -taken.value());
         if used.is_none() {
-            return self.put(source, pack, packs, taken.value());
+            return self.put_converted(source, base, pack, &Layers::one(packs, taken.value()));
         }
         let last = self.moves.len() - 1;
         self.moves[last].estimate = used;
@@ -375,16 +414,25 @@ impl<'a> Stock<'a> {
     }
 
     /// Goods that another program sold before anybody entered them, and what they are taken to
-    /// cost. What comes in next is taken for them first.
-    pub fn open_below_zero(&mut self, source: Source, product: i64, cost: Cost) -> ApiResult<()> {
+    /// cost. What comes in next is taken for them first. An `estimate` is used instead of `cost`
+    /// where nobody knows it.
+    pub fn open_below_zero(
+        &mut self,
+        source: Source,
+        product: i64,
+        cost: Cost,
+        estimate: Option<Estimate>,
+    ) -> ApiResult<()> {
+        let cost = (cost.0, estimate.map_or(cost.1, |estimate| estimate.cents));
         let shelf = self.shelf(source.shop, product)?;
         let taken = shelf.held.take(cost.0, || Some(cost))?;
         shelf.changed = true;
         self.record(source, product, -cost.0, -taken.value());
         if let Some(step) = self.moves.last_mut() {
             step.guessed = true;
+            step.estimate = estimate;
         }
-        self.learn(product, cost, true)
+        self.learn(product, cost, estimate.is_none())
     }
 
     /// `estimate` is for all of `qty`, and comes back if some of them cost by it.
