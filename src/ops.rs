@@ -1,6 +1,6 @@
 //! Command-line jobs run on the server: import, backup and self-check.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use serde::Deserialize;
@@ -15,7 +15,7 @@ use crate::costs;
 use crate::db::{self, Connection, lock, params};
 use crate::error::{ApiError, ApiResult};
 use crate::estimates;
-use crate::layers::{Layers, scale};
+use crate::layers::{Cost, scale};
 use crate::links::{self, Holder};
 use crate::money;
 use crate::old_debts::{self, Debt, Side};
@@ -311,25 +311,11 @@ fn import_rows(
         }),
         "stock" => {
             let shop = shop_id(db, kind, shop)?;
-            let mut without = HashSet::new();
-            let count = each(db, bytes, |row: StockRow| {
-                if row.unit_cost.trim().is_empty() {
-                    without.insert(text::code(&row.code).to_lowercase());
-                }
-                Ok(())
-            })?;
-            // Products with an unknown cost come last, when all those to compare them with are in.
-            for last in [false, true] {
-                let mut before = None;
-                each(db, bytes, |row: StockRow| {
-                    if without.contains(&text::code(&row.code).to_lowercase()) != last {
-                        before = None;
-                        return Ok(());
-                    }
-                    add_stock(db, &owner, shop, &row, &mut before)
-                })?;
-            }
-            Ok(count)
+            let estimates = estimate_stock(db, bytes)?;
+            let mut before = None;
+            each(db, bytes, |row: StockRow| {
+                add_stock(db, &owner, shop, &row, &estimates, &mut before)
+            })
         }
         "ahead" => {
             let shop = shop_id(db, kind, shop)?;
@@ -683,6 +669,7 @@ fn add_stock(
     owner: &Session,
     shop: i64,
     row: &StockRow,
+    estimates: &HashMap<i64, Likely>,
     before: &mut Option<(i64, i64, Option<i64>)>,
 ) -> Result<(), String> {
     let unit = match row.unit_cost.trim() {
@@ -730,15 +717,12 @@ fn add_stock(
         };
         let value = money::times(unit.unwrap_or(0), qty)?;
         let estimate = match unit {
-            None => unknown_cost(db, &stock, product, qty)?,
+            None => estimates.get(&product).and_then(|cost| cost.of(qty)),
             Some(_) => None,
         };
         match estimate {
             _ if row.qty < 0 => stock.open_below_zero(source, product, (qty, value), estimate)?,
-            Some(Estimate { cents, unknown }) => {
-                let goods = Layers::one(qty, cents);
-                stock.put_estimated(source, product, (0, 0), &goods, unknown)?;
-            }
+            Some(estimate) => stock.open_estimated(source, product, qty, estimate)?,
             None => stock.put(source, product, qty, value)?,
         }
         stock.save()
@@ -746,28 +730,88 @@ fn add_stock(
     result().map_err(|error| format!("{}: {}", row.code, error.code))
 }
 
-/// What goods cost that were here before this system, if nobody knows it. Counted as free, all
-/// they are sold for would be profit. Nothing if they have no price at level 1 either.
-fn unknown_cost(
-    db: &Connection,
-    stock: &Stock,
-    product: i64,
-    qty: i64,
-) -> ApiResult<Option<Estimate>> {
-    let of = |cents: i64, unknown| Estimate { cents, unknown };
-    if let Some(cost) = stock.entered_cost(product) {
-        return Ok(Some(of(scale(cost, qty)?, false)));
+/// What goods cost that were here before this system, if nobody wrote it down. Counted as free,
+/// all they are sold for would be profit.
+struct Likely {
+    /// The newest goods of the same kind that somebody entered a cost for.
+    entered: Option<Cost>,
+    /// What one usually costs in its group.
+    usual: Option<i64>,
+    /// At what one is sold, so that it earns nothing.
+    price: Option<i64>,
+}
+
+impl Likely {
+    /// Nothing if there is nothing to go by, or if it is more than a shop can hold.
+    fn of(&self, qty: i64) -> Option<Estimate> {
+        let of = |cost, unknown| {
+            let cents = scale(cost, qty).ok()?;
+            Some(Estimate { cents, unknown })
+        };
+        (self.entered.and_then(|cost| of(cost, false)))
+            .or_else(|| of((1, self.usual?), false))
+            .or_else(|| of((1, self.price?), true))
     }
-    let usual = estimates::for_a_piece(db, &[product])?;
-    if let Some(Ok(cents)) = usual.get(&product).map(|piece| money::times(*piece, qty)) {
-        return Ok(Some(of(cents, false)));
+}
+
+/// For the products of a `stock` file that have a row without a cost, compared with all costs in
+/// the file. Mistakes in the file are left to whoever reads it next.
+fn estimate_stock(db: &Connection, bytes: &[u8]) -> Result<HashMap<i64, Likely>, String> {
+    let (mut without, mut costs) = (Vec::new(), BTreeMap::new());
+    each(db, bytes, |row: StockRow| {
+        let code = text::code(&row.code).to_lowercase();
+        let unit = match row.unit_cost.trim() {
+            "" => {
+                without.push(code);
+                return Ok(());
+            }
+            cost => kyat(cost)?,
+        };
+        if unit > 0 {
+            costs.insert(code, unit);
+        }
+        Ok(())
+    })?;
+    if without.is_empty() {
+        return Ok(HashMap::new());
     }
-    let price: Option<i64> = db.query_opt(
-        "SELECT price_cents FROM prices WHERE product_id = $1 AND level = 1",
-        [product],
-        |row| row.get(0),
-    )?;
-    Ok(price.and_then(|price| Some(of(money::times(price, qty).ok()?, true))))
+    let (codes, units): (Vec<String>, Vec<i64>) = costs.into_iter().unzip();
+    let found = || -> ApiResult<HashMap<i64, Likely>> {
+        // Their rows say the same again when they are read.
+        db.execute(
+            "INSERT INTO known_costs (product_id, qty, value_cents, certain)
+             SELECT p.id, 1, c.unit, true
+             FROM UNNEST($1::TEXT[], $2::BIGINT[]) c(code, unit)
+             JOIN products p ON LOWER(p.code) = LOWER(c.code)
+             ON CONFLICT (product_id) DO UPDATE SET qty = excluded.qty,
+                 value_cents = excluded.value_cents, certain = excluded.certain",
+            params![codes, units],
+        )?;
+        let goods: Vec<(i64, Option<Cost>, Option<i64>)> = db.query(
+            "SELECT p.id, k.qty, k.value_cents, r.price_cents
+             FROM products p LEFT JOIN known_costs k ON k.product_id = p.id AND k.certain
+             LEFT JOIN prices r ON r.product_id = p.id AND r.level = 1
+             WHERE LOWER(p.code) IN (SELECT LOWER(code) FROM UNNEST($1::TEXT[]) c(code))",
+            [without],
+            |row| {
+                let cost = row.get::<Option<i64>>(1)?.zip(row.get(2)?);
+                Ok((row.get(0)?, cost, row.get(3)?))
+            },
+        )?;
+        let products: Vec<i64> = goods.iter().map(|(id, ..)| *id).collect();
+        let usual = estimates::for_a_piece(db, &products)?;
+        let likely = |(id, entered, price)| {
+            let usual = usual.get(&id).copied();
+            let likely = Likely {
+                entered,
+                usual,
+                price,
+            };
+            (id, likely)
+        };
+        Ok(goods.into_iter().map(likely).collect())
+    };
+    found().map_err(|error| error.code.to_owned())
 }
 
 /// Recomputes every total from the vouchers and reports anything that disagrees.

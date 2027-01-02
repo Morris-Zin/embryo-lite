@@ -396,7 +396,8 @@ CREATE TABLE stock_moves (
     value_cents BIGINT NOT NULL,
     user_id BIGINT NOT NULL REFERENCES users(id),
     -- Corrected stock for which nobody said a cost, so it has that of the newest known goods.
-    -- For opening stock below zero: what the goods that are missing are taken to cost.
+    -- For opening stock below zero: what the goods that are missing are taken to cost. With
+    -- `estimated_cents` also for opening stock without a cost, and for its pieces.
     guessed BOOLEAN NOT NULL DEFAULT false,
     -- When it happened. For a sale made while the server was away, when the goods were sold.
     created_at BIGINT NOT NULL,

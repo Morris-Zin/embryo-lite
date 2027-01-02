@@ -3887,11 +3887,11 @@ async fn opening_stock_keeps_the_order_in_which_it_was_bought() {
     // Nobody knows their cost yet, so they earn nothing.
     assert_eq!(sell(4).await, 4_000);
     assert_eq!(import("P1,3,5\nP1,4,\nP1,2,7\n").await, Ok(3));
-    // Nobody wrote what the four in the middle cost, so they cost 5 like those before them.
+    // Nobody wrote what the four in the middle cost, so they cost 7 like the newest.
     // Three at 5 and one of these are gone.
     let value = "SELECT value_cents FROM stock WHERE qty = 5";
-    assert_eq!(t.number(value), 3 * 500 + 2 * 700);
-    assert_eq!(sell(4).await, 3 * 500 + 700);
+    assert_eq!(t.number(value), 3 * 700 + 2 * 700);
+    assert_eq!(sell(4).await, 4 * 700);
     // What is sold too early costs as much as the newest.
     assert_eq!(sell(2).await, 1_400);
     let again = import("P1,3,5\nP1,4,\nP1,2,7\n").await;

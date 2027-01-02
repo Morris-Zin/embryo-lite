@@ -567,13 +567,14 @@ async fn opening_stock_without_a_cost_is_compared_with_all_of_its_file() {
     }
     // One of these two cost 4, which is the best that is known of the other.
     let parts = t.product("PARTS", "Ink", 1_000).await;
-    rows += "PARTS,1,4\nparts,1,\n";
+    rows += "parts,1,\nPARTS,1,4\n";
     assert_eq!(t.opening(&rows).await, Ok(8));
     let worth = |product: i64| {
         let of = format!("SELECT value_cents FROM stock WHERE product_id = {product}");
         t.number(&of)
     };
-    assert_eq!(worth(first), 300);
+    // The middle of 1, 2, 3, 4, 4 and 5.
+    assert_eq!(worth(first), 350);
     assert_eq!(worth(parts), 800);
     assert_eq!(t.earned().await, [0, 0, 0, 0, 0]);
     // Rows apart are refused as before, also where one has no cost.
@@ -583,16 +584,43 @@ async fn opening_stock_without_a_cost_is_compared_with_all_of_its_file() {
     assert_eq!(error, Err("record 3: APART: already_has_stock".into()));
 }
 
-/// Nobody learned anything about the cost by linking the codes.
+/// Nobody is shown an estimate as the cost of goods, whatever becomes of them.
 #[tokio::test]
-async fn packs_of_unknown_cost_are_still_unknown_as_pieces() {
+async fn goods_from_before_teach_no_cost_when_they_come_back_or_change_places() {
     let t = Shop::open().await;
-    let piece = t.product("PIECE", "", 100).await;
-    let pack = t.product("PACK", "", 1_000).await;
-    t.sell(json!({ "product_id": pack, "qty": 1 }), 1_000).await;
-    assert_eq!(t.earned().await, [1_000, 0, 1_000, 0, 0]);
-    t.link(pack, json!({ "base_product_id": piece, "units": 12 }))
+    let shelf = t.product("SHELF", "Paper", 1_000).await;
+    let pack = t.product("PACK", "Paper", 1_000).await;
+    let early = t.product("EARLY", "Paper", 1_000).await;
+    let bought = t.product("BOUGHT", "Paper", 1_000).await;
+    let [a, b, c] = ["A", "B", "C"].map(|name| format!("PIECE{name}"));
+    let a = t.product(&a, "Paper", 100).await;
+    let b = t.product(&b, "Paper", 100).await;
+    let c = t.product(&c, "Paper", 100).await;
+    t.opening("SHELF,3,\nPACK,3,\nPIECEB,100,\nBOUGHT,2,\n")
+        .await
+        .unwrap();
+    for product in [shelf, pack] {
+        let sale = t
+            .sell(json!({ "product_id": product, "qty": 1 }), 1_000)
+            .await;
+        t.give_back(sale, 1).await;
+        t.cost_is_still_unknown(product).await;
+    }
+    t.link(pack, json!({ "base_product_id": a, "units": 10 }))
         .await;
-    assert_eq!(t.held(piece), -12);
-    assert_eq!(t.earned().await, [1_000, 0, 1_000, 0, 0]);
+    t.cost_is_still_unknown(a).await;
+    // One that was sold too early comes out of pieces that are worth an estimate.
+    t.sell(json!({ "product_id": early, "qty": 1 }), 1_000)
+        .await;
+    t.link(early, json!({ "base_product_id": b, "units": 12 }))
+        .await;
+    assert_eq!(t.held(b), 88);
+    t.cost_is_still_unknown(b).await;
+    // Others of them have a real cost, but these do not.
+    t.buy(bought, 1, 990).await;
+    t.link(bought, json!({ "base_product_id": c, "units": 10 }))
+        .await;
+    t.cost_is_still_unknown(c).await;
+    assert_eq!(t.learned(), 1);
+    t.earned().await;
 }

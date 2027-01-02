@@ -431,6 +431,7 @@ fn play(db: &Connection, product: i64, undone: i64, history: &mut History) -> Ap
 fn move_row(row: &Row) -> db::Result<Move> {
     let found: bool = row.get(8)?;
     let qty: i64 = row.get(4)?;
+    let estimated: Option<i64> = row.get(18)?;
     Ok(Move {
         id: row.get(0)?,
         shop: row.get(1)?,
@@ -444,6 +445,8 @@ fn move_row(row: &Row) -> db::Result<Move> {
             "transfer_correction" => Kind::Correction(true),
             // Others below zero are packs that became pieces, and corrections by hand.
             "opening" if found && qty < 0 => Kind::BelowZero,
+            // At an estimate that stays as it is.
+            "opening" if estimated.is_some() => Kind::Entered,
             _ if found => Kind::Found,
             _ => Kind::Entered,
         },
@@ -453,7 +456,7 @@ fn move_row(row: &Row) -> db::Result<Move> {
         value: row.get(5)?,
         free: row.get(6)?,
         undone: row.get(7)?,
-        estimated: row.get(18)?,
+        estimated,
     })
 }
 
