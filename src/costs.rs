@@ -9,7 +9,7 @@
 //! selling, and `Undo::finish` only plays what happened since, once the stock is locked.
 //!
 //! Stock can go below zero, when goods are sold that nobody entered yet. They leave at the
-//! newest known cost. When goods come in, the ones already sold take their real cost and the
+//! newest known cost, or at an estimate if nobody ever entered one (`estimates`). When goods come in, the ones already sold take their real cost and the
 //! difference is posted that day. Posting and playing again both use `layers` for this.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -32,6 +32,8 @@ struct Move {
     free: bool,
     /// Part of a purchase that is voided.
     undone: bool,
+    /// What the goods are taken to cost if nobody entered a cost of them. Teaches nothing.
+    estimated: Option<i64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -125,9 +127,11 @@ impl EarlySales {
     }
 
     /// Cancel the line's own unfilled pieces first. Keep them separate: if a return
-    /// crosses zero, only the pieces with a real cost will go on the shelf.
-    pub fn returned(&mut self, line: i64, sold: Cost, before: i64, qty: i64) -> Layers {
+    /// crosses zero, only the pieces with a real cost will go on the shelf. Returns those that
+    /// were still missing, and all.
+    pub fn returned(&mut self, line: i64, sold: Cost, before: i64, qty: i64) -> (Cost, Layers) {
         let mut goods = self.cancel(line, qty);
+        let own = (goods.qty(), goods.value());
         let rest = qty - goods.qty();
         if rest > 0 {
             let (pieces, cost) = self.covered.get(&line).copied().unwrap_or(sold);
@@ -140,7 +144,7 @@ impl EarlySales {
             self.cover(&back);
             goods.join(&back);
         }
-        goods
+        (own, goods)
     }
 }
 
@@ -193,11 +197,16 @@ impl History {
     /// entered is then the best there is, or else the booked one. Movements after that void
     /// do not count, so an answer never changes later on.
     fn known_cost(&self, step: &Move) -> Option<Cost> {
-        if self.last_in_known || step.id > self.last_void {
-            return self.last_in;
+        // Goods that came back as free say nothing about the cost.
+        let latest = (self.last_in).filter(|(_, value)| self.last_in_known || *value > 0);
+        let estimate = step.estimated.map(|cents| (step.qty.abs(), cents));
+        let likely = latest.or(estimate).or(self.last_in);
+        // Nobody had entered a cost when it was estimated, so no void makes one of then known.
+        if self.last_in_known || step.id > self.last_void || estimate.is_some() {
+            return likely;
         }
         let booked = || (step.qty.abs(), step.value.abs());
-        self.first.or(self.last_in).or_else(|| Some(booked()))
+        self.first.or(likely).or_else(|| Some(booked()))
     }
 
     fn play(&mut self, product: i64, step: &Move, sold: Option<Sold>) -> ApiResult<()> {
@@ -272,6 +281,8 @@ impl History {
         let one = |value| Layers::one(step.qty, value);
         let linked =
             step.kind == Kind::Return && sold.as_ref().is_some_and(|s| s.product == product);
+        // Pieces of this sale that never came, and were only taken to cost something.
+        let mut own = (0, 0);
         let arrived = match step.kind {
             Kind::Transfer => {
                 let goods = self.on_the_way.entry(step.voucher()?).or_default();
@@ -305,8 +316,12 @@ impl History {
                         shop.early.cover(&others);
                         part
                     } else {
-                        shop.early
-                            .returned(sold.line, (sold.pieces, cost), before, step.qty)
+                        let sale = (sold.pieces, cost);
+                        let (missing, all) = shop.early.returned(sold.line, sale, before, step.qty);
+                        if step.estimated.is_some() {
+                            own = missing;
+                        }
+                        all
                     }
                 }
                 None => one(known.map_or(Ok(step.value), |known| scale(known, step.qty))?),
@@ -316,9 +331,11 @@ impl History {
         if !linked {
             shop.early.cover(&arrived);
         }
-        shop.right.put(&arrived);
-        let entered = step.kind == Kind::Entered && step.value > 0 && !step.free;
-        self.learn((step.qty, arrived.value()), entered);
+        shop.right.put_back(own, &arrived);
+        if step.estimated.is_none() {
+            let entered = step.kind == Kind::Entered && step.value > 0 && !step.free;
+            self.learn((step.qty, arrived.value()), entered);
+        }
         Ok(())
     }
 
@@ -367,7 +384,7 @@ fn first_cost(db: &Connection, product: i64, undone: i64, end: i64) -> ApiResult
             "SELECT m.qty, m.value_cents FROM stock_moves m
              WHERE m.product_id = $1 AND m.id < $3 AND m.qty > 0 AND m.value_cents > 0
                AND m.kind IN ('purchase', 'opening', 'count') AND NOT {FREE} AND NOT {UNDONE}
-               AND m.line_id IS NULL AND NOT m.guessed
+               AND m.line_id IS NULL AND NOT m.guessed AND m.estimated_cents IS NULL
              ORDER BY m.id LIMIT 1"
         ),
         [product, undone, end],
@@ -389,7 +406,7 @@ fn moves(which: &str) -> String {
                     + (SELECT COALESCE(SUM(e.qty), 0) FROM broken_checks e
                        WHERE e.return_line_id = r.id AND e.id < b.id)) ELSE 0 END AS returned_before,
                 m.product_id, m.line_id, COALESCE(r.old_rule, false) AS old_rule,
-                COALESCE(s.units * COALESCE(b.qty, r.qty), 0) AS returned
+                COALESCE(s.units * COALESCE(b.qty, r.qty), 0) AS returned, m.estimated_cents
          FROM stock_moves m
          LEFT JOIN broken_checks b ON m.kind = 'count' AND b.id = m.line_id
          LEFT JOIN sale_return_lines r
@@ -436,6 +453,7 @@ fn move_row(row: &Row) -> db::Result<Move> {
         value: row.get(5)?,
         free: row.get(6)?,
         undone: row.get(7)?,
+        estimated: row.get(18)?,
     })
 }
 
@@ -759,7 +777,7 @@ pub fn disagreements(db: &Connection) -> ApiResult<usize> {
                     m.product_id AS sold_product, -m.qty AS pieces,
                     COALESCE(c.cost_cents, -m.value_cents) AS booked, 0::BIGINT AS returned_before,
                     m.product_id, m.line_id AS move_line, false AS old_rule,
-                    0::BIGINT AS returned
+                    0::BIGINT AS returned, m.estimated_cents
              FROM stock_moves m LEFT JOIN right_costs c ON c.sale_line_id = m.line_id
              WHERE m.kind = 'sale'
              UNION ALL {}) m

@@ -16,6 +16,7 @@ use crate::activity::{self, Did, Name};
 use crate::auth::Session;
 use crate::clock;
 use crate::error::{ApiError, ApiResult};
+use crate::layers::Layers;
 use crate::money;
 use crate::products;
 use crate::rights::Right;
@@ -254,12 +255,12 @@ fn turn_into_pieces(
         let pieces = holder.pieces(qty.abs())?;
         if qty > 0 {
             for (qty, cost) in stock.take(source, id, qty)?.iter() {
-                stock.put(source, base, holder.pieces(qty)?, cost)?;
+                let goods = Layers::one(holder.pieces(qty)?, cost);
+                stock.put_moved(source, id, base, &goods, true)?;
             }
         } else {
             // Packs that were sold without being there now come out of the pieces.
-            let taken = stock.take_below_zero(source, base, pieces)?;
-            stock.put(source, id, -qty, taken.value())?;
+            stock.pass_below_zero(source, id, base, pieces)?;
         }
     }
     stock.save()

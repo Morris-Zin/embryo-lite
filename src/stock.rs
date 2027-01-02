@@ -36,12 +36,28 @@ struct Known {
     changed: bool,
 }
 
+impl Known {
+    /// Goods that came back as free say nothing. Nobody entered a cost of them.
+    fn says_nothing(&self) -> bool {
+        !self.certain && self.latest.is_none_or(|(_, value)| value == 0)
+    }
+}
+
+/// What goods are taken to cost that nobody ever entered a cost of.
+#[derive(Clone, Copy)]
+pub struct Estimate {
+    pub cents: i64,
+    /// Nothing is like them, so it is what they were sold for.
+    pub unknown: bool,
+}
+
 struct Move {
     source: Source,
     product: i64,
     qty: i64,
     value: i64,
     guessed: bool,
+    estimate: Option<Estimate>,
 }
 
 /// Some products in some shops. Nobody else can move these products until the voucher is
@@ -218,9 +234,20 @@ impl<'a> Stock<'a> {
         goods: &Layers,
         entered: bool,
     ) -> ApiResult<()> {
+        self.put_goods(source, product, (0, 0), goods)?;
+        self.learn(product, (goods.qty(), goods.value()), entered)
+    }
+
+    fn put_goods(
+        &mut self,
+        source: Source,
+        product: i64,
+        own: Cost,
+        goods: &Layers,
+    ) -> ApiResult<()> {
         let (qty, value) = (goods.qty(), goods.value());
         let shelf = self.shelf(source.shop, product)?;
-        let difference = shelf.held.put(goods);
+        let difference = shelf.held.put_back(own, goods);
         shelf.changed = true;
         // Keeps every total far inside 64 bits.
         if shelf.held.value() > money::MAX_STOCK_CENTS {
@@ -235,7 +262,44 @@ impl<'a> Stock<'a> {
             };
             self.record(source, product, 0, difference);
         }
-        self.learn(product, (qty, value), entered)
+        Ok(())
+    }
+
+    /// Goods that come back from a sale that was made before anybody entered a cost of them.
+    /// What they are taken to cost teaches nothing. `own` are those of them that were never
+    /// there, and what they were taken to cost.
+    pub fn put_estimated(
+        &mut self,
+        source: Source,
+        product: i64,
+        own: Cost,
+        goods: &Layers,
+        unknown: bool,
+    ) -> ApiResult<()> {
+        let first = self.moves.len();
+        self.put_goods(source, product, own, goods)?;
+        self.moves[first].estimate = Some(Estimate {
+            cents: goods.value(),
+            unknown,
+        });
+        Ok(())
+    }
+
+    /// Goods that were here already, or in another shop, and only changed places. If nobody knows
+    /// a cost of the product they came `from`, what they are worth is an estimate. They teach
+    /// nothing then.
+    pub fn put_moved(
+        &mut self,
+        source: Source,
+        from: i64,
+        product: i64,
+        goods: &Layers,
+        entered: bool,
+    ) -> ApiResult<()> {
+        if goods.value() > 0 && self.known(from)?.says_nothing() {
+            return self.put_estimated(source, product, (0, 0), goods, false);
+        }
+        self.put_layers(source, product, goods, entered)
     }
 
     /// Remembers what goods that came in cost. Without an entered cost they only count while
@@ -256,14 +320,41 @@ impl<'a> Stock<'a> {
     /// Takes the oldest goods out. Refuses to go below zero.
     pub fn take(&mut self, source: Source, product: i64, qty: i64) -> ApiResult<Layers> {
         self.check_available(source.shop, product, qty)?;
-        self.take_below_zero(source, product, qty)
-    }
-
-    /// The same for goods that are on the shelf although the computer does not know them.
-    pub fn take_below_zero(&mut self, source: Source, product: i64, qty: i64) -> ApiResult<Layers> {
-        let taken = self.take_from_shelf(source.shop, product, qty)?;
+        let (taken, _) = self.take_from_shelf(source.shop, product, qty, None)?;
         self.record(source, product, -qty, -taken.value());
         Ok(taken)
+    }
+
+    /// Packs that were sold without being there come out of the pieces instead. While nobody
+    /// knows what a piece costs, they are taken to cost the same as before.
+    pub fn pass_below_zero(
+        &mut self,
+        source: Source,
+        pack: i64,
+        base: i64,
+        pieces: i64,
+    ) -> ApiResult<()> {
+        let held = &self.shelf(source.shop, pack)?.held;
+        let (packs, cents) = (-held.qty(), -held.value());
+        let before = Estimate {
+            cents,
+            unknown: false,
+        };
+        let before = (cents > 0).then_some(before);
+        let (taken, used) = self.take_from_shelf(source.shop, base, pieces, before)?;
+        self.record(source, base, -pieces, -taken.value());
+        if used.is_none() {
+            return self.put(source, pack, packs, taken.value());
+        }
+        let last = self.moves.len() - 1;
+        self.moves[last].estimate = used;
+        self.put_estimated(
+            source,
+            pack,
+            (0, 0),
+            &Layers::one(packs, taken.value()),
+            false,
+        )
     }
 
     /// Goods that another program sold before anybody entered them, and what they are taken to
@@ -279,12 +370,31 @@ impl<'a> Stock<'a> {
         self.learn(product, cost, true)
     }
 
-    fn take_from_shelf(&mut self, shop: i64, product: i64, qty: i64) -> ApiResult<Layers> {
-        let known = self.known(product)?.latest;
+    /// `estimate` is for all of `qty`, and comes back if some of them cost by it.
+    fn take_from_shelf(
+        &mut self,
+        shop: i64,
+        product: i64,
+        qty: i64,
+        estimate: Option<Estimate>,
+    ) -> ApiResult<(Layers, Option<Estimate>)> {
+        let known = self.known(product)?;
+        let estimate = estimate.filter(|_| known.says_nothing());
+        let cost = match estimate {
+            Some(estimate) => Some((qty, estimate.cents)),
+            None => known.latest,
+        };
         let shelf = self.shelf(shop, product)?;
-        let taken = shelf.held.take(qty, || known)?;
+        let short = shelf.held.qty() < qty;
+        let taken = shelf.held.take(qty, || cost)?;
         shelf.changed = true;
-        Ok(taken)
+        Ok((taken, estimate.filter(|_| short)))
+    }
+
+    /// Whether goods of this product go below zero here that nobody knows the cost of.
+    pub(crate) fn needs_estimate(&self, shop: i64, product: i64, qty: i64) -> bool {
+        self.on_hand(shop, product) < qty
+            && self.known.get(&product).is_some_and(Known::says_nothing)
     }
 
     fn check_available(&self, shop: i64, product: i64, qty: i64) -> ApiResult<()> {
@@ -296,15 +406,16 @@ impl<'a> Stock<'a> {
         Ok(())
     }
 
-    /// The sale inserts movements directly from its lines. Return their cost
-    /// and whether this line took the shelf below zero for the first time.
+    /// The sale inserts movements directly from its lines. Return their cost, whether it is
+    /// estimated, and whether this line took the shelf below zero for the first time.
     pub(crate) fn sell(
         &mut self,
         shop: i64,
         product: i64,
         qty: i64,
         below_zero: bool,
-    ) -> ApiResult<(i64, bool)> {
+        estimate: Option<Estimate>,
+    ) -> ApiResult<(i64, Option<Estimate>, bool)> {
         let crossed = if below_zero {
             let on_hand = self.on_hand(shop, product);
             on_hand >= 0 && on_hand < qty
@@ -313,7 +424,8 @@ impl<'a> Stock<'a> {
             self.check_available(shop, product, qty)?;
             false
         };
-        Ok((self.take_from_shelf(shop, product, qty)?.value(), crossed))
+        let (taken, estimate) = self.take_from_shelf(shop, product, qty, estimate)?;
+        Ok((taken.value(), estimate, crossed))
     }
 
     /// Only the movement. `replace` has to follow.
@@ -324,6 +436,7 @@ impl<'a> Stock<'a> {
             qty,
             value,
             guessed: false,
+            estimate: None,
         });
     }
 
@@ -453,13 +566,14 @@ impl<'a> Stock<'a> {
         self.db.later(
             "INSERT INTO stock_moves (shop_id, product_id, business_date, kind, ref_id, line_id,
                                       qty, value_cents, user_id, guessed, created_at,
-                                      adjustment_id)
+                                      adjustment_id, estimated_cents, cost_unknown)
              SELECT m.shop, m.product, $8, m.kind, m.ref, m.line, m.qty, m.value, $9, m.guessed,
-                    $11, m.adjustment
+                    $11, m.adjustment, m.estimated, m.unknown
              FROM UNNEST($1::BIGINT[], $2::BIGINT[], $3::TEXT[], $4::BIGINT[], $5::BIGINT[],
                          $6::BIGINT[], $7::BIGINT[], $10::BOOLEAN[],
-                         $12::BIGINT[]) WITH ORDINALITY
-                 AS m(shop, product, kind, ref, line, qty, value, guessed, adjustment, position)
+                         $12::BIGINT[], $13::BIGINT[], $14::BOOLEAN[]) WITH ORDINALITY
+                 AS m(shop, product, kind, ref, line, qty, value, guessed, adjustment, estimated,
+                      unknown, position)
              ORDER BY m.position",
             params![
                 numbers(|step| step.source.shop),
@@ -473,7 +587,12 @@ impl<'a> Stock<'a> {
                 self.user,
                 moves.iter().map(|step| step.guessed).collect::<Vec<bool>>(),
                 self.at,
-                maybe(|step| step.source.adjustment)
+                maybe(|step| step.source.adjustment),
+                maybe(|step| step.estimate.map(|estimate| estimate.cents)),
+                (moves
+                    .iter()
+                    .map(|step| step.estimate.is_some_and(|estimate| estimate.unknown)))
+                .collect::<Vec<bool>>()
             ],
         )?;
         Ok(())

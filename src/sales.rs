@@ -17,9 +17,10 @@ use crate::cash;
 use crate::clock;
 use crate::debts::{self, Credit, Debt};
 use crate::error::{ApiError, ApiResult};
+use crate::estimates;
 use crate::guesses::Lookups;
 use crate::history::{self, Filter, Mixed, RECENT, Shops, With, object};
-use crate::layers::Layers;
+use crate::layers::{Cost, Layers};
 use crate::links::{self, Code, Holder};
 use crate::money;
 use crate::old_sales::{self, Before, Side};
@@ -30,7 +31,7 @@ use crate::photos::{self, Kind};
 use crate::products;
 use crate::rights::Right;
 use crate::sent;
-use crate::stock::{Source, Stock};
+use crate::stock::{Estimate, Source, Stock};
 use crate::text;
 use crate::vouchers::{NUMBER, Sent, Then, next_number, parse, post_once};
 
@@ -477,12 +478,18 @@ fn post(
     // shelves before taking the counter. The sale and movement IDs stay in number order.
     let mut below_zero = false;
     let mut costs = Vec::with_capacity(priced.len());
-    for line in &priced {
+    let mut estimated = Vec::with_capacity(priced.len());
+    let mut unknown = Vec::with_capacity(priced.len());
+    let estimates = estimates(db, shop, &stock, &priced, &shares)?;
+    for (line, estimate) in priced.iter().zip(estimates) {
         let holder = line.holder.id;
         let pieces = line.holder.pieces(line.qty)?;
-        let (cost, crossed) = stock.sell(shop, holder, pieces, settings.below_zero)?;
+        let (cost, estimate, crossed) =
+            stock.sell(shop, holder, pieces, settings.below_zero, estimate)?;
         below_zero |= crossed;
         costs.push(cost);
+        estimated.push(estimate.map(|estimate| estimate.cents));
+        unknown.push(estimate.is_some_and(|estimate| estimate.unknown));
     }
     // Free goods and prices typed below the list are a discount too.
     let full: i64 = (priced.iter().enumerate())
@@ -524,7 +531,9 @@ fn post(
             numbers(|line| line.holder.units),
             moved_at,
             parts.len() as i64,
-            from_ahead
+            from_ahead,
+            estimated,
+            unknown
         ],
         |row| {
             Ok((
@@ -568,6 +577,51 @@ fn post(
         "paid_cents": paid, "from_ahead_cents": from_ahead, "due_cents": due,
     });
     Ok((answer, did))
+}
+
+/// For each line, what it is taken to cost if its goods are not there and nobody knows better.
+fn estimates(
+    db: &Connection,
+    shop: i64,
+    stock: &Stock,
+    lines: &[Priced],
+    shares: &[i64],
+) -> ApiResult<Vec<Option<Estimate>>> {
+    let mut pieces: HashMap<i64, i64> = HashMap::new();
+    for line in lines {
+        let sum = pieces.entry(line.holder.id).or_default();
+        *sum = sum.saturating_add(line.holder.pieces(line.qty)?);
+    }
+    pieces.retain(|&product, pieces| stock.needs_estimate(shop, product, *pieces));
+    if pieces.is_empty() {
+        return Ok(vec![None; lines.len()]);
+    }
+    let products: Vec<i64> = pieces.keys().copied().collect();
+    let found = estimates::for_a_piece(db, &products)?;
+    (lines.iter().zip(shares))
+        .map(|(line, share)| {
+            if !pieces.contains_key(&line.holder.id) {
+                return Ok(None);
+            }
+            let pieces = line.holder.pieces(line.qty)?;
+            let usual = (found.get(&line.holder.id))
+                .and_then(|piece| piece.checked_mul(pieces))
+                // More than any voucher can be. It must not stop the sale.
+                .filter(|cents| *cents <= money::MAX_CENTS);
+            let estimate = match usual {
+                Some(cents) => Estimate {
+                    cents,
+                    unknown: false,
+                },
+                // So the sale earns nothing until somebody enters the goods.
+                None => Estimate {
+                    cents: line.amount - share,
+                    unknown: true,
+                },
+            };
+            Ok(Some(estimate))
+        })
+        .collect()
 }
 
 struct Settings {
@@ -774,11 +828,15 @@ static SAVE_SALE: LazyLock<String> = LazyLock::new(|| {
             ORDER BY l.place
             RETURNING id, sale_id, COALESCE(stock_product_id, product_id) AS holder,
                       qty * units AS pieces, cost_cents
+         ), placed AS (
+            SELECT l.*, ROW_NUMBER() OVER (ORDER BY id) AS place FROM lines l
          ), moved AS (
             INSERT INTO stock_moves (shop_id, product_id, business_date, kind, ref_id, line_id,
-                                     qty, value_cents, user_id, created_at)
-            SELECT $1, holder, $4, 'sale', sale_id, id, -pieces, -cost_cents, $3, $23
-            FROM lines ORDER BY id
+                                     qty, value_cents, user_id, created_at, estimated_cents,
+                                     cost_unknown)
+            SELECT $1, holder, $4, 'sale', sale_id, id, -pieces, -cost_cents, $3, $23,
+                   ($26::BIGINT[])[place], ($27::BOOLEAN[])[place]
+            FROM placed ORDER BY id
          )
          SELECT sold.id, sold.number, r.number
          FROM sold LEFT JOIN numbers r ON r.kind = 'R' ORDER BY r.n"
@@ -1584,6 +1642,10 @@ struct ReturnLine {
     amount: i64,
     /// Known for goods from a sale. Otherwise worked out as the goods go in.
     goods: Option<Layers>,
+    /// Those of them that were never there when they were sold, and what they were taken to cost.
+    own: Cost,
+    /// Sold before anybody entered a cost. True if nothing was like them either.
+    estimated: Option<bool>,
     broken: bool,
 }
 
@@ -1738,7 +1800,7 @@ pub fn post_linked_return(
     let mut returned: Vec<ReturnLine> = Vec::with_capacity(lines.len());
     for line in lines {
         let qty = money::check_qty(line.qty)?;
-        let (product, sold, amount, cost, before, given, from): (
+        let (product, sold, amount, cost, before, given, from, estimated): (
             i64,
             i64,
             i64,
@@ -1746,6 +1808,7 @@ pub fn post_linked_return(
             i64,
             i64,
             Holder,
+            Option<bool>,
         ) = db
             .query_opt(
                 "SELECT product_id, qty, amount_cents,
@@ -1754,7 +1817,10 @@ pub fn post_linked_return(
                         returned_qty,
                         (SELECT COALESCE(SUM(amount_cents), 0)::BIGINT FROM sale_return_lines
                          WHERE sale_line_id = sale_lines.id),
-                        COALESCE(stock_product_id, product_id), units
+                        COALESCE(stock_product_id, product_id), units,
+                        (SELECT cost_unknown FROM stock_moves m
+                         WHERE m.kind = 'sale' AND m.ref_id = sale_lines.sale_id
+                           AND m.line_id = sale_lines.id AND m.estimated_cents IS NOT NULL)
                  FROM sale_lines WHERE id = $1 AND sale_id = $2",
                 [line.sale_line_id, sale_id],
                 |row| {
@@ -1769,6 +1835,7 @@ pub fn post_linked_return(
                             id: row.get(6)?,
                             units: row.get(7)?,
                         },
+                        row.get(8)?,
                     ))
                 },
             )?
@@ -1806,20 +1873,24 @@ pub fn post_linked_return(
             id: now.id,
             units: now.pieces(from.units)?,
         };
-        let mut goods = match early.get_mut(&from.id) {
+        let (mut own, mut goods) = match early.get_mut(&from.id) {
             Some(sales) if !line.broken => sales.returned(
                 line.sale_line_id,
                 (sold * from.units, cost),
                 before * from.units,
                 qty * from.units,
             ),
-            _ => Layers::one(
-                qty * from.units,
-                money::share(cost, after, sold) - money::share(cost, before, sold),
+            _ => (
+                (0, 0),
+                Layers::one(
+                    qty * from.units,
+                    money::share(cost, after, sold) - money::share(cost, before, sold),
+                ),
             ),
         };
         if now.id != from.id {
             // A pack returned as pieces can cover another line on this same return.
+            own = (0, 0);
             goods = Layers::one(holder.pieces(qty)?, goods.value());
             if !line.broken
                 && let Some(sales) = early.get_mut(&now.id)
@@ -1836,6 +1907,8 @@ pub fn post_linked_return(
             // returns add up to the full line.
             amount: worth(amount, after, sold, given),
             goods: Some(goods),
+            own,
+            estimated,
             broken: line.broken,
         });
     }
@@ -1904,6 +1977,8 @@ fn post_unlinked_return(
             holder,
             amount: money::times(money::check_cents(line.unit_price_cents)?, qty)?,
             goods: None,
+            own: (0, 0),
+            estimated: None,
             broken: line.broken,
         });
     }
@@ -2025,7 +2100,12 @@ fn save_return(
                 line: Some(line_id),
                 adjustment: None,
             };
-            stock.put_layers(source, line.holder.id, goods, false)?;
+            match line.estimated {
+                Some(unknown) => {
+                    stock.put_estimated(source, line.holder.id, line.own, goods, unknown)?
+                }
+                None => stock.put_layers(source, line.holder.id, goods, false)?,
+            }
         }
         db.execute(
             "INSERT INTO sale_return_lines (id, return_id, sale_line_id, product_id, qty, amount_cents,

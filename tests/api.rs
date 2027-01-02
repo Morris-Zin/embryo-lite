@@ -3884,7 +3884,8 @@ async fn opening_stock_keeps_the_order_in_which_it_was_bought() {
         t.ok("POST", "/sales", &till, sale).await;
         t.number("SELECT cost_cents FROM sale_lines ORDER BY id DESC LIMIT 1")
     };
-    assert_eq!(sell(4).await, 0);
+    // Nobody knows their cost yet, so they earn nothing.
+    assert_eq!(sell(4).await, 4_000);
     assert_eq!(import("P1,3,5\nP1,4,\nP1,2,7\n").await, Ok(3));
     // Three at 5 and one without a cost are gone.
     let value = "SELECT value_cents FROM stock WHERE qty = 5";
@@ -3927,23 +3928,24 @@ async fn opening_stock_below_zero_is_covered_by_what_comes_in() {
     let lines = json!([{ "product_id": pen, "qty": 1 }, { "product_id": ink, "qty": 1 }]);
     let sale = json!({ "paid_cents": 2_000, "lines": lines });
     let sale = t.ok("POST", "/sales", &till, sale).await["id"].clone();
-    // The cost in the file is the best that is known, and none was known for the ink.
+    // The cost in the file is the best that is known. None was known for the ink, so it costs
+    // what it was sold for.
     let costs = "SELECT SUM(cost_cents) FROM sale_lines";
-    assert_eq!(t.number(costs), 500);
+    assert_eq!(t.number(costs), 500 + 1_000);
 
     let buy = |id: i64| json!({ "product_id": id, "qty": 10, "unit_price_cents": 600 });
     let bought = json!({ "supplier_id": supplier, "lines": [buy(pen), buy(ink)] });
     let bought = t.ok("POST", "/purchases", &till, bought).await["id"].clone();
     assert_eq!((worth(pen), worth(ink)), ((4, 2_400), (7, 4_200)));
     let differences = "SELECT SUM(value_cents) FROM stock_moves WHERE kind = 'correction'";
-    assert_eq!(t.number(differences), -(6 * 100 + 3 * 600));
+    assert_eq!(t.number(differences), -(6 * 100 + 3 * 600 - 1_000));
     assert_adds_up(&t);
 
     // Undone, everything is as if it had never come.
     let void = format!("/purchases/{bought}/void");
     t.ok("POST", &void, &till, json!({ "reason": "Typed twice" }))
         .await;
-    assert_eq!((worth(pen), worth(ink)), ((-6, -3_000), (-3, 0)));
+    assert_eq!((worth(pen), worth(ink)), ((-6, -3_000), (-3, -1_000)));
     assert_eq!(t.number(differences), 0);
     assert_adds_up(&t);
 

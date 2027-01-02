@@ -179,6 +179,67 @@ pub struct Period {
     with_old: bool,
 }
 
+/// What goods cost that were sold before anybody entered a cost of them, as long as they are not
+/// entered.
+#[derive(Default)]
+struct Uncertain {
+    /// By what is usual for goods like them.
+    estimated: i64,
+    /// As much as they were sold for, because there was nothing to compare them with.
+    unknown: i64,
+}
+
+impl Uncertain {
+    /// Of each shop that has some. What comes in covers the oldest first, so the goods that are
+    /// missing today are the last that went out and did not come back. At least one piece of each
+    /// of those movements is missing, so no more of them are read than pieces are missing.
+    fn by_shop(
+        db: &Connection,
+        shop: Option<i64>,
+        from: &str,
+        to: &str,
+    ) -> ApiResult<HashMap<i64, Self>> {
+        let rows = db.query(
+            "WITH short AS (
+                 SELECT DISTINCT m.shop_id, m.product_id, -t.qty AS missing
+                 FROM stock_moves m JOIN stock t
+                     ON t.product_id = m.product_id AND t.shop_id = m.shop_id AND t.qty < 0
+                 WHERE m.estimated_cents IS NOT NULL AND m.qty < 0
+                   AND ($1::BIGINT IS NULL OR m.shop_id = $1)
+                   AND m.business_date BETWEEN $2 AND $3
+             )
+             SELECT s.shop_id,
+                    COALESCE(SUM(o.cents) FILTER (WHERE NOT o.cost_unknown), 0)::BIGINT,
+                    COALESCE(SUM(o.cents) FILTER (WHERE o.cost_unknown), 0)::BIGINT
+             FROM short s CROSS JOIN LATERAL (
+                 SELECT w.cost_unknown, DIV(w.estimated_cents::NUMERIC
+                            * LEAST(w.left_out, s.missing - w.newer), w.pieces) AS cents
+                 FROM (SELECT l.*, SUM(l.left_out) OVER (ORDER BY l.id DESC) - l.left_out AS newer
+                       FROM (SELECT m.id, m.business_date, m.estimated_cents, m.cost_unknown,
+                                    -m.qty AS pieces, -m.qty - back.pieces AS left_out
+                             FROM stock_moves m
+                             LEFT JOIN sale_lines l ON m.kind = 'sale' AND l.id = m.line_id
+                             -- Broken ones are not on the shelf again.
+                             CROSS JOIN LATERAL (SELECT CASE WHEN l.returned_qty > 0 THEN
+                                 l.units * (SELECT COALESCE(SUM(r.qty), 0) FROM sale_return_lines r
+                                            WHERE r.sale_line_id = l.id AND NOT r.broken)
+                                 ELSE 0 END AS pieces) back
+                             WHERE m.product_id = s.product_id AND m.shop_id = s.shop_id
+                               AND m.qty < 0 AND m.kind <> 'void' AND -m.qty > back.pieces
+                             ORDER BY m.id DESC LIMIT s.missing) l) w
+                 WHERE w.newer < s.missing AND w.estimated_cents IS NOT NULL
+                   AND w.business_date BETWEEN $2 AND $3) o
+             GROUP BY s.shop_id",
+            params![shop, from, to],
+            |row| {
+                let (estimated, unknown) = (row.get(1)?, row.get(2)?);
+                Ok((row.get(0)?, Self { estimated, unknown }))
+            },
+        )?;
+        Ok(rows.into_iter().collect())
+    }
+}
+
 /// What a shop sold and spent with the program from before.
 #[derive(Default)]
 struct OldEarned {
@@ -423,6 +484,7 @@ pub async fn profit(
             };
             let mut totals = Totals::by_shop(db, only, &from, &to)?;
             let mut payments = suppliers::payments(db, only, &from, &to)?;
+            let mut uncertain = Uncertain::by_shop(db, only, &from, &to)?;
             let mut rows = Vec::with_capacity(shops.len());
             for (shop, name) in shops {
                 let old = before.remove(&shop);
@@ -430,6 +492,7 @@ pub async fn profit(
                 let old = old.unwrap_or_default();
                 let t = totals.remove(&shop).unwrap_or_default();
                 let money = payments.remove(&shop).unwrap_or_default();
+                let uncertain = uncertain.remove(&shop).unwrap_or_default();
                 let net_sales = t.sales - t.returns + old.sales;
                 let cost = t.sold_cost - t.returned_cost + old.cost;
                 let gross = t.sales - t.returns - t.sold_cost + t.returned_cost + old.gross;
@@ -439,6 +502,8 @@ pub async fn profit(
                     "shop": name,
                     "net_sales_cents": net_sales,
                     "cost_of_goods_cents": cost,
+                    "estimated_cost_cents": uncertain.estimated,
+                    "unknown_cost_cents": uncertain.unknown,
                     "gross_profit_cents": gross,
                     "expenses_cents": expenses,
                     "stock_count_changes_cents": t.counts,
@@ -594,6 +659,12 @@ struct EarnedLine {
     amount_cents: i64,
     code: String,
     cost_cents: Option<i64>,
+    /// Nobody had entered a cost when it was sold.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    cost_estimated: bool,
+    /// There was nothing to estimate it from either, so it is what the goods were sold for.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    cost_unknown: bool,
     discount_cents: i64,
     foc: bool,
     gross_profit_cents: Option<i64>,
@@ -916,6 +987,15 @@ fn add_goods(db: &Connection, vouchers: &mut [EarnedVoucher]) -> ApiResult<()> {
         return Ok(());
     }
     let ids: Vec<i64> = by_sale.keys().copied().collect();
+    let estimated: HashMap<i64, bool> = db
+        .query(
+            "SELECT line_id, cost_unknown FROM stock_moves
+             WHERE kind = 'sale' AND ref_id = ANY($1) AND estimated_cents IS NOT NULL",
+            params![ids],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?
+        .into_iter()
+        .collect();
     // Append in line order even when lines from concurrent sales interleave.
     db.stream(
         "SELECT l.sale_id, l.id, l.product_id, p.code, p.name, p.sale_unit AS unit, l.qty, l.foc,
@@ -927,9 +1007,13 @@ fn add_goods(db: &Connection, vouchers: &mut [EarnedVoucher]) -> ApiResult<()> {
         [ids],
         |row| {
             let (cost, gross): (i64, i64) = (row.get(13)?, row.get(14)?);
+            let id = row.get(1)?;
+            let unknown = estimated.get(&id).copied();
             let line = EarnedLine {
                 sale_id: row.get(0)?,
-                id: row.get(1)?,
+                id,
+                cost_estimated: unknown == Some(false),
+                cost_unknown: unknown == Some(true),
                 product_id: Some(row.get(2)?),
                 code: row.get(3)?,
                 name: row.get(4)?,
@@ -985,6 +1069,8 @@ fn add_old_goods(db: &Connection, vouchers: &mut [EarnedVoucher]) -> ApiResult<(
                 voucher_discount_cents: 0,
                 amount_cents: row.get(8)?,
                 cost_cents: row.get(9)?,
+                cost_estimated: false,
+                cost_unknown: false,
                 gross_profit_cents: None,
             };
             let voucher = by_sale
