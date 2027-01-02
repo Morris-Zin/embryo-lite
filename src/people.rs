@@ -983,7 +983,7 @@ pub async fn day(
         .read(move |db| {
             let shop = session.readable_shop(when.shop_id)?;
             let date = checked_date(when.date.as_deref(), clock::text(clock::today()))?;
-            Ok(Json(who_was_where(db, shop, date)?))
+            Ok(Json(who_was_where(db, shop, date, true)?))
         })
         .await
 }
@@ -994,34 +994,41 @@ pub async fn today(State(app): State<App>, session: Session) -> ApiResult<Json<V
     session.require(Right::RecordAttendance)?;
     app.db
         .read(move |db| {
-            let mut day = who_was_where(db, session.shop()?, clock::text(clock::today()))?;
-            let people = day["people"].as_array_mut().into_iter().flatten();
-            for person in people.filter_map(Value::as_object_mut) {
-                person.remove("came_photo");
-                person.remove("left_photo");
-            }
-            Ok(Json(day))
+            Ok(Json(who_was_where(
+                db,
+                session.shop()?,
+                clock::text(clock::today()),
+                false,
+            )?))
         })
         .await
 }
 
 /// Everyone with a record in this shop, and everyone who usually works here and has no record
 /// anywhere.
-fn who_was_where(db: &Connection, shop: i64, date: String) -> ApiResult<Value> {
+fn who_was_where(db: &Connection, shop: i64, date: String, door_photos: bool) -> ApiResult<Value> {
+    // Only the manager's view needs to search events for photos. Keep both
+    // fields out of the public roster even when this caller is a manager.
+    let photos = if door_photos {
+        format!(
+            ", {} AS came_photo, {} AS left_photo",
+            at_the_door("'came', 'late_came'"),
+            at_the_door("'left', 'asked', 'late_left'")
+        )
+    } else {
+        String::new()
+    };
     let sql = format!(
         "SELECT p.id AS person_id, p.name, p.shop_id AS usual_shop_id, a.id, a.shop_id,
                 CASE WHEN a.id IS NULL THEN 'none' WHEN a.came_at IS NULL THEN 'absent'
                      WHEN a.left_at IS NOT NULL THEN 'left'
                      WHEN a.asked_at IS NOT NULL THEN 'asked' ELSE 'here' END AS status,
-                a.came_at, a.left_at, a.asked_at, {FACE} AS photo,
-                {} AS came_photo, {} AS left_photo
+                a.came_at, a.left_at, a.asked_at, {FACE} AS photo{photos}
          FROM people p
          LEFT JOIN attendance a ON a.person_id = p.id AND a.business_date = $2
          WHERE a.shop_id = $1
             OR (a.id IS NULL AND p.shop_id = $1 AND p.active AND p.joined <= $2)
-         ORDER BY a.came_at NULLS LAST, p.name, p.id",
-        at_the_door("'came', 'late_came'"),
-        at_the_door("'left', 'asked', 'late_left'")
+         ORDER BY a.came_at NULLS LAST, p.name, p.id"
     );
     let people: Vec<Value> = db.query(&sql, params![shop, date], object)?;
     let (start, end) = working_hours(db, shop)?.unzip();
