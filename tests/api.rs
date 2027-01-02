@@ -3781,9 +3781,14 @@ async fn the_till_can_see_what_a_product_sold_for_before() {
     let theirs = format!("{path}?customer_id={customer}");
     let rows = t.ok("GET", &theirs, &staff, Value::Null).await;
     assert_eq!(rows.as_array().unwrap().len(), 2);
+    // Without a customer, only the time and the total tell one voucher from another.
+    let whole = format!("/sales/{}", known["id"]);
+    let whole = t.ok("GET", &whole, &staff, Value::Null).await;
+    assert!(whole["created_at"].as_i64() > Some(0) && whole["total_cents"].as_i64() > Some(0));
     assert_eq!(
         rows[0],
         json!({ "sale_id": known["id"], "number": known["number"],
+        "created_at": whole["created_at"], "total_cents": whole["total_cents"],
         "date": rows[0]["date"], "customer": "Someone", "qty": 2, "unit_price_cents": 90, "foc": false })
     );
 

@@ -373,7 +373,8 @@ pub fn recent_sales(
     Ok(db.query(
         &format!(
             "SELECT v.id AS sale_id, v.number, v.business_date AS date,
-                    NULLIF(v.customer, '') AS customer, l.qty, l.unit_price_cents, l.unit_price_cents = 0 AS foc,
+                    v.sold_at AS created_at, v.total_cents, NULLIF(v.customer, '') AS customer,
+                    l.qty, l.unit_price_cents, l.unit_price_cents = 0 AS foc,
                     true AS old_program{shop_name}
              FROM old_sale_lines l JOIN old_sales v ON v.id = l.old_sale_id
              WHERE l.product_id = $1 AND NOT v.is_return AND ($2::BIGINT IS NULL OR v.shop_id = $2)

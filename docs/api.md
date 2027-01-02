@@ -561,7 +561,7 @@ Sending the same photo again gives the same `id`, so it needs no `Idempotency-Ke
 | `PUT /products/{id}/prices` | `{"1": 50000, "4": null}`. Only the levels given change. `null` or `0` removes one. Needs `can_change_prices` |
 | `GET /products/{id}/prices` | Owner. Who changed which price, and when |
 | `GET /products/{id}/stock` | Quantity in the caller's shop, and with `can_see_other_shops_stock` in every shop. `unit_cost_cents` needs `can_see_costs`. `on_the_way_qty` is on its way to that shop |
-| `GET /products/{id}/recent-sales?customer_id=` | The latest sales of this product that the caller can see, up to 30 lines. `customer_id` is optional. With `all_shops=true`, only for the owner, from every shop, and each line names its `shop` |
+| `GET /products/{id}/recent-sales?customer_id=` | The latest sales of this product that the caller can see, up to 30 lines. `created_at` and `total_cents`, the whole voucher after discounts as in `GET /sales/{id}`, tell sales without a customer apart. Older servers leave both out. `customer_id` is optional. With `all_shops=true`, only for the owner, from every shop, and each line names its `shop` |
 | `POST /stock-adjustments` **key** | Owner. `shop_id`, `product_id`, `reason`, `qty_change`, `unit_cost_cents`, `seen_qty`, `note`. For many products at once, see [below](#correcting-many-products-at-once) |
 | `GET /stock-adjustments` | Owner. What was corrected by hand, with `code`, `name`, `unit`, `entered_by`, `created_at` and `note`. Without `shop_id` in every shop. See [Lists](#lists) |
 

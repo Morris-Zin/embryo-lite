@@ -1336,8 +1336,9 @@ pub async fn recent_of_product(
             // differ, and would read them all. The CASE keeps it from guessing.
             let mut rows: Vec<Value> = db.query(
                 &format!(
-                    "SELECT v.id AS sale_id, v.number, v.business_date AS date, c.name AS customer,
-                            l.qty, l.unit_price_cents, l.foc{shop_name}
+                    "SELECT v.id AS sale_id, v.number, v.business_date AS date, v.created_at,
+                            v.total_cents, c.name AS customer, l.qty, l.unit_price_cents,
+                            l.foc{shop_name}
                      FROM stock_moves m JOIN sales v ON v.id = m.ref_id
                      JOIN sale_lines l ON l.id = m.line_id
                      LEFT JOIN customers c ON c.id = v.customer_id

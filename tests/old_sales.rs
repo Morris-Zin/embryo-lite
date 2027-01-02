@@ -1089,6 +1089,11 @@ P1,sale,{near},09:30,Maker,0922222222,,50,1100,0,PEN,Pen,0,350,0,,"
     assert_eq!(rows[0].get("old_program"), None);
     assert_eq!(rows[3]["old_program"], true);
     assert_eq!(rows[3]["customer"], "Aye");
+    let whole = format!("/old-sales/{}", rows[3]["sale_id"]);
+    let whole = t.get(&whole).await;
+    assert_eq!(rows[3]["total_cents"], whole["total_cents"]);
+    assert_eq!(rows[3]["created_at"], whole["sold_at"]);
+    assert!(rows[3]["total_cents"].as_i64() > Some(0));
     let walk_in = rows
         .as_array()
         .unwrap()
