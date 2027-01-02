@@ -403,8 +403,8 @@ CREATE TABLE stock_moves (
     -- What the owner wrote down, when the stock was corrected by hand.
     adjustment_id BIGINT REFERENCES stock_adjustments(id),
     -- Only for goods that went below zero before anybody entered a cost of them, and for those
-    -- that came back from there: what all of them are taken to cost. It says nothing about what
-    -- other goods cost.
+    -- that came back from there, and for opening stock without a cost: what all of them are taken
+    -- to cost. It says nothing about what other goods cost.
     estimated_cents BIGINT,
     -- There was nothing to estimate it from, so they are taken to cost what they were sold for.
     cost_unknown BOOLEAN NOT NULL DEFAULT false

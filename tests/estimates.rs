@@ -129,6 +129,15 @@ impl Shop {
         .await;
     }
 
+    /// Reads a file of what the shop had before this system.
+    async fn opening(&self, rows: &str) -> Result<usize, String> {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("stock.csv");
+        std::fs::write(&file, format!("code,qty,unit_cost\n{rows}")).unwrap();
+        let state = App::open(&self.db.address).unwrap();
+        ops::import(&state, "stock", Some("A"), &file).await
+    }
+
     fn number(&self, query: &str) -> i64 {
         self.db
             .query(&format!("SELECT ({query})::BIGINT"), |row| row.get(0))[0]
@@ -496,4 +505,94 @@ async fn undoing_one_of_two_purchases_leaves_what_the_other_one_alone_gives() {
         all.push(t.earned().await);
     }
     assert_eq!(all, [[2_100, 1_400, 0, 50, 950]; 2]);
+}
+
+/// Without a cost they would count as free, and whatever they are sold for as profit. Five goods
+/// of the group usually cost 70 of 100, also those further down in the file.
+#[tokio::test]
+async fn goods_that_were_here_before_without_a_cost_have_an_estimated_one() {
+    let t = Shop::open().await;
+    let shelf = t.product("SHELF", "Paper", 1_000).await;
+    let gone = t.product("GONE", "Paper", 1_000).await;
+    let alone = t.product("ALONE", "", 1_000).await;
+    let gift = t.product("GIFT", "Paper", 1_000).await;
+    let rows = "SHELF,3,\nGONE,-5,\nALONE,2,\nGIFT,1,0\n";
+    t.opening(rows).await.unwrap();
+    let worth = |product: i64| {
+        let of = format!("SELECT value_cents FROM stock WHERE product_id = {product}");
+        t.number(&of)
+    };
+    assert_eq!(worth(shelf), 2_100);
+    assert_eq!(worth(gone), -3_500);
+    // Nothing is like it, so it earns nothing at its list price.
+    assert_eq!(worth(alone), 2_000);
+    // Somebody wrote that it cost nothing.
+    assert_eq!(worth(gift), 0);
+    for product in [shelf, gone, alone] {
+        t.cost_is_still_unknown(product).await;
+    }
+    // The other program sold what is missing, so nothing is estimated in this report.
+    assert_eq!(t.earned().await, [0, 0, 0, 0, 0]);
+
+    t.sell(json!({ "product_id": shelf, "qty": 1 }), 1_000)
+        .await;
+    assert_eq!(t.earned().await, [700, 0, 0, 0, 300]);
+    // One more than before is missing now, and only that one was sold here.
+    let sale = t.sell(json!({ "product_id": gone, "qty": 1 }), 1_000).await;
+    assert_eq!(t.earned().await, [1_400, 700, 0, 0, 600]);
+
+    // What comes in corrects the estimate, and a purchase that is undone brings it back.
+    let wrong = t.buy(gone, 6, 690).await;
+    assert_eq!(t.earned().await, [1_400, 0, 0, 60, 660]);
+    t.void(wrong).await;
+    assert_eq!(worth(gone), -4_200);
+    assert_eq!(t.earned().await, [1_400, 700, 0, 0, 600]);
+    t.give_back(sale, 1).await;
+    assert_eq!(worth(gone), -3_500);
+    t.cost_is_still_unknown(gone).await;
+    let first = t.buy(shelf, 1, 720).await;
+    t.void(first).await;
+    assert_eq!(worth(shelf), 1_400);
+    assert_eq!(t.earned().await, [700, 0, 0, 0, 300]);
+}
+
+#[tokio::test]
+async fn opening_stock_without_a_cost_is_compared_with_all_of_its_file() {
+    let t = Shop::open().await;
+    let first = t.product("FIRST", "Ink", 1_000).await;
+    let mut rows = String::from("FIRST,1,\n");
+    for cost in [1, 2, 3, 4, 5] {
+        t.product(&format!("INK{cost}"), "Ink", 1_000).await;
+        rows += &format!("INK{cost},1,{cost}\n");
+    }
+    // One of these two cost 4, which is the best that is known of the other.
+    let parts = t.product("PARTS", "Ink", 1_000).await;
+    rows += "PARTS,1,4\nparts,1,\n";
+    assert_eq!(t.opening(&rows).await, Ok(8));
+    let worth = |product: i64| {
+        let of = format!("SELECT value_cents FROM stock WHERE product_id = {product}");
+        t.number(&of)
+    };
+    assert_eq!(worth(first), 300);
+    assert_eq!(worth(parts), 800);
+    assert_eq!(t.earned().await, [0, 0, 0, 0, 0]);
+    // Rows apart are refused as before, also where one has no cost.
+    t.product("APART", "Ink", 1_000).await;
+    t.product("OTHER", "Ink", 1_000).await;
+    let error = t.opening("APART,1,5\nOTHER,1,5\nAPART,1,\n").await;
+    assert_eq!(error, Err("record 3: APART: already_has_stock".into()));
+}
+
+/// Nobody learned anything about the cost by linking the codes.
+#[tokio::test]
+async fn packs_of_unknown_cost_are_still_unknown_as_pieces() {
+    let t = Shop::open().await;
+    let piece = t.product("PIECE", "", 100).await;
+    let pack = t.product("PACK", "", 1_000).await;
+    t.sell(json!({ "product_id": pack, "qty": 1 }), 1_000).await;
+    assert_eq!(t.earned().await, [1_000, 0, 1_000, 0, 0]);
+    t.link(pack, json!({ "base_product_id": piece, "units": 12 }))
+        .await;
+    assert_eq!(t.held(piece), -12);
+    assert_eq!(t.earned().await, [1_000, 0, 1_000, 0, 0]);
 }

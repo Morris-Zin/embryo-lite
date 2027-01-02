@@ -204,7 +204,7 @@ impl Uncertain {
                  SELECT DISTINCT m.shop_id, m.product_id, -t.qty AS missing
                  FROM stock_moves m JOIN stock t
                      ON t.product_id = m.product_id AND t.shop_id = m.shop_id AND t.qty < 0
-                 WHERE m.estimated_cents IS NOT NULL AND m.qty < 0
+                 WHERE m.estimated_cents IS NOT NULL AND m.qty < 0 AND NOT m.guessed
                    AND ($1::BIGINT IS NULL OR m.shop_id = $1)
                    AND m.business_date BETWEEN $2 AND $3
              )
@@ -215,7 +215,9 @@ impl Uncertain {
                  SELECT w.cost_unknown, DIV(w.estimated_cents::NUMERIC
                             * LEAST(w.left_out, s.missing - w.newer), w.pieces) AS cents
                  FROM (SELECT l.*, SUM(l.left_out) OVER (ORDER BY l.id DESC) - l.left_out AS newer
-                       FROM (SELECT m.id, m.business_date, m.estimated_cents, m.cost_unknown,
+                       FROM (SELECT m.id, m.business_date, m.cost_unknown,
+                                    -- What the program from before sold is not in this report.
+                                    CASE WHEN NOT m.guessed THEN m.estimated_cents END AS estimated_cents,
                                     -m.qty AS pieces, -m.qty - back.pieces AS left_out
                              FROM stock_moves m
                              LEFT JOIN sale_lines l ON m.kind = 'sale' AND l.id = m.line_id

@@ -269,7 +269,7 @@ impl History {
         if step.kind == Kind::SupplierReturn {
             self.sent_back.insert(step.line()?, cost);
         }
-        if step.kind == Kind::BelowZero {
+        if step.kind == Kind::BelowZero && step.estimated.is_none() {
             self.learn((-step.qty, -step.value), step.value != 0);
         }
         Ok(cost)

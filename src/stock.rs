@@ -221,6 +221,12 @@ impl<'a> Stock<'a> {
             .is_some_and(|known| known.latest.is_some())
     }
 
+    /// What the newest goods cost that somebody entered a cost for.
+    pub fn entered_cost(&self, product: i64) -> Option<Cost> {
+        let known = self.known.get(&product).filter(|known| known.certain)?;
+        known.latest
+    }
+
     pub fn put(&mut self, source: Source, product: i64, qty: i64, value: i64) -> ApiResult<()> {
         self.put_layers(source, product, &Layers::one(qty, value), true)
     }
@@ -336,11 +342,16 @@ impl<'a> Stock<'a> {
     ) -> ApiResult<()> {
         let held = &self.shelf(source.shop, pack)?.held;
         let (packs, cents) = (-held.qty(), -held.value());
-        let before = Estimate {
-            cents,
-            unknown: false,
-        };
-        let before = (cents > 0).then_some(before);
+        // As with the last of them that went out.
+        let unknown = self.db.query_opt(
+            "SELECT cost_unknown FROM stock_moves
+             WHERE product_id = $1 AND shop_id = $2 AND qty < 0 AND estimated_cents IS NOT NULL
+             ORDER BY id DESC LIMIT 1",
+            [pack, source.shop],
+            |row| row.get(0),
+        )?;
+        let unknown = unknown.unwrap_or(false);
+        let before = (cents > 0).then_some(Estimate { cents, unknown });
         let (taken, used) = self.take_from_shelf(source.shop, base, pieces, before)?;
         self.record(source, base, -pieces, -taken.value());
         if used.is_none() {
@@ -353,19 +364,30 @@ impl<'a> Stock<'a> {
             pack,
             (0, 0),
             &Layers::one(packs, taken.value()),
-            false,
+            unknown,
         )
     }
 
     /// Goods that another program sold before anybody entered them, and what they are taken to
-    /// cost. What comes in next is taken for them first.
-    pub fn open_below_zero(&mut self, source: Source, product: i64, cost: Cost) -> ApiResult<()> {
+    /// cost. What comes in next is taken for them first. An `estimate` teaches nothing.
+    pub fn open_below_zero(
+        &mut self,
+        source: Source,
+        product: i64,
+        cost: Cost,
+        estimate: Option<Estimate>,
+    ) -> ApiResult<()> {
+        let cost = (cost.0, estimate.map_or(cost.1, |estimate| estimate.cents));
         let shelf = self.shelf(source.shop, product)?;
         let taken = shelf.held.take(cost.0, || Some(cost))?;
         shelf.changed = true;
         self.record(source, product, -cost.0, -taken.value());
         if let Some(step) = self.moves.last_mut() {
             step.guessed = true;
+            step.estimate = estimate;
+        }
+        if estimate.is_some() {
+            return Ok(());
         }
         self.learn(product, cost, true)
     }

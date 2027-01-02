@@ -1,6 +1,6 @@
 //! Command-line jobs run on the server: import, backup and self-check.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use serde::Deserialize;
@@ -14,6 +14,8 @@ use crate::clock;
 use crate::costs;
 use crate::db::{self, Connection, lock, params};
 use crate::error::{ApiError, ApiResult};
+use crate::estimates;
+use crate::layers::{Layers, scale};
 use crate::links::{self, Holder};
 use crate::money;
 use crate::old_debts::{self, Debt, Side};
@@ -22,7 +24,7 @@ use crate::old_sales::{self, Line, Voucher};
 use crate::parties::{Kind, Party, normal_phone};
 use crate::products::{self, NewProduct};
 use crate::sellers;
-use crate::stock::{Source, Stock};
+use crate::stock::{Estimate, Source, Stock};
 use crate::text;
 
 #[derive(Deserialize)]
@@ -309,10 +311,25 @@ fn import_rows(
         }),
         "stock" => {
             let shop = shop_id(db, kind, shop)?;
-            let mut before = None;
-            each(db, bytes, |row: StockRow| {
-                add_stock(db, &owner, shop, &row, &mut before)
-            })
+            let mut without = HashSet::new();
+            let count = each(db, bytes, |row: StockRow| {
+                if row.unit_cost.trim().is_empty() {
+                    without.insert(text::code(&row.code).to_lowercase());
+                }
+                Ok(())
+            })?;
+            // Products with an unknown cost come last, when all those to compare them with are in.
+            for last in [false, true] {
+                let mut before = None;
+                each(db, bytes, |row: StockRow| {
+                    if without.contains(&text::code(&row.code).to_lowercase()) != last {
+                        before = None;
+                        return Ok(());
+                    }
+                    add_stock(db, &owner, shop, &row, &mut before)
+                })?;
+            }
+            Ok(count)
         }
         "ahead" => {
             let shop = shop_id(db, kind, shop)?;
@@ -666,12 +683,11 @@ fn add_stock(
     owner: &Session,
     shop: i64,
     row: &StockRow,
-    before: &mut Option<(i64, i64, i64)>,
+    before: &mut Option<(i64, i64, Option<i64>)>,
 ) -> Result<(), String> {
-    // Goods whose cost nobody knows are there all the same.
     let unit = match row.unit_cost.trim() {
-        "" => 0,
-        cost => kyat(cost)?,
+        "" => None,
+        cost => Some(kyat(cost)?),
     };
     let mut result = || -> ApiResult<()> {
         let product =
@@ -712,15 +728,46 @@ fn add_stock(
             line: None,
             adjustment: None,
         };
-        let value = money::times(unit, qty)?;
-        if row.qty < 0 {
-            stock.open_below_zero(source, product, (qty, value))?;
-        } else {
-            stock.put(source, product, qty, value)?;
+        let value = money::times(unit.unwrap_or(0), qty)?;
+        let estimate = match unit {
+            None => unknown_cost(db, &stock, product, qty)?,
+            Some(_) => None,
+        };
+        match estimate {
+            _ if row.qty < 0 => stock.open_below_zero(source, product, (qty, value), estimate)?,
+            Some(Estimate { cents, unknown }) => {
+                let goods = Layers::one(qty, cents);
+                stock.put_estimated(source, product, (0, 0), &goods, unknown)?;
+            }
+            None => stock.put(source, product, qty, value)?,
         }
         stock.save()
     };
     result().map_err(|error| format!("{}: {}", row.code, error.code))
+}
+
+/// What goods cost that were here before this system, if nobody knows it. Counted as free, all
+/// they are sold for would be profit. Nothing if they have no price at level 1 either.
+fn unknown_cost(
+    db: &Connection,
+    stock: &Stock,
+    product: i64,
+    qty: i64,
+) -> ApiResult<Option<Estimate>> {
+    let of = |cents: i64, unknown| Estimate { cents, unknown };
+    if let Some(cost) = stock.entered_cost(product) {
+        return Ok(Some(of(scale(cost, qty)?, false)));
+    }
+    let usual = estimates::for_a_piece(db, &[product])?;
+    if let Some(Ok(cents)) = usual.get(&product).map(|piece| money::times(*piece, qty)) {
+        return Ok(Some(of(cents, false)));
+    }
+    let price: Option<i64> = db.query_opt(
+        "SELECT price_cents FROM prices WHERE product_id = $1 AND level = 1",
+        [product],
+        |row| row.get(0),
+    )?;
+    Ok(price.and_then(|price| Some(of(money::times(price, qty).ok()?, true))))
 }
 
 /// Recomputes every total from the vouchers and reports anything that disagrees.
