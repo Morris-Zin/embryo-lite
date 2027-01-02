@@ -1188,3 +1188,142 @@ async fn late_sales_do_not_push_newer_ones_out_of_the_history() {
     assert_eq!(found.len(), 30);
     assert_eq!(found[..3], [&sold[1][..], &sold[0], &sold[32]]);
 }
+
+/// What one shop sees of what runs out.
+async fn running_out(t: &Shops, who: &str, query: &str) -> Value {
+    let (status, body) = t.ask(who, &format!("/reports/running-out?{query}")).await;
+    assert_eq!(status, 200, "{body}");
+    body
+}
+
+/// Sales of the program from before: how many pens on each of the last days, yesterday first.
+fn pens(t: &Shops, name: &str, each_day: &[i64]) -> String {
+    let rows = each_day.iter().enumerate().map(|(i, qty)| {
+        let day = t.day(i as i64 + 1);
+        format!("{name}{i},sale,{day},,,,,,500,500,PEN,Pen,{qty},500,500,300")
+    });
+    rows.collect::<Vec<_>>().join("\n")
+}
+
+#[tokio::test]
+async fn what_runs_out_counts_a_sale_that_is_in_both_programs_once() {
+    let t = Shops::open().await;
+    let setup = Setup::new(&t.app, &t.db);
+    let inside = setup.login("owner", Some(1)).await;
+    let box_of = json!({ "code": "BOX", "name": "Box of pens", "sale_unit": "box",
+                         "prices": { "1": 900_000 } });
+    setup.ok(&t.owner, "POST", "/products", box_of).await;
+    let link = json!({ "base_product_id": 1, "units": 10 });
+    setup.ok(&t.owner, "PUT", "/products/2/link", link).await;
+    for (shop, qty) in [(1, 60), (2, 7)] {
+        let opening = json!({ "shop_id": shop, "product_id": 1, "reason": "opening",
+                              "qty_change": qty, "unit_cost_cents": 40_000 });
+        setup
+            .ok(&t.owner, "POST", "/stock-adjustments", opening)
+            .await;
+    }
+    // Yesterday in this system: a box and two pens, and one of the pens came back.
+    let sale = json!({ "lines": [{ "product_id": 2, "qty": 1 }, { "product_id": 1, "qty": 2 }],
+                       "paid_cents": 1_100_000 });
+    let sold = setup.ok(&inside, "POST", "/sales", sale).await;
+    let line =
+        t.db.query("SELECT id FROM sale_lines WHERE product_id = 1", |row| {
+            row.get::<_, i64>(0)
+        })[0];
+    let back = json!({ "sale_id": sold["id"], "lines": [{ "sale_line_id": line, "qty": 1 }] });
+    setup.ok(&inside, "POST", "/returns", back).await;
+    t.db.a_night_passes();
+    // The same 11 were entered in the other program too, and 9 on each of the six days before.
+    t.import("A", &pens(&t, "V", &[11, 9, 9, 9, 9, 9]))
+        .await
+        .unwrap();
+
+    // Six days say nothing yet.
+    let report = running_out(&t, &t.owner, "within=90").await;
+    assert_eq!(report["shops"][0]["days"], 6);
+    assert_eq!(report["shops"][0]["products"], json!([]));
+
+    t.import("A", &pens(&t, "W", &[11, 9, 9, 9, 9, 9, 9]))
+        .await
+        .unwrap();
+    let report = running_out(&t, &t.owner, "").await;
+    assert_eq!(report["to"], t.day(1));
+    assert_eq!(report["from"], t.day(28));
+    let shop = &report["shops"][0];
+    assert_eq!(shop["days"], 7);
+    assert!(shop["last_sale_at"].is_i64());
+    // 65 in 7 days, and 49 are left. Nobody counts the box as a product of its own.
+    let pen = json!({ "product_id": 1, "code": "PEN", "name": "Pen", "unit": "pcs", "stock_qty": 49,
+                      "sold_qty": 65, "days_left": 5, "elsewhere": [{ "shop_id": 2, "qty": 7 }] });
+    assert_eq!(shop["products"], json!([pen]));
+    assert_eq!(shop["count"], 1);
+    // Shop B has never sold anything, here or before.
+    let other = &report["shops"][1];
+    assert_eq!(
+        (&other["days"], &other["products"]),
+        (&json!(0), &json!([]))
+    );
+    assert_eq!(other["last_sale_at"], Value::Null);
+
+    // It is in the list exactly as long as it lasts.
+    let many = |report: &Value| report["shops"][0]["count"].as_i64();
+    assert_eq!(
+        many(&running_out(&t, &t.owner, "within=4&shop_id=1").await),
+        Some(0)
+    );
+    assert_eq!(
+        many(&running_out(&t, &t.owner, "within=5&shop_id=1").await),
+        Some(1)
+    );
+    for wrong in ["-1", "91"] {
+        let path = format!("/reports/running-out?within={wrong}");
+        assert_eq!(t.ask(&t.owner, &path).await.0, 422);
+    }
+}
+
+#[tokio::test]
+async fn what_runs_out_leaves_out_one_large_order_and_what_nobody_sells_any_more() {
+    let t = Shops::open().await;
+    let setup = Setup::new(&t.app, &t.db);
+    for code in ["BULK", "OLD", "GONE"] {
+        let product =
+            json!({ "code": code, "name": code, "sale_unit": "pcs", "prices": { "1": 100 } });
+        setup.ok(&t.owner, "POST", "/products", product).await;
+    }
+    let mut rows = pens(&t, "V", &[1; 8]);
+    for ago in 1..=8 {
+        let day = t.day(ago);
+        // A large order on two days, and something that has no stock record at all.
+        if ago < 3 {
+            rows += &format!("\nB{ago},sale,{day},,,,,,500,500,BULK,Bulk,500,1,500,300");
+        }
+        rows += &format!("\nG{ago},sale,{day},,,,,,500,500,GONE,Gone,2,250,500,300");
+        rows += &format!("\nR{ago},return,{day},,,,,,500,500,GONE,Gone,1,250,500,300");
+        rows += &format!("\nO{ago},sale,{day},,,,,,500,500,OLD,Old,5,100,500,300");
+    }
+    t.import("A", &rows).await.unwrap();
+    t.db.run("UPDATE products SET active = false WHERE code = 'OLD'");
+    let staff = t
+        .staff("seller", &["can_see_totals", "can_see_all_vouchers"])
+        .await;
+    let report = running_out(&t, &staff, "").await;
+    assert_eq!(report["shops"].as_array().unwrap().len(), 1);
+    let products = report["shops"][0]["products"].as_array().unwrap().iter();
+    let seen: Vec<_> = products
+        .map(|one| {
+            (
+                one["code"].as_str().unwrap(),
+                one["sold_qty"].as_i64().unwrap(),
+                &one["days_left"],
+            )
+        })
+        .collect();
+    assert_eq!(seen, [("PEN", 8, &json!(0)), ("GONE", 8, &json!(0))]);
+
+    // Who may not see what other shops have does not learn it here.
+    assert!(report["shops"][0]["products"][0]["elsewhere"].is_array());
+    t.db.run("UPDATE users SET can_see_other_shops_stock = false WHERE username = 'seller'");
+    let report = running_out(&t, &staff, "").await;
+    assert_eq!(report["shops"][0]["products"][0].get("elsewhere"), None);
+    assert_ne!(t.ask(&staff, "/reports/running-out?shop_id=2").await.0, 200);
+}

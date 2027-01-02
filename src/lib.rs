@@ -57,6 +57,7 @@ mod purchase_returns;
 mod purchases;
 mod reports;
 mod rights;
+mod running_out;
 mod sales;
 mod sellers;
 mod sent;
@@ -211,7 +212,7 @@ impl App {
 
 /// What an app can rely on. Goes up by one with every change of a request or an answer that a newer
 /// app needs. An app only updates itself once the server in use offers what it needs.
-pub const API: u32 = 52;
+pub const API: u32 = 53;
 /// Apps that were written for less than this are refused. While shops use the app, they must go on
 /// working, so raise this only when none of them runs such an app any more.
 pub const OLDEST: u32 = 3;
@@ -594,6 +595,7 @@ fn money_out_and_reports() -> Router<App> {
         .route("/reports/profit", get(reports::profit))
         .route("/reports/sales-profit", get(reports::sales_profit))
         .route("/reports/debts", get(reports::debts))
+        .route("/reports/running-out", get(running_out::list))
         .route("/reports/ahead", get(ahead::list))
         .route("/old-records", get(old_records::list))
         .route("/old-records/totals", get(old_records::totals))
