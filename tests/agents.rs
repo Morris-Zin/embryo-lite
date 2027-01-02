@@ -1043,3 +1043,17 @@ async fn the_page_cannot_be_framed_and_leads_back_anywhere_the_app_goes_on_to() 
     // Browsers hold it against every step of the way back.
     assert!(!policy.contains("form-action"));
 }
+
+/// Only the profit is for other days. The others must not pass for the day that was asked about.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_of_today_is_not_given_for_another_day() {
+    let trial = Trial::open().await;
+    let token = trial.connect(true, Some(1), [true; 3]).await;
+    for kind in ["today", "profit", "customer_debts", "supplier_debts"] {
+        let now = json!({ "kind": kind, "shop_id": 1 });
+        assert!(trial.call(&token, "report", now).await.0, "{kind}");
+        let asked = json!({ "kind": kind, "shop_id": 1, "from": "2026-01-01", "to": "2026-01-02" });
+        let (worked, text) = trial.call(&token, "report", asked).await;
+        assert_eq!(worked, kind == "profit", "{kind}: {text}");
+    }
+}

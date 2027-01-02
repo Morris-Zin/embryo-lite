@@ -96,9 +96,13 @@ pub fn columns(cleared: &[(Debt, i64)]) -> (Vec<i64>, Vec<i64>) {
         .unzip()
 }
 
-fn lock_days(db: &Connection, cleared: &[(Debt, i64)], here: (i64, &str)) -> ApiResult<()> {
+fn lock_days<'a>(
+    db: &Connection,
+    cleared: impl IntoIterator<Item = &'a (Debt, i64)>,
+    here: (i64, &'a str),
+) -> ApiResult<()> {
     let sold = cleared
-        .iter()
+        .into_iter()
         .map(|(debt, _)| (debt.shop, debt.date.as_str()));
     let places: Vec<(i64, &str)> = sold.chain([here]).collect();
     Ok(lock::days(db, &places)?)
@@ -119,13 +123,13 @@ impl Credit {
         Self { cleared, refund }
     }
 
-    /// Refuses when another amount goes back in money than the person at the counter said.
+    /// Refuses when it is another amount `now` than the person at the counter was told.
     /// `others` tells whether the debts are of vouchers that this person may not see.
     pub fn expect(
         &self,
         session: &Session,
         lookups: &Lookups,
-        seen: Option<i64>,
+        (seen, now): (Option<i64>, i64),
         others: impl FnOnce() -> ApiResult<bool>,
     ) -> ApiResult<()> {
         let Some(seen) = seen else {
@@ -136,13 +140,13 @@ impl Credit {
         if others {
             lookups.check(session.user_id)?;
         }
-        if seen == self.refund {
+        if seen == now {
             return Ok(());
         }
         if others {
             lookups.count(session.user_id)?;
         }
-        let now = json!({ "seen_refund_cents": self.refund });
+        let now = json!({ "seen_refund_cents": now });
         Err(ApiError::conflict("refund_changed").with(now))
     }
 
@@ -155,9 +159,14 @@ impl Credit {
         self.cleared.iter().map(part).collect()
     }
 
-    /// Comes after the return got its number.
-    pub fn lock_days(&self, db: &Connection, here: (i64, &str)) -> ApiResult<()> {
-        lock_days(db, &self.cleared, here)
+    /// Comes after the return got its number. `others` are debts that what stays here pays next.
+    pub fn lock_days(
+        &self,
+        db: &Connection,
+        others: &[(Debt, i64)],
+        here: (i64, &str),
+    ) -> ApiResult<()> {
+        lock_days(db, self.cleared.iter().chain(others), here)
     }
 
     pub fn save(&self, db: &Connection, return_id: i64) -> ApiResult<()> {

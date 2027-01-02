@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 
 use crate::App;
 use crate::activity::{Did, Unusual};
+use crate::ahead;
 use crate::auth::Session;
 use crate::clock;
 use crate::db::{Connection, lock, params};
@@ -579,7 +580,7 @@ pub async fn approve(
             .numbered(&sale.number)
             .with("reason", asked.reason.as_str())
             .unusual(Unusual::Undone, true);
-        let (mut back, mut sold) = (Value::Null, Value::Null);
+        let (mut back, mut sold, mut kept) = (Value::Null, Value::Null, 0);
         if !less.is_empty() {
             let refund = Refund {
                 // One that is not used any more does not matter where no money goes back.
@@ -591,8 +592,10 @@ pub async fn approve(
             };
             let (answer, part) =
                 sales::post_linked_return(db, &poster, &lookups, asked.sale_id, &less, refund)?;
+            kept = answer["ahead_cents"].as_i64().unwrap_or(0);
             did = did
                 .also(&part)
+                .with("ahead_cents", (kept > 0).then_some(kept))
                 .with("returned_cents", answer["total_cents"].clone())
                 .with("refund_cents", answer["refund_cents"].clone());
             back = answer;
@@ -614,6 +617,12 @@ pub async fn approve(
             }
             sold = answer;
         }
+        // What the new sale left of it pays the customer's other debts.
+        if kept > 0
+            && let Some(customer) = sale.customer
+        {
+            ahead::settle(db, customer)?;
+        }
         answered(db, session, id, ("approved", ""), (&back, &sold), &moment)?;
         if asked.reason == Reason::NotFound.name() {
             write_not_found(db, id, sale.shop, &moment)?;
@@ -626,6 +635,7 @@ pub async fn approve(
             "return_id": back["id"], "return_number": back["number"],
             "returned_cents": back["total_cents"].as_i64().unwrap_or(0),
             "refund_cents": back["refund_cents"].as_i64().unwrap_or(0),
+            "ahead_cents": kept,
             "new_sale_id": sold["id"], "new_sale_number": sold["number"],
             "sold_cents": sold["total_cents"].as_i64().unwrap_or(0),
             "paid_cents": sold["paid_cents"].as_i64().unwrap_or(0),
@@ -839,6 +849,7 @@ const SELECT: &str =
         a.username AS answered_by, c.answered_at, c.answer,
         c.return_id, r.number AS return_number, c.new_sale_id, n.number AS new_sale_number,
         COALESCE(r.total_cents, 0) AS returned_cents, COALESCE(r.refund_cents, 0) AS refund_cents,
+        COALESCE(r.ahead_cents, 0) AS ahead_cents,
         COALESCE(n.total_cents, 0) AS sold_cents,
         c.paid_cents
     FROM corrections c JOIN sales s ON s.id = c.sale_id JOIN shops h ON h.id = s.shop_id
@@ -1005,7 +1016,7 @@ fn now(db: &Connection, session: &Session, id: i64, asked: &Asked) -> ApiResult<
     let sale = sales::mended(db, asked.sale_id)?;
     let less = less_of(db, id)?;
     let back = match less.is_empty() {
-        true => Some((0, 0)),
+        true => Some(sales::Mending::default()),
         false => sales::would_refund(db, asked.sale_id, &less)?,
     };
     let added = asked.added.as_ref();
@@ -1032,7 +1043,7 @@ fn now(db: &Connection, session: &Session, id: i64, asked: &Asked) -> ApiResult<
     } else if missing.is_some() {
         Some("forbidden")
     } else {
-        let refund = back.map_or(0, |(_, refund)| refund);
+        let refund = back.as_ref().map_or(0, |back| back.refund);
         match still_possible(db, asked, &less, refund) {
             Ok(()) => None,
             Err(error) if error.status.is_server_error() => return Err(error),
@@ -1043,8 +1054,9 @@ fn now(db: &Connection, session: &Session, id: i64, asked: &Asked) -> ApiResult<
         }
     };
     Ok(json!({
-        "returned_cents": back.map(|(total, _)| total),
-        "refund_cents": back.map(|(_, refund)| refund),
+        "returned_cents": back.as_ref().map(|back| back.total),
+        "refund_cents": back.as_ref().map(|back| back.refund),
+        "ahead_cents": back.as_ref().map(|back| back.kept),
         "problem": problem, "right": missing,
         "product_id": detail["product_id"], "method_id": detail["method_id"],
     }))

@@ -368,7 +368,10 @@ async fn newest(app: App, session: Session, side: Side, filter: Filter) -> ApiRe
 #[serde(deny_unknown_fields)]
 struct Correction {
     /// What the customer really owes for it now.
-    due_cents: i64,
+    due_cents: Option<i64>,
+    /// Or what they really owed for it at first. Then money ahead that paid for too much of it
+    /// is there again. Only one of the two.
+    total_cents: Option<i64>,
     /// What it said when they looked.
     seen_due_cents: i64,
     /// Tells apart a debt that was paid meanwhile from one that nobody touched. Older apps do not
@@ -376,7 +379,8 @@ struct Correction {
     seen_total_cents: Option<i64>,
 }
 
-/// For an amount that was copied wrong. What was paid for it since then stays.
+/// For an amount that was copied wrong. What was paid for it since then stays, and what returns
+/// took off it.
 pub async fn correct(
     State(app): State<App>,
     session: Session,
@@ -386,7 +390,11 @@ pub async fn correct(
 ) -> ApiResult<Json<Value>> {
     session.require_owner()?;
     let input: Correction = parse(&body)?;
-    let wanted = money::check_cents(input.due_cents)?;
+    let (wanted, at_first) = match (input.due_cents, input.total_cents) {
+        (Some(due), None) => (money::check_cents(due)?, false),
+        (None, Some(total)) => (money::check_cents(total)?, true),
+        _ => return Err(ApiError::invalid("invalid_request")),
+    };
     let route = format!("old-debt/{id}");
     post_once(&app, session, &headers, &route, body, move |db, session| {
         let (customer, shop) = whose(db, Side::Customers, id)?;
@@ -400,11 +408,22 @@ pub async fn correct(
             let now = json!({ "seen_due_cents": due, "seen_total_cents": total });
             return Err(ApiError::conflict("due_changed").with(now));
         }
+        let (before, wanted) = match at_first {
+            true => {
+                let used = ahead::take_back(db, customer, (id, shop))?;
+                let paid = total - due - used;
+                if wanted < paid {
+                    return Err(ApiError::invalid("less_than_paid").with(json!({ "paid_cents": paid })));
+                }
+                (due + used, wanted - paid)
+            }
+            false => (due, wanted),
+        };
         db.execute(
             "UPDATE sales SET total_cents = paid_cents + credited_cents + $2 WHERE id = $1",
             [id, wanted],
         )?;
-        write_down(db, session, Side::Customers, (id, customer, shop), due, wanted)?;
+        write_down(db, session, Side::Customers, (id, customer, shop), before, wanted)?;
         ahead::settle(db, customer)?;
         let due: i64 = db.query_one(
             "SELECT total_cents - paid_cents - credited_cents FROM sales WHERE id = $1",

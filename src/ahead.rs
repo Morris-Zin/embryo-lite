@@ -97,6 +97,30 @@ pub fn settle(db: &Connection, customer: i64) -> ApiResult<()> {
     Ok(())
 }
 
+/// Frees what this money paid of a debt whose amount was wrong, and gives how much that was. Then
+/// `settle` has to follow. The customer must be locked.
+pub fn take_back(db: &Connection, customer: i64, (sale, shop): (i64, i64)) -> ApiResult<i64> {
+    let used: Option<i64> = db.query_opt(
+        "DELETE FROM ahead_uses WHERE sale_id = $1 RETURNING amount_cents",
+        [sale],
+        |row| row.get(0),
+    )?;
+    let Some(used) = used else { return Ok(0) };
+    db.execute(
+        "UPDATE sales SET credited_cents = credited_cents - $2 WHERE id = $1",
+        [sale, used],
+    )?;
+    add(db, customer, shop, used)?;
+    // It can pay any other debt now.
+    let mut others = debts::in_shop(db, customer, shop)?;
+    others.retain(|debt| debt.sale != sale);
+    let days: Vec<(i64, &str)> = (others.iter())
+        .map(|debt| (debt.shop, debt.date.as_str()))
+        .collect();
+    lock::days(db, &days)?;
+    Ok(used)
+}
+
 /// Takes away money that was never there. What the customer does not have any more comes back from
 /// the newest sales that it paid, which are then owed again.
 pub struct Less {

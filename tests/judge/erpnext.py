@@ -83,8 +83,9 @@ def setup():
     put("Company", "Shops", enable_perpetual_inventory=1)
     have = {w["name"] for w in get("Warehouse")}
     for w in "ABC":
-        if f"Shop {w}" + S not in have:
-            make("Warehouse", warehouse_name=f"Shop {w}", company="Shops")
+        for place in ("Shop", "Broken"):
+            if f"{place} {w}" + S not in have:
+                make("Warehouse", warehouse_name=f"{place} {w}", company="Shops")
 
 
 class Run:
@@ -234,6 +235,7 @@ class Run:
             if e.get("paid"):
                 r["also"].append(s.pay_in(e["paid"], r["name"])["name"])
         elif t == "take_back":
+            before = s.ahead()
             o = s.ref[e["of"]]
             d = call("GET", "/api/resource/Sales%20Invoice/" + o["name"])["data"]
             row = d["items"][e.get("line", 0)]
@@ -242,7 +244,7 @@ class Run:
                 qty=-e["qty"],
                 rate=row["rate"],
                 price_list_rate=row["price_list_rate"],
-                warehouse=f"Shop {w}" + S,
+                warehouse=f"{'Broken' if e.get('broken') else 'Shop'} {w}" + S,
                 sales_invoice_item=row["name"],
                 conversion_factor=1,
                 uom="Nos",
@@ -273,21 +275,57 @@ class Run:
             r = s.sub("Sales Invoice", **f)
             r["also"] = []
             s.back.append((o["name"], row["item_code"], r["name"]))
-            # The customer gets in money what they do not owe.
-            gl = [
-                g
-                for g in get(
-                    "GL Entry",
-                    [["party", "=", s.cust], ["is_cancelled", "=", 0]],
-                    ["debit", "credit", "voucher_no"],
-                )
-                if s.at[g["voucher_no"]] == w
-            ]
-            b = round(sum(g["credit"] - g["debit"] for g in gl) * 100)
-            if b > 0:
-                r["also"].append(
-                    s.je(s.dr("Debtors", b, party_type="Customer", party=s.cust), s.cr("Cash", b))["name"]
-                )
+            if e.get("broken"):
+                s.lose(r, row["item_code"], e["qty"])
+            if not e.get("keep"):
+                s.hand_out(r, before)
+        elif t == "take_back_loose":
+            # Nobody has the voucher any more.
+            before = s.ahead()
+            it = s.lines([dict(item=e["item"], qty=e["qty"], price=e["price"])], -1, w)
+            f = s.when()
+            f.update(customer=s.cust, update_stock=1, is_return=1, items=it, debit_to="Debtors" + S)
+            r = s.sub("Sales Invoice", **f)
+            r["also"] = []
+            if e.get("broken"):
+                # It knows a cost only where the goods lie, so they pass through the shop.
+                s.lose(r, it[0]["item_code"], e["qty"], "Shop")
+            if not e.get("keep"):
+                s.hand_out(r, before)
+        elif t == "found_good":
+            # It was not broken after all, so it is worth again what was lost.
+            lost = s.ref[e["of"]]["lost"]
+            r = s.sub(
+                "Stock Entry",
+                stock_entry_type="Material Receipt",
+                items=[
+                    dict(
+                        item_code=lost["item"],
+                        qty=e["qty"],
+                        basic_rate=lost["cost"] / lost["qty"],
+                        t_warehouse=f"Shop {w}" + S,
+                        expense_account="Stock Adjustment" + S,
+                    )
+                ],
+                **s.when(),
+            )
+        elif t == "correct":
+            # Goods come off the sale, and what was paid for them goes back. Then the right ones are sold.
+            o = s.ref[e["of"]]
+            left = call("GET", "/api/resource/Sales%20Invoice/" + o["name"])["data"]["outstanding_amount"]
+            s.do(dict(e["less"], do="take_back", shop=w, of=e["of"], keep=True, **{"as": "less"}))
+            back = round((-s.ref["less"]["grand_total"] - left) * 100)
+            if back > 0:
+                s.pay_back(back)
+            if e.get("more"):
+                s.do(dict(e["more"], do="sell", shop=w))
+            return
+        elif t == "replace":
+            s.do(dict(do="undo", shop=w, of=e["of"]))
+            s.do(dict(e, do="buy"))
+            return
+        elif t == "pay_back":
+            r = s.pay_back(e["amount"])
         elif t == "send":
             # What arrives is one lot at the average cost in ERPNext. Ours keeps each lot.
             if len({x[1] for x in s.first(s.item(e["item"]), w, e["qty"])}) > 1:
@@ -383,6 +421,35 @@ class Run:
             raise SystemExit("unknown " + t)
         if "as" in e:
             s.ref[e["as"]] = r
+
+    def ahead(s):
+        """What the customer has with this shop, less what they owe it."""
+        gl = [["party", "=", s.cust], ["is_cancelled", "=", 0]]
+        gl = [g for g in get("GL Entry", gl, ["debit", "credit", "voucher_no"]) if s.at[g["voucher_no"]] == s.w]
+        return max(0, round(sum(g["credit"] - g["debit"] for g in gl) * 100))
+
+    def hand_out(s, r, before):
+        """The customer gets in money what they do not owe, but what they had paid ahead stays."""
+        much = s.ahead() - before
+        if much > 0:
+            r["also"].append(s.pay_back(much)["name"])
+
+    def pay_back(s, much):
+        return s.je(s.dr("Debtors", much, party_type="Customer", party=s.cust), s.cr("Cash", much))
+
+    def lose(s, r, item, qty, place="Broken"):
+        """Broken goods leave at once, for what they came back at."""
+        out = s.sub(
+            "Stock Entry",
+            stock_entry_type="Material Issue",
+            items=[
+                dict(item_code=item, qty=qty, s_warehouse=f"{place} {s.w}" + S, expense_account="Stock Adjustment" + S)
+            ],
+            **s.when(),
+        )
+        r["also"].append(out["name"])
+        gone = get("Stock Ledger Entry", [["voucher_no", "=", out["name"]]], ["stock_value_difference"])
+        r["lost"] = dict(item=item, qty=qty, cost=-sum(g["stock_value_difference"] for g in gone))
 
     def first(s, item, w, qty):
         """The oldest lots that ERPNext itself has for these pieces."""
