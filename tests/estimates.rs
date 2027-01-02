@@ -1,0 +1,307 @@
+//! Goods sold before anybody ever entered a cost of them: what they are taken to cost, where the
+//! profit report shows it, and what the purchase changes when it comes.
+
+mod common;
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode};
+use common::{Database, seen};
+use embryo_lite::{App, admin, ops, router};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+static NEXT_KEY: AtomicU64 = AtomicU64::new(0);
+
+/// One shop, whose group "Paper" has five goods that cost 50, 60, 70, 80 and 200 of 100.
+struct Shop {
+    app: Router,
+    db: Database,
+    token: String,
+    id: i64,
+    supplier: Value,
+}
+
+impl Shop {
+    async fn open() -> Self {
+        let db = Database::new();
+        let state = App::open(&db.address).unwrap();
+        admin::create_owner(&state, "owner", "owner-password")
+            .await
+            .unwrap();
+        let mut shop = Self {
+            app: router(state),
+            db,
+            token: String::new(),
+            id: 0,
+            supplier: Value::Null,
+        };
+        shop.login(None).await;
+        let body = json!({ "code": "A", "name": "Shop A" });
+        shop.id = shop.ok("POST", "/shops", body).await["id"]
+            .as_i64()
+            .unwrap();
+        shop.login(Some(shop.id)).await;
+        let body = json!({ "name": "Supplier A", "phone": "09111111" });
+        shop.supplier = shop.ok("POST", "/parties/suppliers", body).await["id"].clone();
+        for cost in [50, 60, 70, 80, 200] {
+            let product = shop.product(&format!("P{cost}"), "Paper", 100).await;
+            shop.buy(product, 1, cost).await;
+        }
+        shop
+    }
+
+    async fn login(&mut self, shop: Option<i64>) {
+        let body = json!({ "username": "owner", "password": "owner-password", "shop_id": shop });
+        let token = self.ok("POST", "/login", body).await["token"].clone();
+        token.as_str().unwrap().clone_into(&mut self.token);
+    }
+
+    async fn call(&self, method: &str, path: &str, mut body: Value) -> (StatusCode, Value) {
+        seen::look(&self.db, method, path, &mut body);
+        let key = format!("estimate-key-{}", NEXT_KEY.fetch_add(1, Ordering::Relaxed));
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", format!("Bearer {}", self.token))
+            .header("content-type", "application/json")
+            .header("idempotency-key", key)
+            .body(match body {
+                Value::Null => Body::empty(),
+                body => Body::from(body.to_string()),
+            })
+            .unwrap();
+        let answer = self.app.clone().oneshot(request).await.unwrap();
+        let status = answer.status();
+        let bytes = to_bytes(answer.into_body(), usize::MAX).await.unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    async fn ok(&self, method: &str, path: &str, body: Value) -> Value {
+        let (status, answer) = self.call(method, path, body).await;
+        assert_eq!(status, StatusCode::OK, "{method} {path}: {answer}");
+        answer
+    }
+
+    async fn product(&self, code: &str, group: &str, price: i64) -> i64 {
+        let body = json!({ "code": code, "name": code, "group": group, "sale_unit": "pcs",
+                           "prices": { "1": price } });
+        self.ok("POST", "/products", body).await["id"]
+            .as_i64()
+            .unwrap()
+    }
+
+    async fn buy(&self, product: i64, qty: i64, price: i64) -> i64 {
+        let line = json!({ "product_id": product, "qty": qty, "unit_price_cents": price });
+        let body = json!({ "supplier_id": self.supplier, "lines": [line] });
+        self.ok("POST", "/purchases", body).await["id"]
+            .as_i64()
+            .unwrap()
+    }
+
+    async fn void(&self, purchase: i64) {
+        let path = format!("/purchases/{purchase}/void");
+        self.ok("POST", &path, json!({ "reason": "Wrong" })).await;
+    }
+
+    /// Sells `line`, for which the customer pays `paid`, and gives the number of its line.
+    async fn sell(&self, line: Value, paid: i64) -> (i64, i64) {
+        let body = json!({ "lines": [line], "paid_cents": paid });
+        let sale = self.ok("POST", "/sales", body).await["id"]
+            .as_i64()
+            .unwrap();
+        let line = self.number(&format!("SELECT id FROM sale_lines WHERE sale_id = {sale}"));
+        (sale, line)
+    }
+
+    async fn give_back(&self, (sale, line): (i64, i64), qty: i64) {
+        let lines = json!([{ "sale_line_id": line, "qty": qty }]);
+        self.ok(
+            "POST",
+            "/returns",
+            json!({ "sale_id": sale, "lines": lines }),
+        )
+        .await;
+    }
+
+    fn number(&self, query: &str) -> i64 {
+        self.db
+            .query(&format!("SELECT ({query})::BIGINT"), |row| row.get(0))[0]
+    }
+
+    fn held(&self, product: i64) -> i64 {
+        self.number(&format!(
+            "SELECT COALESCE(SUM(qty), 0) FROM stock WHERE product_id = {product}"
+        ))
+    }
+
+    /// Cost, what of it is estimated, what of it is unknown, corrections and profit.
+    async fn earned(&self) -> [i64; 5] {
+        assert_eq!(ops::check(&self.db.address).unwrap(), Vec::<String>::new());
+        let report = self.ok("GET", "/reports/profit", Value::Null).await;
+        [
+            "cost_of_goods_cents",
+            "estimated_cost_cents",
+            "unknown_cost_cents",
+            "cost_corrections_cents",
+            "net_profit_cents",
+        ]
+        .map(|name| report["shops"][0][name].as_i64().unwrap())
+    }
+
+    /// Nobody is shown a cost of it, and nobody can add some without saying one.
+    async fn cost_is_still_unknown(&self, product: i64) {
+        let found = self.number(&format!(
+            "SELECT COUNT(*) FROM known_costs WHERE product_id = {product} AND value_cents > 0"
+        ));
+        assert_eq!(found, 0);
+        let body = json!({ "shop_id": self.id, "reason": "count", "lines": [
+            { "product_id": product, "qty_change": 1, "seen_qty": self.held(product) }] });
+        let (status, answer) = self.call("POST", "/stock-adjustments", body).await;
+        assert!(status.is_client_error(), "{answer}");
+        assert_eq!(answer["error"], "cost_unknown");
+    }
+}
+
+#[tokio::test]
+async fn goods_without_a_cost_are_taken_to_cost_what_is_usual_in_their_group() {
+    let t = Shop::open().await;
+    let book = t.product("BOOK", "Paper", 1_000).await;
+
+    // The middle one of the five costs 70 of 100. What the customer paid does not count.
+    let line = json!({ "product_id": book, "qty": 1, "unit_price_cents": 900 });
+    let (sale, _) = t.sell(line, 900).await;
+    assert_eq!(t.earned().await, [700, 700, 0, 0, 200]);
+    t.cost_is_still_unknown(book).await;
+    let report = t.ok("GET", "/reports/sales-profit", Value::Null).await;
+    assert_eq!(report["vouchers"][0]["id"], sale);
+    let line = &report["vouchers"][0]["lines"][0];
+    assert_eq!(
+        (&line["cost_cents"], &line["cost_estimated"]),
+        (&json!(700), &json!(true))
+    );
+    assert_eq!(line["cost_unknown"], Value::Null);
+
+    // Free goods cost the shop as much as others.
+    t.sell(json!({ "product_id": book, "qty": 1, "foc": true }), 0)
+        .await;
+    assert_eq!(t.earned().await, [1_400, 1_400, 0, 0, -500]);
+
+    // The purchase says 650. The day of the sale keeps its cost, and the rest is corrected.
+    t.buy(book, 1, 650).await;
+    assert_eq!(t.earned().await, [1_400, 700, 0, 50, -450]);
+    t.buy(book, 3, 650).await;
+    assert_eq!(t.earned().await, [1_400, 0, 0, 100, -400]);
+}
+
+#[tokio::test]
+async fn goods_like_no_others_earn_nothing_until_they_are_entered() {
+    let t = Shop::open().await;
+    for cost in [10, 20, 30, 40] {
+        let product = t.product(&format!("T{cost}"), "Toys", 100).await;
+        t.buy(product, 1, cost).await;
+    }
+    // Four goods in the group are too few.
+    let ball = t.product("BALL", "Toys", 1_000).await;
+    let body = json!({ "lines": [{ "product_id": ball, "qty": 2 }], "discount_cents": 100,
+                       "paid_cents": 1_900 });
+    t.ok("POST", "/sales", body).await;
+    assert_eq!(t.earned().await, [1_900, 0, 1_900, 0, 0]);
+    t.cost_is_still_unknown(ball).await;
+    let report = t.ok("GET", "/reports/sales-profit", Value::Null).await;
+    let line = &report["vouchers"][0]["lines"][0];
+    assert_eq!(
+        (&line["cost_unknown"], &line["cost_estimated"]),
+        (&json!(true), &Value::Null)
+    );
+    t.buy(ball, 2, 600).await;
+    assert_eq!(t.earned().await, [1_900, 0, 0, 700, 700]);
+}
+
+#[tokio::test]
+async fn a_return_before_the_purchase_undoes_the_sale_and_teaches_nothing() {
+    let t = Shop::open().await;
+    let book = t.product("BOOK", "Paper", 1_000).await;
+    let sale = t.sell(json!({ "product_id": book, "qty": 3 }), 3_000).await;
+    t.give_back(sale, 1).await;
+    assert_eq!(t.earned().await, [1_400, 1_400, 0, 0, 600]);
+    t.cost_is_still_unknown(book).await;
+    t.give_back(sale, 2).await;
+    assert_eq!(t.earned().await, [0, 0, 0, 0, 0]);
+    t.cost_is_still_unknown(book).await;
+    assert_eq!(
+        t.number("SELECT SUM(value_cents) FROM stock WHERE qty = 0"),
+        0
+    );
+
+    // Each sale takes back what it was taken to cost itself, and not what all missing ones were on
+    // average. So the goods of the other one stay as they were.
+    let odd = t.product("ODD", "", 1_000).await;
+    let dear = t.sell(json!({ "product_id": odd, "qty": 1 }), 1_000).await;
+    let line = json!({ "product_id": odd, "qty": 1, "unit_price_cents": 400 });
+    let cheap = t.sell(line, 400).await;
+    t.give_back(dear, 1).await;
+    assert_eq!(t.earned().await, [400, 0, 400, 0, 0]);
+    t.give_back(cheap, 1).await;
+    assert_eq!(t.earned().await, [0, 0, 0, 0, 0]);
+
+    // Somebody brings one without a voucher. It is here now, and nobody knows its cost.
+    let lines = json!([{ "product_id": book, "qty": 1, "unit_price_cents": 1_000 }]);
+    t.ok("POST", "/returns", json!({ "lines": lines })).await;
+    let before = t.earned().await;
+    // Of two that are sold next, one was here. Only the other is estimated.
+    t.sell(json!({ "product_id": book, "qty": 2 }), 2_000).await;
+    let after = t.earned().await;
+    assert_eq!(after[0] - before[0], 700);
+    assert_eq!(after[1], 700);
+}
+
+#[tokio::test]
+async fn undoing_the_purchase_brings_back_the_estimate_of_each_sale() {
+    let t = Shop::open().await;
+    let book = t.product("BOOK", "Paper", 1_000).await;
+    t.sell(json!({ "product_id": book, "qty": 1 }), 1_000).await;
+    // The price changes, so the next one is taken to cost more.
+    let prices = json!({ "1": 2_000 });
+    t.ok("PUT", &format!("/products/{book}/prices"), prices)
+        .await;
+    t.sell(json!({ "product_id": book, "qty": 1 }), 2_000).await;
+    let before = t.earned().await;
+    assert_eq!(before, [2_100, 2_100, 0, 0, 900]);
+    let held = "SELECT value_cents FROM stock WHERE qty < 0";
+    assert_eq!(t.number(held), -2_100);
+
+    let wrong = t.buy(book, 5, 90).await;
+    assert_eq!(t.earned().await[4], 2_820);
+    // The others get dearer meanwhile. That changes no sale that is over.
+    let other = t.product("DEAR", "Paper", 100).await;
+    t.buy(other, 1, 99).await;
+    t.void(wrong).await;
+    assert_eq!(t.earned().await, before);
+    assert_eq!(t.number(held), -2_100);
+    t.cost_is_still_unknown(book).await;
+}
+
+#[tokio::test]
+async fn a_pack_sold_without_a_cost_keeps_its_estimate_when_it_is_linked() {
+    let t = Shop::open().await;
+    let piece = t.product("PIECE", "Paper", 100).await;
+    let pack = t.product("PACK", "Paper", 1_000).await;
+    t.sell(json!({ "product_id": pack, "qty": 1 }), 1_000).await;
+    let before = t.earned().await;
+    assert_eq!(before, [700, 700, 0, 0, 300]);
+    let link = json!({ "base_product_id": piece, "units": 12 });
+    t.ok("PUT", &format!("/products/{pack}/link"), link).await;
+    assert_eq!(t.earned().await, before);
+    t.cost_is_still_unknown(piece).await;
+    // A dozen sold as such now costs 12 pieces at 70.
+    t.sell(json!({ "product_id": pack, "qty": 1 }), 1_000).await;
+    assert_eq!(t.earned().await[0], 700 + 840);
+    t.buy(piece, 24, 50).await;
+    assert_eq!(t.earned().await, [1_540, 0, 0, 340, 800]);
+}

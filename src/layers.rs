@@ -171,6 +171,26 @@ impl Held {
         self.layers.join(&goods);
         difference
     }
+
+    /// Goods that came back from a sale, of which `own` were never there when it was made.
+    pub fn put_back(&mut self, own: Cost, goods: &Layers) -> i64 {
+        let mut goods = goods.clone();
+        goods.take(own.0);
+        self.cancel(own) + self.put(&goods)
+    }
+
+    /// Goods that left although the computer did not know them, and that are back. Nobody waits
+    /// for them any more, so what they were taken to cost goes with them. The others are missing
+    /// at what is left. Returns the change in value, as `put` does.
+    fn cancel(&mut self, (qty, value): Cost) -> i64 {
+        let gone = match qty >= self.missing.0 {
+            true => self.missing.1,
+            false => value.min(self.missing.1),
+        };
+        self.missing.0 -= qty;
+        self.missing.1 -= gone;
+        gone - value
+    }
 }
 
 #[cfg(test)]
@@ -204,6 +224,20 @@ mod tests {
         assert_eq!((shop.qty(), shop.value()), (-2, -200));
         assert_eq!(shop.put(&Layers::one(5, 650)), -60);
         assert_eq!(shop, held(&[3, 390]));
+    }
+
+    #[test]
+    fn goods_that_come_back_take_their_own_estimate_with_them() {
+        let mut shop = held(&[]);
+        for cost in [700, 100, 400] {
+            shop.take(1, || Some((1, cost))).unwrap();
+        }
+        assert_eq!(shop.cancel((1, 100)), 0);
+        assert_eq!((shop.qty(), shop.value()), (-2, -1_100));
+        // Each of the two covers half, whatever it was taken to cost itself.
+        assert_eq!(shop.put(&Layers::one(1, 500)), 50);
+        assert_eq!(shop.cancel((1, 400)), 150);
+        assert_eq!((shop.qty(), shop.value()), (0, 0));
     }
 
     #[test]

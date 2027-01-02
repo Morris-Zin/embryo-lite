@@ -49,7 +49,19 @@ const STEPS: usize = 500;
 const FULL_CHECK_EVERY: usize = 80;
 const SHOPS: usize = 3;
 /// Stock units in one purchase unit, per product.
-const UNITS: [i64; 5] = [1, 3, 1, 7, 1];
+const UNITS: [i64; 13] = [1, 3, 1, 7, 1, 1, 1, 1, 1, 1, 1, 3, 1];
+/// Most operations are about the first products, as many as this.
+const GOODS: usize = 5;
+/// What `generate_unentered` adds to them: products whose costs and prices say what others of the
+/// group cost, and products that are mostly sold before anybody enters them.
+const PEERS: std::ops::Range<usize> = 5..10;
+const LATE: std::ops::Range<usize> = 10..UNITS.len();
+/// Products of a group with a cost that somebody entered and a price at level 1 that an estimate
+/// needs.
+const ENOUGH: usize = 5;
+const GROUPS: [&str; 8] = [
+    "Group A", "Group A", "Group A", "Group A", "Group A", "Group A", "Group B", "",
+];
 const PRICES: [i64; 6] = [97, 101, 1_009, 7_919, 10_007, 99_991];
 const MISSING: i64 = 999_999;
 const SUPPLIERS: usize = 2;
@@ -634,6 +646,15 @@ impl Goods {
     }
 }
 
+/// What a line sold below zero was taken to cost, for all its pieces, when nobody had entered a
+/// cost yet. It never changes.
+#[derive(Clone, Copy)]
+struct Presumed {
+    cost: i64,
+    /// Nothing tells what such goods cost, so this is what they were sold for.
+    unknown: bool,
+}
+
 #[derive(Clone)]
 struct Line {
     id: i64,
@@ -655,6 +676,9 @@ struct Line {
     /// The cost at the sale, and what is known of the goods since.
     cost: i64,
     goods: Goods,
+    /// The cost as it was booked on the day of the sale. A void does not change it.
+    booked: i64,
+    presumed: Option<Presumed>,
     /// How many links had been made when it was sold.
     since: usize,
     /// Broken and sound units together, and the broken ones alone.
@@ -849,13 +873,25 @@ impl Shelf {
     /// The goods of one return line come in. Those that cancel missing pieces of their own line
     /// leave the queue first, and the others keep their place. The rest comes in as with `put`.
     /// What the shop owes goes down in one step for both, so it is rounded once.
-    fn come_back(&mut self, line: LineId, again: &Again) -> (i64, Vec<(LineId, Layer)>) {
+    ///
+    /// With `own`, as for a sale at a presumed cost, the cancelled pieces take along what they
+    /// themselves were taken to cost, as far as the shop still owes that much, and the last
+    /// missing piece takes all that is left. Only then the rest comes in.
+    fn come_back(&mut self, line: LineId, again: &Again, own: bool) -> (i64, Vec<(LineId, Layer)>) {
         if again.cancelled.0 > 0 {
             let place = self.queue.iter().position(|entry| entry.0 == Some(line));
             let place = place.expect("missing pieces of this line");
             self.leave_queue(place, again.cancelled.0);
         }
         let rest = (again.rest.0 > 0).then_some(again.rest);
+        if own && again.cancelled.0 > 0 {
+            let (qty, cost) = again.cancelled;
+            let (owed, worth) = self.owed;
+            let gone = if owed == qty { worth } else { cost.min(worth) };
+            self.owed = (owed - qty, worth - gone);
+            let (diff, covered) = self.put(rest.as_slice());
+            return (gone - cost + diff, covered);
+        }
         self.put_beside(again.cancelled, rest.as_slice())
     }
 
@@ -1333,6 +1369,11 @@ struct Move {
     covers: bool,
     /// The shop did not hold all it gave out when this was posted.
     short: bool,
+    /// What all its pieces were taken to cost where nobody had entered a cost.
+    presumed: Option<i64>,
+    /// Says nothing about what the product costs: goods of a sale with such a cost that came
+    /// back, and the packs that a link covered at one.
+    silent: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1374,7 +1415,10 @@ impl Move {
     /// Whether goods of this value say what the product costs: bought, or entered by opening
     /// stock or a count, and neither free nor worth nothing. A guessed cost was not entered.
     fn is_certain(&self, value: i64) -> bool {
-        matches!(self.kind, Kind::Bought(_) | Kind::Added) && value > 0 && !self.free
+        matches!(self.kind, Kind::Bought(_) | Kind::Added)
+            && value > 0
+            && !self.free
+            && !self.silent
     }
 
     /// Whether goods arrive somewhere.
@@ -1391,6 +1435,7 @@ enum Source {
     LastIn,
     FirstEntered,
     Uncertain,
+    Presumed,
     Booked,
 }
 
@@ -1479,7 +1524,7 @@ impl Replay {
                     value
                 }
             };
-            if step.is_inflow() {
+            if step.is_inflow() && !step.silent {
                 replay.latest_any = Some((qty, value));
                 if step.is_certain(value) {
                     replay.latest = Some((qty, value));
@@ -1517,13 +1562,20 @@ impl Replay {
     /// Goods come back on the voucher of `line`, by the same rule as the first time. What is
     /// missing is what this history leaves missing, whatever was missing then.
     fn come_back(&mut self, moves: &[Move], i: usize, line: LineId, before: i64) -> i64 {
-        let Move { shop, qty, .. } = moves[i];
+        let Move {
+            shop, qty, silent, ..
+        } = moves[i];
         let goods = self.lines.get_mut(&line).unwrap();
         let again = goods.come_back(before, qty);
         let covered_otherwise =
             goods.covered > 0 && again.rest.1 != goods.at_cost_of_sale(before, again.rest.0);
         let missing = self.held[shop].owed.0;
-        let done = self.held[shop].come_back(line, &again);
+        // The goods of a sale at a presumed cost are the ones that teach nothing.
+        let done = self.held[shop].come_back(line, &again, silent);
+        if silent && again.cancelled.0 > 0 {
+            self.noted
+                .insert("replayed return cancelling pieces at their own presumed cost");
+        }
         let covers = again.rest.0 > 0 && missing > again.cancelled.0;
         if covers {
             self.cover(done, false);
@@ -1574,6 +1626,7 @@ impl Replay {
                 Source::LastIn => "replayed shortage costed by last_in",
                 Source::FirstEntered => "replayed shortage costed by the first entered cost",
                 Source::Uncertain => "replayed shortage costed by an uncertain cost",
+                Source::Presumed => "replayed shortage costed by its own estimate",
                 Source::Booked => "replayed shortage costed by the booked cost",
             });
             found
@@ -1582,7 +1635,8 @@ impl Replay {
 
     /// Quantity and value that price movement `i` when it needs the newest known cost: the
     /// latest certain one, else the first certain cost ever entered for the code, else the
-    /// latest inflow of any kind, else what the movement was booked at.
+    /// latest inflow of any kind if it is worth something, else what the movement itself was taken
+    /// to cost, else the latest inflow worth nothing, else what the movement was booked at.
     fn known_cost(&self, moves: &[Move], i: usize) -> (Layer, Source) {
         let first = || {
             let entered = |m: &&Move| m.is_certain(m.booked);
@@ -1592,6 +1646,10 @@ impl Replay {
             (found, Source::LastIn)
         } else if let Some(found) = first() {
             (found, Source::FirstEntered)
+        } else if let Some(found) = self.latest_any.filter(|any| any.1 > 0) {
+            (found, Source::Uncertain)
+        } else if let Some(cost) = moves[i].presumed {
+            ((moves[i].qty, cost), Source::Presumed)
         } else if let Some(found) = self.latest_any {
             (found, Source::Uncertain)
         } else {
@@ -1860,6 +1918,8 @@ struct Model {
     turned: Vec<(usize, usize, i64)>,
     /// The prices each code has of its own.
     own: [Levels; UNITS.len()],
+    /// The group of each code. An empty one is none.
+    groups: [&'static str; UNITS.len()],
     /// Shops that refuse a sale of what they do not have.
     strict: [bool; SHOPS],
     takes_all: [bool; SHOPS],
@@ -2900,6 +2960,8 @@ impl Model {
             link,
             covers,
             short,
+            presumed: None,
+            silent: false,
         });
     }
 
@@ -3014,7 +3076,7 @@ impl Model {
     fn some_order_lines(&self, rng: &mut Rng, items: &[Item]) -> Vec<OrderLine> {
         let mut lines: Vec<OrderLine> = Vec::new();
         for _ in 0..1 + rng.below(3) {
-            let (mut product, mut qty) = (rng.below(UNITS.len()), 1 + rng.below(5) as i64);
+            let (mut product, mut qty) = (rng.below(GOODS), 1 + rng.below(5) as i64);
             if !items.is_empty() && rng.chance(75) {
                 let item = items[rng.index(items.len())];
                 (product, qty) = (
@@ -3122,14 +3184,80 @@ impl Model {
 
     /// Quantity and value of the latest certain inflow anywhere, else of the latest of any.
     fn latest(&self, product: usize) -> Option<Layer> {
-        let inflows = || {
-            let all = self.log[product].iter().rev();
-            all.filter(|m| m.is_inflow() && !self.is_voided(m))
+        let any = || self.inflows(product).next().map(|m| (m.qty, m.value));
+        self.latest_certain(product).or_else(any)
+    }
+
+    /// What came in and says something about the cost, the newest first.
+    fn inflows(&self, product: usize) -> impl Iterator<Item = &Move> {
+        let all = self.log[product].iter().rev();
+        all.filter(|m| m.is_inflow() && !m.silent && !self.is_voided(m))
+    }
+
+    fn latest_certain(&self, product: usize) -> Option<Layer> {
+        let found = self.inflows(product).find(|m| m.is_certain(m.value));
+        found.map(|m| (m.qty, m.value))
+    }
+
+    /// What one piece of `code` probably costs: its price at level 1 times the middle share that
+    /// the cost has in that price, of all codes of its group where both are known. A packing code
+    /// counts if it has a price of its own and had a cost before it was linked.
+    fn usual_cost(&self, code: usize) -> Option<i64> {
+        let price = i128::from(self.own[code][0]?);
+        let group = Some(self.groups[code]).filter(|group| !group.is_empty())?;
+        // Each share as a fraction.
+        let share = |p: usize| {
+            let (qty, cost) = self.latest_certain(p)?;
+            let list = self.own[p][0]?;
+            Some((i128::from(cost), i128::from(qty * list)))
         };
-        let latest = inflows()
-            .find(|m| m.is_certain(m.value))
-            .or_else(|| inflows().next())?;
-        Some((latest.qty, latest.value))
+        let mut shares: Vec<(i128, i128)> = (0..UNITS.len())
+            .filter(|&p| self.groups[p] == group)
+            .filter_map(share)
+            .collect();
+        if shares.len() < ENOUGH {
+            return None;
+        }
+        shares.sort_by(|a, b| (a.0 * b.1).cmp(&(b.0 * a.1)));
+        let (a, b) = (shares[(shares.len() - 1) / 2], shares[shares.len() / 2]);
+        let (top, bottom) = (price * (a.0 * b.1 + b.0 * a.1), 2 * a.1 * b.1);
+        let rounded = (2 * top + bottom) / (2 * bottom);
+        Some(i64::try_from(rounded).unwrap().max(1))
+    }
+
+    /// What `pieces` of `code` are taken to cost where nobody entered a cost. `sold_for` is what
+    /// they bring after all discounts.
+    fn presume(&self, code: usize, pieces: i64, sold_for: i64) -> Presumed {
+        let each = self.usual_cost(code);
+        Presumed {
+            cost: each.map_or(sold_for, |each| each * pieces),
+            unknown: each.is_none(),
+        }
+    }
+
+    /// The part of the cost of goods sold that is only estimated, and the part that is unknown,
+    /// because the shop still lacks the goods.
+    fn presumed_costs(&self, shop: usize) -> (i64, i64) {
+        let (mut estimated, mut unknown) = (0, 0);
+        for code in 0..UNITS.len() {
+            let (missing, worth) = self.stock[shop][code].owed;
+            if missing == 0 {
+                continue;
+            }
+            let of = |kind: bool| -> i64 {
+                let sales = self.sales.iter().filter(|sale| sale.shop == shop);
+                let lines = sales.flat_map(|sale| &sale.lines);
+                let lines = lines.filter(|line| {
+                    self.stock_of(line.stock).0 == code
+                        && line.presumed.is_some_and(|p| p.unknown == kind)
+                });
+                lines.map(|line| line.booked).sum()
+            };
+            let part = of(true).min(worth);
+            unknown += part;
+            estimated += of(false).min(worth - part);
+        }
+        (estimated, unknown)
     }
 
     /// Cost of goods coming back without their sale: nothing, if nobody ever knew one.
@@ -3253,12 +3381,19 @@ impl Model {
             }
             back.lines[line].right = cost;
         }
+        let usual = self.usual_cost(product);
         for ((sale, line), goods) in replay.lines {
             let line = &mut self.sales[sale].lines[line];
             assert_eq!(
                 goods.linked, line.goods.linked,
                 "a void changed which lines a link covered"
             );
+            if let Some(presumed) = line.presumed.filter(|p| !p.unknown && p.cost == goods.cost)
+                && usual.is_some_and(|each| each * goods.sold != presumed.cost)
+            {
+                self.noted
+                    .insert("void keeping an estimate that would be another today");
+            }
             line.recosted |= line.cost != goods.cost;
             line.cost = goods.cost;
             line.goods = goods;
@@ -4651,10 +4786,14 @@ impl Model {
                 self.noted.insert("sale while already below zero");
             }
             let known = self.latest(stock);
+            let presumed = (goes_short && known.is_none_or(|k| k.1 == 0))
+                .then(|| self.presume(stock, pieces, amounts[i] - shares[i]));
+            let known = presumed.map(|p| (pieces, p.cost)).or(known);
             let goods = self.stock[shop][stock].sell(pieces, known, line);
             let cost = goods.cost;
             self.record(shop, stock, pieces, Kind::Sold(line), cost);
-            self.log[stock].last_mut().unwrap().short = goes_short;
+            let sale = self.log[stock].last_mut().unwrap();
+            (sale.short, sale.presumed) = (goes_short, presumed.map(|p| p.cost));
             // A free line keeps a price for the voucher, from the list if none is typed.
             let Priced {
                 level: chosen,
@@ -4685,6 +4824,8 @@ impl Model {
                 level: listed.then_some(chosen),
                 cost,
                 goods,
+                booked: cost,
+                presumed,
                 since: self.turned.len(),
                 returned: 0,
                 broken: 0,
@@ -4713,6 +4854,9 @@ impl Model {
             }
             if line.foc {
                 self.noted.insert("free goods on a sale");
+            }
+            if let Some(presumed) = line.presumed {
+                self.note_presumed(line, presumed.unknown);
             }
             if self.links[line.product].is_some() {
                 self.noted.insert("pack sold");
@@ -4781,6 +4925,33 @@ impl Model {
             json!({ "total_cents": total, "paid_cents": paid, "from_ahead_cents": used,
             "due_cents": total - paid - used }),
         )
+    }
+
+    /// Which cases of goods sold before anybody entered a cost this is.
+    fn note_presumed(&mut self, line: &Line, unknown: bool) {
+        let priced = self.own[line.stock][0].is_some();
+        let mut note = |is: bool, name| {
+            if is {
+                self.noted.insert(name);
+            }
+        };
+        let grouped = !self.groups[line.stock].is_empty();
+        note(!unknown, "sale at an estimated cost");
+        note(!unknown && line.foc, "free goods at an estimated cost");
+        note(!unknown && line.units > 1, "packs at an estimated cost");
+        note(unknown && line.foc, "free goods at an unknown cost");
+        note(
+            unknown && line.discount > 0 && line.share > 0,
+            "unknown cost after both discounts",
+        );
+        note(unknown && !grouped, "unknown cost without a group");
+        note(unknown && !priced, "unknown cost without a price");
+        note(
+            unknown && grouped && priced,
+            "unknown cost with too few others",
+        );
+        let partly = line.goods.open < line.goods.sold;
+        note(partly, "presumed cost of goods that were partly there");
     }
 
     /// Somebody asks for a correction of a sale. Nothing changes yet. Stock is not looked at.
@@ -5233,8 +5404,24 @@ impl Model {
                 rest: (rest * units, value),
                 ..again
             };
-            let missing = self.stock[shop][stock].owed.0;
-            let done = self.stock[shop][stock].come_back(id, &moved);
+            let (missing, worth) = self.stock[shop][stock].owed;
+            let own = line.presumed.is_some();
+            let (gone, cost_of_them) = again.cancelled;
+            if own && gone > 0 {
+                if gone < missing && cost_of_them != worth * gone / missing {
+                    self.noted
+                        .insert("presumed cost cancelled that is not the average");
+                }
+                if gone < missing && cost_of_them > worth {
+                    self.noted
+                        .insert("presumed cost cancelled as far as it was still owed");
+                }
+                if gone == missing && cost_of_them != worth {
+                    self.noted
+                        .insert("last missing piece cancelled with all that was left");
+                }
+            }
+            let done = self.stock[shop][stock].come_back(id, &moved, own);
             if rest > 0 && missing > again.cancelled.0 {
                 let partly = again.cancelled.0 + moved.rest.0 < missing;
                 if self.cover(shop, done, false, partly) != 0 {
@@ -5253,6 +5440,14 @@ impl Model {
             } else {
                 self.noted.insert("return after a link");
                 self.record(shop, stock, pieces * units, Kind::Brought, back);
+            }
+            if line.presumed.is_some() {
+                self.log[stock].last_mut().unwrap().silent = true;
+                self.noted.insert(match (again.cancelled.0, again.value()) {
+                    (1.., 1..) => "return cancelling pieces at a presumed cost",
+                    (0, 1..) => "return of a sale at a presumed cost whose goods came in",
+                    _ => "return of a sale at a presumed cost for nothing",
+                });
             }
         }
         // What was paid for it or taken off it, less the goods that already came back.
@@ -5325,6 +5520,8 @@ impl Model {
         let product = place.code;
         let pieces = qty * found.each * place.units;
         let links = found.links + place.links;
+        let silent = matches!(found.from, Origin::Sale(sale, index, _)
+            if self.sales[sale].lines[index].presumed.is_some());
         let (value, kind) = match found.from {
             Origin::Sale(sale, index, before) => {
                 let line = &self.sales[sale].lines[index];
@@ -5385,6 +5582,11 @@ impl Model {
         };
         self.put(shop, product, &[(pieces, value)]);
         self.record(shop, product, pieces, kind, value);
+        self.log[product].last_mut().unwrap().silent = silent;
+        if silent {
+            self.noted
+                .insert("broken goods of a sale at a presumed cost found good");
+        }
         self.totals[shop].counts += value;
         Ok(json!({}))
     }
@@ -5578,10 +5780,16 @@ impl Model {
                     self.noted.insert("link of a code below zero");
                     let (packs, pieces) = (-qty, -qty * units);
                     let short = pieces > self.stock[shop][base].total().0;
-                    let cost = sum(&self.take(shop, base, pieces)).1;
+                    // If the other code says nothing about the cost either, they stay at what
+                    // the packs were taken to cost, and neither code learns one from it.
+                    let known = self.latest(base);
+                    let presumed = Some(self.stock[shop][code].owed.1)
+                        .filter(|&cost| short && cost > 0 && known.is_none_or(|k| k.1 == 0));
+                    let known = presumed.map(|cost| (pieces, cost)).or(known);
+                    let cost = sum(&self.stock[shop][base].take(pieces, known)).1;
                     self.record(shop, base, pieces, Kind::Removed, cost);
                     let taken = self.log[base].last_mut().unwrap();
-                    (taken.link, taken.short) = (true, short);
+                    (taken.link, taken.short, taken.presumed) = (true, short, presumed);
                     // This is what the missing packs cost, and it covers them like goods that
                     // come in, so nothing of them is missing from here on. The pieces that the
                     // other code now lacks are nobody's, and no return cancels them.
@@ -5589,6 +5797,11 @@ impl Model {
                     self.record(shop, code, packs, Kind::Added, cost);
                     let covering = self.log[code].last_mut().unwrap();
                     (covering.link, covering.covers) = (true, true);
+                    covering.silent = presumed.is_some();
+                    if presumed.is_some() {
+                        self.noted
+                            .insert("link below zero to a code that never had a cost");
+                    }
                 }
             }
         }
@@ -6094,7 +6307,7 @@ impl Model {
                 if found.old.is_some() {
                     lines.push(BackSent {
                         line: 0,
-                        product: rng.below(UNITS.len()),
+                        product: rng.below(GOODS),
                         qty: 1,
                         sale_unit: rng.chance(50),
                         price: Some(97),
@@ -6144,9 +6357,7 @@ impl Model {
                 supplier = None;
             }
             // Mostly goods the shop holds, as no return goes below zero.
-            let held: Vec<usize> = (0..UNITS.len())
-                .filter(|&p| self.on_hand(shop, p) > 0)
-                .collect();
+            let held: Vec<usize> = (0..GOODS).filter(|&p| self.on_hand(shop, p) > 0).collect();
             for _ in 0..1 + rng.below(2) {
                 let product = if !held.is_empty() && rng.chance(80) {
                     rng.pick(&held)
@@ -6266,7 +6477,7 @@ impl Model {
             codes.extend(self.packs_of(base).iter().map(|p| p.0));
             return rng.pick(&codes);
         }
-        rng.below(UNITS.len())
+        rng.below(GOODS)
     }
 
     fn generate_item(
@@ -6315,7 +6526,7 @@ impl Model {
     }
 
     fn generate_link(&self, rng: &mut Rng) -> Op {
-        let below = (1..UNITS.len())
+        let below = (1..GOODS)
             .find(|&p| self.links[p].is_none() && self.stock.iter().any(|s| s[p].total().0 < 0));
         let code = if let Some(code) = below.filter(|_| rng.chance(25)) {
             code
@@ -6332,7 +6543,7 @@ impl Model {
             return Op::Link(code, None);
         }
         let base = if rng.chance(12) {
-            rng.below(UNITS.len())
+            rng.below(GOODS)
         } else {
             rng.pick(&[0, 1, 2])
         };
@@ -6358,7 +6569,7 @@ impl Model {
             let mut product = self.some_code(rng, lines.first().map(|l| l.0));
             if !rng.chance(5) {
                 while lines.iter().any(|line| line.0 == product) {
-                    product = (product + 1) % UNITS.len();
+                    product = (product + 1) % GOODS;
                 }
             }
             let held = self.on_hand(shop, product);
@@ -6425,10 +6636,10 @@ impl Model {
             lines.extend(self.in_packs(rng, line.product, qty));
         }
         // Sometimes a product that never had a cost, so it cannot be found later.
-        let unpriced = (0..UNITS.len()).find(|&p| self.newest_cost(p, 1).is_none());
+        let unpriced = (0..GOODS).find(|&p| self.newest_cost(p, 1).is_none());
         let product = unpriced
             .filter(|_| rng.chance(50))
-            .unwrap_or_else(|| rng.below(UNITS.len()));
+            .unwrap_or_else(|| rng.below(GOODS));
         let base = self.stock_of(product).0;
         if mode >= 70
             && rng.chance(50)
@@ -6514,7 +6725,7 @@ impl Model {
         for _ in 0..1 + rng.below(2) {
             let known = &transfer.lines[rng.below(transfer.lines.len())];
             let product = if rng.chance(25) {
-                self.stock_of(rng.below(UNITS.len())).0
+                self.stock_of(rng.below(GOODS)).0
             } else {
                 known.product
             };
@@ -6548,13 +6759,11 @@ impl Model {
     }
 
     fn generate_prices(&self, rng: &mut Rng) -> Op {
-        let packs: Vec<usize> = (0..UNITS.len())
-            .filter(|&p| self.links[p].is_some())
-            .collect();
+        let packs: Vec<usize> = (0..GOODS).filter(|&p| self.links[p].is_some()).collect();
         let code = if !packs.is_empty() && rng.chance(70) {
             rng.pick(&packs)
         } else {
-            rng.below(UNITS.len())
+            rng.below(GOODS)
         };
         let level = 1 + rng.below(3);
         let price = match rng.below(10) {
@@ -6958,7 +7167,7 @@ impl Model {
             }
             27..30 => {
                 let items = (0..1 + rng.below(2)).map(|_| Item {
-                    product: rng.below(UNITS.len()),
+                    product: rng.below(GOODS),
                     qty: rng.pick(&[1, 1, 3]),
                     price: Some(rng.pick(&PRICES)),
                     discount: None,
@@ -6980,7 +7189,7 @@ impl Model {
                     shop = rng.pick(&all);
                 }
                 let line = (
-                    rng.below(UNITS.len()),
+                    rng.below(GOODS),
                     rng.pick(&[1, 1, 3]),
                     rng.pick(&PRICES),
                     rng.chance(15),
@@ -7252,17 +7461,17 @@ impl Model {
             3 => 501,
             _ => 1 + rng.below(6),
         };
-        let unpriced = (0..UNITS.len()).find(|&p| self.newest_cost(p, 1).is_none());
+        let unpriced = (0..GOODS).find(|&p| self.newest_cost(p, 1).is_none());
         let mut lines: Vec<Correction> = Vec::new();
         let mut named = BTreeSet::new();
         for _ in 0..many {
             let mut code = match unpriced {
                 Some(code) if rng.chance(15) => code,
-                _ => rng.below(UNITS.len()),
+                _ => rng.below(GOODS),
             };
             // Mostly stock that no line has named yet.
             if named.contains(&self.stock_of(code).0) && many <= 6 && !rng.chance(8) {
-                let mut others = (1..UNITS.len()).map(|k| (code + k) % UNITS.len());
+                let mut others = (1..GOODS).map(|k| (code + k) % GOODS);
                 let Some(other) = others.find(|&p| !named.contains(&self.stock_of(p).0)) else {
                     break;
                 };
@@ -7318,7 +7527,7 @@ impl Model {
             let mut product = self.some_code(rng, items.first().map(|i| i.product));
             // Mostly something the shop has.
             if self.on_hand(shop, product) <= 0 && !rng.chance(self.short_percent) {
-                let mut others = (1..UNITS.len()).map(|k| (product + k) % UNITS.len());
+                let mut others = (1..GOODS).map(|k| (product + k) % GOODS);
                 let stocked = others.find(|&p| self.on_hand(shop, p) > 0);
                 product = stocked.unwrap_or(product);
             }
@@ -7517,12 +7726,109 @@ impl Model {
         }
     }
 
+    /// What happens around goods that are sold before anybody enters them: they are sold, come
+    /// back, are bought at last and linked, and what others of their group cost and sell for
+    /// changes meanwhile.
+    fn generate_unentered(&self, rng: &mut Rng) -> Option<(usize, Op)> {
+        let shop = rng.pick(&[0, 1, 1, 2]);
+        let late = |rng: &mut Rng| LATE.start + rng.below(LATE.len());
+        let found = match rng.below(100) {
+            0..3 => {
+                let code = rng.below(UNITS.len());
+                let price = rng.chance(75).then(|| rng.pick(&PRICES));
+                Op::Prices(code, vec![(1, price)])
+            }
+            27..33 => {
+                // Mostly one without a cost, so that there are often enough of them.
+                let open = PEERS.filter(|&p| self.latest_certain(p).is_none());
+                let open: Vec<usize> = open.collect();
+                let peer = if open.is_empty() || rng.chance(20) {
+                    PEERS.start + rng.below(PEERS.len())
+                } else {
+                    rng.pick(&open)
+                };
+                let (qty, price) = (rng.pick(&[1, 3, 7]), rng.pick(&PRICES));
+                // Nobody can void what was entered by hand.
+                if rng.chance(50) {
+                    Op::Adjust(peer, qty, price, rng.chance(50))
+                } else {
+                    bought(peer, qty, price)
+                }
+            }
+            3..13 => {
+                let who = rng.below(CUSTOMERS);
+                let level = rng.chance(20).then_some(2);
+                let mut items = Vec::new();
+                for _ in 0..1 + rng.below(3) {
+                    let product = late(rng);
+                    let more = rng.pick(&[1, 3, 11]);
+                    let held = self.on_hand(shop, product).max(0);
+                    let chosen = self.level_of(shop, product, None, level, who == 0).0;
+                    let list = self.list_price(product, chosen);
+                    items.push(self.generate_item(rng, product, held + more, list, None));
+                }
+                let subtotal = self.amounts(shop, &items, level, who == 0).1;
+                let voucher = Self::generate_voucher_discount(rng, subtotal);
+                Op::Sale(items, level, voucher, 0, Some(who), Vec::new())
+            }
+            13..17 => {
+                let mut open = Vec::new();
+                for (i, sale) in self.sales.iter().enumerate() {
+                    let lines = sale.lines.iter().enumerate();
+                    let lines = lines.filter(|(_, l)| l.presumed.is_some() && l.returned < l.qty);
+                    open.extend(lines.map(|(j, l)| (i, j, l.qty - l.returned)));
+                }
+                if open.is_empty() {
+                    return None;
+                }
+                let (sale, line, left) = open[rng.index(open.len())];
+                let qty = 1 + rng.below(left as usize) as i64;
+                let lines = vec![(line, qty, rng.chance(35))];
+                let back = Op::Return(sale, lines, None, None, None, None);
+                return Some((self.sales[sale].shop, back));
+            }
+            17..19 => {
+                let mut waiting = (0..self.broken.len()).filter(|&i| {
+                    let entry = &self.broken[i];
+                    entry.left > 0
+                        && matches!(entry.from, Origin::Sale(sale, line, _)
+                            if self.sales[sale].lines[line].presumed.is_some())
+                });
+                let entry = waiting.next_back()?;
+                Op::Check(entry, 1, Outcomes::Good)
+            }
+            19..21 => bought(late(rng), rng.pick(&[1, 3, 11]), rng.pick(&PRICES)),
+            21..24 => {
+                let fits =
+                    |p: &Purchase| !p.voided && p.added.iter().any(|a| a.0 >= GOODS) && !p.frozen;
+                let open: Vec<usize> = (0..self.purchases.len())
+                    .filter(|&i| fits(&self.purchases[i]))
+                    .collect();
+                if open.is_empty() {
+                    return None;
+                }
+                Op::VoidPurchase(open[rng.index(open.len())])
+            }
+            24..26 => {
+                let code = late(rng);
+                let to = (late(rng), rng.pick(&PACKS));
+                Op::Link(code, self.links[code].is_none().then_some(to))
+            }
+            26 => {
+                let line = (late(rng), rng.pick(&[1, 3]), rng.pick(&PRICES), false);
+                Op::Loose(vec![line], Some(0), None, None, None)
+            }
+            _ => return None,
+        };
+        Some((shop, found))
+    }
+
     fn generate(&self, rng: &mut Rng) -> (usize, Op) {
         let mut shop = rng.below(SHOPS);
         if let Some(found) = self.generate_drawer(rng, shop) {
             return found;
         }
-        let product = rng.below(UNITS.len());
+        let product = rng.below(GOODS);
         if !self.sales.is_empty() && rng.chance(7) {
             return self.generate_customer_payment(rng, shop);
         }
@@ -7672,7 +7978,7 @@ impl Model {
                 for _ in 0..1 + rng.below(3) {
                     let product = match lines.first() {
                         Some(first) if rng.chance(50) => first.0,
-                        _ => rng.below(UNITS.len()),
+                        _ => rng.below(GOODS),
                     };
                     lines.push((
                         product,
@@ -8098,11 +8404,17 @@ impl Server {
     }
 
     async fn set_active(&self, product: usize, active: bool) {
+        self.change_product(product, json!({ "active": active }))
+            .await;
+    }
+
+    /// Sends a product as it is, but for what `body` says.
+    async fn change_product(&self, product: usize, mut body: Value) {
         let path = format!("/products?ids={}", self.products[product]);
         let found = self.get(0, &path).await;
         let found = &found.as_array().unwrap_or_else(|| panic!("{found}"))[0];
-        let mut body = json!({ "active": active });
         for field in [
+            "active",
             "code",
             "barcode",
             "name",
@@ -8115,7 +8427,9 @@ impl Server {
             "photo_url",
             "version",
         ] {
-            body[field] = found[field].clone();
+            if body[field].is_null() {
+                body[field] = found[field].clone();
+            }
         }
         let call = Call {
             method: "PUT",
@@ -8126,7 +8440,7 @@ impl Server {
             sender: Sender::Owner,
         };
         let (status, value) = self.post(&call).await;
-        assert_eq!(status, 200, "active {active}: {value}");
+        assert_eq!(status, 200, "product {product}: {value}");
     }
 
     /// Between the other operations, something is done with the orders.
@@ -8538,7 +8852,7 @@ impl Server {
         }
         for (index, units) in UNITS.iter().enumerate() {
             let product = json!({ "code": format!("P{index}"), "name": "Item", "sale_unit": "pcs",
-                "units_per_purchase_unit": units });
+                "units_per_purchase_unit": units, "group": model.groups[index] });
             let id = server.made("/products", owner, product).await["id"].as_i64();
             server.products.push(id.unwrap());
         }
@@ -8574,17 +8888,23 @@ impl Server {
         let party = json!({ "name": "Second", "phone": "09333333" });
         let second = server.made("/parties/suppliers", owner, party).await;
         server.suppliers.push(second["id"].as_i64().unwrap());
-        let path = format!("/products/{}/prices", server.products[0]);
-        let call = Call {
-            method: "PUT",
-            shop: 0,
-            path,
-            key: "setup-key".into(),
-            body: json!({ "1": LIST_PRICES[0], "2": LIST_PRICES[1] }),
-            sender: Sender::Owner,
-        };
-        let (status, value) = server.post(&call).await;
-        assert_eq!(status, 200, "{value}");
+        for (own, id) in model.own.iter().zip(&server.products) {
+            let listed = (1..=3).zip(own).filter(|(_, price)| price.is_some());
+            let body: Value = listed.map(|(l, p)| (l.to_string(), json!(p))).collect();
+            if body == json!({}) {
+                continue;
+            }
+            let call = Call {
+                method: "PUT",
+                shop: 0,
+                path: format!("/products/{id}/prices"),
+                key: "setup-key".into(),
+                body,
+                sender: Sender::Owner,
+            };
+            let (status, value) = server.post(&call).await;
+            assert_eq!(status, 200, "{value}");
+        }
         for (s, &shop) in server.shops.clone().iter().enumerate() {
             let username = format!("staff{s}");
             let staff = json!({ "username": username, "password": "staff-password",
@@ -9735,7 +10055,9 @@ impl Server {
         for (s, t) in model.totals.iter().enumerate() {
             let net = t.sales - t.returns;
             let expenses = model.expenses_of(s);
-            let row = json!({ "shop_id": self.shops[s], "net_sales_cents": net,
+            let (estimated, unknown) = model.presumed_costs(s);
+            let row = json!({ "estimated_cost_cents": estimated, "unknown_cost_cents": unknown,
+                "shop_id": self.shops[s], "net_sales_cents": net,
                 "cost_of_goods_cents": t.cost, "gross_profit_cents": net - t.cost,
                 "expenses_cents": expenses, "stock_count_changes_cents": t.counts,
                 "cost_corrections_cents": t.corrections,
@@ -10675,7 +10997,17 @@ impl Server {
                 .iter()
                 .rev()
                 .take(100)
-                .map(|sale| json!({ "id": sale.id }))
+                .map(|sale| {
+                    // A line says how its cost was found only if nobody had entered one.
+                    let line = |line: &Line| {
+                        let is = |unknown| line.presumed.map(|p| p.unknown == unknown);
+                        let is = |unknown| is(unknown).filter(|&is| is);
+                        json!({ "id": line.id, "cost_cents": line.booked,
+                            "cost_estimated": is(false), "cost_unknown": is(true) })
+                    };
+                    let lines: Vec<Value> = sale.lines.iter().map(line).collect();
+                    json!({ "id": sale.id, "lines": lines })
+                })
                 .collect();
             assert_subset(&Value::from(newest), &shown["vouchers"]);
         }
@@ -11520,8 +11852,9 @@ fn costless_steps() -> Vec<Step<1>> {
         ok(back(3), (3, 0)),
         ok(added(2), (5, 0)),
         ok(sold_of(4, 4), (1, 0)),
-        ok(sold_of(4, 3), (-2, 0)),
-        ok(back(1), (-1, 0)),
+        // Nobody knows what the next ones cost, so they are taken to cost the 200 they bring.
+        ok(sold_of(4, 3), (-2, -400)),
+        ok(back(1), (-1, -200)),
         // One of five covers the missing one. After that a real cost is known.
         ok(bought(4, 5, 100), (4, 400)),
         ok(back(2), (6, 600)),
@@ -11575,12 +11908,62 @@ fn goods_without_a_known_cost_come_back_worth_nothing() {
     }
 }
 
+/// Fixed steps for goods that come back on a sale that nobody knew a cost for, worked out by hand.
+/// They tell the stock of product 4.
+fn presumed_steps() -> Vec<Step<1>> {
+    let back = |sale| Op::Return(sale, vec![(0, 1, false)], None, None, None, None);
+    let free = |qty| {
+        let Op::Sale(mut items, level, voucher, paid, who, parts) = sold_of(4, qty) else {
+            unreachable!()
+        };
+        items[0].foc = true;
+        Op::Sale(items, level, voucher, paid, who, parts)
+    };
+    let ok = |shop, op, held| (shop, op, None, [held]);
+    vec![
+        // One is taken to cost the 200 it brought, and two free ones nothing. It takes its own
+        // 200 along, and nothing is left for the others.
+        ok(1, sold_of(4, 1), (-1, -200)),
+        ok(1, free(2), (-3, -200)),
+        ok(1, back(0), (-2, 0)),
+        ok(1, back(1), (-1, 0)),
+        ok(1, sold_of(4, 4), (-5, -800)),
+        ok(0, free(4), (-4, 0)),
+        ok(0, sold_of(4, 2), (-6, -400)),
+        // Goods that come in cover three of five at the average, which is 480.
+        ok(1, bought(4, 3, 100), (-2, -320)),
+        ok(1, back(2), (-1, -120)),
+        // The last one takes the 120 that are left, and one that came in comes back at 100.
+        ok(1, back(2), (0, 0)),
+        ok(1, back(2), (1, 100)),
+        // Four of six take 266. Of the 134 that are left, one that cost 200 takes all.
+        ok(0, bought(4, 4, 100), (-2, -134)),
+        ok(0, back(4), (-1, 0)),
+        ok(0, back(4), (0, 0)),
+    ]
+}
+
+#[test]
+fn goods_at_a_presumed_cost_take_their_own_cost_back() {
+    let mut model = starting_model(0);
+    for (i, (shop, op, _, held)) in presumed_steps().into_iter().enumerate() {
+        model.apply(shop, &op).unwrap();
+        let now = model.stock[shop][4].total();
+        assert_eq!([now], held, "step {i}: {op:?}");
+    }
+    // In shop 1: 480 - 300 for the goods that came in, and 120 - 200 for the last missing one.
+    // In shop 0: 266 - 400, 134 - 200 and 0 - 200.
+    assert_eq!(model.totals[1].corrections, 180 - 80);
+    assert_eq!(model.totals[0].corrections, -134 - 66 - 200);
+}
+
 /// Fixed steps for broken goods of a sale that a link made pieces of another code, that a link the
 /// other way brought back under the code whose stock the sale took, and that are then found good.
 /// Worked out by hand. Each starts with an empty shop 1 and tells what it holds of `ROUND`: A,
 /// which is product 4, and B, which is product 2.
 ///
-/// Nobody knows a cost of A when it is sold, so the sale and the goods found good are booked at 0.
+/// Nobody knows a cost of A when it is sold, so the sale and the goods found good are booked at
+/// the 200 that each is sold for.
 /// The first link then takes B for the missing A. That is the first cost ever entered for A, and
 /// it stays when a later purchase of A is voided. So the void plays the sale at that cost.
 fn round_steps() -> [(&'static str, Vec<Step<2>>); 3] {
@@ -11608,14 +11991,14 @@ fn round_steps() -> [(&'static str, Vec<Step<2>>); 3] {
             // One A costs the 300 of the three B, so the six A it became are worth 300.
             "round-one",
             steps(vec![
-                (sold_of(4, 1), [(-1, 0), none]),
-                (lot(2, 3, 300), [(-1, 0), (3, 300)]),
+                (sold_of(4, 1), [(-1, -200), none]),
+                (lot(2, 3, 300), [(-1, -200), (3, 300)]),
                 (link(4, 2, 3), [none; 2]),
                 (broken(1), [none; 2]),
                 (alone(4), [none; 2]),
                 (link(2, 4, 2), [none; 2]),
-                (good(0), [(6, 0), none]),
-                (lot(4, 1, 300), [(7, 300), none]),
+                (good(0), [(6, 200), none]),
+                (lot(4, 1, 300), [(7, 500), none]),
                 (void(1), [(6, 300), none]),
             ]),
         ),
@@ -11624,27 +12007,27 @@ fn round_steps() -> [(&'static str, Vec<Step<2>>); 3] {
             // and 802, so they are worth 200, 201, 200 and 201, each of them as six A.
             "round-parts",
             steps(vec![
-                (sold_of(4, 5), [(-5, 0), none]),
-                (lot(2, 15, 1_003), [(-5, 0), (15, 1_003)]),
+                (sold_of(4, 5), [(-5, -1_000), none]),
+                (lot(2, 15, 1_003), [(-5, -1_000), (15, 1_003)]),
                 (link(4, 2, 3), [none; 2]),
                 (broken(4), [none; 2]),
                 (alone(4), [none; 2]),
                 (link(2, 4, 2), [none; 2]),
-                (good(0), [(6, 0), none]),
-                (good(0), [(12, 0), none]),
-                // The third ends up as three B, and keeps the 0 it was booked at, whatever is
+                (good(0), [(6, 200), none]),
+                (good(0), [(12, 400), none]),
+                // The third ends up as three B, and keeps the 200 it was booked at, whatever is
                 // voided later.
-                (alone(2), [(12, 0), none]),
-                (good(0), [(12, 0), (3, 0)]),
-                (lot(4, 1, 300), [(13, 300), (3, 0)]),
-                (void(1), [(12, 401), (3, 0)]),
-                (lot(2, 1, 50), [(12, 401), (4, 50)]),
-                (void(2), [(12, 401), (3, 0)]),
+                (alone(2), [(12, 400), none]),
+                (good(0), [(12, 400), (3, 200)]),
+                (lot(4, 1, 300), [(13, 700), (3, 200)]),
+                (void(1), [(12, 401), (3, 200)]),
+                (lot(2, 1, 50), [(12, 401), (4, 250)]),
+                (void(2), [(12, 401), (3, 200)]),
                 // The fourth is found good when the right cost of the sale is known already.
-                (link(2, 4, 2), [(18, 401), none]),
-                (good(0), [(24, 602), none]),
-                (lot(4, 1, 300), [(25, 902), none]),
-                (void(3), [(24, 602), none]),
+                (link(2, 4, 2), [(18, 601), none]),
+                (good(0), [(24, 802), none]),
+                (lot(4, 1, 300), [(25, 1_102), none]),
+                (void(3), [(24, 802), none]),
             ]),
         ),
         (
@@ -11653,15 +12036,15 @@ fn round_steps() -> [(&'static str, Vec<Step<2>>); 3] {
             "round-packs",
             steps(vec![
                 (link(3, 4, 2), [none; 2]),
-                (sold_of(3, 2), [(-4, 0), none]),
-                (alone(3), [(-4, 0), none]),
-                (lot(2, 12, 1_203), [(-4, 0), (12, 1_203)]),
+                (sold_of(3, 2), [(-4, -400), none]),
+                (alone(3), [(-4, -400), none]),
+                (lot(2, 12, 1_203), [(-4, -400), (12, 1_203)]),
                 (link(4, 2, 3), [none; 2]),
                 (broken(1), [none; 2]),
                 (alone(4), [none; 2]),
                 (link(2, 4, 2), [none; 2]),
-                (good(0), [(12, 0), none]),
-                (lot(4, 1, 300), [(13, 300), none]),
+                (good(0), [(12, 200), none]),
+                (lot(4, 1, 300), [(13, 500), none]),
                 (void(1), [(12, 601), none]),
                 (broken(1), [(12, 601), none]),
                 (good(1), [(14, 1_203), none]),
@@ -11786,7 +12169,7 @@ fn a_return_line_takes_off_what_is_owed_in_one_step() {
         cancelled: (3, 23_000),
         rest: (6, 48_000),
     };
-    let (correction, covered) = shelf.come_back((0, 0), &again);
+    let (correction, covered) = shelf.come_back((0, 0), &again, false);
     // Nine of 146 are 69812. Three and then six would be 23270 and 46541.
     assert_eq!(shelf.owed, (137, 1_132_518 - 69_812));
     assert_eq!(correction, 69_812 - 23_000 - 48_000);
@@ -12716,6 +13099,15 @@ async fn run(seed: u64, seen: &mut Seen) {
     let mut model = starting_model(rng.pick(&[2, 8, 35]));
     model.opening = std::array::from_fn(|_| rng.pick(&OPENINGS));
     model.allowed = std::array::from_fn(|_| rng.pick(&DIFFERENCES));
+    let mut aside = Rng(seed % 1_000_003 * 1_031 + 17);
+    model.groups = std::array::from_fn(|_| aside.pick(&GROUPS));
+    for p in GOODS..UNITS.len() {
+        let listed = PEERS.contains(&p) || aside.chance(85);
+        model.own[p][0] = listed.then(|| aside.pick(&PRICES));
+        if PEERS.contains(&p) {
+            model.groups[p] = GROUPS[0];
+        }
+    }
     let server = Server::open(&model).await;
     model.today.clone_from(&server.today);
     let mut posted: Vec<(Call, Value, bool)> = Vec::new();
@@ -12849,6 +13241,30 @@ async fn run(seed: u64, seen: &mut Seen) {
             )
             .await;
         }
+        let mut unentered = Rng(seed % 1_000_003 * 1_033 + 19 + step as u64);
+        if unentered.chance(1) {
+            let (product, group) = (unentered.below(UNITS.len()), unentered.pick(&GROUPS));
+            trace.doing = format!("then product {product} joins {group:?}");
+            server
+                .change_product(product, json!({ "group": group }))
+                .await;
+            model.groups[product] = group;
+        } else if let Some((shop, op)) = model.generate_unentered(&mut unentered) {
+            let key = format!("unentered-{seed}-{step:05}");
+            trace.doing = format!("then shop {shop} {op:?}");
+            perform(
+                &server,
+                &mut model,
+                &mut unentered,
+                shop,
+                op,
+                key,
+                seed % 2 == 1,
+                &mut posted,
+                seen,
+            )
+            .await;
+        }
         let mut switches = Rng(seed % 1_000_003 * 1_013 + 7 + step as u64);
         let key = format!("switch-{seed}-{step:05}");
         server
@@ -12858,6 +13274,12 @@ async fn run(seed: u64, seen: &mut Seen) {
         server.check_debts(&model);
         server.check_payments(&model);
         server.check_profit(&model).await;
+        for shop in 0..SHOPS {
+            let (estimated, unknown) = model.presumed_costs(shop);
+            if estimated > 0 && unknown > 0 {
+                seen.insert(("estimated and unknown cost in one profit report", true));
+            }
+        }
         server.check_drawers(&model).await;
         if (step + 1) % FULL_CHECK_EVERY == 0 || step + 1 == STEPS {
             server.check_all(&model).await;
@@ -13815,6 +14237,7 @@ fn the_server_agrees_with_the_reference_model() {
     runtime.block_on(script_by_hand(&mut seen, "early", [4], early));
     runtime.block_on(script_by_hand(&mut seen, "linked", LINKED, linked_steps()));
     runtime.block_on(script_by_hand(&mut seen, "costless", [4], costless_steps()));
+    runtime.block_on(script_by_hand(&mut seen, "presumed", [4], presumed_steps()));
     let kept = kept_steps().into_iter().map(|(step, _)| step);
     runtime.block_on(script_by_hand(&mut seen, "kept", [2], kept));
     for (name, steps) in round_steps() {
@@ -14102,6 +14525,26 @@ fn the_server_agrees_with_the_reference_model() {
         "replayed shortage costed by last_in",
         "replayed shortage costed by the first entered cost",
         "replayed shortage costed by the booked cost",
+        "replayed shortage costed by its own estimate",
+        "void keeping an estimate that would be another today",
+        "sale at an estimated cost",
+        "free goods at an estimated cost",
+        "packs at an estimated cost",
+        "free goods at an unknown cost",
+        "unknown cost after both discounts",
+        "unknown cost without a group",
+        "unknown cost without a price",
+        "unknown cost with too few others",
+        "presumed cost of goods that were partly there",
+        "return cancelling pieces at a presumed cost",
+        "presumed cost cancelled that is not the average",
+        "presumed cost cancelled as far as it was still owed",
+        "last missing piece cancelled with all that was left",
+        "replayed return cancelling pieces at their own presumed cost",
+        "return of a sale at a presumed cost whose goods came in",
+        "broken goods of a sale at a presumed cost found good",
+        "link below zero to a code that never had a cost",
+        "estimated and unknown cost in one profit report",
         "void leaving the shop below zero",
         "void refused with the switch off",
         "void re-costing a transfer",

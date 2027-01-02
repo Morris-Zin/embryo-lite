@@ -401,8 +401,16 @@ CREATE TABLE stock_moves (
     -- When it happened. For a sale made while the server was away, when the goods were sold.
     created_at BIGINT NOT NULL,
     -- What the owner wrote down, when the stock was corrected by hand.
-    adjustment_id BIGINT REFERENCES stock_adjustments(id)
+    adjustment_id BIGINT REFERENCES stock_adjustments(id),
+    -- Only for goods that went below zero before anybody entered a cost of them, and for those
+    -- that came back from there: what all of them are taken to cost. It says nothing about what
+    -- other goods cost.
+    estimated_cents BIGINT,
+    -- There was nothing to estimate it from, so they are taken to cost what they were sold for.
+    cost_unknown BOOLEAN NOT NULL DEFAULT false
 );
+CREATE INDEX stock_moves_estimated ON stock_moves(shop_id, business_date)
+    WHERE estimated_cents IS NOT NULL;
 CREATE INDEX stock_moves_product ON stock_moves(product_id, id);
 CREATE INDEX stock_moves_ref ON stock_moves(kind, ref_id);
 -- The days of one part of the table each, in a few kilobytes. With the index above it finds the

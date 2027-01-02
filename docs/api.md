@@ -359,9 +359,20 @@ A kind that somebody may not see is left out of the list without a word.
 
 While a shop's `sell_without_stock` is `true`, staff can sell goods that are on the shelf but not in the computer. `stock_here` then goes below zero. When it is `false`, such a sale gives `not_enough_stock`. Everything else that takes stock away is always refused when the shop holds too little.
 
-Goods sold below zero are taken to cost the same as the newest goods that came in, in any shop, or nothing if none ever did. When goods come in, they first cover what was sold early. If they cost more or less, the difference is booked that day in that shop as `cost_corrections_cents`. The profit of such a sale is therefore only final once its goods are entered.
+Goods sold below zero are taken to cost the same as the newest goods that came in, in any shop. If nobody ever entered a cost of them, the cost is [estimated](#goods-that-never-had-a-cost). When goods come in, they first cover what was sold early. If they cost more or less, the difference is booked that day in that shop as `cost_corrections_cents`. The profit of such a sale is therefore only final once its goods are entered.
 
 If such goods come back on their voucher, or a correction takes them off it, they go into stock at the real cost once their goods were entered, so nothing is gained or lost on goods that were not sold in the end. Pieces that are still missing are taken back first, at the cost they were taken to have. If the code was linked in between, the cost known at that moment stays. Broken goods that turn out fine, and returns from before `api` 44, keep the cost of the day of the sale.
+
+#### Goods that never had a cost
+
+From `api` 51 on, goods that are sold below zero before anybody entered a cost of them have an estimated one. Before, they counted as free, and the whole price as profit. Sales that are in the books stay as they are.
+
+- **The estimate** is the product's own price at level 1, times the part of that price which goods of the same `group` usually cost. Usually means the middle one of all in the group that have such a price and a cost somebody entered, and there must be five of them. What the customer paid makes no difference, so free goods cost as much as others.
+- **Without five such goods**, without a group or without a price at level 1, nobody can tell. The goods are then taken to cost what they were sold for, so they earn nothing for now. Free goods cost nothing then.
+- Each sale keeps its own estimate. When the goods are entered, the difference is booked that day as `cost_corrections_cents`, also in a later month. The day of the sale stays as it is. If that purchase is undone, the same estimates are back.
+- It is never shown as the cost of the product, and other goods do not get it: a count that adds some still gives `cost_unknown`.
+
+It is close enough for the profit of a day or a month, and not for one voucher. So show it as estimated. See `estimated_cost_cents` and `unknown_cost_cents` in the [profit report](#expenses-and-reports).
 
 `GET /stock-below-zero` shows the owner what still has to be entered or counted. It lists every shop, up to 1,000 rows.
 
@@ -981,7 +992,9 @@ The profit report has one row per shop in `shops`:
 |---|---|
 | `net_sales_cents` | Sales minus returns |
 | `cost_of_goods_cents` | What those goods cost, with transport |
-| `gross_profit_cents` | The first minus the second |
+| `estimated_cost_cents` | The part of that cost which is only [estimated](#goods-that-never-had-a-cost), because the goods are still not entered. 0 once the shop has them |
+| `unknown_cost_cents` | The same for goods without an estimate. They are taken to cost what they were sold for, so no profit of them is in this report yet |
+| `gross_profit_cents` | `net_sales_cents` minus `cost_of_goods_cents` |
 | `expenses_cents` | |
 | `stock_count_changes_cents` | Value gained or lost by counting |
 | `cost_corrections_cents` | Value gained or lost by undoing wrong purchases, and by goods sold before they were entered |
@@ -1002,7 +1015,7 @@ From `api` 37 on, `GET /reports/profit?with_old=true` also counts the [sales fro
 The report of sale vouchers has `totals` for the whole period and `vouchers`, the newest 100 of them, or up to 1,000 with `limit`. For the next page, send the last one's `id` as `before_id`.
 
 - A voucher has `id`, `number`, `date`, `created_at`, `shop_id`, `shop`, `customer`, `entered_by`, `salesperson_id`, `salesperson`, `remark`, `subtotal_cents`, `discount_cents`, `total_cents`, `returned_cents`, `paid_cents`, `credited_cents`, `due_cents`, `cost_cents`, `gross_profit_cents` and `lines`.
-- A line has `id`, `product_id`, `code`, `name`, `unit`, `qty`, `foc`, `price_level`, `unit_price_cents`, `discount_cents`, `amount_cents`, `voucher_discount_cents`, `cost_cents` and `gross_profit_cents`. `amount_cents` is before the voucher's discount, as in `GET /sales/{id}`. The gross profit is after both discounts.
+- A line has `id`, `product_id`, `code`, `name`, `unit`, `qty`, `foc`, `price_level`, `unit_price_cents`, `discount_cents`, `amount_cents`, `voucher_discount_cents`, `cost_cents` and `gross_profit_cents`. `amount_cents` is before the voucher's discount, as in `GET /sales/{id}`. The gross profit is after both discounts. `"cost_estimated": true` or `"cost_unknown": true` is there if nobody had entered a cost when it was sold, and stays after the goods came in.
 - `totals` has `vouchers`, `pieces`, `subtotal_cents`, `discount_cents`, `total_cents`, `paid_cents`, `due_cents`, `cost_cents` and `gross_profit_cents`. Packs count as the pieces in them.
 - Returns are not taken off a voucher's profit. `totals` has `returns_cents` and `returned_cost_cents` for goods that came back in the period, whenever they were sold. `gross_profit_after_returns_cents` is the gross profit of the profit report.
 - The cost is what the goods were taken to cost on the day. If a purchase is undone later, the profit report shows the difference in `cost_corrections_cents`.

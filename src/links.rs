@@ -258,8 +258,7 @@ fn turn_into_pieces(
             }
         } else {
             // Packs that were sold without being there now come out of the pieces.
-            let taken = stock.take_below_zero(source, base, pieces)?;
-            stock.put(source, id, -qty, taken.value())?;
+            stock.pass_below_zero(source, id, base, pieces)?;
         }
     }
     stock.save()

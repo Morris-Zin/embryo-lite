@@ -241,22 +241,26 @@ fn put_back(
     // A purchase being voided changes what these goods cost, so their stock is locked first.
     let products = BTreeSet::from_iter(sold_as.into_iter().chain([now.id]));
     let mut stock = Stock::lock(db, session.user_id, date, &[source.shop], products)?;
-    let (units, before, sold): (i64, i64, Option<(i64, i64)>) = db.query_one(
-        "SELECT l.units,
+    let (units, before, sold, estimated): (i64, i64, Option<(i64, i64)>, Option<bool>) = db
+        .query_one(
+            "SELECT l.units,
                 l.qty - l.broken_left
                     + (SELECT COALESCE(SUM(e.qty), 0) FROM sale_return_lines e
                        WHERE e.sale_line_id = s.id AND e.id < l.id),
-                s.qty, COALESCE(x.cost_cents, s.cost_cents)
+                s.qty, COALESCE(x.cost_cents, s.cost_cents),
+                (SELECT cost_unknown FROM stock_moves m
+                 WHERE m.kind = 'sale' AND m.ref_id = s.sale_id AND m.line_id = s.id
+                   AND m.estimated_cents IS NOT NULL)
          FROM sale_return_lines l LEFT JOIN sale_lines s ON s.id = l.sale_line_id
          LEFT JOIN right_costs x ON x.sale_line_id = s.id
          WHERE l.id = $1",
-        [line],
-        |row| {
-            let sold: Option<i64> = row.get(2)?;
-            let cost: Option<i64> = row.get(3)?;
-            Ok((row.get(0)?, row.get(1)?, sold.zip(cost)))
-        },
-    )?;
+            [line],
+            |row| {
+                let sold: Option<i64> = row.get(2)?;
+                let cost: Option<i64> = row.get(3)?;
+                Ok((row.get(0)?, row.get(1)?, sold.zip(cost), row.get(4)?))
+            },
+        )?;
     let pieces = now.pieces(money::check_qty(qty.saturating_mul(units))?)?;
     let cost = match sold {
         // Differences of running totals, so several parts add up to the whole.
@@ -266,6 +270,10 @@ fn put_back(
         None if !stock.has_known_cost(now.id) => 0,
         None => stock.return_value(now.id, pieces)?,
     };
-    stock.put_layers(source, now.id, &Layers::one(pieces, cost), false)?;
+    let goods = Layers::one(pieces, cost);
+    match estimated {
+        Some(unknown) => stock.put_estimated(source, now.id, (0, 0), &goods, unknown)?,
+        None => stock.put_layers(source, now.id, &goods, false)?,
+    }
     stock.save()
 }

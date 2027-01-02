@@ -169,6 +169,16 @@ CASES = [
         [sell(L("P", 2, 20000)), N, buy(L("P", 5, 11000))],
     ),
     (
+        "goods without any cost, sold before they were entered, beside others of their group",
+        # Here every list price is 1,000.
+        [
+            buy(*(L(f"Paper/{c}", 1, c) for c in (500, 600, 700, 800, 2000))),
+            sell(L("Paper/P", 2, 900)),
+            N,
+            buy(L("Paper/P", 5, 650)),
+        ],
+    ),
+    (
         "a purchase that was undone before anything was sold",
         [
             buy(L("P", 5, 10000)),
@@ -488,9 +498,26 @@ OURS = {
             money={},
             customers={"A": 40000},
             suppliers={"A": 55000},
-            profit={"A 0": 40000, "A 1": -22000},
+            profit={"A 1": 18000},
         ),
-        "ERPNext refuses to sell goods without a cost. Here they count as free until the purchase is entered, so the first day shows too much profit.",
+        "ERPNext refuses to sell goods without a cost. Here nothing is like them, so they are taken to cost the 40,000 they were sold for and earn nothing yet. Entered at 11,000 each, they earned 18,000.",
+    ),
+    "goods without any cost, sold before they were entered, beside others of their group": (
+        dict(
+            goods={
+                "A Paper/500": [1, 500],
+                "A Paper/600": [1, 600],
+                "A Paper/700": [1, 700],
+                "A Paper/800": [1, 800],
+                "A Paper/2000": [1, 2000],
+                "A Paper/P": [3, 1950],
+            },
+            money={},
+            customers={"A": 1800},
+            suppliers={"A": 7850},
+            profit={"A 0": 400, "A 1": 100},
+        ),
+        "ERPNext refuses to sell goods without a cost. Here the middle one of the five in the group costs 700 of its list price of 1,000, so two cost 1,400. Entered at 650 each, they cost 100 less.",
     ),
 }
 NO_COST = "Valuation Rate for the Item"

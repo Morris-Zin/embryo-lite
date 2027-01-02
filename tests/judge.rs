@@ -21,7 +21,7 @@ use serde_json::{Map, Value, json};
 const ROUNDING: i64 = 100;
 
 /// So that an empty or cut file is not taken for agreement. Change it with `cases.json`.
-const STORIES: usize = 93;
+const STORIES: usize = 94;
 
 struct Shops {
     db: Database,
@@ -135,8 +135,9 @@ impl Case {
             return Ok(*known);
         }
         let code = format!("{item}-{}", self.shops["A"].0);
-        let body =
-            json!({ "code": code, "name": code, "sale_unit": "pcs", "prices": { "1": 1_000 } });
+        let body = json!({ "code": code, "name": code, "sale_unit": "pcs", "prices": { "1": 1_000 },
+                    // "Paper/P" is one of the group Paper.
+                    "group": item.split_once('/').map(|(group, _)| group) });
         let owner = all.owner.clone();
         let made = id(&all.done(&owner, "POST", "/products", body).await?);
         self.products.insert(item.to_owned(), made);

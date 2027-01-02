@@ -21,6 +21,7 @@ mod customer_groups;
 mod db;
 mod debts;
 mod error;
+mod estimates;
 mod guesses;
 mod history;
 mod late_entries;
@@ -210,7 +211,7 @@ impl App {
 
 /// What an app can rely on. Goes up by one with every change of a request or an answer that a newer
 /// app needs. An app only updates itself once the server in use offers what it needs.
-pub const API: u32 = 50;
+pub const API: u32 = 51;
 /// Apps that were written for less than this are refused. While shops use the app, they must go on
 /// working, so raise this only when none of them runs such an app any more.
 pub const OLDEST: u32 = 3;

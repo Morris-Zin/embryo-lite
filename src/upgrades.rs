@@ -72,6 +72,11 @@ const STEPS: &[&str] = &[
      ALTER TABLE sale_returns ADD CHECK (ahead_cents >= 0
                                          AND (ahead_cents = 0 OR customer_id IS NOT NULL));
      CREATE INDEX sale_returns_ahead ON sale_returns(customer_id) WHERE ahead_cents > 0",
+    // Goods that were sold as if they had cost nothing stay so in the books.
+    "ALTER TABLE stock_moves ADD COLUMN estimated_cents BIGINT,
+         ADD COLUMN cost_unknown BOOLEAN NOT NULL DEFAULT false;
+     CREATE INDEX stock_moves_estimated ON stock_moves(shop_id, business_date)
+         WHERE estimated_cents IS NOT NULL",
 ];
 
 const _: () = assert!(
