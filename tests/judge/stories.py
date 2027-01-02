@@ -215,6 +215,35 @@ CASES = [
         ],
     ),
     (
+        "sent back to the supplier, and the transport is lost",
+        [
+            buy(L("P", 5, 10000)),
+            N,
+            buy(L("P", 5, 12000), freight=5000, **{"as": "b"}),
+            dict(do="send_back", of="b", qty=2),
+        ],
+    ),
+    (
+        "sent back to the supplier, but some of them are sold",
+        [
+            buy(L("P", 5, 10000), **{"as": "b"}),
+            N,
+            buy(L("P", 5, 12000)),
+            sell(L("P", 4, 20000)),
+            dict(do="send_back", of="b", qty=3),
+        ],
+    ),
+    (
+        "sent back to the supplier at a cost that does not divide",
+        [
+            buy(L("P", 2, 9000)),
+            buy(L("P", 7, 10000), freight=300, **{"as": "b"}),
+            N,
+            sell(L("P", 4, 20000)),
+            dict(do="send_back", of="b", qty=3),
+        ],
+    ),
+    (
         "the second line of a voucher with a discount comes back",
         [
             buy(L("P", 5, 10000), L("Q", 5, 5000)),
@@ -449,7 +478,6 @@ def stories(k, start=0):
 
 WHY = {
     "sent": "ERPNext turns what arrives in a shop into one lot at the average cost. Here each lot keeps its own.",
-    "sent back": "ERPNext takes back the very goods of that purchase. Here the oldest goods leave. See docs/accounting.md.",
     "back": "ERPNext takes goods that were sold too early back at its guess. Here they come back at what they turned out to cost.",
     "early": "Both guess what goods cost that are sold before they are entered, and not always the same. Once they are entered, both have the same.",
     "undone": "ERPNext changes the profit of the day of the sale. Here the difference counts today.",
@@ -468,9 +496,9 @@ OURS = {
         dict(goods={"A P": [2, 24000], "B P": [1, 12000]}, profit={"A 0": 8000, "B 0": 58000}),
         WHY["sent"],
     ),
-    "sent back to the supplier": (
-        dict(goods={"A P": [6, 70000]}, profit={"A 1": 16000}),
-        WHY["sent back"],
+    "sent back to the supplier at a cost that does not divide": (
+        dict(goods={"A P": [2, 20086]}, profit={"A 1": 41786}),
+        "Both are right to the cent. Here two of the seven cost 20,085 of 70,300 and three of the other five 30,129 of 50,215, rounded down. The last ones have the rest.",
     ),
     "sold in one shop, and the goods only ever came to another": (
         dict(goods={"A P": [1, 12000], "B P": [2, 24000]}, profit={"B 1": 16000, "B 2": 4000}),
@@ -533,7 +561,7 @@ def one(number, name, steps, published):
     if name in OURS:
         k["ours"], k["why"] = OURS[name]
     elif seen and name.startswith("random"):
-        k["not_compared"] = ["costs"] if {"sent", "sent back", "back"} & {*seen} else ["days"]
+        k["not_compared"] = ["costs"] if {"sent", "back"} & {*seen} else ["days"]
         k["why"] = " ".join(WHY[w] for w in seen)
     return k
 

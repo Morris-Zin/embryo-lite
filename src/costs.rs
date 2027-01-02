@@ -34,6 +34,8 @@ struct Move {
     undone: bool,
     /// What the goods are taken to cost if nobody entered a cost of them. Teaches nothing.
     estimated: Option<i64>,
+    /// What goods that go back to a supplier cost when they were bought.
+    bought: Option<i64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -242,7 +244,10 @@ impl History {
         };
         let shop = self.shops.entry(step.shop).or_default();
         let before = shop.right.missing();
-        let taken = shop.right.take(-step.qty, || known)?;
+        let taken = match step.bought {
+            Some(cents) => (shop.right).take_bought(-step.qty, (-step.qty, cents), || known)?,
+            None => shop.right.take(-step.qty, || known)?,
+        };
         let cost = taken.value();
         let after = shop.right.missing();
         if after.0 > before.0 {
@@ -406,7 +411,8 @@ fn moves(which: &str) -> String {
                     + (SELECT COALESCE(SUM(e.qty), 0) FROM broken_checks e
                        WHERE e.return_line_id = r.id AND e.id < b.id)) ELSE 0 END AS returned_before,
                 m.product_id, m.line_id, COALESCE(r.old_rule, false) AS old_rule,
-                COALESCE(s.units * COALESCE(b.qty, r.qty), 0) AS returned, m.estimated_cents
+                COALESCE(s.units * COALESCE(b.qty, r.qty), 0) AS returned, m.estimated_cents,
+                k.bought_cents
          FROM stock_moves m
          LEFT JOIN broken_checks b ON m.kind = 'count' AND b.id = m.line_id
          LEFT JOIN sale_return_lines r
@@ -414,6 +420,7 @@ fn moves(which: &str) -> String {
          LEFT JOIN sale_lines s
              ON s.id = CASE m.kind WHEN 'sale' THEN m.line_id ELSE r.sale_line_id END
          LEFT JOIN right_costs c ON c.sale_line_id = s.id
+         LEFT JOIN purchase_return_lines k ON m.kind = 'purchase_return' AND k.id = m.line_id
          WHERE {which}"
     )
 }
@@ -454,6 +461,7 @@ fn move_row(row: &Row) -> db::Result<Move> {
         free: row.get(6)?,
         undone: row.get(7)?,
         estimated: row.get(18)?,
+        bought: row.get(19)?,
     })
 }
 
@@ -777,7 +785,7 @@ pub fn disagreements(db: &Connection) -> ApiResult<usize> {
                     m.product_id AS sold_product, -m.qty AS pieces,
                     COALESCE(c.cost_cents, -m.value_cents) AS booked, 0::BIGINT AS returned_before,
                     m.product_id, m.line_id AS move_line, false AS old_rule,
-                    0::BIGINT AS returned, m.estimated_cents
+                    0::BIGINT AS returned, m.estimated_cents, NULL::BIGINT AS bought_cents
              FROM stock_moves m LEFT JOIN right_costs c ON c.sale_line_id = m.line_id
              WHERE m.kind = 'sale'
              UNION ALL {}) m

@@ -21,7 +21,7 @@ use serde_json::{Map, Value, json};
 const ROUNDING: i64 = 100;
 
 /// So that an empty or cut file is not taken for agreement. Change it with `cases.json`.
-const STORIES: usize = 94;
+const STORIES: usize = 97;
 
 struct Shops {
     db: Database,

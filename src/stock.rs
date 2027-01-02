@@ -325,6 +325,23 @@ impl<'a> Stock<'a> {
         Ok(taken)
     }
 
+    /// Takes goods out that go back to where they were bought, and `bought` is what they cost
+    /// then. Refuses to go below zero.
+    pub fn take_bought(
+        &mut self,
+        source: Source,
+        product: i64,
+        qty: i64,
+        bought: i64,
+    ) -> ApiResult<Layers> {
+        self.check_available(source.shop, product, qty)?;
+        let shelf = self.shelf(source.shop, product)?;
+        let taken = shelf.held.take_bought(qty, (qty, bought), || None)?;
+        shelf.changed = true;
+        self.record(source, product, -qty, -taken.value());
+        Ok(taken)
+    }
+
     /// Packs that were sold without being there come out of the pieces instead. While nobody
     /// knows what a piece costs, they are taken to cost the same as before.
     pub fn pass_below_zero(

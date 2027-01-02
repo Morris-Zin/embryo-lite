@@ -107,6 +107,27 @@ impl Layers {
         self.0.drain(..emptied);
         taken
     }
+
+    /// Takes goods that cost what `bought` did, as many as there are up to `qty`, the oldest
+    /// of them first.
+    ///
+    /// What is left of some goods always costs at least the whole cents that one of them cost
+    /// when they came, and at most one cent more, because `share` rounds down. So that is how
+    /// they are found.
+    fn take_bought(&mut self, mut qty: i64, bought: Cost) -> Self {
+        let cents = bought.1 / bought.0;
+        let (mut taken, mut left) = (Self::default(), Self::default());
+        for (held, value) in self.iter() {
+            let same = value / held == cents || (value % held, value / held) == (0, cents + 1);
+            let part = if same { held.min(qty) } else { 0 };
+            let cost = money::share(value, part, held);
+            taken.add((part, cost));
+            left.add((held - part, value - cost));
+            qty -= part;
+        }
+        *self = left;
+        taken
+    }
 }
 
 /// What a shop holds of one product, or how much more than it had it sold.
@@ -153,6 +174,19 @@ impl Held {
                 return Err(ApiError::invalid("invalid_amount"));
             }
         }
+        Ok(taken)
+    }
+
+    /// Takes goods out that go back to where they were bought, and `bought` is what they cost
+    /// then. If some of them are gone, the oldest goods leave instead.
+    pub fn take_bought(
+        &mut self,
+        qty: i64,
+        bought: Cost,
+        known: impl FnOnce() -> Option<Cost>,
+    ) -> ApiResult<Layers> {
+        let mut taken = self.layers.take_bought(qty, bought);
+        taken.join(&self.take(qty - taken.qty(), known)?);
         Ok(taken)
     }
 
@@ -238,6 +272,38 @@ mod tests {
         assert_eq!(shop.put(&Layers::one(1, 500)), 50);
         assert_eq!(shop.cancel((1, 400)), 150);
         assert_eq!((shop.qty(), shop.value()), (0, 0));
+    }
+
+    #[test]
+    fn goods_that_go_back_are_those_that_were_bought() {
+        let mut shop = held(&[5, 500, 5, 600, 5, 700]);
+        let taken = shop.take_bought(3, (3, 360), || None).unwrap();
+        assert_eq!(taken.numbers(), [3, 360]);
+        assert_eq!(shop, held(&[5, 500, 2, 240, 5, 700]));
+        // Two of them are left, so two others leave, the oldest.
+        let taken = shop.take_bought(4, (4, 480), || None).unwrap();
+        assert_eq!(taken.numbers(), [2, 240, 2, 200]);
+        assert_eq!(shop, held(&[3, 300, 5, 700]));
+    }
+
+    #[test]
+    fn what_is_left_of_goods_is_still_found() {
+        for (qty, value) in [(7, 100), (11, 1_000), (12, 11), (9, 0), (10, 999)] {
+            for sold in 0..qty {
+                for first in 0..=sold {
+                    let mut shop = held(&[qty, value]);
+                    shop.take(first, || None).unwrap();
+                    shop.take(sold - first, || None).unwrap();
+                    shop.put(&Layers::one(4, 90_000));
+                    let left = shop.layers.iter().next().unwrap();
+                    // As it is saved: what a part cost, rounded down.
+                    let part = (qty - sold, scale((qty, value), qty - sold).unwrap());
+                    let taken = shop.take_bought(part.0, part, || None).unwrap();
+                    assert_eq!(taken.numbers(), [left.0, left.1]);
+                    assert_eq!(shop, held(&[4, 90_000]));
+                }
+            }
+        }
     }
 
     #[test]

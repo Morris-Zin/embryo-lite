@@ -77,6 +77,8 @@ const STEPS: &[&str] = &[
          ADD COLUMN cost_unknown BOOLEAN NOT NULL DEFAULT false;
      CREATE INDEX stock_moves_estimated ON stock_moves(shop_id, business_date)
          WHERE estimated_cents IS NOT NULL",
+    // Goods that went back to a supplier keep the cost that is in the books.
+    "ALTER TABLE purchase_return_lines ADD COLUMN bought_cents BIGINT CHECK (bought_cents >= 0)",
 ];
 
 const _: () = assert!(
