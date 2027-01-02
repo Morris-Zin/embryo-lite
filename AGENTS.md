@@ -15,9 +15,25 @@ A back office server for shops, in Rust with PostgreSQL. Start with [README.md](
 - Branch from the latest `main`. One topic per pull request, and only the files the task names.
 - If you find a bug outside the task, describe it in the pull request instead of fixing it. A bug report needs a test that fails because of it. Say plainly in the pull request which test fails and why.
 - Say what you ran and what it printed. If you did not run something, say so.
-- Green tests are not "done". Before you say that a feature or a fix is done, ready or can be merged, do the [last check](.claude/skills/last-check/SKILL.md). It has found faults every single time. Only somebody who did not do the work can clear it for merging.
 - If a rule comes from the program the shops use now, look for it in `docs/` and the project's notes before you write it. What somebody remembers is a hint, not the rule. If the two differ, build what the source says and tell them.
 - The same fault in other places of the same feature belongs to the task: fix it there too. Describe any other fault in the pull request, as above.
+
+## From finished to merged
+
+Whoever builds a change also brings it into `main`. Most of a change's life here was once spent waiting to be handed on, so nothing is handed on.
+
+| The change touches | Before the merge |
+|---|---|
+| Money, goods, costs, rights, sign-in, locks, tables or upgrade steps | The [last check](.claude/skills/last-check/SKILL.md), and one fresh agent that tries to break it |
+| Anything else | Try the changed thing once, for real |
+
+- Both need the checks on GitHub green on the last commit. Start the fresh agent at the same time as they start, not after them. Read what the review bots wrote by then. Do not wait for a bot that has said nothing when the checks are done.
+- After a repair, the same agent looks at the repair only. Merge when nothing is left that would cost somebody money, goods or access, show them what they may not know, or stop their work. Put the rest in the pull request.
+- Nobody waits for the checks on `main` after a merge. Whoever sees them red repairs them first.
+- Two open changes in the same files: whoever merges second joins `main`, runs the tests of both, and has the fresh agent look at the joined place.
+- Write down only what the code, the pull request and the history do not say.
+
+Agents from outside the project stop at the green pull request. A release, a server and its data always need the owner's yes.
 
 ## Check before you finish
 
@@ -27,7 +43,7 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 ```
 
-That takes several minutes. While you work, run one file or one test: `cargo test --locked --test work`, `cargo test --locked --test api -- part_of_its_name`.
+That takes several minutes, and GitHub runs all of it again. So run it here once at the end, or leave the whole to GitHub and run here the files that your change reaches. While you work, run one file or one test: `cargo test --locked --test work`, `cargo test --locked --test api -- part_of_its_name`.
 
 The tests need PostgreSQL 18 at the address in `EMBRYO_TEST_DB`, as a user who may create databases. On Cursor's cloud machines it is already running. Where PostgreSQL 18 is installed, `bash .cursor/start.sh` starts one. Otherwise use Docker:
 
