@@ -37,7 +37,7 @@ const OPEN: &str = "
         SELECT shop_id, COUNT(DISTINCT day) AS days FROM (
             SELECT v.shop_id, v.business_date AS day FROM sales v
             WHERE ($1::BIGINT IS NULL OR v.shop_id = $1) AND v.business_date BETWEEN $2 AND $3
-              AND EXISTS (SELECT 1 FROM sale_lines l WHERE l.sale_id = v.id AND l.qty > l.returned_qty)
+              AND EXISTS (SELECT 1 FROM sale_lines l WHERE l.sale_id = v.id)
             UNION ALL
             SELECT v.shop_id, v.business_date FROM old_sales v
             WHERE ($1::BIGINT IS NULL OR v.shop_id = $1) AND v.business_date BETWEEN $2 AND $3
