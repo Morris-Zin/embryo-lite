@@ -1903,6 +1903,13 @@ fn routes(world: &World) -> Vec<Line> {
         ),
         (
             "GET",
+            "/reports/running-out",
+            Staff(&["can_see_totals", "can_see_all_vouchers"]),
+            "",
+            null.clone(),
+        ),
+        (
+            "GET",
             "/reports/supplier-debts",
             Staff(&["can_pay_suppliers"]),
             "",

@@ -15,9 +15,9 @@ use embryo_lite::{App, admin, ops, router};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-/// What only one of these seeds reaches, and the fixed steps do not: 5042 caps what a supplier gives
-/// for a return at what is left of its line. A new kind of operation, or another rule, changes what
-/// each seed reaches.
+/// What only one of these seeds reaches, and the fixed steps do not: in 203 the new sale of a
+/// correction, for another customer, joins the order of the sale. A new kind of operation, or
+/// another rule, changes what each seed reaches.
 const SEEDS: [u64; 25] = [
     6,
     13,
@@ -814,6 +814,59 @@ fn join(layers: &mut Vec<Layer>, others: &[Layer]) {
     }
 }
 
+/// Whether goods count as those of a purchase where one cost `cents`. A piece of what is left of
+/// goods that did not divide evenly can cost a cent more.
+fn is_alike((qty, cost): Layer, cents: i64) -> bool {
+    cost / qty == cents || cost == qty * (cents + 1)
+}
+
+/// Takes up to `n` pieces of goods that cost `cents` like this, the oldest of them first.
+fn take_alike(layers: &mut Vec<Layer>, n: i64, cents: i64) -> Vec<Layer> {
+    let mut taken = Vec::new();
+    let mut wanted = n;
+    let mut place = 0;
+    while wanted > 0 && place < layers.len() {
+        let (qty, cost) = layers[place];
+        if !is_alike((qty, cost), cents) {
+            place += 1;
+        } else if qty <= wanted {
+            taken.push(layers.remove(place));
+            wanted -= qty;
+        } else {
+            let part = cost * wanted / qty;
+            layers[place] = (qty - wanted, cost - part);
+            taken.push((wanted, part));
+            wanted = 0;
+        }
+    }
+    taken
+}
+
+/// What goods that go back with their purchase can meet in the shop, the first time and when a
+/// void plays it again.
+const SENT_BACK: [[&str; 2]; 5] = [
+    [
+        "supplier return of goods that are not the oldest",
+        "replayed supplier return of goods that are not the oldest",
+    ],
+    [
+        "supplier return of goods that are partly gone",
+        "replayed supplier return of goods that are partly gone",
+    ],
+    [
+        "supplier return of goods that are all gone",
+        "replayed supplier return of goods that are all gone",
+    ],
+    [
+        "supplier return of goods that cost a cent more",
+        "replayed supplier return of goods that cost a cent more",
+    ],
+    [
+        "supplier return leaving neighbours that are one layer again",
+        "replayed supplier return leaving neighbours that are one layer again",
+    ],
+];
+
 /// One shop's stock of a product: layers, oldest first, or below zero the pieces it lacks.
 #[derive(Clone, Default)]
 struct Shelf {
@@ -845,6 +898,39 @@ impl Shelf {
             join(&mut taken, &[(short, cost)]);
         }
         taken
+    }
+
+    /// Takes out `n` pieces that go back to the supplier. `lot` is what came in with the purchase
+    /// that the return names: all its goods of this product together, in the pieces of today.
+    /// Goods that cost the same leave first, neighbours of the same cost become one layer, and then
+    /// the oldest others leave. Without it, the oldest leave. Also returns which of `SENT_BACK` this met.
+    fn send_back(
+        &mut self,
+        n: i64,
+        lot: Option<Layer>,
+        known: Option<Layer>,
+    ) -> (i64, [bool; SENT_BACK.len()]) {
+        let Some((pieces, landed)) = lot else {
+            return (sum(&self.take(n, known)).1, Default::default());
+        };
+        let cents = landed * n / pieces / n;
+        let oldest_stays = self.layers.first().is_some_and(|&l| !is_alike(l, cents));
+        let alike = take_alike(&mut self.layers, n, cents);
+        let (found, worth) = sum(&alike);
+        // What lay on both sides of them can be one layer now. Nothing is joined after the others
+        // have left.
+        let left = std::mem::take(&mut self.layers);
+        join(&mut self.layers, &left);
+        let joined = self.layers.len() < left.len();
+        let others = sum(&self.take(n - found, known)).1;
+        let met = [
+            found > 0 && oldest_stays,
+            found > 0 && found < n,
+            found == 0,
+            alike.iter().any(|&(qty, cost)| cost == qty * (cents + 1)),
+            joined,
+        ];
+        (worth + others, met)
     }
 
     /// Takes out `n` pieces for a sale line. What is missing waits in the queue in its name.
@@ -1373,6 +1459,8 @@ struct Move {
     short: bool,
     /// What all its pieces were taken to cost where nobody had entered a cost.
     presumed: Option<i64>,
+    /// What came in with the purchase that a return to a supplier names, in pieces of this code.
+    lot: Option<Layer>,
     /// Says nothing about what the product costs: goods of a sale with such a cost that came
     /// back, the packs that a link covered at one, and goods that only changed places while
     /// nothing was known.
@@ -1479,7 +1567,10 @@ impl Replay {
                 }
                 Kind::Removed => sum(&replay.take(moves, i)).1,
                 Kind::SentBack(line) => {
-                    let cost = sum(&replay.take(moves, i)).1;
+                    let known = replay.known(moves, i);
+                    let (cost, met) = replay.held[shop].send_back(qty, step.lot, known);
+                    let names = SENT_BACK.iter().zip(met).filter(|found| found.1);
+                    replay.noted.extend(names.map(|(names, _)| names[1]));
                     replay.sent_back.insert(line, cost);
                     cost
                 }
@@ -2966,6 +3057,7 @@ impl Model {
             covers,
             short,
             presumed: None,
+            lot: None,
             silent: false,
         });
     }
@@ -6139,8 +6231,12 @@ impl Model {
             }
             // A purchase line goes back out of the stock it joined, or as the pieces that links
             // have made of its goods since.
+            let mut lot = None;
             let (stock, per) = match (&bought, place) {
                 (Some(b), Some(place)) => {
+                    // Links since then have made more pieces of it, for the same money.
+                    let (qty, landed) = self.brought(purchase.unwrap())[&b.stock];
+                    lot = Some((qty * place.units, landed));
                     self.note_place(How::ToSupplier, product, (b.stock, b.per), place);
                     if (b.stock, b.per) != self.stock_of(product) {
                         self.noted.insert("supplier return after its link changed");
@@ -6166,8 +6262,12 @@ impl Model {
             if purchase.is_some_and(|p| self.purchases[p].frozen) {
                 self.noted.insert("supplier return after a link");
             }
-            let cost = sum(&self.take(shop, stock, pieces)).1;
+            let known = self.latest(stock);
+            let (cost, met) = self.stock[shop][stock].send_back(pieces, lot, known);
+            let names = SENT_BACK.iter().zip(met).filter(|found| found.1);
+            self.noted.extend(names.map(|(names, _)| names[0]));
             self.record(shop, stock, pieces, Kind::SentBack((back, i)), cost);
+            self.log[stock].last_mut().unwrap().lot = lot;
             self.noted.insert(match (purchase, line.sale_unit) {
                 (Some(_), false) => "purchase line sent back in purchase units",
                 (Some(_), true) => "purchase line sent back in sale units",
@@ -11789,9 +11889,9 @@ fn linked_steps() -> Vec<Step<3>> {
         ok(0, approve(1), [none, (27, 11_100), none]),
         ok(0, good(2), [none, (30, 12_300), none]),
         ok(0, good(3), [none, (33, 13_350), none]),
-        // The oldest pieces cost 400 each.
+        // Goods of purchase 4 cost 400 a piece, and those of purchase 6 cost 500.
         ok(0, send(4, 1, None), [none, (30, 12_150), none]),
-        ok(0, send(6, 1, None), [none, (27, 10_950), none]),
+        ok(0, send(6, 1, None), [none, (27, 10_650), none]),
         // What arrives for the piece after the link changes nothing for the 2803: two of the
         // three come back at 934 each. Two of the first three pieces cover what is missing.
         ok(1, bought(4, 1, 5_000), [none, (6, 5_101), none]),
@@ -11799,38 +11899,38 @@ fn linked_steps() -> Vec<Step<3>> {
         ok(1, back(2, 1), [none, (1, 312), none]),
         ok(1, back(2, 1), [none, (4, 1_246), none]),
         // Alone again, it takes back its own goods as they were sold.
-        ok(0, Op::Link(4, None), [none, (27, 10_950), none]),
-        ok(0, back(3, 1), [(1, 1_200), (27, 10_950), none]),
-        ok(0, less(3), [(1, 1_200), (27, 10_950), none]),
-        ok(0, approve(2), [(2, 2_400), (27, 10_950), none]),
-        ok(0, broken(3, 1), [(2, 2_400), (27, 10_950), none]),
-        ok(0, broken(3, 1), [(2, 2_400), (27, 10_950), none]),
-        ok(0, good(5), [(3, 3_600), (27, 10_950), none]),
-        ok(0, good(1), [(4, 4_800), (27, 10_950), none]),
+        ok(0, Op::Link(4, None), [none, (27, 10_650), none]),
+        ok(0, back(3, 1), [(1, 1_200), (27, 10_650), none]),
+        ok(0, less(3), [(1, 1_200), (27, 10_650), none]),
+        ok(0, approve(2), [(2, 2_400), (27, 10_650), none]),
+        ok(0, broken(3, 1), [(2, 2_400), (27, 10_650), none]),
+        ok(0, broken(3, 1), [(2, 2_400), (27, 10_650), none]),
+        ok(0, good(5), [(3, 3_600), (27, 10_650), none]),
+        ok(0, good(1), [(4, 4_800), (27, 10_650), none]),
         refused(
             0,
             send(4, 1, None),
             "code_linked_since",
-            [(4, 4_800), (27, 10_950), none],
+            [(4, 4_800), (27, 10_650), none],
         ),
         // The piece becomes two of product 0, so the goods of sale 3 are six of it. New ones of
         // the code, and those that came back while it stood alone, are seven.
-        ok(0, link(2, 0, 2), [(4, 4_800), none, (54, 10_950)]),
-        ok(0, link(4, 0, 7), [none, none, (82, 15_750)]),
-        ok(0, back(3, 1), [none, none, (88, 16_950)]),
-        ok(0, less(3), [none, none, (88, 16_950)]),
-        ok(0, approve(3), [none, none, (94, 18_150)]),
-        ok(0, good(6), [none, none, (101, 19_350)]),
-        ok(0, good(2), [none, none, (107, 20_550)]),
-        ok(0, send(4, 1, None), [none, none, (101, 19_350)]),
+        ok(0, link(2, 0, 2), [(4, 4_800), none, (54, 10_650)]),
+        ok(0, link(4, 0, 7), [none, none, (82, 15_450)]),
+        ok(0, back(3, 1), [none, none, (88, 16_650)]),
+        ok(0, less(3), [none, none, (88, 16_650)]),
+        ok(0, approve(3), [none, none, (94, 17_850)]),
+        ok(0, good(6), [none, none, (101, 19_050)]),
+        ok(0, good(2), [none, none, (107, 20_250)]),
+        ok(0, send(4, 1, None), [none, none, (101, 19_050)]),
         // The piece stands alone again. What comes back stops there, as three pieces of it, also
         // when it was sold as the pack. Goods for the supplier are six of product 0 all the same.
-        // The oldest of those now cost 250 each.
-        ok(0, Op::Link(2, None), [none, none, (101, 19_350)]),
-        ok(0, back(3, 1), [none, (3, 1_200), (101, 19_350)]),
-        ok(0, less(3), [none, (3, 1_200), (101, 19_350)]),
-        ok(0, approve(4), [none, (6, 2_400), (101, 19_350)]),
-        ok(0, back(4, 1), [none, (9, 3_450), (101, 19_350)]),
+        // They still cost what the pack did, 200 each.
+        ok(0, Op::Link(2, None), [none, none, (101, 19_050)]),
+        ok(0, back(3, 1), [none, (3, 1_200), (101, 19_050)]),
+        ok(0, less(3), [none, (3, 1_200), (101, 19_050)]),
+        ok(0, approve(4), [none, (6, 2_400), (101, 19_050)]),
+        ok(0, back(4, 1), [none, (9, 3_450), (101, 19_050)]),
         ok(0, send(4, 1, None), [none, (9, 3_450), (95, 17_850)]),
         // Purchase 8 is owed for wholly and purchase 9 by half. Money for a return of 9 that is
         // undone comes off 9 first, 500, and then off 8.
@@ -11928,6 +12028,126 @@ fn goods_stay_what_a_link_made_of_them() {
     }
 }
 
+/// Fixed steps for goods that go back to the supplier at what they cost in their purchase, worked
+/// out by hand. They start with empty shops, and tell the stock of `LINKED`.
+fn costed_steps() -> Vec<Step<3>> {
+    let send = |purchase, line, product, qty| {
+        Op::SendBack(Returning {
+            purchase,
+            supplier: purchase.is_none().then_some(0),
+            lines: vec![BackSent {
+                line,
+                product,
+                qty,
+                sale_unit: false,
+                price: purchase.is_none().then_some(97),
+                bare: false,
+            }],
+            received: None,
+            method: None,
+        })
+    };
+    let back = |purchase, qty| send(Some(purchase), 0, 2, qty);
+    let void = Op::VoidPurchase;
+    let none = (0, 0);
+    // Three for 500.
+    let Op::Purchase(mut thirds) = bought(4, 3, 170) else {
+        unreachable!()
+    };
+    thirds.items[0].discount = Some(10);
+    // Four paid ones and a free one with their transport are 450, so each is 90.
+    let Op::Purchase(mut mixed) = bought(2, 4, 100) else {
+        unreachable!()
+    };
+    mixed.freight = 50;
+    let free = Item {
+        qty: 1,
+        price: None,
+        foc: true,
+        ..mixed.items[0]
+    };
+    mixed.items.push(free);
+    // Two for 201.
+    let Op::Purchase(mut uneven) = bought(2, 2, 101) else {
+        unreachable!()
+    };
+    uneven.items[0].discount = Some(1);
+    let two = |op, held| (1, op, None, [none, held, none]);
+    // From here on shop 1 lacks three of product 2.
+    let four = |op, held| (1, op, None, [held, (-3, -390), none]);
+    let packs = |op, base| (1, op, None, [none, (-3, -390), base]);
+    let other = |op, held| (0, op, None, [none, held, none]);
+    vec![
+        two(bought(2, 4, 100), (4, 400)),
+        two(bought(2, 4, 150), (8, 1_000)),
+        two(bought(2, 2, 100), (10, 1_200)),
+        // The second purchase goes back at 150, past the oldest goods. When it is all gone, what
+        // lies before and behind it at 100 is one layer.
+        two(back(1, 3), (7, 750)),
+        two(back(1, 1), (6, 600)),
+        // Voided, they come back as the newest goods, at 150.
+        two(Op::VoidBack(1), (7, 750)),
+        two(Op::VoidBack(0), (10, 1_200)),
+        // Six at 100 and two at 150. Nothing at 100 is left for the third purchase.
+        two(sold(8), (2, 300)),
+        two(back(2, 1), (1, 150)),
+        two(bought(2, 3, 120), (4, 510)),
+        two(bought(2, 2, 130), (6, 770)),
+        two(sold(2), (4, 500)),
+        // Two at 120 are left of three, so one at 130 goes too.
+        two(back(3, 3), (1, 130)),
+        // Without the first four, the sale lacks two, at 100, and so does the third purchase with
+        // one. Those at 120 cover them all. The two at 130 are then sold, and three go back that
+        // are not there, at 130 each.
+        two(void(0), (-3, -390)),
+        four(bought(4, 2, 100), (2, 200)),
+        four(bought(4, 1, 300), (3, 500)),
+        // One of three for 500 costs 166. What is left is two for 334, which is 167 each.
+        four(Op::Purchase(thirds), (6, 1_000)),
+        four(send(Some(7), 0, 4, 1), (5, 834)),
+        four(send(Some(7), 0, 4, 1), (4, 667)),
+        // It is the same without the wrong purchase before it.
+        four(void(6), (3, 367)),
+        (1, bought(0, 5, 40), None, [(3, 367), (-3, -390), (5, 200)]),
+        // As packs of three, these are six for 200 and three for 167. One pack of three for 500
+        // is now three pieces of nine, so 166, and each is 55, as in the last three.
+        packs(Op::Link(4, Some((0, 3))), (14, 567)),
+        packs(send(Some(7), 0, 4, 1), (11, 400)),
+        // One pack of two for 200 is three pieces at 33, and not the oldest at 40.
+        packs(send(Some(5), 0, 4, 1), (8, 300)),
+        other(bought(2, 2, 70), (2, 140)),
+        other(Op::Purchase(mixed), (7, 590)),
+        other(send(Some(10), 0, 2, 1), (6, 500)),
+        other(send(Some(10), 1, 2, 1), (5, 410)),
+        // Without its purchase, the oldest goes.
+        other(send(None, 0, 2, 1), (4, 340)),
+        // One at 50 of two is left when the next ones come.
+        other(bought(2, 2, 50), (6, 440)),
+        other(sold(5), (1, 50)),
+        other(bought(2, 1, 60), (2, 110)),
+        other(bought(2, 1, 50), (3, 160)),
+        // Without the one at 60, those at 50 are one layer. One of them is sold, and the other
+        // goes back with the oldest of the rest.
+        other(back(12, 1), (2, 100)),
+        other(bought(2, 1, 80), (3, 180)),
+        other(sold(1), (2, 130)),
+        other(back(11, 2), (0, 0)),
+        // A void that has nothing to do with them plays all of it again, to the same end.
+        other(bought(2, 1, 999), (1, 999)),
+        other(void(15), (0, 0)),
+        // The one at 500 is sold, so the oldest of two for 201 goes back for it, at 100. The one
+        // that is left costs 101, as the next one does, but they stay two layers.
+        other(bought(2, 1, 500), (1, 500)),
+        other(Op::Purchase(uneven), (3, 701)),
+        other(sold(1), (2, 201)),
+        other(bought(2, 1, 101), (3, 302)),
+        other(back(16, 1), (2, 202)),
+        // Also when it is played again.
+        other(bought(2, 1, 999), (3, 1_201)),
+        other(void(19), (2, 202)),
+    ]
+}
+
 /// Fixed steps for goods that come back without their sale before anybody knew a cost, worked out
 /// by hand. They start with empty shops, and tell what shop 1 holds of product 4.
 fn costless_steps() -> Vec<Step<1>> {
@@ -11972,6 +12192,57 @@ fn costless_steps() -> Vec<Step<1>> {
         ok(Op::Adjust(4, 1, 70, true), (3, 70)),
         ok(back(2), (5, 210)),
     ]
+}
+
+#[test]
+fn goods_go_back_at_what_they_cost_in_their_purchase() {
+    let mut model = starting_model(0);
+    let mut layers = Vec::new();
+    for (i, (shop, op, _, held)) in costed_steps().into_iter().enumerate() {
+        model.apply(shop, &op).unwrap();
+        let now = LINKED.map(|product| model.stock[shop][product].total());
+        assert_eq!(now, held, "step {i}: {op:?}");
+        layers.push(LINKED.map(|product| model.stock[shop][product].layers.clone()));
+    }
+    assert_eq!(layers[3][1], [(4, 400), (1, 150), (2, 200)]);
+    assert_eq!(layers[4][1], [(6, 600)]);
+    assert_eq!(layers[6][1], [(6, 600), (4, 600)]);
+    assert_eq!(layers[17][0], [(2, 200), (1, 300), (2, 334)]);
+    assert_eq!(layers[19][0], [(2, 200), (1, 167)]);
+    assert_eq!(layers[22][2], [(5, 200), (6, 200)]);
+    assert_eq!(layers[23][2], [(5, 200), (3, 100)]);
+    // The void of the first purchase costs two of them anew: one piece at 100 instead of 150, and
+    // three at 130 instead of two at 120 and one at 130.
+    let costs = model
+        .backs
+        .iter()
+        .map(|b| (b.lines[0].cost, b.lines[0].right));
+    assert_eq!(
+        costs.collect::<Vec<_>>(),
+        [
+            (450, 450),
+            (150, 150),
+            (150, 100),
+            (370, 390),
+            (166, 166),
+            (167, 167),
+            (167, 167),
+            (100, 100),
+            (90, 90),
+            (90, 90),
+            (70, 70),
+            (60, 60),
+            (130, 130),
+            (100, 100)
+        ]
+    );
+    for name in SENT_BACK.iter().flatten() {
+        assert!(model.noted.contains(name), "{name}");
+    }
+    assert_eq!(model.stock[1][2].owed, (3, 390));
+    let apart = [(1, 101), (1, 101)];
+    assert_eq!(layers[layers.len() - 3][1], apart);
+    assert_eq!(layers[layers.len() - 1][1], apart);
 }
 
 /// What those steps reach.
@@ -14423,6 +14694,7 @@ fn the_server_agrees_with_the_reference_model() {
     let early = early.map(|(op, held)| (1, op, None, [held]));
     runtime.block_on(script_by_hand(&mut seen, "early", [4], early));
     runtime.block_on(script_by_hand(&mut seen, "linked", LINKED, linked_steps()));
+    runtime.block_on(script_by_hand(&mut seen, "costed", LINKED, costed_steps()));
     runtime.block_on(script_by_hand(&mut seen, "costless", [4], costless_steps()));
     runtime.block_on(script_by_hand(&mut seen, "presumed", [4], presumed_steps()));
     runtime.block_on(script_by_hand(&mut seen, "moved", ROUND, moved_steps()));
@@ -14968,6 +15240,7 @@ fn the_server_agrees_with_the_reference_model() {
                 .map(|name| (name, true)),
         )
         .chain(LINKED_STEPS.map(|name| (name, true)))
+        .chain(SENT_BACK.into_iter().flatten().map(|name| (name, true)))
         .chain(COSTLESS_STEPS.map(|name| (name, true)))
         .chain(ROUND_STEPS.map(|name| (name, true)))
         .chain(supplier_refusals.map(|name| (name, false)))

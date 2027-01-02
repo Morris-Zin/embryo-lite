@@ -285,63 +285,41 @@ impl<'a> Stock<'a> {
         Ok(())
     }
 
-    /// Goods that come back from a sale that took them off the shelf. They may have been there
-    /// since the shop began, at an estimate.
-    pub fn put_sold(
+    /// Goods that were here before this system, and nobody knows the cost of. The estimate is
+    /// their cost until somebody enters one, and other goods do not get it.
+    pub fn put_opening(
         &mut self,
         source: Source,
         product: i64,
-        own: Cost,
         goods: &Layers,
-    ) -> ApiResult<()> {
-        if goods.value() > 0
-            && !self.known(product)?.certain
-            && self.began_with_estimate(product)?
-        {
-            return self.put_estimated(source, product, own, goods, false);
-        }
-        self.put_layers(source, product, goods, false)
-    }
-
-    /// What was here before this system, and nobody knows the cost of.
-    pub fn open_estimated(
-        &mut self,
-        source: Source,
-        product: i64,
-        qty: i64,
-        estimate: Estimate,
+        unknown: bool,
     ) -> ApiResult<()> {
         let first = self.moves.len();
-        let goods = Layers::one(qty, estimate.cents);
-        self.put_estimated(source, product, (0, 0), &goods, estimate.unknown)?;
+        self.put_estimated(source, product, (0, 0), goods, unknown)?;
         self.moves[first].guessed = true;
-        Ok(())
+        self.learn(product, (goods.qty(), goods.value()), false)
     }
 
-    /// Like `put_layers` with an entered cost, for goods that take their cost from others that
-    /// are here. If those began without one, so do these.
-    pub fn put_like(
+    /// Goods that became others because their codes were linked. Their cost is as certain as that
+    /// of what they come `from`.
+    pub fn put_converted(
         &mut self,
         source: Source,
         from: i64,
         product: i64,
         goods: &Layers,
     ) -> ApiResult<()> {
-        if goods.value() == 0 || !self.began_with_estimate(from)? {
-            return self.put_layers(source, product, goods, true);
+        let uncertain = goods.value() > 0 && !self.known(from)?.certain;
+        if uncertain && self.began_with_estimate(from)? {
+            return self.put_opening(source, product, goods, false);
         }
-        let first = self.moves.len();
-        self.put_estimated(source, product, (0, 0), goods, false)?;
-        self.moves[first].guessed = source.kind == "opening";
-        Ok(())
+        self.put_moved(source, from, product, goods, true)
     }
 
-    /// Whether some of these goods were here before this system without anybody knowing their
-    /// cost, or are pieces of such.
     fn began_with_estimate(&self, product: i64) -> ApiResult<bool> {
         Ok(self.db.exists(
-            "SELECT 1 FROM stock_moves
-             WHERE product_id = $1 AND kind = 'opening' AND guessed AND estimated_cents IS NOT NULL",
+            "SELECT 1 FROM stock_moves WHERE product_id = $1 AND kind = 'opening' AND guessed
+                                         AND estimated_cents IS NOT NULL",
             [product],
         )?)
     }
@@ -357,9 +335,6 @@ impl<'a> Stock<'a> {
         goods: &Layers,
         entered: bool,
     ) -> ApiResult<()> {
-        if entered && self.began_with_estimate(from)? {
-            return self.put_like(source, from, product, goods);
-        }
         if goods.value() > 0 && self.known(from)?.says_nothing() {
             return self.put_estimated(source, product, (0, 0), goods, false);
         }
@@ -389,6 +364,23 @@ impl<'a> Stock<'a> {
         Ok(taken)
     }
 
+    /// Takes goods out that go back to where they were bought, and `bought` is what they cost
+    /// then. Refuses to go below zero.
+    pub fn take_bought(
+        &mut self,
+        source: Source,
+        product: i64,
+        qty: i64,
+        bought: i64,
+    ) -> ApiResult<Layers> {
+        self.check_available(source.shop, product, qty)?;
+        let shelf = self.shelf(source.shop, product)?;
+        let taken = shelf.held.take_bought(qty, (qty, bought), || None)?;
+        shelf.changed = true;
+        self.record(source, product, -qty, -taken.value());
+        Ok(taken)
+    }
+
     /// Packs that were sold without being there come out of the pieces instead. While nobody
     /// knows what a piece costs, they are taken to cost the same as before.
     pub fn pass_below_zero(
@@ -408,8 +400,7 @@ impl<'a> Stock<'a> {
         let (taken, used) = self.take_from_shelf(source.shop, base, pieces, before)?;
         self.record(source, base, -pieces, -taken.value());
         if used.is_none() {
-            let goods = Layers::one(packs, taken.value());
-            return self.put_like(source, base, pack, &goods);
+            return self.put_converted(source, base, pack, &Layers::one(packs, taken.value()));
         }
         let last = self.moves.len() - 1;
         self.moves[last].estimate = used;
@@ -423,7 +414,8 @@ impl<'a> Stock<'a> {
     }
 
     /// Goods that another program sold before anybody entered them, and what they are taken to
-    /// cost. What comes in next is taken for them first. An `estimate` teaches nothing.
+    /// cost. What comes in next is taken for them first. An `estimate` is used instead of `cost`
+    /// where nobody knows it.
     pub fn open_below_zero(
         &mut self,
         source: Source,
@@ -440,10 +432,7 @@ impl<'a> Stock<'a> {
             step.guessed = true;
             step.estimate = estimate;
         }
-        if estimate.is_some() {
-            return Ok(());
-        }
-        self.learn(product, cost, true)
+        self.learn(product, cost, estimate.is_none())
     }
 
     /// `estimate` is for all of `qty`, and comes back if some of them cost by it.

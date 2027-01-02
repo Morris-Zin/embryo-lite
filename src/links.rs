@@ -256,7 +256,7 @@ fn turn_into_pieces(
         if qty > 0 {
             for (qty, cost) in stock.take(source, id, qty)?.iter() {
                 let goods = Layers::one(holder.pieces(qty)?, cost);
-                stock.put_moved(source, id, base, &goods, true)?;
+                stock.put_converted(source, id, base, &goods)?;
             }
         } else {
             // Packs that were sold without being there now come out of the pieces.

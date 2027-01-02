@@ -15,7 +15,7 @@ use crate::costs;
 use crate::db::{self, Connection, lock, params};
 use crate::error::{ApiError, ApiResult};
 use crate::estimates;
-use crate::layers::{Cost, scale};
+use crate::layers::{Cost, Layers, scale};
 use crate::links::{self, Holder};
 use crate::money;
 use crate::old_debts::{self, Debt, Side};
@@ -722,7 +722,9 @@ fn add_stock(
         };
         match estimate {
             _ if row.qty < 0 => stock.open_below_zero(source, product, (qty, value), estimate)?,
-            Some(estimate) => stock.open_estimated(source, product, qty, estimate)?,
+            Some(Estimate { cents, unknown }) => {
+                stock.put_opening(source, product, &Layers::one(qty, cents), unknown)?;
+            }
             None => stock.put(source, product, qty, value)?,
         }
         stock.save()

@@ -273,7 +273,7 @@ fn put_back(
     let goods = Layers::one(pieces, cost);
     match estimated {
         Some(unknown) => stock.put_estimated(source, now.id, (0, 0), &goods, unknown)?,
-        None => stock.put_sold(source, now.id, (0, 0), &goods)?,
+        None => stock.put_layers(source, now.id, &goods, false)?,
     }
     stock.save()
 }

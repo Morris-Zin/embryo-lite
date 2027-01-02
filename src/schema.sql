@@ -808,8 +808,11 @@ CREATE TABLE purchase_return_lines (
     -- Empty when the goods went back at what was paid for them.
     unit_price_cents BIGINT,
     amount_cents BIGINT NOT NULL CHECK (amount_cents >= 0),
-    -- What the oldest goods in the shop cost, and what they should have cost without
-    -- purchases that were voided later.
+    -- What these goods cost when they were bought. That finds them again among the goods in the
+    -- shop. Empty without a purchase, and before version 51: then the oldest ones left.
+    bought_cents BIGINT CHECK (bought_cents >= 0),
+    -- What the goods that left cost, and what they should have cost without purchases that were
+    -- voided later.
     cost_cents BIGINT NOT NULL DEFAULT 0,
     right_cost_cents BIGINT NOT NULL DEFAULT 0,
     -- As on sale lines.

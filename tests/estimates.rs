@@ -194,6 +194,11 @@ impl Shop {
         (piece, pack)
     }
 
+    /// Of how many goods somebody entered a cost.
+    fn entered(&self) -> i64 {
+        self.number("SELECT COUNT(*) FROM known_costs WHERE certain")
+    }
+
     fn learned(&self) -> i64 {
         self.number("SELECT COUNT(*) FROM known_costs WHERE value_cents > 0") - 5
     }
@@ -528,32 +533,31 @@ async fn goods_that_were_here_before_without_a_cost_have_an_estimated_one() {
     assert_eq!(worth(alone), 2_000);
     // Somebody wrote that it cost nothing.
     assert_eq!(worth(gift), 0);
-    for product in [shelf, gone, alone] {
-        t.cost_is_still_unknown(product).await;
-    }
+    // None of these is a cost that somebody entered.
+    assert_eq!(t.entered(), 5);
     // The other program sold what is missing, so nothing is estimated in this report.
     assert_eq!(t.earned().await, [0, 0, 0, 0, 0]);
 
     t.sell(json!({ "product_id": shelf, "qty": 1 }), 1_000)
         .await;
     assert_eq!(t.earned().await, [700, 0, 0, 0, 300]);
-    // One more than before is missing now, and only that one was sold here.
+    // One more than before is missing now, at the same cost.
     let sale = t.sell(json!({ "product_id": gone, "qty": 1 }), 1_000).await;
-    assert_eq!(t.earned().await, [1_400, 700, 0, 0, 600]);
+    assert_eq!(t.earned().await, [1_400, 0, 0, 0, 600]);
 
     // What comes in corrects the estimate, and a purchase that is undone brings it back.
     let wrong = t.buy(gone, 6, 690).await;
     assert_eq!(t.earned().await, [1_400, 0, 0, 60, 660]);
     t.void(wrong).await;
     assert_eq!(worth(gone), -4_200);
-    assert_eq!(t.earned().await, [1_400, 700, 0, 0, 600]);
+    assert_eq!(t.earned().await, [1_400, 0, 0, 0, 600]);
     t.give_back(sale, 1).await;
     assert_eq!(worth(gone), -3_500);
-    t.cost_is_still_unknown(gone).await;
     let first = t.buy(shelf, 1, 720).await;
     t.void(first).await;
     assert_eq!(worth(shelf), 1_400);
     assert_eq!(t.earned().await, [700, 0, 0, 0, 300]);
+    assert_eq!(t.entered(), 5);
 }
 
 #[tokio::test]
@@ -584,43 +588,52 @@ async fn opening_stock_without_a_cost_is_compared_with_all_of_its_file() {
     assert_eq!(error, Err("record 3: APART: already_has_stock".into()));
 }
 
-/// Nobody is shown an estimate as the cost of goods, whatever becomes of them.
+/// Other goods are only compared with costs that somebody entered.
 #[tokio::test]
-async fn goods_from_before_teach_no_cost_when_they_come_back_or_change_places() {
+async fn an_estimate_from_the_first_day_stays_uncertain_whatever_becomes_of_the_goods() {
     let t = Shop::open().await;
     let shelf = t.product("SHELF", "Paper", 1_000).await;
     let pack = t.product("PACK", "Paper", 1_000).await;
     let early = t.product("EARLY", "Paper", 1_000).await;
-    let bought = t.product("BOUGHT", "Paper", 1_000).await;
-    let [a, b, c] = ["A", "B", "C"].map(|name| format!("PIECE{name}"));
-    let a = t.product(&a, "Paper", 100).await;
-    let b = t.product(&b, "Paper", 100).await;
-    let c = t.product(&c, "Paper", 100).await;
-    t.opening("SHELF,3,\nPACK,3,\nPIECEB,100,\nBOUGHT,2,\n")
-        .await
-        .unwrap();
+    let last = t.product("LAST", "Paper", 1_000).await;
+    let a = t.product("PIECEA", "Paper", 100).await;
+    let b = t.product("PIECEB", "Paper", 100).await;
+    let c = t.product("PIECEC", "Paper", 100).await;
+    let rows = "SHELF,3,\nPACK,3,\nPIECEB,100,\nLAST,1,\n";
+    t.opening(rows).await.unwrap();
+    let cost = |product: i64| {
+        let of = format!("SELECT value_cents / qty FROM known_costs WHERE product_id = {product}");
+        t.number(&of)
+    };
     for product in [shelf, pack] {
         let sale = t
             .sell(json!({ "product_id": product, "qty": 1 }), 1_000)
             .await;
         t.give_back(sale, 1).await;
-        t.cost_is_still_unknown(product).await;
+        assert_eq!(cost(product), 700);
     }
     t.link(pack, json!({ "base_product_id": a, "units": 10 }))
         .await;
-    t.cost_is_still_unknown(a).await;
+    assert_eq!(cost(a), 70);
     // One that was sold too early comes out of pieces that are worth an estimate.
     t.sell(json!({ "product_id": early, "qty": 1 }), 1_000)
         .await;
     t.link(early, json!({ "base_product_id": b, "units": 12 }))
         .await;
     assert_eq!(t.held(b), 88);
-    t.cost_is_still_unknown(b).await;
-    // Others of them have a real cost, but these do not.
-    t.buy(bought, 1, 990).await;
-    t.link(bought, json!({ "base_product_id": c, "units": 10 }))
+    assert_eq!(t.entered(), 5);
+
+    // A wrong purchase changes that only until it is undone.
+    let wrong = t.buy(shelf, 1, 900).await;
+    assert_eq!((cost(shelf), t.entered()), (900, 6));
+    t.void(wrong).await;
+    assert_eq!((cost(shelf), t.entered()), (700, 5));
+
+    // Once only bought goods are left, their cost is that of the pieces.
+    t.sell(json!({ "product_id": last, "qty": 1 }), 1_000).await;
+    t.buy(last, 2, 600).await;
+    t.link(last, json!({ "base_product_id": c, "units": 10 }))
         .await;
-    t.cost_is_still_unknown(c).await;
-    assert_eq!(t.learned(), 1);
+    assert_eq!((cost(c), t.entered()), (60, 7));
     t.earned().await;
 }

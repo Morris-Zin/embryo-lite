@@ -194,7 +194,7 @@ async fn mixed_packs_sell_the_last_cent_of_manually_assigned_freight() {
 }
 
 #[tokio::test]
-async fn linked_supplier_credit_uses_its_own_purchase_first_and_fifo_for_cost() {
+async fn linked_supplier_credit_uses_its_own_purchase_first_also_for_cost() {
     let s = Shop::open().await;
     let first = id(&s.post("first", "/purchases", paper(2, 200, 300, 20)).await);
     let second = id(&s.post("second", "/purchases", paper(4, 300, 1000, 0)).await);
@@ -206,18 +206,19 @@ async fn linked_supplier_credit_uses_its_own_purchase_first_and_fifo_for_cost() 
     let path = format!("/purchase-returns/{}", id(&saved));
     let returned = s.get(&path).await;
     assert_eq!(returned["total_cents"], 600);
-    assert_eq!(returned["lines"][0]["cost_cents"], 420);
+    assert_eq!(returned["lines"][0]["cost_cents"], 2 * 300);
     assert_eq!(returned["credited_cents"], 250);
     assert_eq!(s.purchase(second).await["credited_cents"], 200);
     assert_eq!(s.purchase(first).await["credited_cents"], 50);
     s.balance(50, 0).await;
-    s.ledger(2, 4, 1200).await;
+    // The older two at 210 stay, and two at 300.
+    s.ledger(2, 4, 2 * 210 + 2 * 300).await;
     let stale = s.request("stale", "/purchase-returns", back, 409).await;
     assert_eq!(stale["error"], "returned_changed");
     let profit = s.profit().await;
     assert_eq!(profit["received_from_suppliers_cents"], 350);
-    assert_eq!(profit["supplier_returns_cents"], 600 - 420);
-    assert_eq!(profit["net_profit_cents"], 180);
+    assert_eq!(profit["supplier_returns_cents"], 0);
+    assert_eq!(profit["net_profit_cents"], 0);
     let void = json!({"reason":"wrong delivery"});
     let blocked = s
         .request(

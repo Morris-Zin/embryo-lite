@@ -726,8 +726,7 @@ fn post_settlement(
                 true => stock.newest_cost(product, qty)?,
                 false => 0,
             };
-            let goods = Layers::one(qty, cost);
-            stock.put_like(counted(transfer.to), product, product, &goods)?;
+            stock.put(counted(transfer.to), product, qty, cost)?;
             line.received += qty;
         }
         Outcome::Miscounted => line.ignored += qty,

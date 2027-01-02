@@ -813,7 +813,8 @@ Use `/parties/suppliers` for suppliers. Searching suppliers needs `can_purchase`
 - Without one, `supplier_id` is needed, and every line has a `product_id` and a `unit_price_cents`.
 - `qty` and the price are per purchase unit. With `"unit": "sale"` they are per sale unit, such as single pieces from a box.
 - Left out, the price is what was paid after discounts, so free goods go back for nothing. Part of a line gives whole kyat if the whole line does, and its last pieces give the rest of what was paid for them. So a part gives what all pieces that went back so far are worth together, less what was already given for them, but never less than nothing or more than `returnable_cents`. A return that was voided is as if it never happened. Pieces that went back at an agreed price count as given for what they would have given without it, so the others do not make up for it. Transport does not come back.
-- The oldest goods leave stock, as with a sale. What the supplier gives, minus what those goods cost, is `supplier_returns_cents` in the profit report of that day. If the shop holds too little, the answer is always `not_enough_stock`, so enter the purchase first.
+- With a `purchase_id`, the goods leave stock at what they cost when they came in that purchase, with their share of the transport. They are found by that cost: goods in the shop count as the same if one costs at least the whole cents that one cost then, and at most one cent more, because what is left of goods that do not divide evenly costs a little more. The oldest of these leave first. If there are not enough, because they were sold meanwhile, the oldest other goods leave for the rest. Without a `purchase_id` it is the oldest goods, as with a sale, and so it was for every return before `api` 52. Those keep their cost in the books.
+- What the supplier gives, minus what those goods cost, is `supplier_returns_cents` in the profit report of that day. If the shop holds too little, the answer is always `not_enough_stock`, so enter the purchase first.
 - `total_cents` is what the supplier gives. `received_cents` is the part that comes as money at once, and 0 if left out.
 - The rest is taken off what the shop owes this supplier: first that purchase, then the oldest ones. That is `credited_cents`. What is still left is `open_cents`. It is taken off the next purchase from this supplier that is not fully paid, by itself, or comes as money later. Both amounts, `credits` and `unpaid=true` need `can_pay_suppliers`, because they tell what the shop owes.
 
@@ -972,6 +973,21 @@ to the expense on approval.
 | `GET /reports/sales-profit?from=&to=&shop_id=&customer_id=&before_id=&limit=&with_old=` | What each sale voucher earned. Needs `can_see_profit`, `can_see_all_vouchers` and `can_see_costs`. Staff only get their own shop, within its `history_days`. See [Old and new sales together](#old-and-new-sales-together) |
 | `GET /reports/supplier-debts` | Needs `can_pay_suppliers`. What each shop owes each supplier, as `due_cents`, and what the supplier owes for returned goods, as `open_cents`. Staff only get their own shop |
 | `GET /reports/debts` | Needs `can_see_profit`. Who owes what, to which shop. Staff only get their own |
+| `GET /reports/running-out?shop_id=&within=` | From `api` 53 on. What will soon be gone in each shop. Needs `can_see_totals` and `can_see_all_vouchers`. Staff only get their own shop. See [What runs out](#what-runs-out) |
+
+### What runs out
+
+`GET /reports/running-out` lists the products of each shop that last at most `within` days (0 to 90, 7 if left out, anything else is 422 `invalid_days`) if it goes on selling as in the 28 days before today, `from` to `to`. What is gone already comes first, with `days_left` 0.
+
+- The stock is that of the moment of the answer. `last_sale_date` is the day on which the shop last sold in this system, or `null`. The stock of a shop that does not sell here is only as new as what was loaded, so do not show it as today's.
+- `days` is on how many of the 28 days the shop sold anything. `days_left` counts such days. With fewer than 7 of them `products` is empty, because nobody can say yet.
+- A product is only listed if it sold on at least 3 of these days, so that one large order does not count as what usually goes.
+- `stock_qty` and `sold_qty` are in the unit of the code that holds the stock. Packing codes are counted in it, by the link of today, and have no row of their own. A product is left out once it and all its packing codes are switched off. What came back is taken off, by the day it came back. Goods of a sale before `from` are not, unless they came back in the program from before, which does not say which sale they are from.
+- The [sales from before](#sales-from-before) count too. If a code, with its packing codes, was sold in both programs on the same day, only the larger quantity counts, because a shop that tries this system enters each sale in both.
+- `elsewhere` is where other shops have it, the most first. It is left out without `can_see_other_shops_stock`.
+- Goods that another shop has sent and that have not arrived are not counted.
+- Staff get the quantities of all 28 days, also if their `history_days` are fewer, but no voucher, customer or amount.
+- A shop has at most 200 `products`, and `count` says how many there are.
 
 ### Old and new sales together
 
@@ -1525,7 +1541,7 @@ The first row must hold these exact column names. Columns can be in any order. A
 
 `sellers` says who sells goods that were never bought here, see [Prices by supplier](#prices-by-supplier). A row for each product and supplier. The same file can come twice, but it also gives back what somebody took away from a supplier in between.
 
-Several rows of `stock` for one product are goods that cost different amounts. They have to follow each other, the oldest first, because the oldest goods are sold first. Two in a row at the same cost are refused, because one of them is probably there twice. Leave `unit_cost` empty where nobody knows it. The goods are then taken to cost as much as the newest of the same product whose cost is known, in the file or from before, or else what is [usual in their group](#goods-that-never-had-a-cost), compared with all goods of the file, or else their price at level 1, so that they earn nothing. Without a price at level 1 they count as free, as with `0`. Such a cost is never shown as that of the product, and what is sold of these goods is not marked as estimated in the reports. `qty` can be below zero for goods that the old program sold before anybody entered them. That takes one row, with what one piece probably cost. Goods that come in cover these first, as when [selling below zero](#selling-below-zero), and a difference in cost is booked that day.
+Several rows of `stock` for one product are goods that cost different amounts. They have to follow each other, the oldest first, because the oldest goods are sold first. Two in a row at the same cost are refused, because one of them is probably there twice. Leave `unit_cost` empty where nobody knows it. The goods are then taken to cost as much as the newest of the same product whose cost is known, in the file or from before, or else what is [usual in their group](#goods-that-never-had-a-cost), compared with all goods of the file, or else their price at level 1, so that they earn nothing. Without a price at level 1 they count as free, as with `0`. That is the cost of the product until somebody enters a real one. No other goods are compared with it, and what is sold at it is not marked as estimated in the reports. `qty` can be below zero for goods that the old program sold before anybody entered them. That takes one row, with what one piece probably cost. Goods that come in cover these first, as when [selling below zero](#selling-below-zero), and a difference in cost is booked that day.
 
 `stock` is refused with `already_has_stock` for a product that ever got opening stock in that shop, even if it is sold out. Linking a code that has stock, or was sold below zero, counts too. Such goods can be added by hand with `POST /stock-adjustments`.
 

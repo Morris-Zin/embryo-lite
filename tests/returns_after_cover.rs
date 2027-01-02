@@ -579,7 +579,10 @@ async fn the_upgrade_corrects_what_a_turned_link_made_wrong() {
          DROP INDEX IF EXISTS receipts_customer",
     );
     // No cost was estimated.
-    t.db.run("ALTER TABLE stock_moves DROP COLUMN estimated_cents, DROP COLUMN cost_unknown");
+    t.db.run(
+        "ALTER TABLE stock_moves DROP COLUMN estimated_cents, DROP COLUMN cost_unknown;
+         ALTER TABLE purchase_return_lines DROP COLUMN bought_cents",
+    );
     t.db.disconnect();
     assert_eq!(upgrades::upgrade(&t.db.address), Ok(43));
     assert_eq!(t.stock_here(product, t.empty), (144, 100));

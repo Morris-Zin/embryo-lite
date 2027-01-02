@@ -2104,7 +2104,7 @@ fn save_return(
                 Some(unknown) => {
                     stock.put_estimated(source, line.holder.id, line.own, goods, unknown)?
                 }
-                None => stock.put_sold(source, line.holder.id, line.own, goods)?,
+                None => stock.put_layers(source, line.holder.id, goods, false)?,
             }
         }
         db.execute(

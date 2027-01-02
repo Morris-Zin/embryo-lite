@@ -34,6 +34,8 @@ struct Move {
     undone: bool,
     /// What the goods are taken to cost if nobody entered a cost of them. Teaches nothing.
     estimated: Option<i64>,
+    /// What goods that go back to a supplier cost when they were bought.
+    bought: Option<i64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -45,6 +47,9 @@ enum Kind {
     Entered,
     /// Opening stock below zero, with what the goods that are missing are taken to cost.
     BelowZero,
+    /// Opening stock without a cost, or its pieces, at an estimate that stays as it is. It is the
+    /// cost of the product until somebody enters one.
+    Estimated,
     /// Broken goods that were fine, and goods that somebody found and knew no cost for. They come
     /// in like a return.
     Found,
@@ -242,7 +247,10 @@ impl History {
         };
         let shop = self.shops.entry(step.shop).or_default();
         let before = shop.right.missing();
-        let taken = shop.right.take(-step.qty, || known)?;
+        let taken = match step.bought {
+            Some(cents) => (shop.right).take_bought(-step.qty, (-step.qty, cents), || known)?,
+            None => shop.right.take(-step.qty, || known)?,
+        };
         let cost = taken.value();
         let after = shop.right.missing();
         if after.0 > before.0 {
@@ -269,8 +277,9 @@ impl History {
         if step.kind == Kind::SupplierReturn {
             self.sent_back.insert(step.line()?, cost);
         }
-        if step.kind == Kind::BelowZero && step.estimated.is_none() {
-            self.learn((-step.qty, -step.value), step.value != 0);
+        if step.kind == Kind::BelowZero {
+            let entered = step.value != 0 && step.estimated.is_none();
+            self.learn((-step.qty, -step.value), entered);
         }
         Ok(cost)
     }
@@ -332,7 +341,7 @@ impl History {
             shop.early.cover(&arrived);
         }
         shop.right.put_back(own, &arrived);
-        if step.estimated.is_none() {
+        if step.estimated.is_none() || step.kind == Kind::Estimated {
             let entered = step.kind == Kind::Entered && step.value > 0 && !step.free;
             self.learn((step.qty, arrived.value()), entered);
         }
@@ -406,7 +415,8 @@ fn moves(which: &str) -> String {
                     + (SELECT COALESCE(SUM(e.qty), 0) FROM broken_checks e
                        WHERE e.return_line_id = r.id AND e.id < b.id)) ELSE 0 END AS returned_before,
                 m.product_id, m.line_id, COALESCE(r.old_rule, false) AS old_rule,
-                COALESCE(s.units * COALESCE(b.qty, r.qty), 0) AS returned, m.estimated_cents
+                COALESCE(s.units * COALESCE(b.qty, r.qty), 0) AS returned, m.estimated_cents,
+                k.bought_cents
          FROM stock_moves m
          LEFT JOIN broken_checks b ON m.kind = 'count' AND b.id = m.line_id
          LEFT JOIN sale_return_lines r
@@ -414,6 +424,7 @@ fn moves(which: &str) -> String {
          LEFT JOIN sale_lines s
              ON s.id = CASE m.kind WHEN 'sale' THEN m.line_id ELSE r.sale_line_id END
          LEFT JOIN right_costs c ON c.sale_line_id = s.id
+         LEFT JOIN purchase_return_lines k ON m.kind = 'purchase_return' AND k.id = m.line_id
          WHERE {which}"
     )
 }
@@ -445,8 +456,7 @@ fn move_row(row: &Row) -> db::Result<Move> {
             "transfer_correction" => Kind::Correction(true),
             // Others below zero are packs that became pieces, and corrections by hand.
             "opening" if found && qty < 0 => Kind::BelowZero,
-            // At an estimate that stays as it is.
-            "opening" if estimated.is_some() => Kind::Entered,
+            "opening" if found && estimated.is_some() => Kind::Estimated,
             _ if found => Kind::Found,
             _ => Kind::Entered,
         },
@@ -457,6 +467,7 @@ fn move_row(row: &Row) -> db::Result<Move> {
         free: row.get(6)?,
         undone: row.get(7)?,
         estimated,
+        bought: row.get(19)?,
     })
 }
 
@@ -780,7 +791,7 @@ pub fn disagreements(db: &Connection) -> ApiResult<usize> {
                     m.product_id AS sold_product, -m.qty AS pieces,
                     COALESCE(c.cost_cents, -m.value_cents) AS booked, 0::BIGINT AS returned_before,
                     m.product_id, m.line_id AS move_line, false AS old_rule,
-                    0::BIGINT AS returned, m.estimated_cents
+                    0::BIGINT AS returned, m.estimated_cents, NULL::BIGINT AS bought_cents
              FROM stock_moves m LEFT JOIN right_costs c ON c.sale_line_id = m.line_id
              WHERE m.kind = 'sale'
              UNION ALL {}) m
