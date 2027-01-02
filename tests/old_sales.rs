@@ -1374,3 +1374,41 @@ async fn what_runs_out_follows_the_link_of_today_and_a_box_outlives_its_piece() 
     setup.ok(&t.owner, "PUT", "/products/2/link", link(3)).await;
     assert_eq!(seen().await, [json!(["INK", 0, 80])]);
 }
+
+/// What came back in both programs is taken off once, also if the sales differ.
+#[tokio::test]
+async fn what_runs_out_takes_each_return_off_once() {
+    let t = Shops::open().await;
+    let setup = Setup::new(&t.app, &t.db);
+    let inside = setup.login("owner", Some(1)).await;
+    let sell = async |qty: i64| {
+        let sale =
+            json!({ "lines": [{ "product_id": 1, "qty": qty }], "paid_cents": qty * 100_000 });
+        setup.ok(&inside, "POST", "/sales", sale).await["id"].clone()
+    };
+    let take_back = async |sale: &Value, qty: i64| {
+        let line = format!("SELECT MIN(id) FROM sale_lines WHERE sale_id = {sale}");
+        let line = t.db.query(&line, |row| row.get::<_, i64>(0))[0];
+        let back = json!({ "sale_id": sale, "lines": [{ "sale_line_id": line, "qty": qty }] });
+        setup.ok(&inside, "POST", "/returns", back).await;
+    };
+    let sold = async || {
+        let report = running_out(&t, &t.owner, "shop_id=1").await;
+        report["shops"][0]["products"][0]["sold_qty"].clone()
+    };
+    let sale = sell(10).await;
+    take_back(&sale, 2).await;
+    t.db.a_night_passes();
+    // The other program knows only half of that sale, but the whole return.
+    let day = t.day(1);
+    let mut rows = pens(&t, "V", &[5, 1, 1, 1, 1, 1, 1]);
+    rows += &format!("\nR,return,{day},,,,,,500,500,PEN,Pen,2,250,500,300");
+    t.import("A", &rows).await.unwrap();
+    assert_eq!(sold().await, 10 - 2 + 6);
+    // Somebody notices today that it was five too many. What is sold and brought back today is
+    // not in these days at all.
+    take_back(&sale, 5).await;
+    let new = sell(3).await;
+    take_back(&new, 3).await;
+    assert_eq!(sold().await, 10 - 7 + 6);
+}

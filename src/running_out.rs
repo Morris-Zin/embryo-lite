@@ -52,15 +52,17 @@ const OPEN: &str = "
 const SOLD: &str = "
     lines AS (
         SELECT v.shop_id, v.business_date AS day, l.product_id,
-               l.qty - l.returned_qty AS sold, 0::BIGINT AS back,
+               l.qty AS sold, 0::BIGINT AS back,
                0::BIGINT AS old_sold, 0::BIGINT AS old_back
         FROM sales v JOIN sale_lines l ON l.sale_id = v.id
         WHERE ($1::BIGINT IS NULL OR v.shop_id = $1) AND v.business_date BETWEEN $2 AND $3
         UNION ALL
-        SELECT v.shop_id, v.business_date, l.product_id, 0, l.qty, 0, 0
+        -- What came back today of an earlier sale is mostly a correction, and undoes it at once.
+        SELECT v.shop_id, LEAST(v.business_date, $3), l.product_id, 0, l.qty, 0, 0
         FROM sale_returns v JOIN sale_return_lines l ON l.return_id = v.id
-        WHERE ($1::BIGINT IS NULL OR v.shop_id = $1) AND v.business_date BETWEEN $2 AND $3
-          AND l.sale_line_id IS NULL
+        LEFT JOIN sale_lines o ON o.id = l.sale_line_id LEFT JOIN sales s ON s.id = o.sale_id
+        WHERE ($1::BIGINT IS NULL OR v.shop_id = $1) AND v.business_date >= $2
+          AND COALESCE(s.business_date, v.business_date) <= $3
         UNION ALL
         SELECT v.shop_id, v.business_date, l.product_id, 0, 0,
                CASE WHEN v.is_return THEN 0 ELSE l.qty END, CASE WHEN v.is_return THEN l.qty ELSE 0 END
