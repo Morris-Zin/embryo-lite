@@ -251,6 +251,7 @@ class Run:
                 customer=s.cust,
                 update_stock=1,
                 is_return=1,
+                outstanding_amount=0,
                 return_against=o["name"],
                 items=[it],
                 debit_to="Debtors" + S,
@@ -313,7 +314,10 @@ class Run:
                         **(
                             {"s_warehouse": f"Shop {w}" + S}
                             if e["change"] < 0
-                            else {"t_warehouse": f"Shop {w}" + S, "basic_rate": e["cost"] / 100}
+                            else {
+                                "t_warehouse": f"Shop {w}" + S,
+                                **({"basic_rate": e["cost"] / 100} if "cost" in e else {}),
+                            }
                         ),
                         expense_account="Stock Adjustment" + S,
                     )
@@ -331,6 +335,7 @@ class Run:
                 supplier=s.supp,
                 update_stock=1,
                 is_return=1,
+                outstanding_amount=0,
                 return_against=o["name"],
                 bill_no=f"{s.p}-{len(s.v)}",
                 items=[
@@ -369,6 +374,8 @@ class Run:
             r = s.pay_out(e["amount"], s.ref[e["of"]]["name"] if "of" in e else None)
         elif t == "undo":
             o = s.ref[e["of"]]
+            if o["doctype"] == "Purchase Invoice":
+                s.other.add("undone")
             for n in reversed(o.get("also", [])):
                 s.cancel(n)
             s.cancel(o["name"])
@@ -415,17 +422,20 @@ class Run:
         gl = get(
             "GL Entry",
             [["voucher_no", "in", names], ["is_cancelled", "=", 0]],
-            ["account", "debit", "credit", "posting_date"],
+            ["account", "debit", "credit", "posting_date", "voucher_no"],
         )
         roots = s.roots()
-        tot = C.Counter()
-        days = C.Counter()
+        book = {"Cash": "money", "Debtors": "customers", "Creditors": "suppliers"}
+        sums = {what: C.Counter() for what in ("money", "customers", "suppliers", "profit")}
         for g in gl:
             x = round((g["debit"] - g["credit"]) * 100)
-            a = g["account"].removesuffix(S)
-            tot[a] += x
+            shop = s.at[g["voucher_no"]]
+            what = book.get(g["account"].removesuffix(S))
+            if what:
+                sums[what][shop] += -x if what == "suppliers" else x
             if roots[g["account"]] in ("Income", "Expense"):
-                days[(D.date.fromisoformat(g["posting_date"]) - DAY0).days] -= x
+                day = (D.date.fromisoformat(g["posting_date"]) - DAY0).days
+                sums["profit"][f"{shop} {day}"] -= x
         goods = {}
         for c, n in s.items.items():
             for b in get("Bin", [["item_code", "=", n]], ["warehouse", "actual_qty", "stock_value"]):
@@ -434,14 +444,12 @@ class Run:
                         round(b["actual_qty"]),
                         round(b["stock_value"] * 100),
                     ]
+            below = [["item_code", "=", n], ["qty_after_transaction", "<", 0]]
+            if get("Stock Ledger Entry", below, n=1):
+                s.other.add("early")
         return dict(
             goods=dict(sorted(goods.items())),
-            stock=tot["Stock In Hand"],
-            money=tot["Cash"],
-            customers=tot["Debtors"],
-            suppliers=-tot["Creditors"],
-            profit=sum(days.values()),
-            by_day={str(a): b for a, b in sorted(days.items()) if b},
+            **{what: {k: v for k, v in sorted(sums[what].items()) if v} for what in sums},
         )
 
     _r = None

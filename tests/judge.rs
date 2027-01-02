@@ -7,7 +7,7 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::Router;
 use common::lab::{Answer, Ask, Setup, id, send};
@@ -15,9 +15,13 @@ use common::{Database, seen};
 use embryo_lite::{App, admin, router};
 use serde_json::{Map, Value, json};
 
-/// One kyat. We share a discount in whole kyat and the judge in parts of a cent, and it rounds what
-/// one piece cost.
+/// One kyat, for what goods cost in random stories, and so for the profit. We share a discount in
+/// whole kyat and the judge in parts of a cent, and it rounds what one piece cost. Pieces, money and
+/// debts are always the same to the cent, and the stories thought of by hand come out even.
 const ROUNDING: i64 = 100;
+
+/// So that an empty or cut file is not taken for agreement.
+const STORIES: usize = 90;
 
 struct Shops {
     db: Database,
@@ -82,7 +86,7 @@ struct Case {
     made: BTreeMap<String, (&'static str, Value)>,
     customer: i64,
     supplier: i64,
-    owner_money: i64,
+    owner_money: BTreeMap<String, i64>,
     nights: i64,
 }
 
@@ -123,7 +127,7 @@ impl Case {
             made: BTreeMap::new(),
             customer: party[0],
             supplier: party[1],
-            owner_money: 0,
+            owner_money: BTreeMap::new(),
             nights: 0,
         })
     }
@@ -205,8 +209,13 @@ impl Case {
                     "opening" => ("opening", number(step, "qty")),
                     _ => ("count", number(step, "change")),
                 };
-                let body = json!({ "shop_id": shop, "product_id": product, "reason": reason,
-                    "qty_change": change, "unit_cost_cents": (change > 0).then_some(number(step, "cost")) });
+                let body = match step["cost"].as_i64() {
+                    // Only the list takes goods whose cost nobody says.
+                    None if change > 0 => json!({ "shop_id": shop, "reason": reason,
+                        "lines": [{ "product_id": product, "qty_change": change }] }),
+                    cost => json!({ "shop_id": shop, "product_id": product, "reason": reason,
+                        "qty_change": change, "unit_cost_cents": cost }),
+                };
                 ("", all.done(token, post, "/stock-adjustments", body).await?)
             }
             "buy" => {
@@ -266,7 +275,7 @@ impl Case {
                 ("expenses", all.done(token, post, "/expenses", body).await?)
             }
             "owner_in" => {
-                self.owner_money += amount;
+                *self.owner_money.entry(letter.to_owned()).or_default() += amount;
                 let body = json!({ "direction": "in", "amount_cents": amount });
                 (
                     "cash-moves",
@@ -299,22 +308,35 @@ impl Case {
         Ok(())
     }
 
-    /// Goods, money, debts and the profit of each day, as the reports have them.
+    /// Goods, money, debts and the profit of each day, for each shop, as the reports have them.
     async fn books(&self, all: &mut Shops) -> Result<Value, String> {
         let owner = all.owner.clone();
-        let mine: Vec<i64> = self.shops.values().map(|(shop, _)| *shop).collect();
-        let rows = |report: &Value, field: &str| -> i64 {
-            let rows = report
-                .as_array()
-                .or_else(|| report["shops"].as_array())
-                .unwrap();
-            rows.iter()
-                .filter(|row| mine.contains(&row["shop_id"].as_i64().unwrap()))
-                .map(|row| number(row, field))
-                .sum()
+        // The rows of one shop, added up.
+        let of = |report: &Value, shop: i64, field: &str| -> i64 {
+            let rows = report.as_array().or_else(|| report["shops"].as_array());
+            let rows = rows.unwrap().iter().filter(|row| row["shop_id"] == shop);
+            rows.map(|row| number(row, field)).sum()
         };
-        let mut goods = Map::new();
+        let mut days = Vec::new();
+        for day in 0..=self.nights {
+            let date = all.db.query(
+                &format!(
+                    "SELECT ((now() AT TIME ZONE 'Asia/Yangon')::DATE - {})::TEXT",
+                    self.nights - day
+                ),
+                |row| row.get::<_, String>(0),
+            );
+            let path = format!("/reports/profit?from={0}&to={0}", date[0]);
+            days.push(all.done(&owner, "GET", &path, Value::Null).await?);
+        }
+        let mut read = async |path: &str| all.done(&owner, "GET", path, Value::Null).await;
+        let report = read("/reports/profit?from=2000-01-01").await?;
+        let (owed, ahead) = (read("/reports/debts").await?, read("/reports/ahead").await?);
+        let owing = read("/reports/supplier-debts").await?;
+        let (mut goods, mut money, mut customers, mut suppliers, mut profit) =
+            (Map::new(), Map::new(), Map::new(), Map::new(), Map::new());
         for (letter, (shop, _)) in &self.shops {
+            let shop = *shop;
             for (item, product) in &self.products {
                 let held = all.db.query(
                     &format!(
@@ -327,72 +349,95 @@ impl Case {
                     goods.insert(format!("{letter} {item}"), json!([qty, value]));
                 }
             }
-        }
-        let report = all
-            .done(
-                &owner,
-                "GET",
-                "/reports/profit?from=2000-01-01",
-                Value::Null,
-            )
-            .await?;
-        let money = rows(&report, "net_received_cents") - rows(&report, "paid_to_suppliers_cents")
-            + rows(&report, "received_from_suppliers_cents")
-            - rows(&report, "freight_paid_cents")
-            - rows(&report, "expenses_cents")
-            + self.owner_money;
-        let mut days = Map::new();
-        for day in 0..=self.nights {
-            let date = all.db.query(
-                &format!(
-                    "SELECT ((now() AT TIME ZONE 'Asia/Yangon')::DATE - {})::TEXT",
-                    self.nights - day
-                ),
-                |row| row.get::<_, String>(0),
-            );
-            let path = format!("/reports/profit?from={0}&to={0}", date[0]);
-            let report = all.done(&owner, "GET", &path, Value::Null).await?;
-            let profit = rows(&report, "net_profit_cents");
-            if profit != 0 {
-                days.insert(day.to_string(), json!(profit));
+            let sum = |field: &str| of(&report, shop, field);
+            let drawer = sum("net_received_cents") - sum("paid_to_suppliers_cents")
+                + sum("received_from_suppliers_cents")
+                - sum("freight_paid_cents")
+                - sum("expenses_cents")
+                + self.owner_money.get(letter).copied().unwrap_or(0);
+            money.insert(letter.clone(), json!(drawer));
+            let owes = of(&owed, shop, "due_cents") - of(&ahead, shop, "ahead_cents");
+            customers.insert(letter.clone(), json!(owes));
+            let owes = of(&owing, shop, "due_cents") - of(&owing, shop, "open_cents");
+            suppliers.insert(letter.clone(), json!(owes));
+            for (day, report) in days.iter().enumerate() {
+                let earned = of(report, shop, "net_profit_cents");
+                profit.insert(format!("{letter} {day}"), json!(earned));
             }
         }
-        let mut of = async |path: &str| all.done(&owner, "GET", path, Value::Null).await;
-        let (owed, ahead) = (of("/reports/debts").await?, of("/reports/ahead").await?);
-        let suppliers = of("/reports/supplier-debts").await?;
-        Ok(json!({
-            "goods": goods,
-            "stock": goods.values().map(|held| held[1].as_i64().unwrap()).sum::<i64>(),
-            "money": money,
-            "customers": rows(&owed, "due_cents") - rows(&ahead, "ahead_cents"),
-            "suppliers": rows(&suppliers, "due_cents") - rows(&suppliers, "open_cents"),
-            "profit": rows(&report, "net_profit_cents"),
-            "by_day": days,
-        }))
+        Ok(
+            json!({ "goods": goods, "money": money, "customers": customers, "suppliers": suppliers,
+                   "profit": profit }),
+        )
     }
 }
 
-/// The same numbers under the same names, apart from rounding.
-fn same(one: &Value, other: &Value) -> bool {
-    match (one, other) {
-        (Value::Number(a), Value::Number(b)) => {
-            (a.as_i64().unwrap() - b.as_i64().unwrap()).abs() <= ROUNDING
+/// Where the two books differ by more than `rounding`. What one of them leaves out is nothing.
+fn apart(what: &str, right: &Value, ours: &Value, rounding: i64, out: &mut Vec<String>) {
+    let empty = Map::new();
+    let (right, ours) = (
+        right.as_object().unwrap_or(&empty),
+        ours.as_object().unwrap_or(&empty),
+    );
+    let names: BTreeSet<&String> = right.keys().chain(ours.keys()).collect();
+    for name in names {
+        let read = |from: &Map<String, Value>| from.get(name).map_or(0, |n| n.as_i64().unwrap());
+        let (right, ours) = (read(right), read(ours));
+        if (right - ours).abs() > rounding {
+            out.push(format!("{what} {name}: should be {right}, is {ours}"));
         }
-        (Value::Array(a), Value::Array(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b))
-        }
-        (Value::Object(a), Value::Object(b)) => {
-            // A day on which nothing but rounding was earned may be missing.
-            a.keys()
-                .chain(b.keys())
-                .all(|key| match (a.get(key), b.get(key)) {
-                    (Some(a), Some(b)) => same(a, b),
-                    (Some(only), None) | (None, Some(only)) => same(only, &json!(0)),
-                    (None, None) => true,
-                })
-        }
-        _ => one == other,
     }
+}
+
+/// One side of `goods`: 0 for the pieces, 1 for what they cost.
+fn side(goods: &Value, side: usize) -> Value {
+    let goods = goods.as_object().unwrap().iter();
+    goods
+        .map(|(name, held)| (name.clone(), held[side].clone()))
+        .collect()
+}
+
+/// The profit of each shop without its days.
+fn without_days(profit: &Value) -> Value {
+    let mut all: BTreeMap<String, i64> = BTreeMap::new();
+    for (name, much) in profit.as_object().unwrap() {
+        *all.entry(name[..1].to_owned()).or_default() += much.as_i64().unwrap();
+    }
+    json!(all)
+}
+
+/// What is wrong with our books of this case.
+fn differences(case: &Value, ours: &Value) -> Vec<String> {
+    let mut right = case["judge"].as_object().unwrap().clone();
+    // `ours` is what we do on purpose, and `why` has the reason. What the makers of the standard
+    // print counts more than either program.
+    for more in ["ours", "published"] {
+        right.extend(case[more].as_object().cloned().into_iter().flatten());
+    }
+    let left_out = |what: &str| {
+        let list = case["not_compared"].as_array();
+        list.is_some_and(|list| list.iter().any(|one| one == what))
+    };
+    let random = text(case, "name").starts_with("random");
+    let rounding = if random { ROUNDING } else { 0 };
+    let mut out = Vec::new();
+    for what in ["money", "customers", "suppliers"] {
+        apart(what, &right[what], &ours[what], 0, &mut out);
+    }
+    let (goods, held) = (&right["goods"], &ours["goods"]);
+    apart("pieces", &side(goods, 0), &side(held, 0), 0, &mut out);
+    if left_out("costs") {
+        return out;
+    }
+    apart("goods", &side(goods, 1), &side(held, 1), rounding, &mut out);
+    let (profit, earned) = (&right["profit"], &ours["profit"]);
+    if left_out("days") {
+        let (profit, earned) = (without_days(profit), without_days(earned));
+        apart("profit", &profit, &earned, rounding, &mut out);
+    } else {
+        apart("profit", profit, earned, rounding, &mut out);
+    }
+    out
 }
 
 async fn books_of(all: &mut Shops, number: usize, case: &Value) -> Result<Value, String> {
@@ -408,44 +453,27 @@ async fn books_of(all: &mut Shops, number: usize, case: &Value) -> Result<Value,
 /// Every so many-th story, so that the parts run side by side.
 async fn agrees(part: usize, parts: usize) {
     let cases: Vec<Value> = serde_json::from_str(include_str!("judge/cases.json")).unwrap();
+    assert!(cases.len() >= STORIES, "stories are missing");
     let only = std::env::var("JUDGE_CASE").unwrap_or_default();
+    let asked = |case: &Value| text(case, "name").contains(&only);
+    assert!(cases.iter().any(asked), "no story is called {only}");
     let mut all = Shops::open().await;
     let mut wrong = Vec::new();
     for (number, case) in cases.iter().enumerate() {
-        if number % parts != part || !text(case, "name").contains(&only) {
+        if number % parts != part || !asked(case) {
             continue;
         }
-        let books = books_of(&mut all, number, case).await;
-        // `ours` is what we do on purpose, and `why` has the reason.
-        let mut right = case["judge"].as_object().unwrap().clone();
-        right.remove("refused");
-        for (what, much) in case["ours"].as_object().into_iter().flatten() {
-            right.insert(what.clone(), much.clone());
-        }
-        for what in case["not_compared"].as_array().into_iter().flatten() {
-            right.remove(what.as_str().unwrap());
-        }
-        // What the makers of the standard print counts more than either program.
-        right.extend(case["published"].as_object().cloned().into_iter().flatten());
-        assert!(right.contains_key("money") && right.contains_key("suppliers"));
-        match books {
-            Ok(books) if right.iter().all(|(what, much)| same(much, &books[what])) => {}
-            other => wrong.push(format!(
-                "{} {}\n  should be {}\n  is        {}",
-                case["name"],
-                case["steps"],
-                Value::Object(right),
-                other.map_or_else(|why| why, |books| books.to_string())
-            )),
+        let found = match books_of(&mut all, number, case).await {
+            Ok(books) => differences(case, &books),
+            Err(why) => vec![why],
+        };
+        if !found.is_empty() {
+            let found = found.join("\n  ");
+            wrong.push(format!("{} {}\n  {found}", case["name"], case["steps"]));
         }
     }
-    assert!(
-        wrong.is_empty(),
-        "{} of {}:\n{}",
-        wrong.len(),
-        cases.len(),
-        wrong.join("\n")
-    );
+    let wrong_ones = wrong.len();
+    assert!(wrong.is_empty(), "{wrong_ones}:\n{}", wrong.join("\n"));
 }
 
 #[tokio::test]

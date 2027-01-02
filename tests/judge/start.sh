@@ -2,7 +2,7 @@
 # Starts ERPNext 16 on this machine as it comes, with an empty made-up company.
 # The passwords are for these containers only. They answer nobody outside this machine.
 set -euo pipefail
-image=${JUDGE_IMAGE:-frappe/erpnext:v16}
+image=${JUDGE_IMAGE:-frappe/erpnext:v16.64.2}
 docker network create judge
 docker run -d --name judge-db --network judge --tmpfs /var/lib/mysql:size=3g \
   -e MARIADB_ROOT_PASSWORD=local mariadb:11.8 \
