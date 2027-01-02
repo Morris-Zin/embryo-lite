@@ -557,6 +557,7 @@ Sending the same photo again gives the same `id`, so it needs no `Idempotency-Ke
 | `POST /products` | `code`, `barcode`, `name`, `brand`, `group`, `subgroup`, `sale_unit`, `purchase_unit`, `units_per_purchase_unit`, `photo_url`, `prices`, `active` |
 | `PUT /products/{id}` | The same fields and `version`, all given. `null` empties one. Only `prices` can be left out. Needs `can_change_prices` |
 | `GET /products/{id}/ledger?from=&to=&shop_id=&before_id=` | Needs `can_see_ledger`. The stock ledger: opening balance, everything that came and went with its price, closing balance. See [below](#the-stock-ledger) |
+| `GET /stock-ledger?ids=&from=&to=&shop_id=` | From `api` 50 on. Needs `can_see_ledger`. Opening balance, what came, what went and closing balance of up to 100 products. See [below](#many-products-at-once) |
 | `PUT /products/{id}/prices` | `{"1": 50000, "4": null}`. Only the levels given change. `null` or `0` removes one. Needs `can_change_prices` |
 | `GET /products/{id}/prices` | Owner. Who changed which price, and when |
 | `GET /products/{id}/stock` | Quantity in the caller's shop, and with `can_see_other_shops_stock` in every shop. `unit_cost_cents` needs `can_see_costs`. `on_the_way_qty` is on its way to that shop |
@@ -622,6 +623,15 @@ Do not sell a result with `"active": false`: it is off sale. Do not pick a resul
 - `note` is the remark, the reason for undoing something, or why the stock was corrected.
 - A `count` can come from a decision and not from a correction by hand. `cause` then is `not_broken` for goods that came back as broken and were fine, or `found`, `lost_by_sender` or `lost_by_receiver` for a transfer, whose `number` and `ref_id` it has.
 - Of all shops together, goods on their way between two shops are in neither. Broken goods that a customer brought back never went into stock, so they are not here either.
+
+#### Many products at once
+
+From `api` 50 on, `GET /stock-ledger?ids=1,2` gives the quantities of up to 100 products for a list of goods. `from`, `to` and `shop_id`, and who sees which shop, are as above.
+
+- `products` are in the order of `ids`. Ids that do not exist are left out, and one that comes twice is there once. More than 100, or anything but numbers, is `invalid_ids`.
+- Each has the `id` that was asked for, and `product_id` and `unit`, what its stock is counted in. A packing code has the numbers of its piece code.
+- `opening_qty`, `closing_qty` and `totals` are those of the ledger.
+- `in_qty` is what came and `out_qty` what went. The opening balance and what came, without what went, make the closing balance. A purchase or a return to the supplier that was undone in the same days is in neither, although `totals` shows it both ways. Of all shops together, a transfer is in both, and so is what a corrected transfer took back.
 
 ### Many prices at once
 

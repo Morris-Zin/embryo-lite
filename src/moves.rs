@@ -1,6 +1,7 @@
 //! What moved the stock of one product, line by line, to find out why a count is off, and its
 //! stock ledger: what there was at first, what came and went at which price, and what was left.
 
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use axum::Json;
@@ -14,13 +15,16 @@ use crate::clock;
 use crate::db::{Db, lock, params};
 use crate::error::{ApiError, ApiResult};
 use crate::history::object;
-use crate::links::Holder;
+use crate::links::{Holder, codes};
+use crate::products::numbers;
 use crate::rights::Right;
 use crate::sales::checked_date;
 
 /// Lines in one answer.
 const PAGE: usize = 50;
 const LEDGER_PAGE: usize = 200;
+/// Products in one answer.
+const MANY_AT_ONCE: usize = 100;
 
 /// The number of the voucher behind the movement `m`.
 const NUMBER: &str = "CASE m.kind
@@ -106,37 +110,48 @@ pub async fn list(
 /// are worth a new block.
 const LOOSE: i64 = 1000;
 
-/// The movements of the product from `$3` on, of one shop or of all, in the blocks that `ranges`
-/// names.
-const SINGLE: &str = "
+/// The movements of the product `of` from `$3` on, of one shop or of all, in the blocks that
+/// `ranges` names.
+fn single(of: &str) -> String {
+    format!(
+        "
     ranges r CROSS JOIN LATERAL (
         SELECT * FROM stock_moves
-        WHERE product_id = $1 AND id BETWEEN r.first_move AND r.last_move
+        WHERE product_id = {of} AND id BETWEEN r.first_move AND r.last_move
           AND business_date >= $3 AND ($2::BIGINT IS NULL OR shop_id = $2) AND qty <> 0
-        OFFSET 0) m";
+        OFFSET 0) m"
+    )
+}
 
 /// Those that are in no block yet.
-const LATEST: &str = "
+fn latest(of: &str) -> String {
+    format!(
+        "
     SELECT COALESCE(MAX(last_move), 0) + 1, 9223372036854775807 FROM move_blocks
-    WHERE product_id = $1";
+    WHERE product_id = {of}"
+    )
+}
 
 /// Counts back from what is held now, so nothing from before the first day is read. Whole blocks
 /// count as they are. Single movements are read only where a block goes on before the first day
 /// or after the last one.
-static SUMS: LazyLock<String> = LazyLock::new(|| {
+///
+/// `of` is the product and `sold` what a single sale came to, or nothing if nobody asks: that is
+/// one more look for each of them.
+fn sums(of: &str, sold: &str) -> String {
+    let (single, latest) = (single(of), latest(of));
     format!(
         "WITH blocks AS (
              SELECT *, from_date >= $3 AND (to_date <= $4 OR from_date > $4) AS whole
-             FROM move_blocks WHERE product_id = $1 AND to_date >= $3),
+             FROM move_blocks WHERE product_id = {of} AND to_date >= $3),
          ranges AS (
              SELECT DISTINCT first_move, last_move FROM blocks WHERE NOT whole
-             UNION ALL {LATEST}),
+             UNION ALL {latest}),
          parts AS (
              SELECT kind, GREATEST(qty, 0) AS came, GREATEST(-qty, 0) AS went,
                     business_date > $4 AS later,
-                    CASE WHEN kind = 'sale' AND business_date <= $4
-                         THEN (SELECT amount_cents FROM sale_lines WHERE id = m.line_id) END AS sold
-             FROM {SINGLE}
+                    {sold} AS sold
+             FROM {single}
              UNION ALL
              SELECT kind, in_qty, out_qty, from_date > $4, sold_cents
              FROM blocks WHERE whole AND ($2::BIGINT IS NULL OR shop_id = $2)),
@@ -148,13 +163,36 @@ static SUMS: LazyLock<String> = LazyLock::new(|| {
                     SUM(sold) FILTER (WHERE NOT later) AS sold
              FROM parts GROUP BY kind),
          held AS (SELECT COALESCE(SUM(qty), 0) AS qty FROM stock
-                  WHERE product_id = $1 AND ($2::BIGINT IS NULL OR shop_id = $2))
+                  WHERE product_id = {of} AND ($2::BIGINT IS NULL OR shop_id = $2))
          SELECT (h.qty - COALESCE(SUM(change), 0))::BIGINT AS opening_qty,
                 (h.qty - COALESCE(SUM(later), 0))::BIGINT AS closing_qty,
                 COALESCE(JSON_OBJECT_AGG(kind, JSON_BUILD_OBJECT('in_qty', came, 'out_qty', went))
                     FILTER (WHERE came > 0 OR went > 0), '{{}}') AS totals,
                 COALESCE(SUM(sold), 0)::BIGINT AS sold_cents
          FROM held h LEFT JOIN kinds ON true GROUP BY h.qty"
+    )
+}
+
+static SUMS: LazyLock<String> = LazyLock::new(|| {
+    sums(
+        "$1",
+        "CASE WHEN kind = 'sale' AND business_date <= $4
+              THEN (SELECT amount_cents FROM sale_lines WHERE id = m.line_id) END",
+    )
+});
+
+/// The same for the products `$1`, and whether so many movements are in no block that it is time
+/// for a new one.
+static MANY: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT g.id AS product_id, p.sale_unit AS unit, s.opening_qty, s.closing_qty, s.totals,
+                (SELECT COUNT(*) FROM (
+                     SELECT FROM stock_moves m JOIN ({}) l(first, last) ON m.id >= l.first
+                     WHERE m.product_id = g.id LIMIT {LOOSE}) m) = {LOOSE} AS behind
+         FROM UNNEST($1::BIGINT[]) g(id) JOIN products p ON p.id = g.id
+         CROSS JOIN LATERAL ({}) s",
+        latest("g.id"),
+        sums("g.id", "NULL::BIGINT"),
     )
 });
 
@@ -168,6 +206,7 @@ static SUMS: LazyLock<String> = LazyLock::new(|| {
 ///
 /// `goods` is what the voucher says about them, in the codes and units that were typed.
 static LEDGER: LazyLock<String> = LazyLock::new(|| {
+    let (single, latest) = (single("$1"), latest("$1"));
     format!(
         "WITH start AS (SELECT business_date, created_at, id FROM stock_moves WHERE id = $5),
          blocks AS (
@@ -190,14 +229,14 @@ static LEDGER: LazyLock<String> = LazyLock::new(|| {
          ranges AS (
              SELECT first_move, last_move FROM blocks
              WHERE NOT ahead AND to_date >= (SELECT day FROM bottom)
-             UNION ALL {LATEST}),
+             UNION ALL {latest}),
          counted AS (
              SELECT m.*, ($7::BIGINT
                  - (SELECT COALESCE(SUM(change), 0) FROM blocks WHERE ahead)
                  - COALESCE(SUM(qty) OVER (
                        ORDER BY business_date DESC, created_at DESC, id DESC
                        ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0))::BIGINT AS balance
-             FROM {SINGLE} WHERE business_date <= $4),
+             FROM {single} WHERE business_date <= $4),
          page AS (
              SELECT * FROM counted
              WHERE $5::BIGINT IS NULL OR (business_date, created_at, id) <
@@ -290,6 +329,24 @@ pub struct Days {
     before_id: Option<i64>,
 }
 
+impl Days {
+    /// The shop, or `None` for all, the first day and the last one. The owner sees every shop,
+    /// others only the one they signed in to.
+    fn checked(&self, session: &Session) -> ApiResult<(Option<i64>, String, String)> {
+        session.require(Right::SeeLedger)?;
+        let shop = match session.is_owner() {
+            true => self.shop_id,
+            false => Some(session.readable_shop(self.shop_id)?),
+        };
+        let to = checked_date(self.to.as_deref(), clock::text(clock::today()))?;
+        let from = checked_date(self.from.as_deref(), format!("{}-01", &to[..7]))?;
+        if from > to {
+            return Err(ApiError::invalid("invalid_date"));
+        }
+        Ok((shop, from, to))
+    }
+}
+
 /// What the shop paid, and to whom, for those who may not see costs.
 fn hide_costs(line: &mut Value) {
     line["cost_cents"] = Value::Null;
@@ -316,23 +373,13 @@ fn hide_deciders(line: &mut Value) {
     }
 }
 
-/// The owner sees every shop, others only the one they signed in to.
 pub async fn ledger(
     State(app): State<App>,
     session: Session,
     Path(product): Path<i64>,
     Query(days): Query<Days>,
 ) -> ApiResult<Json<Value>> {
-    session.require(Right::SeeLedger)?;
-    let shop = match session.is_owner() {
-        true => days.shop_id,
-        false => Some(session.readable_shop(days.shop_id)?),
-    };
-    let to = checked_date(days.to.as_deref(), clock::text(clock::today()))?;
-    let from = checked_date(days.from.as_deref(), format!("{}-01", &to[..7]))?;
-    if from > to {
-        return Err(ApiError::invalid("invalid_date"));
-    }
+    let (shop, from, to) = days.checked(&session)?;
     let (answer, behind) = app
         .db
         .read(move |db| {
@@ -352,8 +399,9 @@ pub async fn ledger(
             )?;
             let loose: i64 = db.query_one(
                 &format!(
-                    "SELECT COUNT(*) FROM (SELECT 1 FROM stock_moves m JOIN ({LATEST}) l(first, last)
-                         ON m.id >= l.first WHERE m.product_id = $1 LIMIT {LOOSE}) m"
+                    "SELECT COUNT(*) FROM (SELECT 1 FROM stock_moves m JOIN ({}) l(first, last)
+                         ON m.id >= l.first WHERE m.product_id = $1 LIMIT {LOOSE}) m",
+                    latest("$1")
                 ),
                 [holder],
                 |row| row.get(0),
@@ -384,6 +432,99 @@ pub async fn ledger(
     if let Some(product) = behind {
         // Nobody waits for this, and if it fails, the next one who asks starts it again.
         tokio::spawn(async move { add_up(&app.db, product).await });
+    }
+    Ok(Json(answer))
+}
+
+/// What came and what went. Goods of a purchase that was undone never came, and those of a return
+/// to the supplier that was undone never went, as far as both happened in these days.
+fn came_and_went(totals: &Value) -> (i64, i64) {
+    let change = |kind: &str| {
+        let qty = |way: &str| totals[kind][way].as_i64().unwrap_or(0);
+        (qty("in_qty"), qty("out_qty"))
+    };
+    let (bought, undone) = (change("purchase"), change("void"));
+    let bought = bought.0 + undone.0 - bought.1 - undone.1;
+    let (kept, sent) = change("purchase_return");
+    let mut sums = (0, 0);
+    for net in [bought, kept - sent] {
+        sums.0 += net.max(0);
+        sums.1 += (-net).max(0);
+    }
+    for kind in totals
+        .as_object()
+        .into_iter()
+        .flat_map(|kinds| kinds.keys())
+    {
+        if !matches!(&**kind, "purchase" | "void" | "purchase_return") {
+            let (came, went) = change(kind);
+            sums.0 += came;
+            sums.1 += went;
+        }
+    }
+    sums
+}
+
+#[derive(Deserialize)]
+pub struct Many {
+    ids: String,
+    shop_id: Option<i64>,
+    from: Option<String>,
+    to: Option<String>,
+}
+
+/// The head of the ledger of many products at once.
+pub async fn ledgers(
+    State(app): State<App>,
+    session: Session,
+    Query(many): Query<Many>,
+) -> ApiResult<Json<Value>> {
+    let days = Days {
+        shop_id: many.shop_id,
+        from: many.from,
+        to: many.to,
+        before_id: None,
+    };
+    let (shop, from, to) = days.checked(&session)?;
+    let wanted = numbers(&many.ids, MANY_AT_ONCE)?;
+    let (answer, behind) = app
+        .db
+        .list(move |db| {
+            let codes = codes(db, &wanted)?;
+            let mut holders: Vec<i64> = codes.values().map(|code| code.holder.id).collect();
+            holders.sort_unstable();
+            holders.dedup();
+            let mut behind = Vec::new();
+            let mut heads = HashMap::new();
+            for mut head in db.query(&MANY, params![holders, shop, from, to], object)? {
+                let holder = head["product_id"].as_i64().unwrap_or_default();
+                let (came, went) = came_and_went(&head["totals"]);
+                head["in_qty"] = json!(came);
+                head["out_qty"] = json!(went);
+                let fields = head.as_object_mut();
+                if fields.and_then(|fields| fields.remove("behind")) == Some(json!(true)) {
+                    behind.push(holder);
+                }
+                heads.insert(holder, head);
+            }
+            let products: Vec<Value> = (wanted.iter())
+                .filter_map(|id| {
+                    let mut head = heads.get(&codes.get(id)?.holder.id)?.clone();
+                    head["id"] = json!(id);
+                    Some(head)
+                })
+                .collect();
+            let answer = json!({ "shop_id": shop, "from": from, "to": to, "products": products });
+            Ok((answer, behind))
+        })
+        .await?;
+    if !behind.is_empty() {
+        tokio::spawn(async move {
+            for product in behind {
+                add_up(&app.db, product).await?;
+            }
+            Ok::<_, ApiError>(())
+        });
     }
     Ok(Json(answer))
 }

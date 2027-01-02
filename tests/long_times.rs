@@ -177,6 +177,32 @@ impl Shops {
             assert_eq!(answer["more"], end < lines.len(), "{path}{after}");
         }
     }
+
+    /// The same sums of both products at once.
+    async fn right_heads(&self, owner: &str, shop: Option<i64>, days: (i64, i64)) {
+        let day = |ago: i64| {
+            let sql = format!("SELECT ({TODAY} - {ago})::TEXT");
+            self.db.query(&sql, |row| row.get::<_, String>(0)).remove(0)
+        };
+        let (from, to) = (day(days.0), day(days.1));
+        let named = shop.map_or(String::new(), |shop| format!("&shop_id={shop}"));
+        let path = format!("/stock-ledger?ids=2,1&from={from}&to={to}{named}");
+        let setup = Setup::new(&self.app, &self.db);
+        let answer = setup.ok(owner, "GET", &path, Value::Null).await;
+        for (place, product) in [(0, 2), (1, 1)] {
+            let head = &answer["products"][place];
+            let sums = self.every_movement(product, shop, &from, &to);
+            assert_eq!(head["id"], product, "{path}");
+            for name in ["opening_qty", "closing_qty", "totals"] {
+                assert_eq!(head[name], sums[name], "{name} of {product}, {path}");
+            }
+            for name in ["in_qty", "out_qty"] {
+                let all = sums["totals"].as_object().unwrap().values();
+                let sum: i64 = all.map(|kind| kind[name].as_i64().unwrap()).sum();
+                assert_eq!(head[name], sum, "{name} of {product}, {path}");
+            }
+        }
+    }
 }
 
 const SPANS: [(i64, i64); 9] = [
@@ -217,7 +243,19 @@ async fn a_ledger_of_years_is_right() {
     for shop in [None, Some(1), Some(2)] {
         for span in SPANS {
             shops.right_ledger(&owner, 1, shop, span).await;
+            shops.right_heads(&owner, shop, span).await;
         }
+    }
+    // The list of many products lets the movements of the cup be added up too.
+    for _ in 0..200 {
+        if shops.number(cup) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(shops.number(cup) > 0);
+    for span in SPANS {
+        shops.right_heads(&owner, Some(1), span).await;
     }
 
     // What happens from now on counts too.
@@ -226,6 +264,7 @@ async fn a_ledger_of_years_is_right() {
     setup.ok(&owner, "POST", "/sales", sale).await;
     for span in [(800, 0), (0, 0)] {
         shops.right_ledger(&owner, 1, None, span).await;
+        shops.right_heads(&owner, None, span).await;
     }
     let wrong = |what: &str| {
         let found = ops::check(&shops.db.address).unwrap();
